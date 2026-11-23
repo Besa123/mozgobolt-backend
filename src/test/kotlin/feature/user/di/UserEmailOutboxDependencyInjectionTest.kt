@@ -19,6 +19,10 @@ import com.mozgobolt.core.domain.validation.PasswordValidator
 import com.mozgobolt.core.installTestModules
 import com.mozgobolt.core.modules.AppConfig
 import com.mozgobolt.core.utility.ApplicationBackgroundScope
+import com.mozgobolt.feature.company.data.repository.CompanyMembershipRepositoryI
+import com.mozgobolt.feature.company.domain.CompanyMembershipRepository
+import com.mozgobolt.feature.sync.domain.SyncService
+import com.mozgobolt.feature.sync.routing.FakeSyncService
 import com.mozgobolt.feature.user.data.repository.UserEmailOutboxRepositoryI
 import com.mozgobolt.feature.user.domain.UserEmailOutboxRepository
 import com.mozgobolt.feature.user.domain.UserService
@@ -28,6 +32,10 @@ import com.mozgobolt.feature.user.service.NoopTransactionalRunner
 import com.mozgobolt.feature.user.service.UserEmailOutboxWorker
 import com.mozgobolt.feature.user.service.UserServiceI
 import com.mozgobolt.feature.user.service.UserSessionServiceI
+import com.mozgobolt.feature.vehicle.data.repository.VehicleRepositoryI
+import com.mozgobolt.feature.vehicle.domain.VehicleRepository
+import com.mozgobolt.feature.vehicleAssignment.data.repository.VehicleAssignmentRepositoryI
+import com.mozgobolt.feature.vehicleAssignment.domain.VehicleAssignmentRepository
 import com.mozgobolt.feature.vehicleAssignment.domain.VehicleAssignmentSessionTerminator
 import io.ktor.server.plugins.di.dependencies
 import io.ktor.server.plugins.di.provide
@@ -55,6 +63,10 @@ class UserEmailOutboxDependencyInjectionTest {
                     provide<EmailValidator> { StandardEmailValidator() }
                     provide<EmailService> { LoggingEmailService() }
                     provide<VehicleAssignmentSessionTerminator> { FakeVehicleAssignmentSessionTerminator() }
+                    provide<CompanyMembershipRepository> { CompanyMembershipRepositoryI() }
+                    provide<VehicleAssignmentRepository> { VehicleAssignmentRepositoryI() }
+                    provide<VehicleRepository> { VehicleRepositoryI() }
+                    provide<SyncService> { FakeSyncService() }
                 }
 
                 configureAuthDependencyInjection()

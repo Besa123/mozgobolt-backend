@@ -81,6 +81,9 @@ internal class LiveWorkload(
             }
             val runLedger = ledger.await()
             runLedger.verifyAllTelemetryAcknowledged()
+            if (options.nodeBUrl != null) {
+                runLedger.requireTelemetryPostsByNode(nodeNames())
+            }
             if (options.viewerSession == null) {
                 runLedger.requirePeakConcurrentConnections(viewersPerNode())
             }
@@ -105,9 +108,9 @@ internal class LiveWorkload(
         }
         val generatorHealth = launch { fixedRate(SCHEDULER_PROBE_PERIOD).collect { sink.recordSchedulerLag(it) } }
 
-        val api = nodeApis.first()
-        val fleet = fleet(api, sink).also { requireAllAccepted(it.prime()) }
-        requireInitialPositionsPublished(api, fleet)
+        val primaryApi = nodeApis.first()
+        val fleet = fleet(nodeApis, sink).also { requireAllAccepted(it.prime()) }
+        requireInitialPositionsPublished(primaryApi, fleet)
         nodeApis.drop(1).forEach { relayNode ->
             check(relayNode.isPublishedOnLiveMap(fleet.trucks.first(), accounts.buyers.first())) {
                 "${relayNode.nodeName} did not receive a location published through $NODE_A"
@@ -201,7 +204,7 @@ internal class LiveWorkload(
         }
 
     private fun fleet(
-        api: LiveApi,
+        nodeApis: List<LiveApi>,
         sink: ObservationSink,
     ) = Fleet(
         trucks =
@@ -213,9 +216,15 @@ internal class LiveWorkload(
                     options.seed,
                 )
             },
-        api = api,
+        apis = nodeApis,
         sink = sink,
-        schedule = TelemetrySchedule(options.truckInterval, options.pointsPerBatch, options.synchronizeTrucks),
+        schedule =
+            TelemetrySchedule(
+                interval = options.truckInterval,
+                pointsPerBatch = options.pointsPerBatch,
+                synchronizeTrucks = options.synchronizeTrucks,
+                batchesPerInterval = options.profile.batchesPerInterval,
+            ),
         runId = UUID.randomUUID().toString().take(RUN_ID_LENGTH),
     )
 
@@ -273,7 +282,7 @@ internal class LiveWorkload(
             }
 
             WorkloadSpec.Placement.SINGLE_REGION -> {
-                val random = Random(options.seed xor buyer.credentials.userId.toLong())
+                val random = Random(options.seed xor buyer.credentials.userId)
                 spec.regions
                     .first()
                     .center
@@ -296,6 +305,7 @@ internal class LiveWorkload(
             viewersPerNode = viewersPerNode(),
             radiusKm = options.radiusKm,
             truckIntervalSeconds = options.truckInterval.toDouble(DurationUnit.SECONDS),
+            batchesPerInterval = options.profile.batchesPerInterval,
             pointsPerBatch = options.pointsPerBatch,
             viewerSessionSeconds = options.viewerSession?.inWholeSeconds?.toInt() ?: 0,
             viewerConnectRampUpSeconds = options.viewerConnectRampUp.inWholeSeconds.toInt(),

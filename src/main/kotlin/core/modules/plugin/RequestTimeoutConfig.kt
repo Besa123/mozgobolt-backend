@@ -4,14 +4,13 @@
 
 package com.mozgobolt.core.modules.plugin
 
-import com.mozgobolt.core.routing.dto.response.ErrorResponse
+import com.mozgobolt.core.routing.dto.response.respondProblem
 import io.github.oshai.kotlinlogging.KotlinLogging
 import io.ktor.http.HttpStatusCode
 import io.ktor.server.application.Application
 import io.ktor.server.application.ApplicationCallPipeline
 import io.ktor.server.application.call
 import io.ktor.server.request.path
-import io.ktor.server.response.respond
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.withTimeout
 import kotlin.time.Duration
@@ -56,12 +55,10 @@ internal fun Application.configureRequestTimeout(globalSafetyNet: Duration) {
                 logger.error {
                     "Request exceeded safety net: $method $path"
                 }
-                call.respond(
-                    HttpStatusCode.GatewayTimeout,
-                    ErrorResponse(
-                        error = "REQUEST_TIMEOUT",
-                        message = "Request exceeded the global safety net timeout",
-                    ),
+                call.respondProblem(
+                    status = HttpStatusCode.GatewayTimeout,
+                    code = "REQUEST_TIMEOUT",
+                    detail = "Request exceeded the global safety net timeout",
                 )
             }
         }

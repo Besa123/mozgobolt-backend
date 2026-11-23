@@ -5,7 +5,8 @@
 package com.mozgobolt.core.modules.plugin
 
 import com.mozgobolt.core.domain.validation.ValidatedRequest
-import com.mozgobolt.core.routing.dto.response.ErrorResponse
+import com.mozgobolt.core.routing.dto.response.respondProblem
+import io.github.oshai.kotlinlogging.KotlinLogging
 import io.ktor.http.HttpMethod
 import io.ktor.http.HttpStatusCode
 import io.ktor.http.content.PartData
@@ -13,15 +14,27 @@ import io.ktor.http.content.forEachPart
 import io.ktor.server.request.contentLength
 import io.ktor.server.request.receive
 import io.ktor.server.request.receiveMultipart
-import io.ktor.server.response.respond
 import io.ktor.server.routing.Route
 import io.ktor.server.routing.RoutingContext
 import io.ktor.utils.io.readAvailable
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
-import java.io.ByteArrayOutputStream
+import java.io.BufferedOutputStream
+import java.io.IOException
 import java.nio.charset.StandardCharsets
+import java.nio.file.Files
+import java.nio.file.Path
+import java.nio.file.attribute.PosixFilePermissions
+
+private val logger = KotlinLogging.logger {}
 
 private const val UPLOAD_READ_CHUNK_SIZE = 8192
+private const val UPLOAD_TEMP_FILE_PREFIX = "mozgobolt-upload-"
+private const val UPLOAD_TEMP_FILE_SUFFIX = ".tmp"
+private const val OWNER_READ_WRITE_PERMISSIONS = "rw-------"
 
 inline fun <reified T : ValidatedRequest> Route.validatedPost(
     path: String,
@@ -105,11 +118,12 @@ fun Route.limitedFileUploadPost(
     path: String,
     limit: BodyLimit,
     timeout: RequestTimeout = RequestTimeout.UPLOAD,
-    body: suspend RoutingContext.(bytes: ByteArray) -> Unit,
+    ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
+    body: suspend RoutingContext.(file: Path) -> Unit,
 ) {
     withRequestBodyLimit(path, HttpMethod.Post, limit) {
         if (exceedsLimit(limit)) return@withRequestBodyLimit
-        withTimeout(timeout.duration) { handleFileUpload(limit, body) }
+        withTimeout(timeout.duration) { handleFileUpload(limit, ioDispatcher, body) }
     }
 }
 
@@ -117,41 +131,49 @@ fun Route.limitedFileUploadPut(
     path: String,
     limit: BodyLimit,
     timeout: RequestTimeout = RequestTimeout.UPLOAD,
-    body: suspend RoutingContext.(bytes: ByteArray) -> Unit,
+    ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
+    body: suspend RoutingContext.(file: Path) -> Unit,
 ) {
     withRequestBodyLimit(path, HttpMethod.Put, limit) {
         if (exceedsLimit(limit)) return@withRequestBodyLimit
-        withTimeout(timeout.duration) { handleFileUpload(limit, body) }
+        withTimeout(timeout.duration) { handleFileUpload(limit, ioDispatcher, body) }
     }
 }
 
 private suspend fun RoutingContext.handleFileUpload(
     limit: BodyLimit,
-    body: suspend RoutingContext.(bytes: ByteArray) -> Unit,
+    ioDispatcher: CoroutineDispatcher,
+    body: suspend RoutingContext.(file: Path) -> Unit,
 ) {
-    when (val result = receiveSingleFilePart(limit)) {
-        is FilePartResult.Ok -> {
-            body(result.bytes)
-        }
+    val state = MultipartUploadState(limit.bytes, ioDispatcher)
+    try {
+        when (val result = receiveSingleFilePart(state)) {
+            is FilePartResult.Ok -> {
+                body(result.file)
+            }
 
-        FilePartResult.TooLarge -> {
-            call.respondPayloadTooLarge()
-        }
+            FilePartResult.TooLarge -> {
+                call.respondPayloadTooLarge()
+            }
 
-        FilePartResult.Missing -> {
-            call.respond(HttpStatusCode.BadRequest, ErrorResponse(error = "MISSING_FILE"))
-        }
+            FilePartResult.Missing -> {
+                call.respondProblem(status = HttpStatusCode.BadRequest, code = "MISSING_FILE")
+            }
 
-        FilePartResult.Multiple -> {
-            call.respond(HttpStatusCode.BadRequest, ErrorResponse(error = "MULTIPLE_FILES"))
+            FilePartResult.Multiple -> {
+                call.respondProblem(status = HttpStatusCode.BadRequest, code = "MULTIPLE_FILES")
+            }
+        }
+    } finally {
+        withContext(NonCancellable + ioDispatcher) {
+            state.cleanupTempFiles()
         }
     }
 }
 
 private sealed interface FilePartResult {
-    @Suppress("UseDataClass")
-    class Ok(
-        val bytes: ByteArray,
+    data class Ok(
+        val file: Path,
     ) : FilePartResult
 
     data object TooLarge : FilePartResult
@@ -161,55 +183,148 @@ private sealed interface FilePartResult {
     data object Multiple : FilePartResult
 }
 
-private suspend fun RoutingContext.receiveSingleFilePart(limit: BodyLimit): FilePartResult {
+private class MultipartUploadState(
+    private val limitBytes: Long,
+    private val ioDispatcher: CoroutineDispatcher,
+) {
+    private val _tempFiles = mutableListOf<Path>()
     var result: FilePartResult = FilePartResult.Missing
-    var totalRead = 0L
+        private set
+    private var totalRead = 0L
 
-    call.receiveMultipart().forEachPart { part ->
-        if (part is PartData.FormItem && result !is FilePartResult.TooLarge) {
-            totalRead += part.value.toByteArray(StandardCharsets.UTF_8).size
-            if (totalRead > limit.bytes) result = FilePartResult.TooLarge
+    suspend fun accept(part: PartData) {
+        if (result is FilePartResult.TooLarge) return
+        when (part) {
+            is PartData.FormItem -> acceptFormItem(part)
+            is PartData.FileItem -> acceptFileItem(part)
+            is PartData.BinaryItem, is PartData.BinaryChannelItem -> Unit
         }
+    }
 
-        if (part is PartData.FileItem && result !is FilePartResult.TooLarge) {
-            val bytes = readBoundedFilePart(part, limit.bytes - totalRead)
-            if (bytes == null) {
-                result = FilePartResult.TooLarge
-            } else {
-                totalRead += bytes.size
-                result =
-                    when (result) {
-                        FilePartResult.Missing -> FilePartResult.Ok(bytes)
-                        is FilePartResult.Ok, FilePartResult.Multiple -> FilePartResult.Multiple
-                        FilePartResult.TooLarge -> FilePartResult.TooLarge
-                    }
+    fun cleanupTempFiles() {
+        _tempFiles.forEach { file ->
+            try {
+                Files.deleteIfExists(file)
+            } catch (e: IOException) {
+                logger.warn(e) { "Failed to delete temporary upload file" }
             }
         }
-        part.release()
     }
 
-    return result
+    private fun acceptFormItem(part: PartData.FormItem) {
+        totalRead += part.value.toByteArray(StandardCharsets.UTF_8).size
+        if (totalRead > limitBytes) result = FilePartResult.TooLarge
+    }
+
+    private suspend fun acceptFileItem(part: PartData.FileItem) {
+        if (result !is FilePartResult.Missing) {
+            val drained = countBoundedFilePart(part = part, remaining = limitBytes - totalRead)
+            if (drained == null) {
+                result = FilePartResult.TooLarge
+            } else {
+                totalRead += drained
+                result = FilePartResult.Multiple
+            }
+            return
+        }
+
+        val tempFile = createTrackedTempFile()
+        val written =
+            streamBoundedFilePart(
+                part = part,
+                remaining = limitBytes - totalRead,
+                tempFile = tempFile,
+                ioDispatcher = ioDispatcher,
+            )
+        if (written == null) {
+            result = FilePartResult.TooLarge
+        } else {
+            totalRead += written
+            result = FilePartResult.Ok(tempFile)
+        }
+    }
+
+    @Suppress("RedundantSuspendModifier") // ByteReadChannel.readAvailable suspends while draining the part.
+    private suspend fun countBoundedFilePart(
+        part: PartData.FileItem,
+        remaining: Long,
+    ): Long? {
+        val channel = part.provider()
+        val discard = ByteArray(UPLOAD_READ_CHUNK_SIZE)
+        var bytesRead = 0L
+        var read = channel.readAvailable(discard, 0, discard.size)
+        while (read != -1 && bytesRead + read <= remaining) {
+            bytesRead += read
+            read = channel.readAvailable(discard, 0, discard.size)
+        }
+        return if (read != -1) null else bytesRead
+    }
+
+    @Suppress("RedundantSuspendModifier") // withContext suspends while creating the temp file on ioDispatcher.
+    private suspend fun createTrackedTempFile(): Path =
+        withContext(ioDispatcher) {
+            val file = createRestrictedTempFile()
+            _tempFiles.add(file)
+            file
+        }
+
+    private fun createRestrictedTempFile(): Path =
+        try {
+            Files.createTempFile(
+                UPLOAD_TEMP_FILE_PREFIX,
+                UPLOAD_TEMP_FILE_SUFFIX,
+                PosixFilePermissions.asFileAttribute(
+                    PosixFilePermissions.fromString(OWNER_READ_WRITE_PERMISSIONS),
+                ),
+            )
+        } catch (_: UnsupportedOperationException) {
+            Files.createTempFile(UPLOAD_TEMP_FILE_PREFIX, UPLOAD_TEMP_FILE_SUFFIX)
+        }
 }
 
-@Suppress("RedundantSuspendModifier") // ByteReadChannel.readAvailable suspends while consuming the request body.
-private suspend fun readBoundedFilePart(
-    part: PartData.FileItem,
-    remaining: Long,
-): ByteArray? {
-    val channel = part.provider()
-    val buffer = ByteArrayOutputStream()
-    val chunk = ByteArray(UPLOAD_READ_CHUNK_SIZE)
-    var totalRead = 0L
-
-    while (true) {
-        val read = channel.readAvailable(chunk, 0, chunk.size)
-        if (read == -1) break
-
-        totalRead += read
-        if (totalRead > remaining) return null
-
-        buffer.write(chunk, 0, read)
+private suspend fun RoutingContext.receiveSingleFilePart(state: MultipartUploadState): FilePartResult {
+    call.receiveMultipart().forEachPart { part ->
+        try {
+            state.accept(part)
+        } finally {
+            part.release()
+        }
     }
 
-    return buffer.toByteArray()
+    return state.result
+}
+
+@Suppress("RedundantSuspendModifier") // ByteReadChannel.readAvailable and withContext suspend during streaming.
+private suspend fun streamBoundedFilePart(
+    part: PartData.FileItem,
+    remaining: Long,
+    tempFile: Path,
+    ioDispatcher: CoroutineDispatcher,
+): Long? {
+    val channel = part.provider()
+    val chunk = ByteArray(UPLOAD_READ_CHUNK_SIZE)
+    var bytesWritten = 0L
+    var output: BufferedOutputStream? = null
+
+    try {
+        val stream =
+            withContext(ioDispatcher) {
+                val opened = Files.newOutputStream(tempFile).buffered()
+                output = opened
+                opened
+            }
+        var read = channel.readAvailable(chunk, 0, chunk.size)
+        while (read != -1 && bytesWritten + read <= remaining) {
+            withContext(ioDispatcher) { stream.write(chunk, 0, read) }
+            bytesWritten += read
+            read = channel.readAvailable(chunk, 0, chunk.size)
+        }
+        if (read != -1) return null
+        withContext(ioDispatcher) { stream.flush() }
+        return bytesWritten
+    } finally {
+        output?.let { stream ->
+            withContext(NonCancellable + ioDispatcher) { stream.close() }
+        }
+    }
 }

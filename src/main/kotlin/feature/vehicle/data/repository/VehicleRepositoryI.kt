@@ -4,15 +4,23 @@
 
 package com.mozgobolt.feature.vehicle.data.repository
 
-import com.mozgobolt.feature.vehicle.data.database.VehicleEntity
+import com.mozgobolt.core.domain.pagination.IdKeysetCursor
+import com.mozgobolt.core.domain.pagination.PageResult
+import com.mozgobolt.core.domain.pagination.pageResultFromOversized
 import com.mozgobolt.feature.vehicle.data.database.VehiclesTable
 import com.mozgobolt.feature.vehicle.data.mapper.toVehicle
 import com.mozgobolt.feature.vehicle.domain.VehicleRepository
 import com.mozgobolt.feature.vehicle.domain.model.Vehicle
+import org.jetbrains.exposed.v1.core.SortOrder
 import org.jetbrains.exposed.v1.core.and
 import org.jetbrains.exposed.v1.core.eq
+import org.jetbrains.exposed.v1.core.greater
+import org.jetbrains.exposed.v1.core.inList
 import org.jetbrains.exposed.v1.core.isNull
+import org.jetbrains.exposed.v1.core.plus
+import org.jetbrains.exposed.v1.jdbc.andWhere
 import org.jetbrains.exposed.v1.jdbc.insertIgnore
+import org.jetbrains.exposed.v1.jdbc.select
 import org.jetbrains.exposed.v1.jdbc.selectAll
 import org.jetbrains.exposed.v1.jdbc.update
 import java.time.Instant
@@ -22,7 +30,7 @@ class VehicleRepositoryI : VehicleRepository {
     // a violation aborts the *entire* Postgres transaction, so this must never raise the error in
     // the first place — same proven pattern as CompanyMembershipRepositoryI.addIfAbsent.
     override suspend fun create(
-        companyId: Int,
+        companyId: Long,
         label: String,
         licensePlate: String,
         pictureUrl: String?,
@@ -40,9 +48,23 @@ class VehicleRepositoryI : VehicleRepository {
         return insertedCount.takeIf { it > 0 }?.let { findByCompanyAndPlate(companyId, licensePlate) }
     }
 
-    override suspend fun findById(vehicleId: Int): Vehicle? = VehicleEntity.findById(vehicleId)?.toVehicle()
+    override suspend fun findById(vehicleId: Long): Vehicle? =
+        VehiclesTable
+            .selectAll()
+            .where { VehiclesTable.id eq vehicleId }
+            .singleOrNull()
+            ?.toVehicle()
 
-    override suspend fun findByIdForUpdate(vehicleId: Int): Vehicle? =
+    override suspend fun findCompanyIdsByVehicleIds(vehicleIds: Set<Long>): Map<Long, Long> {
+        if (vehicleIds.isEmpty()) return emptyMap()
+
+        return VehiclesTable
+            .select(VehiclesTable.id, VehiclesTable.companyId)
+            .where { VehiclesTable.id inList vehicleIds }
+            .associate { row -> row[VehiclesTable.id].value to row[VehiclesTable.companyId] }
+    }
+
+    override suspend fun findByIdForUpdate(vehicleId: Long): Vehicle? =
         VehiclesTable
             .selectAll()
             .where { VehiclesTable.id eq vehicleId }
@@ -50,36 +72,76 @@ class VehicleRepositoryI : VehicleRepository {
             .singleOrNull()
             ?.toVehicle()
 
-    override suspend fun findAllByCompany(companyId: Int): List<Vehicle> =
-        VehicleEntity
-            .find { (VehiclesTable.companyId eq companyId) and VehiclesTable.archivedAt.isNull() }
+    override suspend fun findAllByCompany(companyId: Long): List<Vehicle> =
+        VehiclesTable
+            .selectAll()
+            .where { (VehiclesTable.companyId eq companyId) and VehiclesTable.archivedAt.isNull() }
+            .orderBy(VehiclesTable.id to SortOrder.ASC)
             .map { it.toVehicle() }
 
+    override suspend fun findPageByCompany(
+        companyId: Long,
+        limit: Int,
+        cursor: IdKeysetCursor?,
+    ): PageResult<Vehicle> {
+        val query =
+            VehiclesTable
+                .selectAll()
+                .where { (VehiclesTable.companyId eq companyId) and VehiclesTable.archivedAt.isNull() }
+        cursor?.let { seek ->
+            query.andWhere { VehiclesTable.id greater seek.id }
+        }
+        val rows =
+            query
+                .orderBy(VehiclesTable.id to SortOrder.ASC)
+                .limit(limit + 1)
+                .map { it.toVehicle() }
+        return pageResultFromOversized(rows, limit)
+    }
+
+    override suspend fun findAllIdsByCompany(companyId: Long): List<Long> =
+        VehiclesTable
+            .select(VehiclesTable.id)
+            .where { VehiclesTable.companyId eq companyId }
+            .orderBy(VehiclesTable.id to SortOrder.ASC)
+            .map { it[VehiclesTable.id].value }
+
     override suspend fun findByCompanyAndPlate(
-        companyId: Int,
+        companyId: Long,
         licensePlate: String,
     ): Vehicle? =
-        VehicleEntity
-            .find { (VehiclesTable.companyId eq companyId) and (VehiclesTable.licensePlate eq licensePlate) }
-            .firstOrNull()
+        VehiclesTable
+            .selectAll()
+            .where { (VehiclesTable.companyId eq companyId) and (VehiclesTable.licensePlate eq licensePlate) }
+            .singleOrNull()
             ?.toVehicle()
 
     override suspend fun updateDetails(
-        vehicleId: Int,
+        vehicleId: Long,
+        companyId: Long,
         licensePlate: String,
         pictureUrl: String?,
         pictureStorageKey: String?,
+        expectedVersion: Long,
     ): Vehicle? {
         val updated =
-            VehiclesTable.update(where = { VehiclesTable.id eq vehicleId }) {
+            VehiclesTable.update(
+                where = {
+                    (VehiclesTable.id eq vehicleId) and
+                        (VehiclesTable.companyId eq companyId) and
+                        VehiclesTable.archivedAt.isNull() and
+                        (VehiclesTable.version eq expectedVersion)
+                },
+            ) {
                 it[VehiclesTable.licensePlate] = licensePlate
                 it[VehiclesTable.pictureUrl] = pictureUrl
                 it[VehiclesTable.pictureStorageKey] = pictureStorageKey
+                it[VehiclesTable.version] = expectedVersion + 1L
             }
         return updated.takeIf { it > 0 }?.let { findById(vehicleId) }
     }
 
-    override suspend fun archive(vehicleId: Int): Boolean {
+    override suspend fun archive(vehicleId: Long): Boolean {
         val updated =
             VehiclesTable.update(
                 where = { (VehiclesTable.id eq vehicleId) and VehiclesTable.archivedAt.isNull() },
@@ -90,7 +152,7 @@ class VehicleRepositoryI : VehicleRepository {
     }
 
     override suspend fun updatePictureUrl(
-        vehicleId: Int,
+        vehicleId: Long,
         pictureUrl: String?,
         pictureStorageKey: String?,
     ): Vehicle? {
@@ -98,6 +160,7 @@ class VehicleRepositoryI : VehicleRepository {
             VehiclesTable.update(where = { VehiclesTable.id eq vehicleId }) {
                 it[VehiclesTable.pictureUrl] = pictureUrl
                 it[VehiclesTable.pictureStorageKey] = pictureStorageKey
+                it[VehiclesTable.version] = VehiclesTable.version + 1L
             }
         return updated.takeIf { it > 0 }?.let { findById(vehicleId) }
     }

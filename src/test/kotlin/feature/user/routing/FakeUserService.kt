@@ -5,6 +5,7 @@
 package com.mozgobolt.feature.user.routing
 
 import com.mozgobolt.core.domain.AppResult
+import com.mozgobolt.feature.user.domain.PreparedAccountOperations
 import com.mozgobolt.feature.user.domain.UserService
 import com.mozgobolt.feature.user.domain.model.AuthResponse
 import com.mozgobolt.feature.user.domain.model.ContactInfoError
@@ -12,13 +13,20 @@ import com.mozgobolt.feature.user.domain.model.CurrentUserProfile
 import com.mozgobolt.feature.user.domain.model.DriverContactInfo
 import com.mozgobolt.feature.user.domain.model.LoginError
 import com.mozgobolt.feature.user.domain.model.PasswordResetError
+import com.mozgobolt.feature.user.domain.model.PreparedPasswordReset
+import com.mozgobolt.feature.user.domain.model.PreparedRegistrationContactInfo
+import com.mozgobolt.feature.user.domain.model.PreparedUserRegistration
 import com.mozgobolt.feature.user.domain.model.RefreshError
 import com.mozgobolt.feature.user.domain.model.RegisterError
 import com.mozgobolt.feature.user.domain.model.UserContactInfo
+import com.mozgobolt.feature.user.domain.model.UserContactInfoPatch
+import com.mozgobolt.feature.user.domain.model.UserRegistrationInput
 import com.mozgobolt.feature.user.domain.model.UserRole
 import com.mozgobolt.feature.user.domain.model.VerifyEmailError
 
-class FakeUserService : UserService {
+class FakeUserService :
+    UserService,
+    PreparedAccountOperations {
     data class CreateUserCall(
         val password: String,
         val email: String,
@@ -37,14 +45,15 @@ class FakeUserService : UserService {
         private set
 
     var findContactInfoResult: DriverContactInfo? = null
-    val findContactInfoCalls = mutableListOf<Int>()
+    val findContactInfoCalls = mutableListOf<Long>()
 
     var findCurrentUserResult: CurrentUserProfile? = null
-    val findCurrentUserCalls = mutableListOf<Int>()
+    val findCurrentUserCalls = mutableListOf<Long>()
 
     data class UpdateContactInfoCall(
-        val userId: Int,
-        val contactInfo: UserContactInfo,
+        val userId: Long,
+        val patch: UserContactInfoPatch,
+        val expectedVersion: Long,
     )
 
     var updateContactInfoResult: AppResult<UserContactInfo, ContactInfoError> =
@@ -74,7 +83,7 @@ class FakeUserService : UserService {
         private set
 
     var resendVerificationEmailResult: AppResult<Unit, VerifyEmailError> = AppResult.Success(Unit)
-    val resendVerificationEmailCalls = mutableListOf<Int>()
+    val resendVerificationEmailCalls = mutableListOf<Long>()
 
     val requestPasswordResetCalls = mutableListOf<String>()
 
@@ -103,28 +112,70 @@ class FakeUserService : UserService {
         whatsappNumber: String?,
         viberNumber: String?,
         messengerUsername: String?,
-    ): AppResult<Unit, RegisterError> {
+    ): AppResult<Unit, RegisterError> =
+        prepareUserRegistration(
+            UserRegistrationInput(
+                password,
+                email,
+                name,
+                role,
+                PreparedRegistrationContactInfo(phoneNumber, whatsappNumber, viberNumber, messengerUsername),
+            ),
+        ).foldSuspend(
+            onSuccess = ::completeUserRegistration,
+            onError = { AppResult.Error(it) },
+        )
+
+    override suspend fun prepareUserRegistration(
+        input: UserRegistrationInput,
+    ): AppResult<PreparedUserRegistration, RegisterError> {
         createUserCallCount++
         lastCreateUserCall =
-            CreateUserCall(password, email, name, role, phoneNumber, whatsappNumber, viberNumber, messengerUsername)
-        return createUserResult
+            CreateUserCall(
+                input.password,
+                input.email,
+                input.name,
+                input.role,
+                input.contactInfo.phoneNumber,
+                input.contactInfo.whatsappNumber,
+                input.contactInfo.viberNumber,
+                input.contactInfo.messengerUsername,
+            )
+        return createUserResult.fold(
+            onSuccess = {
+                AppResult.Success(
+                    PreparedUserRegistration(
+                        email = input.email,
+                        passwordHash = "prepared-password-hash",
+                        name = input.name,
+                        role = input.role,
+                        contactInfo = input.contactInfo,
+                    ),
+                )
+            },
+            onError = { AppResult.Error(it) },
+        )
     }
 
-    override suspend fun findContactInfo(userId: Int): DriverContactInfo? {
+    override suspend fun completeUserRegistration(prepared: PreparedUserRegistration): AppResult<Unit, RegisterError> =
+        createUserResult
+
+    override suspend fun findContactInfo(userId: Long): DriverContactInfo? {
         findContactInfoCalls += userId
         return findContactInfoResult
     }
 
-    override suspend fun findCurrentUser(userId: Int): CurrentUserProfile? {
+    override suspend fun findCurrentUser(userId: Long): CurrentUserProfile? {
         findCurrentUserCalls += userId
         return findCurrentUserResult
     }
 
     override suspend fun updateContactInfo(
-        userId: Int,
-        contactInfo: UserContactInfo,
+        userId: Long,
+        patch: UserContactInfoPatch,
+        expectedVersion: Long,
     ): AppResult<UserContactInfo, ContactInfoError> {
-        lastUpdateContactInfoCall = UpdateContactInfoCall(userId, contactInfo)
+        lastUpdateContactInfoCall = UpdateContactInfoCall(userId, patch, expectedVersion)
         return updateContactInfoResult
     }
 
@@ -141,7 +192,7 @@ class FakeUserService : UserService {
         return verifyEmailResult
     }
 
-    override suspend fun resendVerificationEmail(userId: Int): AppResult<Unit, VerifyEmailError> {
+    override suspend fun resendVerificationEmail(userId: Long): AppResult<Unit, VerifyEmailError> {
         resendVerificationEmailCalls += userId
         return resendVerificationEmailResult
     }
@@ -158,9 +209,34 @@ class FakeUserService : UserService {
     override suspend fun confirmPasswordReset(
         token: String,
         newPassword: String,
-    ): AppResult<Unit, PasswordResetError> {
+    ): AppResult<Unit, PasswordResetError> =
+        preparePasswordReset(token, newPassword).foldSuspend(
+            onSuccess = ::completePasswordReset,
+            onError = { AppResult.Error(it) },
+        )
+
+    override suspend fun preparePasswordReset(
+        token: String,
+        newPassword: String,
+    ): AppResult<PreparedPasswordReset, PasswordResetError> {
         confirmPasswordResetCallCount++
         lastConfirmPasswordResetCall = ConfirmPasswordResetCall(token, newPassword)
-        return confirmPasswordResetResult
+        return confirmPasswordResetResult.fold(
+            onSuccess = {
+                AppResult.Success(
+                    PreparedPasswordReset(
+                        userId = 1,
+                        hashedToken = token,
+                        expectedPasswordHash = "old-password-hash",
+                        isSameAsOld = false,
+                        newPasswordHash = "new-password-hash",
+                    ),
+                )
+            },
+            onError = { AppResult.Error(it) },
+        )
     }
+
+    override suspend fun completePasswordReset(prepared: PreparedPasswordReset): AppResult<Unit, PasswordResetError> =
+        confirmPasswordResetResult
 }

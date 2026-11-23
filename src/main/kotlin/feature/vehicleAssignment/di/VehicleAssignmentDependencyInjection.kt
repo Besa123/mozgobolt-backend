@@ -6,7 +6,9 @@ package com.mozgobolt.feature.vehicleAssignment.di
 
 import com.mozgobolt.core.database.TransactionalRunner
 import com.mozgobolt.core.utility.ApplicationBackgroundScope
+import com.mozgobolt.feature.company.domain.CompanyMembershipRepository
 import com.mozgobolt.feature.sync.domain.SyncService
+import com.mozgobolt.feature.vehicle.domain.VehicleRepository
 import com.mozgobolt.feature.vehicleAssignment.data.repository.VehicleAssignmentRepositoryI
 import com.mozgobolt.feature.vehicleAssignment.domain.VehicleAssignmentRepository
 import com.mozgobolt.feature.vehicleAssignment.domain.VehicleAssignmentService
@@ -28,6 +30,8 @@ fun Application.configureVehicleAssignmentDependencyInjection() {
         provide<VehicleAssignmentStaleSessionReaper> {
             VehicleAssignmentStaleSessionReaper(
                 vehicleAssignmentRepository = resolve<VehicleAssignmentRepository>(),
+                vehicleRepository = resolve<VehicleRepository>(),
+                membershipRepository = resolve<CompanyMembershipRepository>(),
                 syncService = resolve<SyncService>(),
                 hub = resolve<VehicleLocationHub>(),
                 tx = resolve<TransactionalRunner>(),

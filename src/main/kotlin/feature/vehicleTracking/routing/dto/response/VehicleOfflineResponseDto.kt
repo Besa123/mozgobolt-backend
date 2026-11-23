@@ -8,5 +8,5 @@ import kotlinx.serialization.Serializable
 
 @Serializable
 data class VehicleOfflineResponseDto(
-    val vehicleId: Int,
+    val vehicleId: Long,
 )

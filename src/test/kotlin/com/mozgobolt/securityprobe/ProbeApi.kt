@@ -111,5 +111,6 @@ internal class ProbeApi(
         path: String,
         json: String,
         accessToken: String? = null,
-    ) = request(HttpMethod.Patch, path, accessToken = accessToken, jsonBody = json)
+        headers: Map<String, String> = emptyMap(),
+    ) = request(HttpMethod.Patch, path, accessToken = accessToken, jsonBody = json, headers = headers)
 }

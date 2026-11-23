@@ -8,6 +8,7 @@ import com.mozgobolt.core.modules.AppConfig
 import com.resend.core.exception.ResendException
 import kotlinx.coroutines.runBlocking
 import java.io.IOException
+import java.util.UUID
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
@@ -39,7 +40,7 @@ class ResendEmailServiceTest {
             assertEquals("Verify your email address", message.subject)
             assertTrue(
                 message.html.contains(
-                    "https://api.example.test/api/v1/auth/verify-email?token=verification-token",
+                    "https://api.example.test/verify-email#token=verification-token",
                 ),
             )
             assertTrue(message.html.contains("This link expires in 36 hours."))
@@ -229,9 +230,98 @@ class ResendEmailServiceTest {
         assertSame(original, result.cause)
     }
 
-    private fun testConfig() =
+    @Test
+    fun `verification email normalizes trailing baseUrl slashes and includes visible URL and anti-phishing text`() {
+        runBlocking {
+            val sent = mutableListOf<OutgoingEmail>()
+            val service =
+                ResendEmailService(
+                    testConfig(baseUrl = "https://api.example.test///"),
+                    EmailSender { email ->
+                        sent += email
+                        "message-id"
+                    },
+                )
+            val token = UUID.randomUUID().toString()
+            val expectedUrl = "https://api.example.test/verify-email#token=$token"
+
+            service.sendVerificationEmail("recipient@example.test", token)
+
+            val message = sent.single()
+            assertFalse(message.html.contains("//verify-email"))
+            assertFalse(message.text.contains("//verify-email"))
+            assertTrue(message.html.contains(expectedUrl))
+            assertTrue(message.html.substringAfter("</a>").contains(expectedUrl))
+            assertTrue(message.text.contains(expectedUrl))
+            assertTrue(message.html.contains("MozgoBolt"))
+            assertTrue(message.text.contains("MozgoBolt"))
+            assertTrue(message.html.contains("MozgoBolt will never ask for your password by email."))
+            assertTrue(message.text.contains("MozgoBolt will never ask for your password by email."))
+            assertTrue(message.text.contains("This link expires in 36 hours."))
+        }
+    }
+
+    @Test
+    fun `password reset email normalizes trailing baseUrl slashes and includes visible URL and anti-phishing text`() {
+        runBlocking {
+            val sent = mutableListOf<OutgoingEmail>()
+            val service =
+                ResendEmailService(
+                    testConfig(baseUrl = "https://api.example.test/"),
+                    EmailSender { email ->
+                        sent += email
+                        "message-id"
+                    },
+                )
+            val token = UUID.randomUUID().toString()
+            val expectedUrl = "https://api.example.test/reset#token=$token"
+
+            service.sendPasswordResetEmail("recipient@example.test", token)
+
+            val message = sent.single()
+            assertFalse(message.html.contains("//reset"))
+            assertFalse(message.text.contains("//reset"))
+            assertTrue(message.html.contains(expectedUrl))
+            assertTrue(message.html.substringAfter("</a>").contains(expectedUrl))
+            assertTrue(message.text.contains(expectedUrl))
+            assertTrue(message.html.contains("MozgoBolt"))
+            assertTrue(message.text.contains("MozgoBolt"))
+            assertTrue(message.html.contains("MozgoBolt will never ask for your password by email."))
+            assertTrue(message.text.contains("MozgoBolt will never ask for your password by email."))
+            assertTrue(message.text.contains("This link expires in 42 minutes."))
+        }
+    }
+
+    @Test
+    fun `html templates escape special characters in generated URLs`() {
+        runBlocking {
+            val sent = mutableListOf<OutgoingEmail>()
+            val service =
+                ResendEmailService(
+                    testConfig(),
+                    EmailSender { email ->
+                        sent += email
+                        "message-id"
+                    },
+                )
+            val token = "${UUID.randomUUID()}\"'<script>&"
+
+            service.sendVerificationEmail("recipient@example.test", token)
+            service.sendPasswordResetEmail("recipient@example.test", token)
+
+            assertEquals(2, sent.size)
+            sent.forEach { message ->
+                assertFalse(message.html.contains("<script>"))
+                assertFalse(message.html.contains(token))
+                assertTrue(message.html.contains("&quot;&#39;&lt;script&gt;&amp;"))
+                assertTrue(message.text.contains(token))
+            }
+        }
+    }
+
+    private fun testConfig(baseUrl: String = "https://api.example.test") =
         AppConfig(
-            baseUrl = "https://api.example.test",
+            baseUrl = baseUrl,
             database = AppConfig.Database(url = "unused", user = "unused", password = "unused"),
             jwt = AppConfig.Jwt(secret = "unused", issuer = "unused", audience = "unused"),
             security = AppConfig.Security(passwordPepper = "unused"),

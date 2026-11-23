@@ -10,6 +10,7 @@ import com.mozgobolt.core.data.push.PermanentPushDeliveryException
 import com.mozgobolt.core.database.TransactionOutcome
 import com.mozgobolt.core.database.TransactionalRunner
 import com.mozgobolt.core.domain.AppResult
+import com.mozgobolt.core.domain.pagination.IdKeysetCursor
 import com.mozgobolt.core.domain.push.PUSH_DATA_KEY_LATITUDE
 import com.mozgobolt.core.domain.push.PUSH_DATA_KEY_LONGITUDE
 import com.mozgobolt.feature.deviceInstallation.domain.DeviceInstallationRepository
@@ -51,11 +52,11 @@ private const val BUYER_LONGITUDE = 19.0402
 
 class VehiclePingServiceITest {
     private class FakeVehicleRepository : VehicleRepository {
-        private val vehiclesById = mutableMapOf<Int, Vehicle>()
+        private val vehiclesById = mutableMapOf<Long, Vehicle>()
         var findByIdForUpdateCallCount = 0
             private set
 
-        fun seed(id: Int): Vehicle {
+        fun seed(id: Long): Vehicle {
             val vehicle =
                 Vehicle(
                     id = id,
@@ -69,42 +70,56 @@ class VehiclePingServiceITest {
             return vehicle
         }
 
-        fun seedArchived(id: Int) {
+        fun seedArchived(id: Long) {
             vehiclesById[id] = seed(id).copy(archivedAt = Instant.parse("2026-01-01T00:00:00Z"))
         }
 
         override suspend fun create(
-            companyId: Int,
+            companyId: Long,
             label: String,
             licensePlate: String,
             pictureUrl: String?,
         ) = error("not exercised by this test")
 
-        override suspend fun findById(vehicleId: Int): Vehicle? = vehiclesById[vehicleId]
+        override suspend fun findById(vehicleId: Long): Vehicle? = vehiclesById[vehicleId]
 
-        override suspend fun findByIdForUpdate(vehicleId: Int): Vehicle? {
+        override suspend fun findByIdForUpdate(vehicleId: Long): Vehicle? {
             findByIdForUpdateCallCount++
             return findById(vehicleId)
         }
 
-        override suspend fun findAllByCompany(companyId: Int) = error("not exercised by this test")
+        override suspend fun findAllByCompany(companyId: Long) = error("not exercised by this test")
+
+        override suspend fun findPageByCompany(
+            companyId: Long,
+            limit: Int,
+            cursor: IdKeysetCursor?,
+        ) = error("not exercised by this test")
+
+        override suspend fun findAllIdsByCompany(companyId: Long) =
+            vehiclesById.values
+                .filter { it.companyId == companyId }
+                .map(Vehicle::id)
+                .sorted()
 
         override suspend fun findByCompanyAndPlate(
-            companyId: Int,
+            companyId: Long,
             licensePlate: String,
         ) = error("not exercised by this test")
 
         override suspend fun updateDetails(
-            vehicleId: Int,
+            vehicleId: Long,
+            companyId: Long,
             licensePlate: String,
             pictureUrl: String?,
             pictureStorageKey: String?,
+            expectedVersion: Long,
         ) = error("not exercised by this test")
 
-        override suspend fun archive(vehicleId: Int) = error("not exercised by this test")
+        override suspend fun archive(vehicleId: Long) = error("not exercised by this test")
 
         override suspend fun updatePictureUrl(
-            vehicleId: Int,
+            vehicleId: Long,
             pictureUrl: String?,
             pictureStorageKey: String?,
         ) = error("not exercised by this test")
@@ -114,11 +129,11 @@ class VehiclePingServiceITest {
      * fails loudly if this test ever starts depending on it, so a future change to what the ping
      * service actually needs from this collaborator can't silently go untested. */
     private class FakeVehicleAssignmentService : VehicleAssignmentService {
-        private val activeByVehicleId = mutableMapOf<Int, VehicleAssignment>()
+        private val activeByVehicleId = mutableMapOf<Long, VehicleAssignment>()
 
         fun seedActive(
-            vehicleId: Int,
-            vendorUserId: Int,
+            vehicleId: Long,
+            vendorUserId: Long,
         ) {
             activeByVehicleId[vehicleId] =
                 VehicleAssignment(
@@ -130,52 +145,62 @@ class VehiclePingServiceITest {
         }
 
         override suspend fun link(
-            vendorUserId: Int,
-            vehicleId: Int,
+            vendorUserId: Long,
+            vehicleId: Long,
+            sessionFamilyId: String,
+            shareLocationWithCustomers: Boolean,
+            expectedCurrentAssignmentId: Long?,
         ) = error("not exercised by this test")
 
         override suspend fun unlink(
-            vendorUserId: Int,
-            vehicleId: Int,
+            vendorUserId: Long,
+            vehicleId: Long,
         ) = error("not exercised by this test")
 
         override suspend fun endActiveAssignment(
-            adminUserId: Int,
-            vehicleId: Int,
+            adminUserId: Long,
+            vehicleId: Long,
         ) = error("not exercised by this test")
 
         override suspend fun endActiveAssignmentForVendorInCompany(
-            vendorUserId: Int,
-            companyId: Int,
+            vendorUserId: Long,
+            companyId: Long,
         ) = error("not exercised by this test")
 
-        override suspend fun endAllActiveAssignmentsForCompany(companyId: Int) = error("not exercised by this test")
+        override suspend fun endAllActiveAssignmentsForCompany(companyId: Long) = error("not exercised by this test")
 
-        override suspend fun findAllForCompany(companyId: Int) = error("not exercised by this test")
+        override suspend fun findAllForCompany(companyId: Long) = error("not exercised by this test")
 
         override fun notifyEndedAssignments(assignments: List<VehicleAssignment>) = Unit
 
-        override suspend fun findActiveForVendor(vendorUserId: Int) = error("not exercised by this test")
+        override suspend fun findActiveForVendor(vendorUserId: Long) = error("not exercised by this test")
 
-        override suspend fun findActiveDetailsForVendor(vendorUserId: Int): ActiveVehicleAssignment? =
+        override suspend fun findActiveDetailsForVendor(
+            vendorUserId: Long,
+            sessionFamilyId: String?,
+        ): ActiveVehicleAssignment? =
             error("not exercised by this test")
 
-        override suspend fun findActiveForVehicle(vehicleId: Int): VehicleAssignment? = activeByVehicleId[vehicleId]
+        override suspend fun findActiveForVehicle(vehicleId: Long): VehicleAssignment? = activeByVehicleId[vehicleId]
     }
 
     /** In-memory equivalent of the repository's cooldown query. Concurrency is verified against
      * PostgreSQL in [VehiclePingServiceRealDatabaseTest]. */
-    private class FakeVehiclePingRepository : VehiclePingRepository {
-        private val pingsByBuyerAndVehicle = mutableMapOf<Pair<Int, Int>, VehiclePing>()
+    private class FakeVehiclePingRepository(
+        private val clock: Clock = Clock.systemUTC(),
+    ) : VehiclePingRepository {
+        private val pingsByBuyerAndVehicle = mutableMapOf<Pair<Long, Long>, VehiclePing>()
+
+        override suspend fun currentDatabaseTime(): Instant = clock.instant()
 
         override suspend fun lastSentAt(
-            vehicleId: Int,
-            buyerUserId: Int,
+            vehicleId: Long,
+            buyerUserId: Long,
         ): Instant? = pingsByBuyerAndVehicle[vehicleId to buyerUserId]?.sentAt
 
         override suspend fun recordLatest(
-            vehicleId: Int,
-            buyerUserId: Int,
+            vehicleId: Long,
+            buyerUserId: Long,
             sentAt: Instant,
         ): VehiclePing =
             VehiclePing(vehicleId = vehicleId, buyerUserId = buyerUserId, sentAt = sentAt).also {
@@ -185,8 +210,8 @@ class VehiclePingServiceITest {
         override suspend fun purgeOlderThan(cutoff: Instant): Int = error("not exercised by this test")
 
         fun seedPing(
-            vehicleId: Int,
-            buyerUserId: Int,
+            vehicleId: Long,
+            buyerUserId: Long,
             sentAt: Instant,
         ) {
             val ping = VehiclePing(vehicleId = vehicleId, buyerUserId = buyerUserId, sentAt = sentAt)
@@ -195,18 +220,18 @@ class VehiclePingServiceITest {
     }
 
     private class FakeVehiclePingHub : VehiclePingHub {
-        val publishedTo = mutableListOf<Pair<Int, VehiclePingNotification>>()
+        val publishedTo = mutableListOf<Pair<Long, VehiclePingNotification>>()
         var publishFailure: Throwable? = null
 
         override fun publish(
-            vendorUserId: Int,
+            vendorUserId: Long,
             notification: VehiclePingNotification,
         ) {
             publishFailure?.let { throw it }
             publishedTo += vendorUserId to notification
         }
 
-        override fun subscribe(vendorUserId: Int) = error("not exercised by this test")
+        override fun subscribe(vendorUserId: Long) = error("not exercised by this test")
     }
 
     private class Fixture(
@@ -216,7 +241,7 @@ class VehiclePingServiceITest {
     ) {
         val vehicleRepository = FakeVehicleRepository()
         val assignmentService = FakeVehicleAssignmentService()
-        val pingRepository = FakeVehiclePingRepository()
+        val pingRepository = FakeVehiclePingRepository(clock)
         val hub = FakeVehiclePingHub()
         val deviceInstallationRepository = FakeDeviceInstallationRepository()
         val pushSender = FakePushNotificationSender()
@@ -233,14 +258,13 @@ class VehiclePingServiceITest {
                 deviceInstallationService = deviceInstallationService,
                 cellIndexer = cellIndexer,
                 tx = tx,
-                clock = clock,
             )
 
         /** Every test that doesn't care about the coarsening itself pings from this fixed,
          * valid, real-world coordinate rather than repeating it at every call site. */
         suspend fun ping(
-            buyerUserId: Int,
-            vehicleId: Int,
+            buyerUserId: Long,
+            vehicleId: Long,
             latitude: Double = BUYER_LATITUDE,
             longitude: Double = BUYER_LONGITUDE,
         ): AppResult<VehiclePing, PingError> =
@@ -265,12 +289,12 @@ class VehiclePingServiceITest {
             val result = fx.ping(buyerUserId = 1, vehicleId = 10)
 
             val ping = result.fold(onSuccess = { it }, onError = { fail("expected success but got $it") })
-            assertEquals(10, ping.vehicleId)
-            assertEquals(1, ping.buyerUserId)
+            assertEquals(10L, ping.vehicleId)
+            assertEquals(1L, ping.buyerUserId)
             assertEquals(1, fx.hub.publishedTo.size)
             val (notifiedVendor, notification) = fx.hub.publishedTo.single()
-            assertEquals(500, notifiedVendor)
-            assertEquals(10, notification.vehicleId)
+            assertEquals(500L, notifiedVendor)
+            assertEquals(10L, notification.vehicleId)
         }
     }
 
@@ -501,7 +525,7 @@ class VehiclePingServiceITest {
         runBlocking {
             val failingRepository =
                 object : DeviceInstallationRepository by FakeDeviceInstallationRepository() {
-                    override suspend fun findAllForUser(userId: Int): List<DeviceInstallation> =
+                    override suspend fun findAllForUser(userId: Long): List<DeviceInstallation> =
                         throw IOException("simulated device installation lookup failure")
                 }
             val installationService =

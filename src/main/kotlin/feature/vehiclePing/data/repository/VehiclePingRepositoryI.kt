@@ -4,6 +4,7 @@
 
 package com.mozgobolt.feature.vehiclePing.data.repository
 
+import com.mozgobolt.core.database.PostgresDatabaseClock
 import com.mozgobolt.feature.vehiclePing.data.database.VehiclePingsTable
 import com.mozgobolt.feature.vehiclePing.data.mapper.toVehiclePing
 import com.mozgobolt.feature.vehiclePing.domain.VehiclePingRepository
@@ -18,9 +19,11 @@ import org.jetbrains.exposed.v1.jdbc.upsert
 import java.time.Instant
 
 class VehiclePingRepositoryI : VehiclePingRepository {
+    override suspend fun currentDatabaseTime(): Instant = PostgresDatabaseClock.now()
+
     override suspend fun lastSentAt(
-        vehicleId: Int,
-        buyerUserId: Int,
+        vehicleId: Long,
+        buyerUserId: Long,
     ): Instant? {
         val sentAt = VehiclePingsTable.sentAt
         return VehiclePingsTable
@@ -32,8 +35,8 @@ class VehiclePingRepositoryI : VehiclePingRepository {
     }
 
     override suspend fun recordLatest(
-        vehicleId: Int,
-        buyerUserId: Int,
+        vehicleId: Long,
+        buyerUserId: Long,
         sentAt: Instant,
     ): VehiclePing {
         VehiclePingsTable.upsert(

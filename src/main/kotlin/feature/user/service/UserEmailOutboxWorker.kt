@@ -24,7 +24,6 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import java.security.GeneralSecurityException
-import java.time.Clock
 import kotlin.time.Duration
 import kotlin.time.Duration.Companion.minutes
 import kotlin.time.Duration.Companion.seconds
@@ -38,11 +37,20 @@ class UserEmailOutboxWorker(
     private val emailService: EmailService,
     private val tx: TransactionalRunner,
     private val backgroundScope: ApplicationBackgroundScope,
-    private val clock: Clock = Clock.systemUTC(),
     private val pollInterval: Duration = 2.seconds,
     private val leaseDuration: Duration = 5.minutes,
     private val batchSize: Int = 20,
 ) {
+    init {
+        require(pollInterval.isFinite() && pollInterval > Duration.ZERO) {
+            "Email outbox poll interval must be finite and positive"
+        }
+        require(leaseDuration.isFinite() && leaseDuration > Duration.ZERO) {
+            "Email outbox lease duration must be finite and positive"
+        }
+        require(batchSize > 0) { "Email outbox batch size must be positive" }
+    }
+
     private var job: Job? = null
 
     @Synchronized
@@ -69,10 +77,10 @@ class UserEmailOutboxWorker(
     }
 
     suspend fun processAvailableOnce() {
-        val now = clock.instant()
-        val leaseUntil = now.plus(leaseDuration.toJavaDuration())
         val deliveries =
             tx.transactional {
+                val now = repository.currentDatabaseTime()
+                val leaseUntil = now.plus(leaseDuration.toJavaDuration())
                 repository.claimBatch(now = now, leaseUntil = leaseUntil, limit = batchSize)
             }
 
@@ -84,15 +92,12 @@ class UserEmailOutboxWorker(
     }
 
     private suspend fun deliver(delivery: UserEmailOutboxDelivery) {
-        val now = clock.instant()
         val isCurrent =
             tx.transactional {
+                val now = repository.currentDatabaseTime()
                 repository.isCurrent(delivery.id, delivery.leaseToken, now)
             }
-        if (!isCurrent) {
-            tx.transactional { repository.discard(delivery.id, delivery.leaseToken) }
-            return
-        }
+        if (!isCurrent) return
 
         val token =
             try {
@@ -150,12 +155,15 @@ class UserEmailOutboxWorker(
         delivery: UserEmailOutboxDelivery,
         failure: Throwable,
     ) {
-        val nextAttemptAt = clock.instant().plusSeconds(retryDelaySeconds(delivery.attemptCount))
-        val wasScheduled =
-            if (nextAttemptAt.isAfter(delivery.expiresAt)) {
-                tx.transactional { repository.discard(delivery.id, delivery.leaseToken) }
-            } else {
-                tx.transactional {
+        val retryWasScheduled =
+            tx.transactional {
+                val nextAttemptAt =
+                    repository.currentDatabaseTime().plusSeconds(retryDelaySeconds(delivery.attemptCount))
+                val retryWouldStartAfterExpiration = nextAttemptAt.isAfter(delivery.expiresAt)
+                if (retryWouldStartAfterExpiration) {
+                    repository.discard(delivery.id, delivery.leaseToken)
+                    false
+                } else {
                     repository.scheduleRetry(
                         id = delivery.id,
                         leaseToken = delivery.leaseToken,
@@ -165,7 +173,7 @@ class UserEmailOutboxWorker(
                 }
             }
 
-        if (wasScheduled) {
+        if (retryWasScheduled) {
             logger.warn {
                 "Email outbox delivery will retry " +
                     "(messageId=${delivery.id}, userId=${delivery.userId}, " +
@@ -183,7 +191,7 @@ class UserEmailOutboxWorker(
                 repository.markFailed(
                     id = delivery.id,
                     leaseToken = delivery.leaseToken,
-                    failedAt = clock.instant(),
+                    failedAt = repository.currentDatabaseTime(),
                     failureType = failure.javaClass.simpleName.take(MAX_FAILURE_TYPE_LENGTH),
                 )
             }

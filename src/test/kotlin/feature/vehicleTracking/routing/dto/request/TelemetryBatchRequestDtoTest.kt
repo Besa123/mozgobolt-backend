@@ -4,8 +4,10 @@
 
 package com.mozgobolt.feature.vehicleTracking.routing.dto.request
 
+import java.util.UUID
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
 private const val VALID_INSTANT = "2026-01-01T00:00:00Z"
@@ -15,7 +17,9 @@ class TelemetryBatchRequestDtoTest {
         latitude: Double = 47.4979,
         longitude: Double = 19.0402,
         recordedAt: String = VALID_INSTANT,
-    ) = TelemetryPointDto(latitude, longitude, recordedAt)
+        clientEventId: String? = null,
+        sequence: Long? = null,
+    ) = TelemetryPointDto(latitude, longitude, recordedAt, clientEventId, sequence)
 
     @Test
     fun `a single well-formed point has no validation errors`() {
@@ -134,5 +138,42 @@ class TelemetryBatchRequestDtoTest {
             )
 
         assertEquals(1, request.validate().size)
+    }
+
+    @Test
+    fun `valid clientEventId and non-negative sequence are accepted and mapped to domain`() {
+        val eventId = UUID.randomUUID()
+        val dto = point(clientEventId = eventId.toString(), sequence = 0L)
+        val request = TelemetryBatchRequestDto(points = listOf(dto))
+
+        assertTrue(request.validate().isEmpty())
+        val domain = dto.toDomain()
+        assertEquals(eventId, domain.clientEventId)
+        assertEquals(0L, domain.clientSequence)
+    }
+
+    @Test
+    fun `omitting clientEventId and sequence remains valid and maps to null`() {
+        val dto = point()
+        val request = TelemetryBatchRequestDto(points = listOf(dto))
+
+        assertTrue(request.validate().isEmpty())
+        val domain = dto.toDomain()
+        assertNull(domain.clientEventId)
+        assertNull(domain.clientSequence)
+    }
+
+    @Test
+    fun `invalid clientEventId UUID is rejected`() {
+        val request = TelemetryBatchRequestDto(points = listOf(point(clientEventId = "not-a-uuid")))
+
+        assertTrue(request.validate().isNotEmpty())
+    }
+
+    @Test
+    fun `negative sequence is rejected`() {
+        val request = TelemetryBatchRequestDto(points = listOf(point(sequence = -1L)))
+
+        assertTrue(request.validate().isNotEmpty())
     }
 }

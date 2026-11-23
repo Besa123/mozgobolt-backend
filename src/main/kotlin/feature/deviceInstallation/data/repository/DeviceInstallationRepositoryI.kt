@@ -21,13 +21,27 @@ import org.jetbrains.exposed.v1.jdbc.select
 import org.jetbrains.exposed.v1.jdbc.selectAll
 import org.jetbrains.exposed.v1.jdbc.upsert
 import java.nio.charset.StandardCharsets
-import java.security.MessageDigest
 import java.time.Instant
 import java.util.HexFormat
+import javax.crypto.Mac
+import javax.crypto.spec.SecretKeySpec
 
-class DeviceInstallationRepositoryI : DeviceInstallationRepository {
+private const val HMAC_SHA256_ALGORITHM = "HmacSHA256"
+private const val INSTALLATION_HASH_DOMAIN = "mozgo-device-installation-v1:"
+
+class DeviceInstallationRepositoryI(
+    installationHashKey: String,
+) : DeviceInstallationRepository {
+    private val installationHashKeySpec: SecretKeySpec
+
+    init {
+        require(installationHashKey.isNotBlank()) { "Device installation hash key must not be blank" }
+        installationHashKeySpec =
+            SecretKeySpec(installationHashKey.toByteArray(StandardCharsets.UTF_8), HMAC_SHA256_ALGORITHM)
+    }
+
     override suspend fun register(
-        userId: Int,
+        userId: Long,
         installationId: String,
         platform: DevicePlatform,
         now: Instant,
@@ -63,14 +77,14 @@ class DeviceInstallationRepositoryI : DeviceInstallationRepository {
         return registered
     }
 
-    override suspend fun findAllForUser(userId: Int): List<DeviceInstallation> =
+    override suspend fun findAllForUser(userId: Long): List<DeviceInstallation> =
         DeviceInstallationsTable
             .selectAll()
             .where { DeviceInstallationsTable.userId eq userId }
             .orderBy(DeviceInstallationsTable.id to SortOrder.ASC)
             .map { it.toDeviceInstallation() }
 
-    override suspend fun findLatestIdForUser(userId: Int): Int? =
+    override suspend fun findLatestIdForUser(userId: Long): Long? =
         DeviceInstallationsTable
             .select(DeviceInstallationsTable.id)
             .where { DeviceInstallationsTable.userId eq userId }
@@ -80,9 +94,9 @@ class DeviceInstallationRepositoryI : DeviceInstallationRepository {
             ?.let { row -> row[DeviceInstallationsTable.id].value }
 
     override suspend fun findPageForUser(
-        userId: Int,
-        afterId: Int?,
-        throughId: Int,
+        userId: Long,
+        afterId: Long?,
+        throughId: Long,
         limit: Int,
     ): List<DeviceInstallation> {
         require(limit > 0) { "Device installation page limit must be positive" }
@@ -105,7 +119,7 @@ class DeviceInstallationRepositoryI : DeviceInstallationRepository {
     }
 
     override suspend fun deleteForUser(
-        userId: Int,
+        userId: Long,
         installationId: String,
     ): Boolean {
         val installationIdHash = hashInstallationId(installationId)
@@ -115,6 +129,14 @@ class DeviceInstallationRepositoryI : DeviceInstallationRepository {
                 (DeviceInstallationsTable.installationId eq installationId)
         } > 0
     }
+
+    override suspend fun deleteByIdForUser(
+        userId: Long,
+        id: Long,
+    ): Boolean =
+        DeviceInstallationsTable.deleteWhere {
+            (DeviceInstallationsTable.id eq id) and (DeviceInstallationsTable.userId eq userId)
+        } > 0
 
     override suspend fun deleteIfCurrent(installation: DeviceInstallation): Boolean {
         val installationIdHash = hashInstallationId(installation.installationId)
@@ -126,10 +148,10 @@ class DeviceInstallationRepositoryI : DeviceInstallationRepository {
         } > 0
     }
 
-    private fun hashInstallationId(installationId: String): String =
-        HexFormat.of().formatHex(
-            MessageDigest
-                .getInstance("SHA-256")
-                .digest(installationId.toByteArray(StandardCharsets.UTF_8)),
-        )
+    private fun hashInstallationId(installationId: String): String {
+        val mac = Mac.getInstance(HMAC_SHA256_ALGORITHM)
+        mac.init(installationHashKeySpec)
+        val message = "$INSTALLATION_HASH_DOMAIN$installationId".toByteArray(StandardCharsets.UTF_8)
+        return HexFormat.of().formatHex(mac.doFinal(message))
+    }
 }

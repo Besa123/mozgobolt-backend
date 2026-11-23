@@ -39,7 +39,7 @@ class CorsConfigTest {
             val response = client.get("/cors-test") { header(HttpHeaders.Origin, "https://allowed.example.com") }
 
             assertEquals("https://allowed.example.com", response.headers[HttpHeaders.AccessControlAllowOrigin])
-            assertEquals("true", response.headers[HttpHeaders.AccessControlAllowCredentials])
+            assertNull(response.headers[HttpHeaders.AccessControlAllowCredentials])
         }
 
     @Test
@@ -148,6 +148,53 @@ class CorsConfigTest {
                     .split(",")
                     .any { it.trim().equals(IDEMPOTENCY_KEY_HEADER, ignoreCase = true) },
             )
+        }
+
+    @Test
+    fun `a preflight allows If-Match and If-None-Match and responses expose ETag and Location`() =
+        testApplication {
+            environment {
+                config =
+                    MapApplicationConfig(
+                        "app.cors.allowedHosts" to "allowed.example.com",
+                        "ktor.environment" to "production",
+                    )
+            }
+            application { installCorsTestRoute() }
+
+            val requestedHeaders =
+                listOf(
+                    HttpHeaders.ContentType,
+                    HttpHeaders.IfMatch,
+                    HttpHeaders.IfNoneMatch,
+                ).joinToString(", ")
+            val preflight =
+                client.options("/cors-test") {
+                    header(HttpHeaders.Origin, "https://allowed.example.com")
+                    header(HttpHeaders.AccessControlRequestMethod, HttpMethod.Patch.value)
+                    header(HttpHeaders.AccessControlRequestHeaders, requestedHeaders)
+                }
+
+            assertEquals(HttpStatusCode.OK, preflight.status)
+            val allowedHeaders =
+                preflight.headers[HttpHeaders.AccessControlAllowHeaders]
+                    .orEmpty()
+                    .split(",")
+                    .map(String::trim)
+            assertTrue(allowedHeaders.any { it.equals(HttpHeaders.IfMatch, ignoreCase = true) })
+            assertTrue(allowedHeaders.any { it.equals(HttpHeaders.IfNoneMatch, ignoreCase = true) })
+
+            val response = client.get("/cors-test") { header(HttpHeaders.Origin, "https://allowed.example.com") }
+            val exposedHeaders =
+                response.headers[HttpHeaders.AccessControlExposeHeaders]
+                    .orEmpty()
+                    .split(",")
+                    .map(String::trim)
+            assertTrue(exposedHeaders.any { it.equals(HttpHeaders.ETag, ignoreCase = true) })
+            assertTrue(exposedHeaders.any { it.equals(HttpHeaders.Location, ignoreCase = true) })
+            assertTrue(exposedHeaders.any { it.equals("RateLimit", ignoreCase = true) })
+            assertTrue(exposedHeaders.any { it.equals("RateLimit-Policy", ignoreCase = true) })
+            assertTrue(exposedHeaders.any { it.equals(HttpHeaders.RetryAfter, ignoreCase = true) })
         }
 
     private fun Application.installCorsTestRoute() {

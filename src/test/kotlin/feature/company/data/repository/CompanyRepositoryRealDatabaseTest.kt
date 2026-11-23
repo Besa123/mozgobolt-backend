@@ -26,13 +26,30 @@ class CompanyRepositoryRealDatabaseTest {
             assertEquals(company.id, tx.transactional { repository.findByInviteCode("INVITE01")?.id })
             assertNull(tx.transactional { repository.findById(-1) })
             assertNull(tx.transactional { repository.findByInviteCode("MISSING1") })
-            assertNull(tx.transactional { repository.rename(-1, "Missing company") })
+            assertNull(tx.transactional { repository.rename(-1, "Missing company", expectedVersion = 1L) })
             assertNull(tx.transactional { repository.updateInviteCode(-1, "MISSING2") })
 
-            val renamed = tx.transactional { repository.rename(company.id, "Renamed company") }
+            assertEquals(1L, company.version)
+            assertNull(
+                tx.transactional {
+                    repository.rename(company.id, "Stale rename", expectedVersion = 99L)
+                },
+            )
+            assertEquals("First name", tx.transactional { repository.findById(company.id)?.name })
+
+            val renamed = tx.transactional { repository.rename(company.id, "Renamed company", expectedVersion = 1L) }
             assertEquals("Renamed company", renamed?.name)
+            assertEquals(2L, renamed?.version)
+
+            assertNull(
+                tx.transactional {
+                    repository.rename(company.id, "Stale second rename", expectedVersion = 1L)
+                },
+            )
+
             val inviteUpdated = tx.transactional { repository.updateInviteCode(company.id, "INVITE02") }
             assertEquals("INVITE02", inviteUpdated?.inviteCode)
+            assertEquals(3L, inviteUpdated?.version)
             assertNull(tx.transactional { repository.findByInviteCode("INVITE01") })
 
             assertEquals(true, tx.transactional { repository.delete(company.id) })

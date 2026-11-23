@@ -148,23 +148,28 @@ class CompanyInviteRevocationRealDatabaseTest {
     private fun service(
         harness: CompanyTestHarness,
         companyRepository: CompanyRepository,
-    ) = CompanyServiceI(
-        companyRepository = companyRepository,
-        membershipRepository = harness.membershipRepository,
-        companyFavoriteRepository = CompanyFavoriteRepositoryI(),
-        vehicleAssignmentService =
+    ): CompanyServiceI {
+        val vehicleRepository = VehicleRepositoryI()
+        val vehicleAssignmentService =
             VehicleAssignmentServiceI(
                 vehicleAssignmentRepository = VehicleAssignmentRepositoryI(),
                 companyRepository = CompanyRepositoryI(),
-                vehicleRepository = VehicleRepositoryI(),
+                vehicleRepository = vehicleRepository,
                 membershipRepository = harness.membershipRepository,
                 syncService = FakeSyncService(),
                 hub = InMemoryVehicleLocationHub(H3CellIndexer()),
                 tx = harness.tx,
-            ),
-        syncService = FakeSyncService(),
-        tx = harness.tx,
-    )
+            )
+        return CompanyServiceI(
+            companyRepository = companyRepository,
+            membershipRepository = harness.membershipRepository,
+            companyFavoriteRepository = CompanyFavoriteRepositoryI(),
+            vehicleRepository = vehicleRepository,
+            vehicleAssignmentService = vehicleAssignmentService,
+            syncService = FakeSyncService(),
+            tx = harness.tx,
+        )
+    }
 
     private fun coordinatedRepository(): CoordinatedRepositoryFixture {
         val firstLockAcquired = CompletableDeferred<Unit>()
@@ -205,7 +210,7 @@ class CompanyInviteRevocationRealDatabaseTest {
     ) : CompanyRepository by delegate {
         private val lockCallCount = AtomicInteger()
 
-        override suspend fun findByIdForUpdate(companyId: Int): Company? {
+        override suspend fun findByIdForUpdate(companyId: Long): Company? {
             val callNumber = lockCallCount.incrementAndGet()
             if (callNumber == 2) secondLockRequested.complete(Unit)
 

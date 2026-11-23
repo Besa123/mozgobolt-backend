@@ -7,12 +7,12 @@ package com.mozgobolt.feature.user.service
 import com.mozgobolt.core.database.TransactionOutcome
 import com.mozgobolt.core.database.TransactionalRunner
 import com.mozgobolt.core.utility.ApplicationBackgroundScope
-import java.time.Clock
 import java.time.Instant
-import java.time.ZoneOffset
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
 import kotlin.time.Duration.Companion.days
+import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.toJavaDuration
 
 class UserSecurityDataRetentionPurgerTest {
@@ -30,10 +30,34 @@ class UserSecurityDataRetentionPurgerTest {
     }
 
     @Test
+    fun `nonpositive and infinite purge intervals are rejected`() {
+        val backgroundScope = ApplicationBackgroundScope()
+        try {
+            fun purger(checkInterval: kotlin.time.Duration) =
+                UserSecurityDataRetentionPurger(
+                    userRepository = FakeUserRepository(),
+                    emailOutboxRepository = RecordingUserEmailOutboxRepository(),
+                    tx = CountingTransactionalRunner(),
+                    backgroundScope = backgroundScope,
+                    checkInterval = checkInterval,
+                )
+
+            assertFailsWith<IllegalArgumentException> { purger(0.milliseconds) }
+            assertFailsWith<IllegalArgumentException> { purger(kotlin.time.Duration.INFINITE) }
+        } finally {
+            backgroundScope.cancel()
+        }
+    }
+
+    @Test
     fun `purge runs token and outbox cleanup atomically with bounded retention cutoffs`() =
         kotlinx.coroutines.runBlocking {
             val now = Instant.parse("2026-03-01T00:00:00Z")
-            val userRepository = FakeUserRepository().apply { authenticationTokensToPurge = 3 }
+            val userRepository =
+                FakeUserRepository().apply {
+                    authenticationTokensToPurge = 3
+                    databaseNow = now
+                }
             val outboxRepository =
                 RecordingUserEmailOutboxRepository().apply {
                     enqueue(
@@ -58,13 +82,13 @@ class UserSecurityDataRetentionPurgerTest {
                     emailOutboxRepository = outboxRepository,
                     tx = tx,
                     backgroundScope = ApplicationBackgroundScope(),
-                    clock = Clock.fixed(now, ZoneOffset.UTC),
                 )
 
             assertEquals(4, purger.purge())
             assertEquals(1, tx.callCount)
+            assertEquals(7.days, ONE_TIME_TOKEN_RETENTION_PERIOD)
             assertEquals(
-                listOf(now to now.minus(30.days.toJavaDuration())),
+                listOf(now to now.minus(7.days.toJavaDuration())),
                 userRepository.authenticationTokenPurgeCutoffs,
             )
             assertEquals(listOf("active-hash"), outboxRepository.pending.map { it.tokenHash })

@@ -7,8 +7,8 @@ package com.mozgobolt.feature.deviceInstallation.domain.model
 import java.time.Instant
 
 data class DeviceInstallation(
-    val id: Int,
-    val userId: Int,
+    val id: Long,
+    val userId: Long,
     val installationId: String,
     val platform: DevicePlatform,
     val createdAt: Instant,

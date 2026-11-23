@@ -24,9 +24,9 @@ import kotlinx.coroutines.flow.emptyFlow
 class NoOpVehicleLocationHub : VehicleLocationHub {
     override fun publish(update: VehicleLocationUpdate) = Unit
 
-    override fun markOffline(vehicleId: Int) = Unit
+    override fun markOffline(vehicleId: Long) = Unit
 
-    override fun lastKnownLocation(vehicleId: Int): VehicleLocationUpdate? = null
+    override fun lastKnownLocation(vehicleId: Long): VehicleLocationUpdate? = null
 
     override fun subscribeNear(
         latitude: Double,

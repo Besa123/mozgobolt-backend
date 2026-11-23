@@ -13,7 +13,9 @@ import com.mozgobolt.core.data.idempotency.IDEMPOTENCY_KEY_HEADER
 import com.mozgobolt.core.data.security.JwtTokenManager
 import com.mozgobolt.core.domain.AppResult
 import com.mozgobolt.core.installTestModules
+import com.mozgobolt.core.modules.plugin.SseConnectionLimiter
 import com.mozgobolt.core.routing.apiV1
+import com.mozgobolt.core.routing.dto.response.ProblemDetails
 import com.mozgobolt.core.testAccessTokenFor
 import com.mozgobolt.core.testAccessTokenSessionValidator
 import com.mozgobolt.feature.user.routing.postJson
@@ -33,12 +35,16 @@ import io.ktor.client.statement.bodyAsText
 import io.ktor.http.HttpStatusCode
 import io.ktor.server.routing.routing
 import io.ktor.server.testing.testApplication
+import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOf
+import kotlinx.serialization.json.Json
 import java.time.Instant
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
+import kotlin.test.assertNotNull
 import kotlin.test.assertTrue
 import kotlin.time.Duration.Companion.seconds
 
@@ -49,20 +55,25 @@ class VehicleTrackingRoutesTest {
             private set
         var publishCount = 0
             private set
-        var lastCall: Pair<Int, List<TelemetryPoint>>? = null
+        var lastCall: Pair<Long, List<TelemetryPoint>>? = null
+            private set
+        var lastSessionFamilyId: String? = null
             private set
 
         override suspend fun prepareTelemetry(
-            vendorUserId: Int,
+            vendorUserId: Long,
+            sessionFamilyId: String,
             points: List<TelemetryPoint>,
         ): AppResult<TelemetryDispatchPlan, TelemetryError> {
             callCount++
             lastCall = vendorUserId to points
+            lastSessionFamilyId = sessionFamilyId
             return result.fold(
                 onSuccess = {
                     AppResult.Success(
                         TelemetryDispatchPlan(
                             vehicleId = 12,
+                            assignmentId = 34,
                             companyId = null,
                             sharesLocationWithCustomers = false,
                             updates = emptyList(),
@@ -92,6 +103,7 @@ class VehicleTrackingRoutesTest {
                             NoOpVehicleLocationHub(),
                             testAccessTokenSessionValidator(),
                             FakeIdempotencyStore(),
+                            isUserEmailVerified = { true },
                         )
                     }
                 }
@@ -106,7 +118,8 @@ class VehicleTrackingRoutesTest {
                 }
 
             assertEquals(HttpStatusCode.Accepted, accepted.status)
-            assertEquals(42 to listOf(TelemetryPoint(47.4979, 19.0402, recordedAt)), service.lastCall)
+            assertEquals(42L to listOf(TelemetryPoint(47.4979, 19.0402, recordedAt)), service.lastCall)
+            assertEquals("test-family", service.lastSessionFamilyId)
 
             service.result = AppResult.Error(TelemetryError.NOT_LINKED_TO_VEHICLE)
             val unlinked =
@@ -141,6 +154,7 @@ class VehicleTrackingRoutesTest {
                             NoOpVehicleLocationHub(),
                             testAccessTokenSessionValidator(),
                             idempotencyStore,
+                            isUserEmailVerified = { true },
                         )
                     }
                 }
@@ -181,6 +195,7 @@ class VehicleTrackingRoutesTest {
                             NoOpVehicleLocationHub(),
                             testAccessTokenSessionValidator(),
                             FakeIdempotencyStore(),
+                            isUserEmailVerified = { true },
                         )
                     }
                 }
@@ -191,7 +206,12 @@ class VehicleTrackingRoutesTest {
                     audience = TEST_JWT_AUDIENCE,
                     issuer = TEST_JWT_ISSUER,
                     accessTokenExpiration = 30.seconds,
-                ).generateAccessToken(userId = 42, role = "BUYER", familyId = "tracking-test-family")
+                ).generateAccessToken(
+                    userId = 42,
+                    role = "BUYER",
+                    familyId = "tracking-test-family",
+                    issuedAt = Instant.now(),
+                )
 
             val nationwide =
                 client.get("/api/v1/vehicle-tracking/live?scope=all") {
@@ -203,8 +223,69 @@ class VehicleTrackingRoutesTest {
                 }
 
             assertEquals(HttpStatusCode.OK, nationwide.status)
-            assertTrue(nationwide.bodyAsText().contains("INVALID_REQUEST"))
+            assertSseProblemEvent(nationwide.bodyAsText())
             assertEquals(HttpStatusCode.OK, nearby.status)
+        }
+
+    @Test
+    fun `live route signals reconnect and closes when a slow feed requires a fresh snapshot`() =
+        testApplication {
+            configureTestEnvironment()
+            val resyncHub =
+                object : VehicleLocationHub {
+                    override fun publish(update: VehicleLocationUpdate) = Unit
+
+                    override fun markOffline(vehicleId: Long) = Unit
+
+                    override fun lastKnownLocation(vehicleId: Long): VehicleLocationUpdate? = null
+
+                    override fun subscribeNear(
+                        latitude: Double,
+                        longitude: Double,
+                        radiusKm: Double,
+                    ): Flow<VehicleLiveEvent> =
+                        flow {
+                            emit(VehicleLiveEvent.ResyncRequired)
+                            awaitCancellation()
+                        }
+
+                    override fun snapshotNear(
+                        latitude: Double,
+                        longitude: Double,
+                        radiusKm: Double,
+                    ): List<VehicleLocationUpdate> = emptyList()
+                }
+            application {
+                installTestModules()
+                routing {
+                    apiV1 {
+                        vehicleTrackingRoutes(
+                            FakeVehicleTrackingService(),
+                            resyncHub,
+                            testAccessTokenSessionValidator(),
+                            FakeIdempotencyStore(),
+                            isUserEmailVerified = { true },
+                        )
+                    }
+                }
+            }
+
+            val response =
+                client.get("/api/v1/vehicle-tracking/live?scope=nearby&lat=47.4979&lon=19.0402") {
+                    bearerAuth(testAccessTokenFor(userId = 42, role = "BUYER"))
+                }
+
+            assertEquals(HttpStatusCode.OK, response.status)
+            assertEquals(listOf("no"), response.headers.getAll("X-Accel-Buffering"))
+            assertTrue(
+                response.headers
+                    .getAll("Cache-Control")
+                    .orEmpty()
+                    .any { it.contains("no-cache, no-transform") },
+            )
+            val body = response.bodyAsText()
+            assertTrue(body.contains("reconnect"))
+            assertTrue(Regex("(?m)^retry: ?\\d+$").containsMatchIn(body))
         }
 
     @Test
@@ -220,6 +301,7 @@ class VehicleTrackingRoutesTest {
                             NoOpVehicleLocationHub(),
                             testAccessTokenSessionValidator(),
                             FakeIdempotencyStore(),
+                            isUserEmailVerified = { true },
                         )
                     }
                 }
@@ -231,6 +313,128 @@ class VehicleTrackingRoutesTest {
                 }
 
             assertEquals(HttpStatusCode.Forbidden, response.status)
+            assertEquals("FORBIDDEN", Json.decodeFromString<ProblemDetails>(response.bodyAsText()).code)
+        }
+
+    @Test
+    fun `live route rejects VENDOR with 403 FORBIDDEN before email verification or SSE limit`() =
+        testApplication {
+            configureTestEnvironment()
+            var emailCheckCalls = 0
+            application {
+                installTestModules()
+                routing {
+                    apiV1 {
+                        vehicleTrackingRoutes(
+                            FakeVehicleTrackingService(),
+                            NoOpVehicleLocationHub(),
+                            testAccessTokenSessionValidator(),
+                            FakeIdempotencyStore(),
+                            sseLimiter = SseConnectionLimiter(maxPerUser = 0),
+                            isUserEmailVerified = {
+                                emailCheckCalls++
+                                false
+                            },
+                        )
+                    }
+                }
+            }
+
+            val response =
+                client.get("/api/v1/vehicle-tracking/live?scope=nearby&lat=47.4979&lon=19.0402") {
+                    bearerAuth(testAccessTokenFor(userId = 42, role = "VENDOR"))
+                }
+
+            assertEquals(HttpStatusCode.Forbidden, response.status)
+            assertEquals("FORBIDDEN", Json.decodeFromString<ProblemDetails>(response.bodyAsText()).code)
+            assertEquals(0, emailCheckCalls)
+        }
+
+    @Test
+    fun `unverified buyer receives 403 EMAIL_NOT_VERIFIED on live route`() =
+        testApplication {
+            configureTestEnvironment()
+            application {
+                installTestModules()
+                routing {
+                    apiV1 {
+                        vehicleTrackingRoutes(
+                            FakeVehicleTrackingService(),
+                            NoOpVehicleLocationHub(),
+                            testAccessTokenSessionValidator(),
+                            FakeIdempotencyStore(),
+                            isUserEmailVerified = { false },
+                        )
+                    }
+                }
+            }
+
+            val response =
+                client.get("/api/v1/vehicle-tracking/live?scope=nearby&lat=47.4979&lon=19.0402") {
+                    bearerAuth(testAccessTokenFor(userId = 42, role = "BUYER"))
+                }
+
+            assertEquals(HttpStatusCode.Forbidden, response.status)
+            assertEquals("EMAIL_NOT_VERIFIED", Json.decodeFromString<ProblemDetails>(response.bodyAsText()).code)
+        }
+
+    @Test
+    fun `unverified buyer receives 403 EMAIL_NOT_VERIFIED even when SSE limit is exhausted`() =
+        testApplication {
+            configureTestEnvironment()
+            application {
+                installTestModules()
+                routing {
+                    apiV1 {
+                        vehicleTrackingRoutes(
+                            FakeVehicleTrackingService(),
+                            NoOpVehicleLocationHub(),
+                            testAccessTokenSessionValidator(),
+                            FakeIdempotencyStore(),
+                            sseLimiter = SseConnectionLimiter(maxPerUser = 0),
+                            isUserEmailVerified = { false },
+                        )
+                    }
+                }
+            }
+
+            val response =
+                client.get("/api/v1/vehicle-tracking/live?scope=nearby&lat=47.4979&lon=19.0402") {
+                    bearerAuth(testAccessTokenFor(userId = 42, role = "BUYER"))
+                }
+
+            assertEquals(HttpStatusCode.Forbidden, response.status)
+            assertEquals("EMAIL_NOT_VERIFIED", Json.decodeFromString<ProblemDetails>(response.bodyAsText()).code)
+        }
+
+    @Test
+    fun `exceeding SSE connection cap returns 429 TOO_MANY_SSE_CONNECTIONS`() =
+        testApplication {
+            configureTestEnvironment()
+            val exhaustedLimiter = SseConnectionLimiter(maxPerUser = 1).apply { tryAcquire(userId = 42) }
+            application {
+                installTestModules()
+                routing {
+                    apiV1 {
+                        vehicleTrackingRoutes(
+                            FakeVehicleTrackingService(),
+                            NoOpVehicleLocationHub(),
+                            testAccessTokenSessionValidator(),
+                            FakeIdempotencyStore(),
+                            isUserEmailVerified = { true },
+                            sseLimiter = exhaustedLimiter,
+                        )
+                    }
+                }
+            }
+
+            val response =
+                client.get("/api/v1/vehicle-tracking/live?scope=nearby&lat=47.4979&lon=19.0402") {
+                    bearerAuth(testAccessTokenFor(userId = 42, role = "BUYER"))
+                }
+
+            assertEquals(HttpStatusCode.TooManyRequests, response.status)
+            assertTrue(response.bodyAsText().contains("TOO_MANY_SSE_CONNECTIONS"))
         }
 
     @Test
@@ -246,6 +450,7 @@ class VehicleTrackingRoutesTest {
                             NoOpVehicleLocationHub(),
                             testAccessTokenSessionValidator(),
                             FakeIdempotencyStore(),
+                            isUserEmailVerified = { true },
                         )
                     }
                 }
@@ -257,11 +462,29 @@ class VehicleTrackingRoutesTest {
                 }
 
             assertEquals(HttpStatusCode.OK, response.status)
-            assertTrue(response.bodyAsText().contains("INVALID_REQUEST"))
+            assertSseProblemEvent(response.bodyAsText())
         }
 
+    private fun assertSseProblemEvent(sseBody: String) {
+        val dataLine =
+            sseBody
+                .lineSequence()
+                .map { it.trim() }
+                .firstOrNull { it.startsWith("data:") }
+                ?.removePrefix("data:")
+                ?.trim()
+        assertNotNull(dataLine, "Expected SSE error event data payload in: $sseBody")
+        val problem = Json.decodeFromString<ProblemDetails>(dataLine)
+        assertEquals("urn:mozgobolt:problem:invalid-request", problem.type)
+        assertEquals("Bad Request", problem.title)
+        assertEquals(HttpStatusCode.BadRequest.value, problem.status)
+        assertEquals("INVALID_REQUEST", problem.code)
+        assertEquals("/api/v1/vehicle-tracking/live", problem.instance)
+        assertNotNull(problem.detail)
+    }
+
     @Test
-    fun `live route emits snapshot positions and offline events`() =
+    fun `live route emits one snapshot and update batches`() =
         testApplication {
             configureTestEnvironment()
             val update =
@@ -284,6 +507,7 @@ class VehicleTrackingRoutesTest {
                             LocationEventHub(update),
                             testAccessTokenSessionValidator(),
                             FakeIdempotencyStore(),
+                            isUserEmailVerified = { true },
                         )
                     }
                 }
@@ -294,7 +518,12 @@ class VehicleTrackingRoutesTest {
                     audience = TEST_JWT_AUDIENCE,
                     issuer = TEST_JWT_ISSUER,
                     accessTokenExpiration = 10.seconds,
-                ).generateAccessToken(userId = 42, role = "BUYER", familyId = "tracking-test-family")
+                ).generateAccessToken(
+                    userId = 42,
+                    role = "BUYER",
+                    familyId = "tracking-test-family",
+                    issuedAt = Instant.now(),
+                )
 
             val response =
                 client.get("/api/v1/vehicle-tracking/live?scope=nearby&lat=47.5&lon=19.0") {
@@ -303,10 +532,11 @@ class VehicleTrackingRoutesTest {
 
             assertEquals(HttpStatusCode.OK, response.status)
             val events = response.bodyAsText()
-            assertTrue(events.contains("location"))
-            assertTrue(events.contains("offline"))
+            assertEquals(1, events.lineSequence().count { it == "event: snapshot" })
+            assertEquals(2, events.lineSequence().count { it == "event: updates" })
             assertTrue(events.contains("reconnect"))
             assertTrue(events.contains("\"vehicleId\":12"))
+            assertTrue(events.contains("\"offlineVehicleIds\":[12]"))
             assertFalse(events.contains("assignmentId"))
         }
 
@@ -315,9 +545,9 @@ class VehicleTrackingRoutesTest {
     ) : VehicleLocationHub {
         override fun publish(update: VehicleLocationUpdate) = Unit
 
-        override fun markOffline(vehicleId: Int) = Unit
+        override fun markOffline(vehicleId: Long) = Unit
 
-        override fun lastKnownLocation(vehicleId: Int): VehicleLocationUpdate? =
+        override fun lastKnownLocation(vehicleId: Long): VehicleLocationUpdate? =
             update.takeIf {
                 it.vehicleId ==
                     vehicleId

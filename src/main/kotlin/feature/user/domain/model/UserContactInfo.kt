@@ -19,4 +19,5 @@ data class UserContactInfo(
     val viberVisible: Boolean,
     val messengerUsername: String?,
     val messengerVisible: Boolean,
+    val version: Long = 1L,
 )

@@ -13,13 +13,65 @@ import com.mozgobolt.feature.vehicleTracking.domain.model.CellId
 import com.mozgobolt.feature.vehicleTracking.domain.model.VehicleLocationStateSnapshot
 import com.mozgobolt.feature.vehicleTracking.domain.model.VehicleLocationUpdate
 import kotlinx.coroutines.runBlocking
-import java.time.Clock
+import java.time.Duration
 import java.time.Instant
-import java.time.ZoneOffset
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
+import kotlin.time.Duration.Companion.milliseconds
 
 class VehicleLocationStateReconcilerTest {
+    @Test
+    fun `nonpositive and infinite reconciliation intervals are rejected`() {
+        val backgroundScope = ApplicationBackgroundScope()
+        val repository =
+            SnapshotRepository(
+                VehicleLocationStateSnapshot(activeAssignments = emptyList(), latestLocations = emptyList()),
+            )
+        val transactionRunner = CountingTransactionalRunner()
+        val hub = InMemoryVehicleLocationHub(H3CellIndexer())
+        try {
+            assertFailsWith<IllegalArgumentException> {
+                VehicleLocationStateReconciler(
+                    repository = repository,
+                    tx = transactionRunner,
+                    hub = hub,
+                    backgroundScope = backgroundScope,
+                    reconciliationInterval = kotlin.time.Duration.ZERO,
+                )
+            }
+            assertFailsWith<IllegalArgumentException> {
+                VehicleLocationStateReconciler(
+                    repository = repository,
+                    tx = transactionRunner,
+                    hub = hub,
+                    backgroundScope = backgroundScope,
+                    reconciliationInterval = kotlin.time.Duration.INFINITE,
+                )
+            }
+            assertFailsWith<IllegalArgumentException> {
+                VehicleLocationStateReconciler(
+                    repository = repository,
+                    tx = transactionRunner,
+                    hub = hub,
+                    backgroundScope = backgroundScope,
+                    initialDelay = (-1).milliseconds,
+                )
+            }
+            assertFailsWith<IllegalArgumentException> {
+                VehicleLocationStateReconciler(
+                    repository = repository,
+                    tx = transactionRunner,
+                    hub = hub,
+                    backgroundScope = backgroundScope,
+                    initialDelay = kotlin.time.Duration.INFINITE,
+                )
+            }
+        } finally {
+            backgroundScope.cancel()
+        }
+    }
+
     @Test
     fun `reconciliation reads the bounded snapshot inside a transaction and hydrates the hub`() =
         runBlocking {
@@ -60,12 +112,10 @@ class VehicleLocationStateReconcilerTest {
                     tx = transactionRunner,
                     hub = hub,
                     backgroundScope = backgroundScope,
-                    clock = Clock.fixed(asOf, ZoneOffset.UTC),
                 ).reconcile()
 
                 assertEquals(1, transactionRunner.calls)
-                assertEquals(asOf.minusSeconds(300), repository.cutoff)
-                assertEquals(asOf, repository.asOf)
+                assertEquals(Duration.ofMillis(LIVE_LOCATION_STALE_AFTER_MILLIS), repository.staleAfter)
                 assertEquals(update, hub.lastKnownLocation(update.vehicleId))
             } finally {
                 backgroundScope.cancel()
@@ -75,17 +125,13 @@ class VehicleLocationStateReconcilerTest {
     private class SnapshotRepository(
         private val snapshot: VehicleLocationStateSnapshot,
     ) : VehicleLocationRepository {
-        var cutoff: Instant? = null
-            private set
-        var asOf: Instant? = null
+        var staleAfter: Duration? = null
             private set
 
         override suspend fun findLiveStateSnapshot(
-            cutoff: Instant,
-            asOf: Instant,
+            staleAfter: Duration,
         ): VehicleLocationStateSnapshot {
-            this.cutoff = cutoff
-            this.asOf = asOf
+            this.staleAfter = staleAfter
             return snapshot
         }
 

@@ -13,9 +13,9 @@ import com.mozgobolt.feature.sync.domain.model.SyncPage
 /** No-op sync collaborator for tests that do not exercise sync persistence. */
 class NoOpSyncService : SyncService {
     override suspend fun recordChange(
-        userId: Int,
+        userId: Long,
         entityType: SyncEntityType,
-        entityId: Int,
+        entityId: Long,
         operation: SyncOperation,
         originDeviceId: String?,
     ) = Unit
@@ -23,7 +23,7 @@ class NoOpSyncService : SyncService {
     override suspend fun recordChanges(changes: List<SyncChange>) = Unit
 
     override suspend fun changesSince(
-        userId: Int,
+        userId: Long,
         cursor: Long,
         limit: Int?,
     ): SyncPage = SyncPage(events = emptyList(), nextCursor = cursor)

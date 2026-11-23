@@ -11,26 +11,35 @@ import com.mozgobolt.feature.vehicleTracking.domain.model.TelemetryPoint
 
 /** Use cases for validating and ingesting vendor vehicle telemetry. */
 interface VehicleTrackingService {
-    /** Validates and records telemetry, returning the delivery work to perform after commit. */
+    /**
+     * Validates telemetry, reserves its assignment sequence, and durably stages its history in the
+     * same transaction. The returned plan is published to the live map after commit.
+     */
     suspend fun prepareTelemetry(
-        vendorUserId: Int,
+        vendorUserId: Long,
+        sessionFamilyId: String,
         points: List<TelemetryPoint>,
     ): AppResult<TelemetryDispatchPlan, TelemetryError>
 
-    /** Publishes accepted telemetry to the volatile live-map and history-buffer paths. */
+    /**
+     * Publishes the committed telemetry plan to the volatile live map. The hub may reject stale
+     * updates or coalesce each vehicle to its final position; the durable history outbox is
+     * independent of this local projection.
+     */
     suspend fun publishTelemetry(plan: TelemetryDispatchPlan)
 
     /**
-     * Resolves the vendor's currently active vehicle, then publishes and enqueues each plausible
+     * Resolves the vendor's currently active vehicle, then publishes and stages each plausible
      * point (see [GpsPlausibility]) against it — a point that fails the plausibility check is
      * dropped silently, not an error, the same way a tunnel's total signal loss is: the vehicle's
      * last good position just holds until a believable one arrives.
      */
     suspend fun ingestTelemetry(
-        vendorUserId: Int,
+        vendorUserId: Long,
+        sessionFamilyId: String,
         points: List<TelemetryPoint>,
     ): AppResult<Unit, TelemetryError> =
-        prepareTelemetry(vendorUserId, points).foldSuspend(
+        prepareTelemetry(vendorUserId, sessionFamilyId, points).foldSuspend(
             onSuccess = { plan ->
                 publishTelemetry(plan)
                 AppResult.Success(Unit)

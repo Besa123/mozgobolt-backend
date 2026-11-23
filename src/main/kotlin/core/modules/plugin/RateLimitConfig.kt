@@ -9,8 +9,11 @@ package com.mozgobolt.core.modules.plugin
 
 import com.mozgobolt.core.data.ratelimit.RedisRateLimitStore
 import com.mozgobolt.core.domain.security.AuthConstants
+import io.ktor.http.HttpHeaders
 import io.ktor.server.application.Application
+import io.ktor.server.application.ApplicationCall
 import io.ktor.server.application.ApplicationStopped
+import io.ktor.server.application.createApplicationPlugin
 import io.ktor.server.application.install
 import io.ktor.server.auth.jwt.JWTPrincipal
 import io.ktor.server.auth.principal
@@ -18,13 +21,56 @@ import io.ktor.server.plugins.origin
 import io.ktor.server.plugins.ratelimit.RateLimit
 import io.ktor.server.plugins.ratelimit.RateLimitName
 import io.ktor.server.plugins.ratelimit.RateLimitProviderConfig
+import io.ktor.server.plugins.ratelimit.RateLimiter
 import io.ktor.util.AttributeKey
+import java.time.Instant
+import kotlin.math.ceil
+import kotlin.time.Duration
 import kotlin.time.Duration.Companion.seconds
 
 const val AUTH_LIMIT = "auth-limit"
 const val API_LIMIT = "api-limit"
 const val UPLOAD_LIMIT = "upload-limit"
+private const val RATE_LIMIT_HEADER = "RateLimit"
+private const val RATE_LIMIT_POLICY_HEADER = "RateLimit-Policy"
+private const val X_RATE_LIMIT_LIMIT_HEADER = "X-RateLimit-Limit"
+private const val X_RATE_LIMIT_REMAINING_HEADER = "X-RateLimit-Remaining"
+private const val X_RATE_LIMIT_RESET_HEADER = "X-RateLimit-Reset"
+private const val MILLIS_PER_SECOND = 1000.0
 internal val RATE_LIMIT_STORE_ATTRIBUTE = AttributeKey<RedisRateLimitStore>("shared-rate-limit-store")
+private val RATE_LIMIT_SNAPSHOT_ATTRIBUTE = AttributeKey<RateLimitHeaderSnapshot>("ietf-rate-limit-snapshot")
+
+private data class RateLimitHeaderSnapshot(
+    val policy: String,
+    val limit: Int,
+    val remaining: Int,
+    val resetSeconds: Long,
+    val windowSeconds: Long,
+)
+
+private val IetfRateLimitHeadersPlugin =
+    createApplicationPlugin("IetfRateLimitHeaders") {
+        onCallRespond { call, _ ->
+            appendIetfRateLimitHeaders(call)
+        }
+    }
+
+internal fun appendIetfRateLimitHeaders(call: ApplicationCall) {
+    val snapshot = call.attributes.getOrNull(RATE_LIMIT_SNAPSHOT_ATTRIBUTE) ?: return
+    val headers = call.response.headers
+    if (headers[RATE_LIMIT_HEADER] == null) {
+        headers.append(
+            RATE_LIMIT_HEADER,
+            """"${snapshot.policy}";r=${snapshot.remaining};t=${snapshot.resetSeconds}""",
+        )
+    }
+    if (headers[RATE_LIMIT_POLICY_HEADER] == null) {
+        headers.append(
+            RATE_LIMIT_POLICY_HEADER,
+            """"${snapshot.policy}";q=${snapshot.limit};w=${snapshot.windowSeconds}""",
+        )
+    }
+}
 
 fun Application.configureRateLimit() {
     val redisUrl =
@@ -42,11 +88,19 @@ fun Application.configureRateLimit() {
             .propertyOrNull("app.jwt.audience")
             ?.getString()
             .orEmpty()
-    val rateLimitKeySecret =
+    val env = environment.config.propertyOrNull("ktor.environment")?.getString() ?: "local"
+    val configuredRateLimitKey =
         environment.config
-            .propertyOrNull("app.security.passwordPepper")
+            .propertyOrNull("app.security.rateLimitHmacKey")
             ?.getString()
-            .orEmpty()
+            ?.takeIf(String::isNotBlank)
+    val rateLimitKeySecret =
+        when {
+            configuredRateLimitKey != null -> configuredRateLimitKey
+            redisUrl.isBlank() -> ""
+            env == "production" -> error("RATE_LIMIT_HMAC_KEY must be configured when Redis is enabled in production")
+            else -> "non-prod-rate-limit-v1:$issuer:$audience"
+        }
     val rateLimitStore =
         redisUrl
             .takeIf(String::isNotBlank)
@@ -74,7 +128,7 @@ fun Application.configureRateLimit() {
             requestKey { call ->
                 val userId =
                     call.principal<JWTPrincipal>()?.run {
-                        payload.getClaim(AuthConstants.CLAIM_USER_ID).asInt()?.toString()
+                        payload.getClaim(AuthConstants.CLAIM_USER_ID).asLong()?.toString()
                     }
                 userId ?: call.request.origin.remoteHost
             }
@@ -85,19 +139,65 @@ fun Application.configureRateLimit() {
             requestKey { call -> call.request.origin.remoteHost }
         }
     }
+
+    install(IetfRateLimitHeadersPlugin)
 }
 
 private fun RateLimitProviderConfig.configureRateLimiter(
     store: RedisRateLimitStore?,
     bucket: String,
     limit: Int,
-    refillPeriod: kotlin.time.Duration,
+    refillPeriod: Duration,
 ) {
     if (store == null) {
         rateLimiter(limit = limit, refillPeriod = refillPeriod)
     } else {
         rateLimiter { _, key ->
             store.rateLimiter(bucket = bucket, requestKey = key, limit = limit, refillPeriod = refillPeriod)
+        }
+    }
+
+    val windowSeconds = refillPeriod.inWholeSeconds.coerceAtLeast(1L)
+    modifyResponse { call, state ->
+        when (state) {
+            is RateLimiter.State.Available -> {
+                val resetEpochSeconds = state.refillAtTimeMillis / 1000L
+                val deltaSeconds =
+                    maxOf(0L, resetEpochSeconds - Instant.now().epochSecond).coerceIn(0L, windowSeconds)
+                call.attributes.put(
+                    RATE_LIMIT_SNAPSHOT_ATTRIBUTE,
+                    RateLimitHeaderSnapshot(
+                        policy = bucket,
+                        limit = state.limit,
+                        remaining = state.remainingTokens,
+                        resetSeconds = deltaSeconds,
+                        windowSeconds = windowSeconds,
+                    ),
+                )
+                if (call.response.headers[X_RATE_LIMIT_LIMIT_HEADER] == null) {
+                    call.response.headers.append(X_RATE_LIMIT_LIMIT_HEADER, state.limit.toString())
+                    call.response.headers.append(X_RATE_LIMIT_REMAINING_HEADER, state.remainingTokens.toString())
+                    call.response.headers.append(X_RATE_LIMIT_RESET_HEADER, resetEpochSeconds.toString())
+                }
+            }
+
+            is RateLimiter.State.Exhausted -> {
+                val retryAfterSeconds =
+                    ceil(state.toWait.inWholeMilliseconds / MILLIS_PER_SECOND).toLong().coerceAtLeast(1L)
+                call.attributes.put(
+                    RATE_LIMIT_SNAPSHOT_ATTRIBUTE,
+                    RateLimitHeaderSnapshot(
+                        policy = bucket,
+                        limit = limit,
+                        remaining = 0,
+                        resetSeconds = retryAfterSeconds,
+                        windowSeconds = windowSeconds,
+                    ),
+                )
+                if (call.response.headers[HttpHeaders.RetryAfter] == null) {
+                    call.response.headers.append(HttpHeaders.RetryAfter, retryAfterSeconds.toString())
+                }
+            }
         }
     }
 }

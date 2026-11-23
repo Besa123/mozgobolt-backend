@@ -32,7 +32,9 @@ class VehicleLocationRepositoryPersistenceRealDatabaseTest {
                     recordedAt = Instant.parse("2026-01-01T00:00:00Z"),
                 )
 
+            harness.ensurePartitionFor(update.receivedAt)
             harness.tx.transactional { harness.locationRepository.insertAll(listOf(update)) }
+            harness.ensurePartitionFor(update.receivedAt)
             harness.tx.transactional { harness.locationRepository.insertAll(listOf(update)) }
 
             val persisted =
@@ -79,6 +81,7 @@ class VehicleLocationRepositoryPersistenceRealDatabaseTest {
                 VehicleAssignmentsTable.deleteWhere { VehicleAssignmentsTable.id eq assignmentId }
             }
 
+            harness.ensurePartitionFor(unassignedUpdate.receivedAt)
             val skipped =
                 harness.tx.transactional {
                     harness.locationRepository.insertAllForCurrentReferences(
@@ -128,6 +131,7 @@ class VehicleLocationRepositoryPersistenceRealDatabaseTest {
                     recordedAt = Instant.parse("2026-01-01T00:00:02Z"),
                 )
 
+            harness.ensurePartitionFor(valid.receivedAt)
             val skipped =
                 harness.tx.transactional {
                     harness.locationRepository.insertAllForCurrentReferences(listOf(valid, mismatchedVendor))
@@ -186,6 +190,7 @@ class VehicleLocationRepositoryPersistenceRealDatabaseTest {
                     ),
                 )
 
+            harness.ensurePartitionFor(valid.receivedAt)
             val skipped =
                 harness.tx.transactional {
                     harness.locationRepository.insertAllForCurrentReferences(listOf(valid) + invalidPoints)
@@ -204,12 +209,12 @@ class VehicleLocationRepositoryPersistenceRealDatabaseTest {
     }
 
     private fun locationUpdate(
-        vehicleId: Int,
-        vendorUserId: Int = 1,
+        vehicleId: Long,
+        vendorUserId: Long = 1,
         latitude: Double = 47.4979,
         longitude: Double = 19.0402,
         recordedAt: Instant,
-        assignmentId: Int? = null,
+        assignmentId: Long? = null,
     ) = VehicleLocationUpdate(
         vehicleId = vehicleId,
         vendorUserId = vendorUserId,

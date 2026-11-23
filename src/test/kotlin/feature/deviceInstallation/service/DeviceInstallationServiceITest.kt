@@ -11,7 +11,10 @@ import com.mozgobolt.core.database.TransactionOutcome
 import com.mozgobolt.core.database.TransactionalRunner
 import com.mozgobolt.core.domain.push.PushNotificationSender
 import com.mozgobolt.core.resilience.PUSH_MAX_CONCURRENT_CALLS
+import com.mozgobolt.feature.deviceInstallation.domain.DeviceInstallationRepository
 import com.mozgobolt.feature.deviceInstallation.domain.FakeDeviceInstallationRepository
+import com.mozgobolt.feature.deviceInstallation.domain.model.DeviceInstallation
+import com.mozgobolt.feature.deviceInstallation.domain.model.DeviceInstallationDeliveryException
 import com.mozgobolt.feature.deviceInstallation.domain.model.DeviceInstallationError
 import com.mozgobolt.feature.deviceInstallation.domain.model.DevicePlatform
 import com.mozgobolt.feature.user.service.NoopTransactionalRunner
@@ -20,6 +23,7 @@ import kotlinx.coroutines.runBlocking
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
 import kotlin.test.assertTrue
 import kotlin.test.fail
 
@@ -63,7 +67,7 @@ class DeviceInstallationServiceITest {
                     platform = DevicePlatform.ANDROID,
                 )
 
-            assertEquals(1, registered.userId)
+            assertEquals(1L, registered.userId)
             assertEquals("device-a", registered.installationId)
             assertEquals(DevicePlatform.ANDROID, registered.platform)
             assertEquals(1L, registered.registrationVersion)
@@ -131,7 +135,7 @@ class DeviceInstallationServiceITest {
                 fx.service.unregisterInstallation(userId = 1, installationId = "shared-device")
 
             assertEquals(original.id, transferred.id)
-            assertEquals(2, transferred.userId)
+            assertEquals(2L, transferred.userId)
             assertEquals(original.registrationVersion + 1, transferred.registrationVersion)
             assertTrue(fx.repository.findAllForUser(1).isEmpty())
             assertEquals(listOf(transferred), fx.repository.findAllForUser(2))
@@ -189,6 +193,65 @@ class DeviceInstallationServiceITest {
     }
 
     @Test
+    fun `unregistering an owned installation by id succeeds`() {
+        runBlocking {
+            val fx = Fixture()
+            val installationId = java.util.UUID.randomUUID().toString()
+            val registered =
+                fx.service.registerInstallation(
+                    userId = 1,
+                    installationId = installationId,
+                    platform = DevicePlatform.ANDROID,
+                )
+
+            val result = fx.service.unregisterInstallationById(userId = 1, id = registered.id)
+
+            result.fold(onSuccess = {}, onError = { fail("expected success but got $it") })
+            assertEquals(0, fx.repository.findAllForUser(1).size)
+        }
+    }
+
+    @Test
+    fun `unregistering an installation by missing id is rejected as not found`() {
+        runBlocking {
+            val fx = Fixture()
+
+            val result = fx.service.unregisterInstallationById(userId = 1, id = 999L)
+
+            result.fold(
+                onSuccess = { fail("expected NOT_FOUND but got success") },
+                onError = { assertEquals(DeviceInstallationError.NOT_FOUND, it) },
+            )
+        }
+    }
+
+    @Test
+    fun `unregistering someone else's installation by id is rejected as not found`() {
+        runBlocking {
+            val fx = Fixture()
+            val installationId = java.util.UUID.randomUUID().toString()
+            val registered =
+                fx.service.registerInstallation(
+                    userId = 1,
+                    installationId = installationId,
+                    platform = DevicePlatform.ANDROID,
+                )
+
+            val result = fx.service.unregisterInstallationById(userId = 2, id = registered.id)
+
+            result.fold(
+                onSuccess = { fail("expected NOT_FOUND but got success") },
+                onError = { assertEquals(DeviceInstallationError.NOT_FOUND, it) },
+            )
+            assertEquals(
+                1,
+                fx.repository.findAllForUser(1).size,
+                "the owner's installation must survive someone else's attempt",
+            )
+        }
+    }
+
+    @Test
     fun `sendPush delivers to every installation independently, even when one fails`() {
         runBlocking {
             val fx = Fixture()
@@ -210,22 +273,44 @@ class DeviceInstallationServiceITest {
     }
 
     @Test
-    fun `sendPush keeps transiently unreachable installations and still delivers to healthy devices`() {
+    fun `sendPush reports transient failures after delivering to later installations`() {
         runBlocking {
             val fx = Fixture()
-            fx.service.registerInstallation(userId = 1, installationId = "healthy", platform = DevicePlatform.ANDROID)
-            fx.service.registerInstallation(userId = 1, installationId = "offline", platform = DevicePlatform.IOS)
+            val installationIds =
+                (0..PUSH_MAX_CONCURRENT_CALLS).map { index ->
+                    val installationId = if (index == 0) "offline" else "device-$index"
+                    fx.service.registerInstallation(
+                        userId = 1,
+                        installationId = installationId,
+                        platform = DevicePlatform.ANDROID,
+                    )
+                    installationId
+                }
             fx.pushSender.failNextSendTo("offline", TransientPushDeliveryException("network unavailable"))
 
-            fx.service.sendPush(userId = 1, data = mapOf("k" to "v"))
+            val failure =
+                assertFailsWith<DeviceInstallationDeliveryException> {
+                    fx.service.sendPush(userId = 1, data = mapOf("k" to "v"))
+                }
 
-            assertEquals(listOf("healthy"), fx.pushSender.sent.map { it.installationId })
+            assertEquals(1, failure.failedInstallationCount)
+            val sentInstallationIds =
+                fx.pushSender.sent
+                    .map { it.installationId }
+                    .toSet()
             assertEquals(
-                setOf("healthy", "offline"),
+                installationIds.filterNot { it == "offline" }.toSet(),
+                sentInstallationIds,
+                "later pages must still be sent after an earlier installation fails",
+            )
+            val remainingInstallationIds =
                 fx.repository
                     .findAllForUser(1)
                     .map { it.installationId }
-                    .toSet(),
+                    .toSet()
+            assertEquals(
+                installationIds.toSet(),
+                remainingInstallationIds,
                 "transient failures must not trigger stale-installation cleanup",
             )
         }
@@ -244,6 +329,35 @@ class DeviceInstallationServiceITest {
             val remaining = fx.repository.findAllForUser(1).map { it.installationId }
             assertEquals(listOf("good"), remaining, "the stale installation should have deleted itself")
             assertTrue(fx.pushSender.sent.any { it.installationId == "good" })
+        }
+    }
+
+    @Test
+    fun `sendPush reports invalid-target cleanup failures after attempting other installations`() {
+        runBlocking {
+            val backingRepository = FakeDeviceInstallationRepository()
+            val repository =
+                object : DeviceInstallationRepository by backingRepository {
+                    override suspend fun deleteIfCurrent(installation: DeviceInstallation): Boolean =
+                        error("simulated cleanup failure")
+                }
+            val pushSender = FakePushNotificationSender()
+            val service = DeviceInstallationServiceI(repository, NoopTransactionalRunner(), pushSender)
+            service.registerInstallation(userId = 1, installationId = "healthy", platform = DevicePlatform.ANDROID)
+            service.registerInstallation(userId = 1, installationId = "stale", platform = DevicePlatform.ANDROID)
+            pushSender.failNextSendTo("stale", InvalidPushTargetException("token gone"))
+
+            val failure =
+                assertFailsWith<DeviceInstallationDeliveryException> {
+                    service.sendPush(userId = 1, data = mapOf("k" to "v"))
+                }
+
+            assertEquals(1, failure.failedInstallationCount)
+            assertEquals(
+                setOf("healthy", "stale"),
+                backingRepository.findAllForUser(1).map { it.installationId }.toSet(),
+            )
+            assertTrue(pushSender.sent.any { it.installationId == "healthy" })
         }
     }
 

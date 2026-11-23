@@ -10,9 +10,9 @@ import kotlinx.serialization.Serializable
 
 @Serializable
 data class VehicleAssignmentResponseDto(
-    val id: Int,
-    val vehicleId: Int,
-    val vendorUserId: Int,
+    val id: Long,
+    val vehicleId: Long,
+    val vendorUserId: Long,
     val sharesLocationWithCustomers: Boolean = false,
 )
 
@@ -26,12 +26,13 @@ fun VehicleAssignment.toResponseDto() =
 
 @Serializable
 data class ActiveVehicleAssignmentResponseDto(
-    val id: Int,
-    val vehicleId: Int,
-    val companyId: Int,
+    val id: Long,
+    val vehicleId: Long,
+    val companyId: Long,
     val vehicleLabel: String,
     val licensePlate: String,
     val sharesLocationWithCustomers: Boolean = false,
+    val canSubmitTelemetry: Boolean,
 )
 
 @Serializable
@@ -47,4 +48,5 @@ fun ActiveVehicleAssignment.toResponseDto() =
         vehicleLabel = vehicleLabel,
         licensePlate = licensePlate,
         sharesLocationWithCustomers = sharesLocationWithCustomers,
+        canSubmitTelemetry = canSubmitTelemetry,
     )

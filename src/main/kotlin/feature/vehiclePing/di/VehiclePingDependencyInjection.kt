@@ -34,8 +34,8 @@ fun Application.configureVehiclePingDependencyInjection() {
 
     dependencies {
         // Provided under its own concrete type too, same reasoning as
-        // feature.vehicleTracking.di's InMemoryVehicleLocationHub: only
-        // configureVehiclePingIdleFlowSweeper() below needs it, to reach flowsByVendorUserId.
+        // feature.vehicleTracking.di's InMemoryVehicleLocationHub: the maintenance sweep needs
+        // the concrete hub to run its registry-locked cleanup.
         provide<InMemoryVehiclePingHub> { InMemoryVehiclePingHub() }
 
         // Provided under its own concrete type too, same reasoning as
@@ -89,6 +89,10 @@ fun Application.configureVehiclePingRelay() {
 fun Application.configureVehiclePingIdleFlowSweeper() {
     val hub: InMemoryVehiclePingHub by dependencies
     val backgroundScope: ApplicationBackgroundScope by dependencies
-    val sweeper = IdleSharedFlowSweeper(hub.flowsByVendorUserId, backgroundScope)
+    val sweeper =
+        IdleSharedFlowSweeper(
+            backgroundScope = backgroundScope,
+            sweep = hub::sweepIdleFlows,
+        )
     sweeper.start()
 }

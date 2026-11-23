@@ -16,13 +16,16 @@ import com.mozgobolt.feature.vehicle.data.repository.VehicleRepositoryI
 import com.mozgobolt.feature.vehicleAssignment.data.repository.VehicleAssignmentRepositoryI
 import com.mozgobolt.feature.vehicleAssignment.domain.VehicleAssignmentService
 import com.mozgobolt.feature.vehicleAssignment.domain.model.VehicleAssignment
+import com.mozgobolt.feature.vehicleAssignment.domain.model.VehicleAssignmentError
 import com.mozgobolt.feature.vehicleAssignment.service.VehicleAssignmentServiceI
+import com.mozgobolt.feature.vehicleAssignment.link
 import com.mozgobolt.feature.vehicleTracking.NoOpVehicleLocationHub
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertNotNull
@@ -31,9 +34,9 @@ import kotlin.test.fail
 
 class VehicleAssignmentArchiveRaceRealDatabaseTest {
     private data class Setup(
-        val oldCompanyId: Int,
-        val oldVehicleId: Int,
-        val newVehicleId: Int,
+        val oldCompanyId: Long,
+        val oldVehicleId: Long,
+        val newVehicleId: Long,
     )
 
     private class BlockingAssignmentEnd(
@@ -42,8 +45,8 @@ class VehicleAssignmentArchiveRaceRealDatabaseTest {
         private val continueEnd: CompletableDeferred<Unit>,
     ) : VehicleAssignmentService by delegate {
         override suspend fun endActiveAssignmentForVendorInCompany(
-            vendorUserId: Int,
-            companyId: Int,
+            vendorUserId: Long,
+            companyId: Long,
         ): VehicleAssignment? {
             endRequested.complete(Unit)
             continueEnd.await()
@@ -52,7 +55,7 @@ class VehicleAssignmentArchiveRaceRealDatabaseTest {
     }
 
     @Test
-    fun `archive succeeds when a concurrent link already moved the vendor to another vehicle`() {
+    fun `a link waiting behind archive rejects the ended expected assignment`() {
         skipIfNoDocker()
 
         withRealDatabase { _, tx ->
@@ -97,9 +100,10 @@ class VehicleAssignmentArchiveRaceRealDatabaseTest {
                     hub = NoOpVehicleLocationHub(),
                     tx = tx,
                 )
-            assignmentService
-                .link(vendorUserId = 1, vehicleId = setup.oldVehicleId)
-                .fold(onSuccess = {}, onError = { fail("setup assignment failed: $it") })
+            val oldAssignment =
+                assignmentService
+                    .link(vendorUserId = 1, vehicleId = setup.oldVehicleId)
+                    .fold(onSuccess = { it }, onError = { fail("setup assignment failed: $it") })
 
             val endRequested = CompletableDeferred<Unit>()
             val continueEnd = CompletableDeferred<Unit>()
@@ -124,19 +128,30 @@ class VehicleAssignmentArchiveRaceRealDatabaseTest {
                         vehicleService.archiveVehicle(1, setup.oldCompanyId, setup.oldVehicleId)
                     }
 
+                withTimeout(5_000) { endRequested.await() }
+                val link =
+                    async(Dispatchers.IO) {
+                        assignmentService.link(
+                            vendorUserId = 1,
+                            vehicleId = setup.newVehicleId,
+                            shareLocationWithCustomers = false,
+                            expectedCurrentAssignmentId = oldAssignment.id,
+                        )
+                    }
                 try {
-                    withTimeout(5_000) { endRequested.await() }
-                    val link =
-                        async(Dispatchers.IO) {
-                            assignmentService.link(vendorUserId = 1, vehicleId = setup.newVehicleId)
-                        }
-                    link.await().fold(
-                        onSuccess = {},
-                        onError = { fail("link to the new vehicle failed: $it") },
+                    assertEquals(
+                        null,
+                        withTimeoutOrNull(250) { link.await() },
+                        "link must wait for the archive's company lock",
                     )
                 } finally {
                     continueEnd.complete(Unit)
                 }
+
+                withTimeout(5_000) { link.await() }.fold(
+                    onSuccess = { fail("the archive ended the expected assignment before the link") },
+                    onError = { assertEquals(VehicleAssignmentError.STALE_ASSIGNMENT, it) },
+                )
 
                 archive.await().fold(
                     onSuccess = {},
@@ -146,10 +161,8 @@ class VehicleAssignmentArchiveRaceRealDatabaseTest {
 
             assertNotNull(tx.transactional { vehicleRepository.findById(setup.oldVehicleId)?.archivedAt })
             assertNull(tx.transactional { assignmentRepository.findActiveForVehicle(setup.oldVehicleId) })
-            assertEquals(
-                setup.newVehicleId,
-                tx.transactional { assignmentRepository.findActiveForVendor(1)?.vehicleId },
-            )
+            assertNull(tx.transactional { assignmentRepository.findActiveForVendor(1) })
+            assertNull(tx.transactional { assignmentRepository.findActiveForVehicle(setup.newVehicleId) })
         }
     }
 }

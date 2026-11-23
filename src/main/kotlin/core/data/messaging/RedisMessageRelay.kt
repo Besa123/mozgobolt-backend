@@ -6,13 +6,18 @@ package com.mozgobolt.core.data.messaging
 
 import com.mozgobolt.core.domain.messaging.MessageRelay
 import com.mozgobolt.core.utility.functions.closeAllResources
+import io.lettuce.core.ClientOptions
 import io.lettuce.core.ExperimentalLettuceCoroutinesApi
 import io.lettuce.core.RedisClient
 import io.lettuce.core.RedisException
+import io.lettuce.core.SocketOptions
+import io.lettuce.core.TimeoutOptions
 import io.lettuce.core.api.StatefulRedisConnection
 import io.lettuce.core.api.coroutines
 import io.lettuce.core.pubsub.StatefulRedisPubSubConnection
 import io.lettuce.core.pubsub.api.reactive.RedisPubSubReactiveCommands
+import io.lettuce.core.resource.EpollProvider
+import io.lettuce.core.resource.IOUringProvider
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineStart
@@ -27,16 +32,21 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.reactive.asFlow
 import kotlinx.coroutines.reactive.awaitFirstOrNull
 import kotlinx.coroutines.withTimeout
+import java.time.Duration
 import java.util.concurrent.ConcurrentHashMap
 import kotlin.time.Duration.Companion.seconds
 
-// Same value as InMemoryVehicleLocationHub/InMemoryVehiclePingHub's own BROADCAST_BUFFER_CAPACITY
-// (each defines its own private constant rather than sharing one, matching this codebase's
-// existing pattern for that value) — kept consistent deliberately, since this buffer sits
-// upstream of those same hubs in the relay-decorated case and should apply the same
-// drop-oldest-under-pressure policy, not a differently-tuned one.
+// Keep the network-facing buffer bounded, but suspend the collector rather than silently
+// dropping state transitions. Redis/TCP may still disconnect a persistently slow subscriber;
+// vehicle-location state is repaired from PostgreSQL after reconnect.
 private const val RELAY_BUFFER_CAPACITY = 64
 private val SUBSCRIPTION_ACK_TIMEOUT = 10.seconds
+private const val CONNECT_TIMEOUT_SECONDS = 5L
+private const val KEEP_ALIVE_IDLE_SECONDS = 30L
+private const val KEEP_ALIVE_INTERVAL_SECONDS = 10L
+private const val KEEP_ALIVE_COUNT = 3
+private const val TCP_USER_TIMEOUT_SECONDS = 30L
+private const val COMMAND_TIMEOUT_SECONDS = 5L
 
 /**
  * Redis Pub/Sub-backed [MessageRelay]. Uses two separate connections — one dedicated to
@@ -64,6 +74,7 @@ class RedisMessageRelay(
     override fun start() {
         check(client == null) { "RedisMessageRelay.start() may only be called once" }
         val newClient = RedisClient.create(redisUri)
+        newClient.options = createClientOptions()
         try {
             val newPublishConnection = newClient.connect()
             val newSubscribeConnection = newClient.connectPubSub()
@@ -109,10 +120,9 @@ class RedisMessageRelay(
     // observeChannels().asFlow() (reactive-bridged), not a coroutine-native subscribe — verified
     // against Lettuce's actual coroutines source: no RedisPubSubCoroutinesCommands exists anywhere
     // in that module, so this is the only correct way to consume Pub/Sub with Lettuce in Kotlin,
-    // not a gap. The explicit .buffer(..., DROP_OLDEST) below is the one real addition: Redis
-    // Pub/Sub has no backpressure at the wire level (the server keeps pushing regardless of
-    // consumer speed), and kotlinx-coroutines-reactive's own asFlow() docs recommend an explicit
-    // buffer rather than relying on its implicit default for exactly this reason.
+    // not a gap. The explicit bounded SUSPEND buffer below prevents this process from silently
+    // discarding state transitions. Redis Pub/Sub itself remains volatile; sustained overload may
+    // disconnect the subscriber, after which the location snapshot reconciler repairs the cache.
     override fun subscribe(channel: String): Flow<String> {
         val connection =
             checkNotNull(subscribeConnection) { "RedisMessageRelay.start() must be called before subscribe()" }
@@ -150,7 +160,7 @@ class RedisMessageRelay(
                 readiness.await()
             }
             awaitCancellation()
-        }.buffer(capacity = RELAY_BUFFER_CAPACITY, onBufferOverflow = BufferOverflow.DROP_OLDEST)
+        }.buffer(capacity = RELAY_BUFFER_CAPACITY, onBufferOverflow = BufferOverflow.SUSPEND)
     }
 
     override suspend fun awaitSubscription(channel: String) {
@@ -159,5 +169,40 @@ class RedisMessageRelay(
                 "RedisMessageRelay.subscribe($channel) must be collected before awaiting its subscription"
             }
         withTimeout(SUBSCRIPTION_ACK_TIMEOUT) { readiness.await() }
+    }
+
+    internal fun createClientOptions(
+        isNativeTransportAvailable: Boolean = EpollProvider.isAvailable() || IOUringProvider.isAvailable(),
+    ): ClientOptions {
+        val socketOptionsBuilder =
+            SocketOptions
+                .builder()
+                .tcpNoDelay(true)
+                .connectTimeout(Duration.ofSeconds(CONNECT_TIMEOUT_SECONDS))
+                .keepAlive(
+                    SocketOptions.KeepAliveOptions
+                        .builder()
+                        .enable(true)
+                        .idle(Duration.ofSeconds(KEEP_ALIVE_IDLE_SECONDS))
+                        .interval(Duration.ofSeconds(KEEP_ALIVE_INTERVAL_SECONDS))
+                        .count(KEEP_ALIVE_COUNT)
+                        .build(),
+                )
+        if (isNativeTransportAvailable) {
+            socketOptionsBuilder.tcpUserTimeout(
+                SocketOptions.TcpUserTimeoutOptions
+                    .builder()
+                    .enable(true)
+                    .tcpUserTimeout(Duration.ofSeconds(TCP_USER_TIMEOUT_SECONDS))
+                    .build(),
+            )
+        }
+        val timeoutOptions = TimeoutOptions.enabled(Duration.ofSeconds(COMMAND_TIMEOUT_SECONDS))
+        return ClientOptions
+            .builder()
+            .autoReconnect(true)
+            .socketOptions(socketOptionsBuilder.build())
+            .timeoutOptions(timeoutOptions)
+            .build()
     }
 }

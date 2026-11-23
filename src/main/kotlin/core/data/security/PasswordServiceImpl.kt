@@ -21,6 +21,10 @@ class PasswordServiceImpl(
     private val pepper: String,
     private val hashingDispatcher: CoroutineDispatcher = Dispatchers.Default,
 ) : PasswordService {
+    init {
+        require(pepper.isNotBlank()) { "Password pepper must not be blank" }
+    }
+
     private val argon2 =
         Argon2Function.getInstance(
             ARGON2_MEMORY_KB,
@@ -31,11 +35,12 @@ class PasswordServiceImpl(
         )
 
     override suspend fun hashPassword(password: String): String {
-        require(password.length <= PasswordPolicy.MAX_LENGTH) { "Password too long" }
+        val normalized = PasswordPolicy.normalize(password)
+        require(normalized.length <= PasswordPolicy.MAX_LENGTH) { "Password too long" }
 
         return withContext(hashingDispatcher) {
             Password
-                .hash(password)
+                .hash(normalized)
                 .addRandomSalt()
                 .addPepper(pepper)
                 .with(argon2)
@@ -48,14 +53,16 @@ class PasswordServiceImpl(
         password: String,
         hash: String,
     ): Boolean {
-        if (password.length > PasswordPolicy.MAX_LENGTH) return false
+        val normalized = PasswordPolicy.normalize(password)
+        if (normalized.length > PasswordPolicy.MAX_LENGTH) return false
 
         return withContext(hashingDispatcher) {
             try {
+                val hashFunction = Argon2Function.getInstanceFromHash(hash)
                 Password
-                    .check(password, hash)
+                    .check(normalized, hash)
                     .addPepper(pepper)
-                    .with(argon2)
+                    .with(hashFunction)
             } catch (failure: CancellationException) {
                 throw failure
             } catch (failure: Exception) {
@@ -71,7 +78,7 @@ class PasswordServiceImpl(
     companion object {
         private const val ARGON2_MEMORY_KB = 65_536
         private const val ARGON2_ITERATIONS = 3
-        private const val ARGON2_PARALLELISM = 2
+        private const val ARGON2_PARALLELISM = 1
         private const val ARGON2_LENGTH = 64
     }
 }

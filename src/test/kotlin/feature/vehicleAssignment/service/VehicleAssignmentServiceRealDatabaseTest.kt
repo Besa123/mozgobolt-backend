@@ -11,20 +11,28 @@ import com.mozgobolt.core.skipIfNoDocker
 import com.mozgobolt.core.utility.ApplicationBackgroundScope
 import com.mozgobolt.feature.company.domain.model.CompanyConstraints
 import com.mozgobolt.feature.company.domain.model.CompanyRole
+import com.mozgobolt.feature.sync.data.repository.SyncRepositoryI
 import com.mozgobolt.feature.sync.domain.SyncService
+import com.mozgobolt.feature.sync.domain.model.SyncChange
 import com.mozgobolt.feature.sync.domain.model.SyncEntityType
 import com.mozgobolt.feature.sync.domain.model.SyncOperation
 import com.mozgobolt.feature.sync.routing.FakeSyncService
+import com.mozgobolt.feature.sync.service.SyncServiceI
 import com.mozgobolt.feature.vehicleAssignment.data.database.VehicleAssignmentsTable
 import com.mozgobolt.feature.vehicleAssignment.domain.VehicleAssignmentRepository
 import com.mozgobolt.feature.vehicleAssignment.domain.model.ActiveVehicleAssignment
 import com.mozgobolt.feature.vehicleAssignment.domain.model.VehicleAssignmentError
+import com.mozgobolt.feature.vehicleAssignment.link
+import com.mozgobolt.feature.vehicleAssignment.testSessionFamilyId
 import com.mozgobolt.feature.vehicleAssignment.withRealVehicleAssignmentDatabase
 import com.mozgobolt.feature.vehicleTracking.NoOpVehicleLocationHub
 import com.mozgobolt.feature.vehicleTracking.domain.VehicleLocationHub
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.withTimeoutOrNull
 import org.jetbrains.exposed.v1.core.eq
 import org.jetbrains.exposed.v1.jdbc.selectAll
 import java.time.Instant
@@ -35,10 +43,12 @@ import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
+import kotlin.test.assertNotEquals
 import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
 import kotlin.test.fail
+import kotlin.time.Duration.Companion.seconds
 
 /**
  * The unit tests in [VehicleAssignmentServiceITest] prove the *service* correctly reacts to
@@ -49,16 +59,94 @@ import kotlin.test.fail
  * class of bug CLAUDE.md calls out: invisible to unit-test fakes, only caught by a real DB.
  */
 class VehicleAssignmentServiceRealDatabaseTest {
-    private class RecordingVehicleLocationHub : VehicleLocationHub by NoOpVehicleLocationHub() {
-        val markedOffline = mutableListOf<Pair<Int, Int?>>()
+    @Test
+    fun `only the session that started a shift can replace or reuse it until another session ends it`() {
+        skipIfNoDocker()
 
-        override fun markOffline(vehicleId: Int) {
+        withRealVehicleAssignmentDatabase { harness ->
+            val (vehicleA, vehicleB) = harness.seedSharedCompanyWithTwoVehicles()
+            val sessionA = "10000000-0000-0000-0000-000000000001"
+            val sessionB = "20000000-0000-0000-0000-000000000002"
+            val started =
+                harness.service
+                    .link(
+                        vendorUserId = 1,
+                        vehicleId = vehicleA,
+                        sessionFamilyId = sessionA,
+                        shareLocationWithCustomers = false,
+                        expectedCurrentAssignmentId = null,
+                    ).fold(onSuccess = { it }, onError = { fail("shift start failed: $it") })
+
+            val wrongDeviceSameVehicle =
+                harness.service.link(
+                    vendorUserId = 1,
+                    vehicleId = vehicleA,
+                    sessionFamilyId = sessionB,
+                    shareLocationWithCustomers = false,
+                    expectedCurrentAssignmentId = started.id,
+                )
+            val wrongDeviceReplacement =
+                harness.service.link(
+                    vendorUserId = 1,
+                    vehicleId = vehicleB,
+                    sessionFamilyId = sessionB,
+                    shareLocationWithCustomers = false,
+                    expectedCurrentAssignmentId = started.id,
+                )
+
+            listOf(wrongDeviceSameVehicle, wrongDeviceReplacement).forEach { result ->
+                result.fold(
+                    onSuccess = { fail("a second session must not take over an active shift") },
+                    onError = { assertEquals(VehicleAssignmentError.SHIFT_OWNED_BY_ANOTHER_SESSION, it) },
+                )
+            }
+            assertEquals(
+                sessionA,
+                harness.tx.transactional { harness.assignmentRepository.findActiveForVendor(1)?.sessionFamilyId },
+            )
+            assertTrue(
+                harness.service.findActiveDetailsForVendor(1, sessionA)?.canSubmitTelemetry == true,
+            )
+            assertFalse(
+                harness.service.findActiveDetailsForVendor(1, sessionB)?.canSubmitTelemetry == true,
+            )
+            assertNull(
+                harness.service.endActiveAssignmentForSession(1, sessionB),
+                "logging out another login session must not terminate the active shift",
+            )
+            assertEquals(
+                started.id,
+                harness.tx.transactional { harness.assignmentRepository.findActiveForVendor(1)?.id },
+            )
+
+            harness.service
+                .unlink(vendorUserId = 1, vehicleId = vehicleA)
+                .fold(onSuccess = {}, onError = { fail("an explicit end from another session should be allowed: $it") })
+            val nextShift =
+                harness.service
+                    .link(
+                        vendorUserId = 1,
+                        vehicleId = vehicleB,
+                        sessionFamilyId = sessionB,
+                        shareLocationWithCustomers = false,
+                        expectedCurrentAssignmentId = null,
+                    ).fold(onSuccess = { it }, onError = { fail("new shift after explicit end failed: $it") })
+
+            assertNotEquals(started.id, nextShift.id)
+            assertEquals(sessionB, nextShift.sessionFamilyId)
+        }
+    }
+
+    private class RecordingVehicleLocationHub : VehicleLocationHub by NoOpVehicleLocationHub() {
+        val markedOffline = mutableListOf<Pair<Long, Long?>>()
+
+        override fun markOffline(vehicleId: Long) {
             markedOffline += vehicleId to null
         }
 
         override fun markOffline(
-            vehicleId: Int,
-            assignmentId: Int,
+            vehicleId: Long,
+            assignmentId: Long,
         ): Boolean {
             markedOffline += vehicleId to assignmentId
             return true
@@ -66,13 +154,7 @@ class VehicleAssignmentServiceRealDatabaseTest {
     }
 
     private class FailingSyncService : SyncService by FakeSyncService() {
-        override suspend fun recordChange(
-            userId: Int,
-            entityType: SyncEntityType,
-            entityId: Int,
-            operation: SyncOperation,
-            originDeviceId: String?,
-        ) {
+        override suspend fun recordChanges(changes: List<SyncChange>) {
             error("simulated sync write failure")
         }
     }
@@ -90,11 +172,17 @@ class VehicleAssignmentServiceRealDatabaseTest {
 
             assertNull(harness.service.findActiveDetailsForVendor(1))
 
+            val databaseTimeBeforeLink =
+                harness.tx.transactional { harness.assignmentRepository.currentDatabaseTime() }
             val created =
                 harness.service.link(vendorUserId = 1, vehicleId = vehicleId).fold(
                     onSuccess = { it },
                     onError = { error("setup failed: $it") },
                 )
+            val databaseTimeAfterLink =
+                harness.tx.transactional { harness.assignmentRepository.currentDatabaseTime() }
+            assertFalse(created.startedAt.isBefore(databaseTimeBeforeLink))
+            assertFalse(created.startedAt.isAfter(databaseTimeAfterLink))
             assertEquals(
                 ActiveVehicleAssignment(
                     id = created.id,
@@ -103,7 +191,7 @@ class VehicleAssignmentServiceRealDatabaseTest {
                     vehicleLabel = "Shared Truck",
                     licensePlate = "SHARED-1",
                 ),
-                harness.service.findActiveDetailsForVendor(1),
+                harness.service.findActiveDetailsForVendor(1, testSessionFamilyId(1)),
             )
             assertNull(harness.service.findActiveDetailsForVendor(2), "another vendor must not see this assignment")
 
@@ -113,12 +201,53 @@ class VehicleAssignmentServiceRealDatabaseTest {
     }
 
     @Test
+    fun `company-scoped assignment termination returns a terminal snapshot`() {
+        skipIfNoDocker()
+
+        withRealVehicleAssignmentDatabase { harness ->
+            val vehicleId = harness.seedSharedCompanyWithOneVehicle()
+            val assignment =
+                harness.service
+                    .link(vendorUserId = 1, vehicleId = vehicleId)
+                    .fold(onSuccess = { it }, onError = { fail("setup assignment failed: $it") })
+            val companyId =
+                requireNotNull(
+                    harness.tx.transactional { harness.vehicleRepository.findById(vehicleId)?.companyId },
+                )
+
+            val ended =
+                assertNotNull(
+                    harness.service.endActiveAssignmentForVendorInCompany(
+                        vendorUserId = assignment.vendorUserId,
+                        companyId = companyId,
+                    ),
+                )
+
+            assertEquals(assignment.id, ended.id)
+            assertEquals(vehicleId, ended.vehicleId)
+            assertFalse(ended.isActive)
+            val endedAt = assertNotNull(ended.endedAt)
+            val persistedEnd =
+                harness.tx.transactional {
+                    harness.assignmentRepository
+                        .findAllForCompany(companyId)
+                        .single { it.id == assignment.id }
+                        .endedAt
+                }
+            assertInstantMatchesPostgresPrecision(
+                endedAt,
+                assertNotNull(persistedEnd),
+            )
+        }
+    }
+
+    @Test
     fun `link persists sharing consent and stale assignment cleanup respects the last accepted telemetry`() {
         skipIfNoDocker()
 
         withRealVehicleAssignmentDatabase { harness ->
             val (staleVehicleId, recentVehicleId) = harness.seedSharedCompanyWithTwoVehicles()
-            val now = Instant.now()
+            val now = harness.tx.transactional { harness.assignmentRepository.currentDatabaseTime() }
             val staleAssignment =
                 harness.tx.transactional {
                     harness.assignmentRepository.startAssignment(
@@ -126,6 +255,7 @@ class VehicleAssignmentServiceRealDatabaseTest {
                         vendorUserId = 1,
                         startedAt = now.minusSeconds(13 * 60 * 60),
                         locationSharingConsentedAt = now.minusSeconds(13 * 60 * 60),
+                        sessionFamilyId = testSessionFamilyId(1),
                     )
                 } ?: fail("failed to create stale assignment")
             val recentAssignment =
@@ -135,6 +265,7 @@ class VehicleAssignmentServiceRealDatabaseTest {
                         vendorUserId = 2,
                         startedAt = now.minusSeconds(20 * 60 * 60),
                         locationSharingConsentedAt = now.minusSeconds(20 * 60 * 60),
+                        sessionFamilyId = testSessionFamilyId(2),
                     )
                 } ?: fail("failed to create recent assignment")
             harness.tx.transactional {
@@ -142,15 +273,19 @@ class VehicleAssignmentServiceRealDatabaseTest {
                     harness.assignmentRepository.recordTelemetryReceived(
                         recentAssignment.id,
                         vendorUserId = 2,
+                        sessionFamilyId = testSessionFamilyId(2),
                         receivedAt = now.minusSeconds(11 * 60 * 60),
                     ),
                 )
             }
 
+            val syncService = FakeSyncService()
             val reaper =
                 VehicleAssignmentStaleSessionReaper(
                     vehicleAssignmentRepository = harness.assignmentRepository,
-                    syncService = FakeSyncService(),
+                    vehicleRepository = harness.vehicleRepository,
+                    membershipRepository = harness.membershipRepository,
+                    syncService = syncService,
                     hub = NoOpVehicleLocationHub(),
                     tx = harness.tx,
                     backgroundScope = ApplicationBackgroundScope(),
@@ -164,7 +299,180 @@ class VehicleAssignmentServiceRealDatabaseTest {
                 recentAssignment.id,
                 harness.tx.transactional { harness.assignmentRepository.findActiveForVendor(2)?.id },
             )
+            assertEquals(setOf(1L, 2L), syncService.recorded.map { it.userId }.toSet())
+            assertEquals(setOf(staleAssignment.id), syncService.recorded.map { it.entityId }.toSet())
             assertTrue(staleAssignment.sharesLocationWithCustomers)
+        }
+    }
+
+    @Test
+    fun `stale assignment selection rechecks after concurrent telemetry refresh`() {
+        skipIfNoDocker()
+
+        withRealVehicleAssignmentDatabase { harness ->
+            val vehicleId = harness.seedSharedCompanyWithOneVehicle()
+            val sessionFamilyId = testSessionFamilyId(1)
+            val now = harness.tx.transactional { harness.assignmentRepository.currentDatabaseTime() }
+            val assignment =
+                assertNotNull(
+                    harness.tx.transactional {
+                        harness.assignmentRepository.startAssignment(
+                            vehicleId = vehicleId,
+                            vendorUserId = 1,
+                            startedAt = now.minusSeconds(13 * 60 * 60),
+                            locationSharingConsentedAt = null,
+                            sessionFamilyId = sessionFamilyId,
+                        )
+                    },
+                )
+            val cutoff = now.minusSeconds(12 * 60 * 60)
+            val telemetryLocked = CompletableDeferred<Unit>()
+            val releaseTelemetry = CompletableDeferred<Unit>()
+            val staleLookupStarted = CompletableDeferred<Unit>()
+
+            coroutineScope {
+                val telemetry =
+                    async(Dispatchers.IO) {
+                        harness.tx.transactional {
+                            assertNotNull(
+                                harness.assignmentRepository.reserveTelemetrySequences(
+                                    assignmentId = assignment.id,
+                                    vendorUserId = 1,
+                                    sessionFamilyId = sessionFamilyId,
+                                    pointCount = 1,
+                                ),
+                            )
+                            telemetryLocked.complete(Unit)
+                            withTimeout(5.seconds) { releaseTelemetry.await() }
+                        }
+                    }
+
+                try {
+                    withTimeout(5.seconds) { telemetryLocked.await() }
+                    val staleLookup =
+                        async(Dispatchers.IO) {
+                            staleLookupStarted.complete(Unit)
+                            harness.tx.transactional {
+                                harness.assignmentRepository.findStaleActiveBefore(cutoff = cutoff, limit = 1)
+                            }
+                        }
+                    withTimeout(5.seconds) { staleLookupStarted.await() }
+
+                    assertNull(withTimeoutOrNull(250) { staleLookup.await() })
+                    releaseTelemetry.complete(Unit)
+                    telemetry.await()
+                    assertTrue(withTimeout(5.seconds) { staleLookup.await() }.isEmpty())
+                } finally {
+                    releaseTelemetry.complete(Unit)
+                }
+            }
+
+            assertEquals(
+                assignment.id,
+                harness.tx.transactional { harness.assignmentRepository.findActiveForVendor(1)?.id },
+            )
+        }
+    }
+
+    @Test
+    fun `a stale expected assignment cannot replace another device's newer assignment`() {
+        skipIfNoDocker()
+
+        withRealVehicleAssignmentDatabase { harness ->
+            val (vehicleA, vehicleB) = harness.seedSharedCompanyWithTwoVehicles()
+            val vehicleC =
+                harness.tx.transactional {
+                    val companyId = requireNotNull(harness.vehicleRepository.findById(vehicleA)).companyId
+                    requireNotNull(
+                        harness.vehicleRepository.create(
+                            companyId = companyId,
+                            label = "Truck C",
+                            licensePlate = "SHARED-C",
+                        ),
+                    ).id
+                }
+            val original =
+                harness.service
+                    .link(vendorUserId = 1, vehicleId = vehicleA)
+                    .fold(onSuccess = { it }, onError = { fail("setup failed: $it") })
+            val current =
+                harness.service
+                    .link(
+                        vendorUserId = 1,
+                        vehicleId = vehicleB,
+                        shareLocationWithCustomers = false,
+                        expectedCurrentAssignmentId = original.id,
+                    ).fold(onSuccess = { it }, onError = { fail("replacement failed: $it") })
+
+            val staleResult =
+                harness.service.link(
+                    vendorUserId = 1,
+                    vehicleId = vehicleC,
+                    shareLocationWithCustomers = true,
+                    expectedCurrentAssignmentId = original.id,
+                )
+
+            staleResult.fold(
+                onSuccess = { fail("expected STALE_ASSIGNMENT but got success") },
+                onError = { assertEquals(VehicleAssignmentError.STALE_ASSIGNMENT, it) },
+            )
+            assertEquals(
+                current.id,
+                harness.tx.transactional { harness.assignmentRepository.findActiveForVendor(1)?.id },
+            )
+            assertNull(harness.tx.transactional { harness.assignmentRepository.findActiveForVehicle(vehicleC) })
+        }
+    }
+
+    @Test
+    fun `admin force-end records a vendor-scoped sync event and marks the assignment offline`() {
+        skipIfNoDocker()
+
+        withRealVehicleAssignmentDatabase { harness ->
+            val vehicleId = harness.seedSharedCompanyWithOneVehicle()
+            val companyId =
+                harness.tx.transactional {
+                    requireNotNull(harness.vehicleRepository.findById(vehicleId)).companyId
+                }
+            harness.tx.transactional {
+                harness.membershipRepository.updateRole(companyId, userId = 1, role = CompanyRole.ADMIN)
+            }
+            val syncService = SyncServiceI(SyncRepositoryI(), harness.tx)
+            val hub = RecordingVehicleLocationHub()
+            val service =
+                VehicleAssignmentServiceI(
+                    vehicleAssignmentRepository = harness.assignmentRepository,
+                    companyRepository = harness.companyRepository,
+                    vehicleRepository = harness.vehicleRepository,
+                    membershipRepository = harness.membershipRepository,
+                    syncService = syncService,
+                    hub = hub,
+                    tx = harness.tx,
+                )
+            val assignment =
+                service
+                    .link(
+                        vendorUserId = 2,
+                        vehicleId = vehicleId,
+                        shareLocationWithCustomers = false,
+                        expectedCurrentAssignmentId = null,
+                    ).fold(onSuccess = { it }, onError = { fail("setup failed: $it") })
+
+            service.endActiveAssignment(adminUserId = 1, vehicleId = vehicleId).fold(
+                onSuccess = {},
+                onError = { fail("force-end failed: $it") },
+            )
+
+            assertNull(harness.tx.transactional { harness.assignmentRepository.findActiveForVehicle(vehicleId) })
+            val adminEvents = syncService.changesSince(userId = 1, cursor = 0, limit = null).events
+            val vendorEvents = syncService.changesSince(userId = 2, cursor = 0, limit = null).events
+            assertEquals(listOf(assignment.id, assignment.id), adminEvents.map { it.entityId })
+            assertEquals(listOf(assignment.id, assignment.id), vendorEvents.map { it.entityId })
+            assertTrue(adminEvents.all { it.entityType == SyncEntityType.VEHICLE_ASSIGNMENT })
+            assertTrue(vendorEvents.all { it.entityType == SyncEntityType.VEHICLE_ASSIGNMENT })
+            assertTrue(adminEvents.all { it.operation == SyncOperation.UPSERT })
+            assertTrue(vendorEvents.all { it.operation == SyncOperation.UPSERT })
+            assertEquals(listOf<Pair<Long, Long?>>(vehicleId to assignment.id), hub.markedOffline)
         }
     }
 
@@ -257,6 +565,11 @@ class VehicleAssignmentServiceRealDatabaseTest {
                     )
                 }
             assertNotNull(activeAssignment, "the winner's assignment must actually be the active one on record")
+            val assignmentChanges =
+                harness.syncService.recorded.filter { it.entityType == SyncEntityType.VEHICLE_ASSIGNMENT }
+            assertEquals(2, assignmentChanges.size)
+            assertEquals(setOf(1L, 2L), assignmentChanges.map { it.userId }.toSet())
+            assertEquals(setOf(activeAssignment.id), assignmentChanges.map { it.entityId }.toSet())
         }
     }
 
@@ -288,12 +601,12 @@ class VehicleAssignmentServiceRealDatabaseTest {
                     harness.assignmentRepository.findActiveForVehicle(vehicleId)
                 }
             assertNotNull(allAssignmentsForVehicle)
-            assertEquals(1, allAssignmentsForVehicle.vendorUserId)
+            assertEquals(1L, allAssignmentsForVehicle.vendorUserId)
         }
     }
 
     @Test
-    fun `one vendor cannot win concurrent links across different companies`() {
+    fun `two device sessions racing to start from no assignment create only one shift`() {
         skipIfNoDocker()
 
         withRealVehicleAssignmentDatabase { harness ->
@@ -340,8 +653,24 @@ class VehicleAssignmentServiceRealDatabaseTest {
             val results =
                 coroutineScope {
                     listOf(
-                        async(Dispatchers.IO) { service.link(vendorUserId = 1, vehicleId = vehicleIds.first) },
-                        async(Dispatchers.IO) { service.link(vendorUserId = 1, vehicleId = vehicleIds.second) },
+                        async(Dispatchers.IO) {
+                            service.link(
+                                vendorUserId = 1,
+                                vehicleId = vehicleIds.first,
+                                sessionFamilyId = "10000000-0000-0000-0000-000000000001",
+                                shareLocationWithCustomers = false,
+                                expectedCurrentAssignmentId = null,
+                            )
+                        },
+                        async(Dispatchers.IO) {
+                            service.link(
+                                vendorUserId = 1,
+                                vehicleId = vehicleIds.second,
+                                sessionFamilyId = "20000000-0000-0000-0000-000000000002",
+                                shareLocationWithCustomers = false,
+                                expectedCurrentAssignmentId = null,
+                            )
+                        },
                     ).map { it.await() }
                 }
 
@@ -349,7 +678,7 @@ class VehicleAssignmentServiceRealDatabaseTest {
             assertEquals(
                 1,
                 results.count {
-                    it is AppResult.Error && it.errorType == VehicleAssignmentError.VEHICLE_ALREADY_ASSIGNED
+                    it is AppResult.Error && it.errorType == VehicleAssignmentError.STALE_ASSIGNMENT
                 },
             )
             val active = harness.tx.transactional { harness.assignmentRepository.findActiveForVendor(1) }
@@ -377,13 +706,22 @@ class VehicleAssignmentServiceRealDatabaseTest {
         withRealVehicleAssignmentDatabase { harness ->
             val (vehicleA, vehicleB) = harness.seedSharedCompanyWithTwoVehicles()
 
-            harness.service
-                .link(vendorUserId = 1, vehicleId = vehicleA)
-                .fold(onSuccess = { it }, onError = { fail("setup failed: $it") })
+            val previousAssignment =
+                harness.service
+                    .link(vendorUserId = 1, vehicleId = vehicleA)
+                    .fold(onSuccess = { it }, onError = { fail("setup failed: $it") })
 
             val results =
                 coroutineScope {
-                    val vendorOneAttempt = async { harness.service.link(vendorUserId = 1, vehicleId = vehicleB) }
+                    val vendorOneAttempt =
+                        async {
+                            harness.service.link(
+                                vendorUserId = 1,
+                                vehicleId = vehicleB,
+                                shareLocationWithCustomers = false,
+                                expectedCurrentAssignmentId = previousAssignment.id,
+                            )
+                        }
                     val vendorTwoAttempt = async { harness.service.link(vendorUserId = 2, vehicleId = vehicleB) }
                     listOf(vendorOneAttempt.await(), vendorTwoAttempt.await())
                 }
@@ -405,7 +743,7 @@ class VehicleAssignmentServiceRealDatabaseTest {
                 // EXISTING session on A must have survived — not silently erased by a transaction
                 // that itself reports failure.
                 assertNotNull(activeOnVehicleA, "vendor 1 lost the race for B — their session on A must survive")
-                assertEquals(1, activeOnVehicleA.vendorUserId)
+                assertEquals(1L, activeOnVehicleA.vendorUserId)
             }
 
             val activeOnVehicleB =
@@ -420,12 +758,12 @@ class VehicleAssignmentServiceRealDatabaseTest {
 
     private class CoordinatedVendorAssignmentRepository(
         private val delegate: VehicleAssignmentRepository,
-        private val vendorUserId: Int,
+        private val vendorUserId: Long,
         private val barrier: CyclicBarrier,
     ) : VehicleAssignmentRepository by delegate {
         private val vendorLookupCount = AtomicInteger()
 
-        override suspend fun findActiveForVendor(vendorUserId: Int) =
+        override suspend fun findActiveForVendor(vendorUserId: Long) =
             delegate.findActiveForVendor(vendorUserId).also {
                 if (vendorUserId == this.vendorUserId && vendorLookupCount.incrementAndGet() <= 2) {
                     barrier.await(10, TimeUnit.SECONDS)

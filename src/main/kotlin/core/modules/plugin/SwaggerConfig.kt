@@ -17,6 +17,9 @@ import io.ktor.server.routing.routing
  * edit it alongside route changes so it stays reviewable in PRs.
  */
 fun Application.configureSwagger() {
+    val env = environment.config.propertyOrNull("ktor.environment")?.getString() ?: "local"
+    if (env == "production") return
+
     routing {
         get("/openapi.json") {
             val specFile = this.javaClass.classLoader.getResourceAsStream("openapi/documentation.json")

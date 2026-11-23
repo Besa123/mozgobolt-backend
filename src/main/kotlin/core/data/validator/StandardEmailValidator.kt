@@ -5,15 +5,16 @@
 package com.mozgobolt.core.data.validator
 
 import com.mozgobolt.core.domain.validation.EmailValidator
+import java.util.Locale
 
 class StandardEmailValidator : EmailValidator {
-    override fun normalize(email: String): String = email.trim().lowercase()
+    override fun normalize(email: String): String = email.trim().lowercase(Locale.ROOT)
 
     override fun isValid(email: String): Boolean {
         val normalized = normalize(email)
 
-        if (!EMAIL_REGEX.matches(normalized)) return false
         if (normalized.length > MAX_EMAIL_LENGTH) return false
+        if (!EMAIL_REGEX.matches(normalized)) return false
 
         val domain = normalized.substringAfter("@")
         return domain !in disposableDomains
@@ -35,12 +36,13 @@ class StandardEmailValidator : EmailValidator {
                     .getResourceAsStream("disposable-email-domains.txt")
                     ?: error("disposable-email-domains.txt not found in resources")
 
-            resource
-                .bufferedReader()
-                .lineSequence()
-                .map { it.trim().lowercase() }
-                .filter { it.isNotBlank() }
-                .toHashSet()
+            resource.bufferedReader().use { reader ->
+                reader
+                    .lineSequence()
+                    .map { it.trim().lowercase(Locale.ROOT) }
+                    .filter { it.isNotBlank() }
+                    .toHashSet()
+            }
         }
     }
 }

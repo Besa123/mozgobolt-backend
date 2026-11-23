@@ -9,9 +9,12 @@ import com.mozgobolt.feature.company.data.database.CompanyEntity
 import com.mozgobolt.feature.company.data.mapper.toCompany
 import com.mozgobolt.feature.company.domain.CompanyRepository
 import com.mozgobolt.feature.company.domain.model.Company
+import org.jetbrains.exposed.v1.core.and
 import org.jetbrains.exposed.v1.core.eq
+import org.jetbrains.exposed.v1.core.plus
 import org.jetbrains.exposed.v1.jdbc.deleteWhere
 import org.jetbrains.exposed.v1.jdbc.selectAll
+import org.jetbrains.exposed.v1.jdbc.update
 import java.time.Instant
 
 class CompanyRepositoryI : CompanyRepository {
@@ -29,14 +32,20 @@ class CompanyRepositoryI : CompanyRepository {
     }
 
     override suspend fun findByInviteCode(inviteCode: String): Company? =
-        CompanyEntity
-            .find { CompaniesTable.inviteCode eq inviteCode }
-            .firstOrNull()
+        CompaniesTable
+            .selectAll()
+            .where { CompaniesTable.inviteCode eq inviteCode }
+            .singleOrNull()
             ?.toCompany()
 
-    override suspend fun findById(companyId: Int): Company? = CompanyEntity.findById(companyId)?.toCompany()
+    override suspend fun findById(companyId: Long): Company? =
+        CompaniesTable
+            .selectAll()
+            .where { CompaniesTable.id eq companyId }
+            .singleOrNull()
+            ?.toCompany()
 
-    override suspend fun findByIdForUpdate(companyId: Int): Company? =
+    override suspend fun findByIdForUpdate(companyId: Long): Company? =
         CompaniesTable
             .selectAll()
             .where { CompaniesTable.id eq companyId }
@@ -45,23 +54,38 @@ class CompanyRepositoryI : CompanyRepository {
             ?.toCompany()
 
     override suspend fun rename(
-        companyId: Int,
+        companyId: Long,
         newName: String,
+        expectedVersion: Long,
     ): Company? {
-        val entity = CompanyEntity.findById(companyId) ?: return null
-        entity.name = newName
-        return entity.toCompany()
+        val updated =
+            CompaniesTable.update(
+                where = { (CompaniesTable.id eq companyId) and (CompaniesTable.version eq expectedVersion) },
+            ) {
+                it[name] = newName
+                it[version] = expectedVersion + 1L
+            }
+        return updated.takeIf { it > 0 }?.let { findById(companyId) }
     }
 
     override suspend fun updateInviteCode(
-        companyId: Int,
+        companyId: Long,
         newInviteCode: String,
     ): Company? {
-        val entity = CompanyEntity.findById(companyId) ?: return null
-        entity.inviteCode = newInviteCode
-        return entity.toCompany()
+        val updated =
+            CompaniesTable.update(where = { CompaniesTable.id eq companyId }) {
+                it[inviteCode] = newInviteCode
+                it[version] = CompaniesTable.version + 1L
+            }
+        return updated.takeIf { it > 0 }?.let { findById(companyId) }
     }
 
-    override suspend fun delete(companyId: Int): Boolean =
+    override suspend fun incrementVersion(companyId: Long) {
+        CompaniesTable.update(where = { CompaniesTable.id eq companyId }) {
+            it[version] = CompaniesTable.version + 1L
+        }
+    }
+
+    override suspend fun delete(companyId: Long): Boolean =
         CompaniesTable.deleteWhere { CompaniesTable.id eq companyId } > 0
 }

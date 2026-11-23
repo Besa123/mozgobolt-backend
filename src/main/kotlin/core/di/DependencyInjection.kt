@@ -23,6 +23,7 @@ import com.mozgobolt.core.data.push.FcmPushNotificationSender
 import com.mozgobolt.core.data.push.FirebaseFcmMessageSender
 import com.mozgobolt.core.data.push.LoggingPushNotificationSender
 import com.mozgobolt.core.data.push.ResilientPushNotificationSender
+import com.mozgobolt.core.data.security.AesGcmPaginationCursorCodec
 import com.mozgobolt.core.data.security.ClamAvVirusScanner
 import com.mozgobolt.core.data.security.HibpPasswordBreachCheckerI
 import com.mozgobolt.core.data.security.JwtTokenManager
@@ -34,11 +35,13 @@ import com.mozgobolt.core.database.DatabaseFactory.createDatabase
 import com.mozgobolt.core.database.DatabaseFactory.createHikariDataSource
 import com.mozgobolt.core.database.ExposedTransactionalRunner
 import com.mozgobolt.core.database.TransactionalRunner
+import com.mozgobolt.core.database.toSessionTimeouts
 import com.mozgobolt.core.domain.AppResult
 import com.mozgobolt.core.domain.email.EmailService
 import com.mozgobolt.core.domain.media.ImageSanitizer
 import com.mozgobolt.core.domain.media.ImageStorage
 import com.mozgobolt.core.domain.messaging.MessageRelay
+import com.mozgobolt.core.domain.pagination.PaginationCursorCodec
 import com.mozgobolt.core.domain.push.PushNotificationSender
 import com.mozgobolt.core.domain.security.PasswordBreachChecker
 import com.mozgobolt.core.domain.security.PasswordService
@@ -47,12 +50,12 @@ import com.mozgobolt.core.domain.security.VirusScanner
 import com.mozgobolt.core.domain.validation.EmailValidator
 import com.mozgobolt.core.domain.validation.PasswordValidator
 import com.mozgobolt.core.modules.AppConfig
+import com.mozgobolt.core.modules.RuntimeExecutionDispatchers
 import com.mozgobolt.core.modules.createDispatchers
 import com.mozgobolt.core.modules.metrics.PrometheusMetrics
 import com.mozgobolt.core.modules.validateForEnvironment
 import com.mozgobolt.core.resilience.ExternalServiceResiliencePolicies
 import com.mozgobolt.core.utility.ApplicationBackgroundScope
-import com.mozgobolt.core.utility.functions.runSuspendCatching
 import com.mozgobolt.feature.company.di.configureCompanyDependencyInjection
 import com.mozgobolt.feature.companyFavorite.di.configureCompanyFavoriteDependencyInjection
 import com.mozgobolt.feature.deviceInstallation.di.configureDeviceInstallationDependencyInjection
@@ -64,9 +67,9 @@ import com.mozgobolt.feature.vehicle.di.configureVehicleDependencyInjection
 import com.mozgobolt.feature.vehicleAssignment.di.configureVehicleAssignmentDependencyInjection
 import com.mozgobolt.feature.vehiclePing.di.configureVehiclePingDependencyInjection
 import com.mozgobolt.feature.vehicleTracking.di.configureVehicleTrackingDependencyInjection
-import com.mozgobolt.feature.vehicleTracking.service.VehicleLocationBatchWriter
 import io.github.oshai.kotlinlogging.KotlinLogging
 import io.ktor.server.application.Application
+import io.ktor.server.application.ApplicationStopped
 import io.ktor.server.application.ApplicationStopping
 import io.ktor.server.config.property
 import io.ktor.server.plugins.di.dependencies
@@ -74,15 +77,18 @@ import io.ktor.server.plugins.di.provide
 import io.ktor.util.AttributeKey
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeoutOrNull
+import org.jetbrains.exposed.v1.jdbc.Database
+import org.jetbrains.exposed.v1.jdbc.transactions.TransactionManager
+import java.util.concurrent.atomic.AtomicReference
 import javax.sql.DataSource
-import kotlin.time.Duration.Companion.minutes
 import kotlin.time.Duration.Companion.seconds
 
 private const val PRODUCTION_ENVIRONMENT = "production"
+private const val MILLIS_PER_SECOND = 1_000
 private const val FIREBASE_CONNECT_TIMEOUT_MS = 1_000
 private const val FIREBASE_READ_TIMEOUT_MS = 3_000
 private const val FIREBASE_WRITE_TIMEOUT_MS = 3_000
-private val LOCATION_HISTORY_SHUTDOWN_FLUSH_TIMEOUT = 4.seconds
+private val BACKGROUND_SHUTDOWN_TIMEOUT = 4.seconds
 private val logger = KotlinLogging.logger {}
 internal val MESSAGE_RELAY_ATTRIBUTE = AttributeKey<MessageRelay>("message-relay")
 
@@ -94,61 +100,20 @@ fun Application.configureDependencyInjection() {
     val backgroundScope = ApplicationBackgroundScope()
     val prometheusMetrics = PrometheusMetrics(appConfig.metrics.enabled)
     val resiliencePolicies = ExternalServiceResiliencePolicies.create()
+    val createdDatabase = AtomicReference<Database?>()
 
     // Register before Ktor DI so workers stop and history flushes before DI closes owned resources.
-    configureApplicationShutdown(backgroundScope)
+    configureApplicationShutdown(backgroundScope, createdDatabase)
 
     configureExternalServiceDependencyInjection(appConfig, runtimeEnvironment, resiliencePolicies)
+    configureDatabaseDependencies(appConfig, runtimeDispatchers.database, createdDatabase)
+    configureSecurityDependencies(appConfig, runtimeEnvironment, runtimeDispatchers)
 
     dependencies {
         provide<AppConfig> { appConfig }
         provide<ApplicationBackgroundScope> { backgroundScope }
         provide<PrometheusMetrics> { prometheusMetrics }
-
-        provide<DataSource> {
-            createHikariDataSource(
-                dbUrl = appConfig.database.url,
-                dbUser = appConfig.database.user,
-                dbPassword = appConfig.database.password,
-                poolSize = appConfig.runtimeCapacity.databasePoolSize,
-            )
-        }
-
-        provide(::createDatabase)
-        provide<TransactionalRunner> { ExposedTransactionalRunner(resolve(), runtimeDispatchers.database) }
-        provide<IdempotencyStore> {
-            ExposedIdempotencyStore(
-                database = resolve(),
-                fingerprintSecret = appConfig.security.passwordPepper,
-                transactionDispatcher = runtimeDispatchers.database,
-            )
-        }
-        provide<IdempotencyRetentionPurger> {
-            IdempotencyRetentionPurger(
-                store = resolve<IdempotencyStore>(),
-                backgroundScope = resolve<ApplicationBackgroundScope>(),
-            )
-        }
-        provide<PasswordValidator> { StandardPasswordValidator(resolve<PasswordBreachChecker>()) }
-        provide<EmailValidator>(::StandardEmailValidator)
-
-        provide<PasswordService> {
-            PasswordServiceImpl(
-                pepper = appConfig.security.passwordPepper,
-                hashingDispatcher = runtimeDispatchers.passwordHashing,
-            )
-        }
-
-        val jwtTokenManager =
-            JwtTokenManager(
-                secret = appConfig.jwt.secret,
-                issuer = appConfig.jwt.issuer,
-                audience = appConfig.jwt.audience,
-                accessTokenExpiration = appConfig.jwt.accessTokenExpiration.minutes,
-                refreshTokenExpiration = appConfig.jwt.refreshTokenExpiration.minutes,
-            )
-        provide<TokenManager> { jwtTokenManager }
-        provide<JWTVerifier> { jwtTokenManager.accessTokenVerifier }
+        provide<ExternalServiceResiliencePolicies> { resiliencePolicies }
 
         provide<ImageSanitizer> { JavaImageSanitizer(appConfig.media, runtimeDispatchers.imageProcessing) }
 
@@ -173,19 +138,128 @@ fun Application.configureDependencyInjection() {
     configureVehiclePingDependencyInjection()
 }
 
-private fun Application.configureApplicationShutdown(backgroundScope: ApplicationBackgroundScope) {
-    monitor.subscribe(ApplicationStopping) { application ->
-        runBlocking {
-            runSuspendCatching {
-                withTimeoutOrNull(LOCATION_HISTORY_SHUTDOWN_FLUSH_TIMEOUT) {
-                    backgroundScope.cancelAndJoin()
-                    val writer: VehicleLocationBatchWriter by application.dependencies
-                    writer.stopAndFlush()
-                } ?: error("Vehicle-location history flush exceeded the shutdown timeout")
-            }.onError { failure ->
-                logger.error(failure) { "Final vehicle-location history flush failed during shutdown" }
+private fun Application.configureSecurityDependencies(
+    appConfig: AppConfig,
+    runtimeEnvironment: String,
+    runtimeDispatchers: RuntimeExecutionDispatchers,
+) {
+    val tokenHmacKey =
+        appConfig.security.tokenHmacKey.takeIf(String::isNotBlank)
+            ?: if (runtimeEnvironment == PRODUCTION_ENVIRONMENT) {
+                error("TOKEN_HMAC_KEY must be configured in production")
+            } else {
+                logger.warn { "TOKEN_HMAC_KEY is not set; using a deterministic non-production fallback" }
+                "non-prod-token-hmac-v1:${appConfig.security.passwordPepper}"
             }
+    val jwtTokenManager =
+        JwtTokenManager.fromConfig(
+            jwt = appConfig.jwt,
+            tokenHashKey = tokenHmacKey,
+        )
+
+    dependencies {
+        provide<IdempotencyStore> {
+            val configured = appConfig.security.idempotencyHmacKey.takeIf(String::isNotBlank)
+            val fingerprintSecret =
+                when {
+                    configured != null -> {
+                        configured
+                    }
+
+                    runtimeEnvironment == PRODUCTION_ENVIRONMENT -> {
+                        error("IDEMPOTENCY_HMAC_KEY must be configured in production")
+                    }
+
+                    else -> {
+                        "non-prod-idempotency-v1:${appConfig.security.passwordPepper}"
+                    }
+                }
+            ExposedIdempotencyStore(
+                database = resolve(),
+                fingerprintSecret = fingerprintSecret,
+                transactionDispatcher = runtimeDispatchers.database,
+            )
         }
+        provide<IdempotencyRetentionPurger> {
+            IdempotencyRetentionPurger(
+                store = resolve<IdempotencyStore>(),
+                backgroundScope = resolve<ApplicationBackgroundScope>(),
+            )
+        }
+        provide<PasswordValidator> { StandardPasswordValidator(resolve<PasswordBreachChecker>()) }
+        provide<EmailValidator>(::StandardEmailValidator)
+        provide<PasswordService> {
+            PasswordServiceImpl(
+                pepper = appConfig.security.passwordPepper,
+                hashingDispatcher = runtimeDispatchers.passwordHashing,
+            )
+        }
+        provide<TokenManager> { jwtTokenManager }
+        provide<JWTVerifier> { jwtTokenManager.accessTokenVerifier }
+        provide<PaginationCursorCodec> {
+            val masterSecret =
+                when {
+                    appConfig.security.paginationCursorKey.isNotBlank() -> {
+                        appConfig.security.paginationCursorKey
+                    }
+
+                    runtimeEnvironment == PRODUCTION_ENVIRONMENT -> {
+                        error("PAGINATION_CURSOR_KEY must be configured in production")
+                    }
+
+                    else -> {
+                        "non-prod-pagination-cursor-v1:${appConfig.security.passwordPepper}"
+                    }
+                }
+            AesGcmPaginationCursorCodec(masterSecret = masterSecret)
+        }
+    }
+}
+
+private fun Application.configureDatabaseDependencies(
+    appConfig: AppConfig,
+    databaseDispatcher: kotlinx.coroutines.CoroutineDispatcher,
+    createdDatabase: AtomicReference<Database?>,
+) {
+    dependencies {
+        provide<DataSource> {
+            createHikariDataSource(
+                config = appConfig.database,
+                poolSize = appConfig.runtimeCapacity.databasePoolSize,
+            )
+        }
+
+        provide<Database> {
+            val queryTimeoutSeconds =
+                ((appConfig.database.statementTimeoutMs + MILLIS_PER_SECOND - 1) / MILLIS_PER_SECOND)
+                    .coerceAtLeast(1)
+            createDatabase(
+                dataSource = resolve(),
+                queryTimeoutSeconds = queryTimeoutSeconds,
+            ).also(createdDatabase::set)
+        }
+        provide<TransactionalRunner> {
+            ExposedTransactionalRunner(
+                database = resolve(),
+                databaseDispatcher = databaseDispatcher,
+                sessionTimeouts = appConfig.database.toSessionTimeouts(),
+            )
+        }
+    }
+}
+
+private fun Application.configureApplicationShutdown(
+    backgroundScope: ApplicationBackgroundScope,
+    createdDatabase: AtomicReference<Database?>,
+) {
+    monitor.subscribe(ApplicationStopping) {
+        runBlocking {
+            val stopped = withTimeoutOrNull(BACKGROUND_SHUTDOWN_TIMEOUT) { backgroundScope.cancelAndJoin() }
+            if (stopped == null) logger.error { "Background workers did not stop before the shutdown timeout" }
+        }
+    }
+    monitor.subscribe(ApplicationStopped) {
+        createdDatabase.getAndSet(null)?.let(TransactionManager::closeAndUnregister)
     }
 }
 

@@ -29,6 +29,7 @@ class RunLedgerTest {
             viewersPerNode = mapOf("node-a" to 1),
             radiusKm = 5.0,
             truckIntervalSeconds = 5.0,
+            batchesPerInterval = 1,
             pointsPerBatch = 1,
             viewerSessionSeconds = 0,
             viewerConnectRampUpSeconds = 5,
@@ -75,7 +76,7 @@ class RunLedgerTest {
     ) = TelemetryPoint(position.latitude, position.longitude, Instant.EPOCH.plusSeconds(second))
 
     private fun accept(
-        vehicleId: Int,
+        vehicleId: Long,
         position: GeoPoint,
         second: Long,
         sentAtMillis: Long,
@@ -87,7 +88,7 @@ class RunLedgerTest {
         }
 
     private fun received(
-        vehicleId: Int,
+        vehicleId: Long,
         position: GeoPoint,
         second: Long,
         atMillis: Long,
@@ -102,8 +103,8 @@ class RunLedgerTest {
     @Test
     fun `a live delivery is matched to its send time and counted against what was expected`() {
         connectViewer()
-        accept(vehicleId = 7, position = nearby, second = 1, sentAtMillis = 1_000)
-        received(7, nearby, second = 1, atMillis = 1_025)
+        accept(vehicleId = 7L, position = nearby, second = 1, sentAtMillis = 1_000)
+        received(7L, nearby, second = 1, atMillis = 1_025)
 
         val live = report().liveFeed
 
@@ -112,6 +113,26 @@ class RunLedgerTest {
         assertEquals(1.0, live.liveDeliveryRatio)
         assertEquals(25.0, live.deliveryLatency.p50Ms, absoluteTolerance = 25 * 0.025)
         assertTrue(report().passed)
+    }
+
+    @Test
+    fun `batch delivery ratio expects only its final in-radius point`() {
+        connectViewer()
+        val points =
+            listOf(
+                point(nearby, 1),
+                point(nearby, 2),
+                point(nearby, 3),
+            )
+        ledger.record(Observation.TelemetrySent(vehicleId = 7L, points = points, sentAt = markAt(1_000)))
+        ledger.record(Observation.TelemetryAcknowledged(vehicleId = 7L, status = 202))
+        received(vehicleId = 7L, position = nearby, second = 3, atMillis = 1_025)
+
+        val live = report().liveFeed
+
+        assertEquals(1L, live.expectedLiveDeliveries)
+        assertEquals(1L, live.observedLiveDeliveries)
+        assertEquals(1.0, live.liveDeliveryRatio)
     }
 
     @Test
@@ -155,10 +176,37 @@ class RunLedgerTest {
     }
 
     @Test
+    fun `multi-node telemetry reports and requires posts to both app instances`() {
+        ledger.record(
+            Observation.RequestCompleted(
+                name = LiveApi.TELEMETRY_POST,
+                status = 202,
+                latency = 10.milliseconds,
+                nodeName = "node-a",
+            ),
+        )
+        ledger.record(
+            Observation.RequestCompleted(
+                name = LiveApi.TELEMETRY_POST,
+                status = 202,
+                latency = 12.milliseconds,
+                nodeName = "node-b",
+            ),
+        )
+
+        ledger.requireTelemetryPostsByNode(listOf("node-a", "node-b"))
+
+        assertEquals(
+            mapOf("node-a" to 1, "node-b" to 1),
+            report().telemetryPostsByNode,
+        )
+    }
+
+    @Test
     fun `run fails if a sent telemetry batch has no completed response`() {
         ledger.record(
             Observation.TelemetrySent(
-                vehicleId = 7,
+                vehicleId = 7L,
                 points = listOf(point(nearby, second = 1)),
                 sentAt = markAt(1_000),
             ),
@@ -173,21 +221,33 @@ class RunLedgerTest {
     }
 
     @Test
-    fun `an in-radius point that never arrives lowers the delivery ratio and warns`() {
+    fun `coalesced intermediate positions warn while final map convergence passes`() {
         connectViewer()
-        accept(vehicleId = 7, position = nearby, second = 1, sentAtMillis = 1_000)
+        accept(vehicleId = 7L, position = nearby, second = 1, sentAtMillis = 1_000)
+        accept(vehicleId = 7L, position = nearby, second = 2, sentAtMillis = 2_000)
+        received(vehicleId = 7L, position = nearby, second = 2, atMillis = 2_025)
+        ledger.record(
+            Observation.MapChecked(
+                sessionId = 1,
+                phase = CheckPhase.FINAL,
+                map = LiveMapState(mapOf(7L to VehicleFix(7L, nearby, Instant.EPOCH.plusSeconds(2)))),
+            ),
+        )
 
         val report = report()
 
-        assertEquals(0.0, report.liveFeed.liveDeliveryRatio)
-        assertTrue(report.warnings.any { "coalesced" in it })
+        assertEquals(2L, report.liveFeed.expectedLiveDeliveries)
+        assertEquals(1L, report.liveFeed.observedLiveDeliveries)
+        assertEquals(0.5, report.liveFeed.liveDeliveryRatio)
+        assertTrue(report.passed, "intermediate vehicle positions may be coalesced when the final map converges")
+        assertTrue(report.warnings.any { "coalesced under backpressure" in it })
     }
 
     @Test
     fun `points sent before the subscription had settled are not expected deliveries`() {
         connectViewer()
-        accept(vehicleId = 7, position = nearby, second = 1, sentAtMillis = 100)
-        accept(vehicleId = 8, position = faraway, second = 1, sentAtMillis = 2_000)
+        accept(vehicleId = 7L, position = nearby, second = 1, sentAtMillis = 100)
+        accept(vehicleId = 8L, position = faraway, second = 1, sentAtMillis = 2_000)
 
         assertEquals(
             0L,
@@ -199,8 +259,8 @@ class RunLedgerTest {
     @Test
     fun `an event outside the requested radius is a functional failure`() {
         connectViewer()
-        accept(vehicleId = 7, position = faraway, second = 1, sentAtMillis = 1_000)
-        received(7, faraway, second = 1, atMillis = 1_020)
+        accept(vehicleId = 7L, position = faraway, second = 1, sentAtMillis = 1_000)
+        received(7L, faraway, second = 1, atMillis = 1_020)
 
         val report = report()
 
@@ -211,10 +271,10 @@ class RunLedgerTest {
     @Test
     fun `a final map check flags a missing in-radius vehicle and a shown out-of-radius vehicle`() {
         connectViewer()
-        accept(vehicleId = 1, position = nearby, second = 1, sentAtMillis = 1_000)
-        accept(vehicleId = 2, position = faraway, second = 1, sentAtMillis = 1_000)
+        accept(vehicleId = 1L, position = nearby, second = 1, sentAtMillis = 1_000)
+        accept(vehicleId = 2L, position = faraway, second = 1, sentAtMillis = 1_000)
         val phantomMap =
-            LiveMapState(mapOf(2 to VehicleFix(2, faraway, Instant.EPOCH)))
+            LiveMapState(mapOf(2L to VehicleFix(2L, faraway, Instant.EPOCH)))
 
         ledger.record(Observation.MapChecked(1, CheckPhase.FINAL, phantomMap))
 
@@ -226,10 +286,46 @@ class RunLedgerTest {
     }
 
     @Test
+    fun `an unknown vehicle in a map is reported instead of crashing diagnostics`() {
+        connectViewer()
+        val unknownVehicle = VehicleFix(99L, nearby, Instant.EPOCH)
+
+        ledger.record(
+            Observation.MapChecked(
+                sessionId = 1,
+                phase = CheckPhase.FINAL,
+                map = LiveMapState(mapOf(unknownVehicle.vehicleId to unknownVehicle)),
+            ),
+        )
+
+        val failures = report().functionalFailures.keys
+        assertEquals(1, failures.size)
+        assertTrue(failures.single().contains("no accepted telemetry in this run"))
+    }
+
+    @Test
+    fun `a server-requested reconnect can be followed by a fresh connected session`() {
+        connectViewer(sessionId = 1)
+        ledger.record(
+            Observation.ViewerEventReceived(
+                sessionId = 1,
+                event = LiveFeedEvent.Reconnect,
+                at = markAt(100),
+            ),
+        )
+        ledger.record(Observation.ViewerLeft(sessionId = 1))
+        connectViewer(sessionId = 2)
+
+        assertTrue(report().passed)
+        assertEquals(2, report().liveFeed.sessionsOpened)
+        assertEquals(1, report().liveFeed.peakConcurrentConnections)
+    }
+
+    @Test
     fun `a settled map check tolerates a vehicle sitting on the radius edge`() {
         connectViewer()
         val onTheEdge = center.movedBy(4.95, 90.0)
-        accept(vehicleId = 1, position = onTheEdge, second = 1, sentAtMillis = 1_000)
+        accept(vehicleId = 1L, position = onTheEdge, second = 1, sentAtMillis = 1_000)
 
         ledger.record(Observation.MapChecked(1, CheckPhase.SETTLED, LiveMapState.EMPTY))
 
@@ -239,8 +335,8 @@ class RunLedgerTest {
     @Test
     fun `a map that matches the fleet passes both checks`() {
         connectViewer()
-        accept(vehicleId = 1, position = nearby, second = 1, sentAtMillis = 1_000)
-        val map = LiveMapState(mapOf(1 to VehicleFix(1, nearby, Instant.EPOCH)))
+        accept(vehicleId = 1L, position = nearby, second = 1, sentAtMillis = 1_000)
+        val map = LiveMapState(mapOf(1L to VehicleFix(1L, nearby, Instant.EPOCH)))
 
         ledger.record(Observation.MapChecked(1, CheckPhase.SETTLED, map))
         ledger.record(Observation.MapChecked(1, CheckPhase.FINAL, map))
@@ -254,7 +350,7 @@ class RunLedgerTest {
         ledger.record(Observation.ViewerConnecting(2, center, 5.0, markAt(0)))
         ledger.record(Observation.ViewerEventReceived(2, LiveFeedEvent.Rejected(429), markAt(1)))
         ledger.record(Observation.ViewerEventReceived(1, LiveFeedEvent.Closed(cause = null), markAt(2)))
-        accept(vehicleId = 1, position = nearby, second = 1, sentAtMillis = 1_000, status = 500)
+        accept(vehicleId = 1L, position = nearby, second = 1, sentAtMillis = 1_000, status = 500)
 
         val report = report()
 
@@ -274,5 +370,32 @@ class RunLedgerTest {
         ledger.record(Observation.GeneratorLag(LagSource.SCHEDULER, 2.seconds))
 
         assertTrue(report().warnings.any { "generator itself is saturated" in it })
+    }
+
+    @Test
+    fun `per-truck cadence is warned when p95 tick lag exceeds the configured interval`() {
+        ledger.record(Observation.GeneratorLag(LagSource.TRUCK_TICK, 6.seconds))
+
+        assertTrue(report().warnings.any { "Per-truck telemetry tick lag p95" in it })
+    }
+
+    @Test
+    fun `per-truck cadence at the configured interval does not trigger a warning`() {
+        ledger.record(Observation.GeneratorLag(LagSource.TRUCK_TICK, 5.seconds))
+
+        assertTrue(report().warnings.none { "Per-truck telemetry tick lag p95" in it })
+    }
+
+    @Test
+    fun `per-truck cadence uses the request interval for multi-batch profiles`() {
+        ledger.record(Observation.GeneratorLag(LagSource.TRUCK_TICK, 3.seconds))
+
+        assertTrue(report().warnings.none { "Per-truck telemetry tick lag p95" in it })
+        assertTrue(
+            ledger
+                .report(description.copy(batchesPerInterval = 2))
+                .warnings
+                .any { "Per-truck telemetry tick lag p95" in it },
+        )
     }
 }

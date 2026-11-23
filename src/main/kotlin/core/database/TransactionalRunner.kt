@@ -4,12 +4,38 @@
 
 package com.mozgobolt.core.database
 
+import com.mozgobolt.core.domain.AppResult
+import com.mozgobolt.core.modules.AppConfig
+import com.mozgobolt.core.utility.functions.runSuspendCatching
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
+import org.jetbrains.exposed.v1.core.VarCharColumnType
+import org.jetbrains.exposed.v1.core.statements.StatementType
+import org.jetbrains.exposed.v1.core.statements.api.ExposedSavepoint
 import org.jetbrains.exposed.v1.jdbc.Database
+import org.jetbrains.exposed.v1.jdbc.statements.api.ExposedConnection
+import org.jetbrains.exposed.v1.jdbc.transactions.TransactionManager
 import org.jetbrains.exposed.v1.jdbc.transactions.suspendTransaction
 import java.sql.Connection
+import java.sql.SQLException
+import java.util.Collections
+import java.util.IdentityHashMap
+import java.util.concurrent.atomic.AtomicLong
+import kotlin.random.Random
+
+private const val DEFAULT_RETRY_ATTEMPTS = 3
+private const val BASE_RETRY_DELAY_MS = 25L
+private const val RETRY_JITTER_BOUND_MS = 26L
+private const val MAX_RETRY_SHIFT = 10
+private val RETRYABLE_SQL_STATES = setOf("40001", "40P01", "55P03")
+private const val SET_SESSION_TIMEOUTS_SQL =
+    "SELECT set_config('statement_timeout', ?, true), " +
+        "set_config('lock_timeout', ?, true), " +
+        "set_config('idle_in_transaction_session_timeout', ?, true), " +
+        "set_config('transaction_timeout', ?, true)"
 
 /**
  * Atomic transaction boundary for the service layer. Repository methods that call
@@ -19,6 +45,25 @@ import java.sql.Connection
  */
 interface TransactionalRunner {
     suspend fun <T> transactional(block: suspend () -> T): T
+
+    /**
+     * Runs [block] in a transaction, retrying transient PostgreSQL concurrency failures (`40001`,
+     * `40P01`, `55P03`) at the outermost transaction boundary up to [maxAttempts] total attempts.
+     */
+    suspend fun <T> transactionalRetrying(
+        maxAttempts: Int = DEFAULT_RETRY_ATTEMPTS,
+        block: suspend () -> T,
+    ): T {
+        require(maxAttempts >= 1) { "maxAttempts must be at least 1" }
+        return transactional(block)
+    }
+
+    /**
+     * Isolates [block]'s database writes within the currently active transaction. Database-backed
+     * runners must roll back to the savepoint before rethrowing a failure; non-persistent test
+     * runners may execute the block directly.
+     */
+    suspend fun <T> savepoint(block: suspend () -> T): T = block()
 
     /**
      * Runs a read-only unit of work against one PostgreSQL REPEATABLE READ snapshot.
@@ -33,6 +78,16 @@ interface TransactionalRunner {
      * not to emulate a nested savepoint.
      */
     suspend fun <T> transactionalWithOutcome(block: suspend () -> TransactionOutcome<T>): T
+}
+
+/** The outer transaction must abort because a savepoint could not be established or recovered. */
+class TransactionSavepointFailure(
+    cause: Throwable,
+    recoveryFailure: Throwable? = null,
+) : IllegalStateException("The transaction could not be safely recovered to its savepoint", cause) {
+    init {
+        recoveryFailure?.let(::addSuppressed)
+    }
 }
 
 /** Explicit commit decision for a result-returning transaction. */
@@ -51,28 +106,115 @@ sealed interface TransactionOutcome<out T> {
     ) : TransactionOutcome<T>
 }
 
+/** Per-transaction PostgreSQL timeout limits in milliseconds, applied via `SET LOCAL`. */
+data class SessionTimeouts(
+    /** Maximum duration for a single SQL statement. */
+    val statementTimeoutMs: Int,
+    /** Maximum time spent waiting for a database lock. */
+    val lockTimeoutMs: Int,
+    /** Maximum idle duration inside an open transaction. */
+    val idleInTransactionTimeoutMs: Int,
+    /** Maximum total duration for an entire transaction. */
+    val transactionTimeoutMs: Int,
+) {
+    init {
+        require(statementTimeoutMs > 0) { "statementTimeoutMs must be greater than zero" }
+        require(lockTimeoutMs > 0) { "lockTimeoutMs must be greater than zero" }
+        require(idleInTransactionTimeoutMs > 0) { "idleInTransactionTimeoutMs must be greater than zero" }
+        require(transactionTimeoutMs > 0) { "transactionTimeoutMs must be greater than zero" }
+    }
+}
+
+/** Converts [AppConfig.Database] timeout settings into [SessionTimeouts]. */
+fun AppConfig.Database.toSessionTimeouts(): SessionTimeouts =
+    SessionTimeouts(
+        statementTimeoutMs = statementTimeoutMs,
+        lockTimeoutMs = lockTimeoutMs,
+        idleInTransactionTimeoutMs = idleInTransactionTimeoutMs,
+        transactionTimeoutMs = transactionTimeoutMs,
+    )
+
 /** Implements [TransactionalRunner] with Exposed's coroutine-aware JDBC transaction. */
 class ExposedTransactionalRunner(
     private val database: Database,
     private val databaseDispatcher: CoroutineDispatcher = Dispatchers.IO,
+    private val sessionTimeouts: SessionTimeouts? = null,
 ) : TransactionalRunner {
+    private val savepointSequence = AtomicLong()
+
     override suspend fun <T> transactional(block: suspend () -> T): T =
         withContext(databaseDispatcher) {
-            suspendTransaction(db = database) { block() }
+            val isOuterTransaction = TransactionManager.currentOrNull() == null
+            suspendTransaction(db = database) {
+                if (isOuterTransaction) applySessionTimeouts()
+                block()
+            }
         }
+
+    override suspend fun <T> transactionalRetrying(
+        maxAttempts: Int,
+        block: suspend () -> T,
+    ): T =
+        executeRetryingTransaction(
+            maxAttempts = maxAttempts,
+            isTransactionActive = { TransactionManager.currentOrNull() != null },
+            delayMillis = ::delay,
+        ) {
+            transactional(block)
+        }
+
+    override suspend fun <T> savepoint(block: suspend () -> T): T {
+        val transaction =
+            try {
+                TransactionManager.current()
+            } catch (failure: Throwable) {
+                if (failure is CancellationException || failure is Error) throw failure
+                throw TransactionSavepointFailure(failure)
+            }
+        val connection = transaction.connection
+        val savepoint =
+            try {
+                connection.setSavepoint("mozgobolt_${savepointSequence.incrementAndGet()}")
+            } catch (failure: Throwable) {
+                if (failure is CancellationException || failure is Error) throw failure
+                throw TransactionSavepointFailure(failure)
+            }
+
+        val result =
+            try {
+                block()
+            } catch (failure: Throwable) {
+                rollbackToSavepoint(connection, savepoint, failure)
+                throw failure
+            }
+
+        try {
+            connection.releaseSavepoint(savepoint)
+        } catch (failure: Throwable) {
+            rollbackToSavepoint(connection, savepoint, failure)
+            throw failure
+        }
+        return result
+    }
 
     override suspend fun <T> transactionalReadOnlySnapshot(block: suspend () -> T): T =
         withContext(databaseDispatcher) {
+            val isOuterTransaction = TransactionManager.currentOrNull() == null
             suspendTransaction(
                 db = database,
                 transactionIsolation = Connection.TRANSACTION_REPEATABLE_READ,
                 readOnly = true,
-            ) { block() }
+            ) {
+                if (isOuterTransaction) applySessionTimeouts()
+                block()
+            }
         }
 
     override suspend fun <T> transactionalWithOutcome(block: suspend () -> TransactionOutcome<T>): T =
         withContext(databaseDispatcher) {
+            val isOuterTransaction = TransactionManager.currentOrNull() == null
             suspendTransaction(db = database) {
+                if (isOuterTransaction) applySessionTimeouts()
                 when (val outcome = block()) {
                     is TransactionOutcome.Commit -> {
                         outcome.value
@@ -85,4 +227,109 @@ class ExposedTransactionalRunner(
                 }
             }
         }
+
+    private fun applySessionTimeouts() {
+        val timeouts = sessionTimeouts ?: return
+        TransactionManager.current().exec(
+            stmt = SET_SESSION_TIMEOUTS_SQL,
+            args =
+                listOf(
+                    VarCharColumnType() to "${timeouts.statementTimeoutMs}ms",
+                    VarCharColumnType() to "${timeouts.lockTimeoutMs}ms",
+                    VarCharColumnType() to "${timeouts.idleInTransactionTimeoutMs}ms",
+                    VarCharColumnType() to "${timeouts.transactionTimeoutMs}ms",
+                ),
+            explicitStatementType = StatementType.SELECT,
+        ) { resultSet ->
+            resultSet.next()
+        }
+    }
+
+    private fun rollbackToSavepoint(
+        connection: ExposedConnection<*>,
+        savepoint: ExposedSavepoint,
+        originalFailure: Throwable,
+    ) {
+        try {
+            connection.rollback(savepoint)
+            connection.releaseSavepoint(savepoint)
+        } catch (recoveryFailure: Throwable) {
+            if (originalFailure is CancellationException || originalFailure is Error) {
+                originalFailure.addSuppressed(recoveryFailure)
+                throw originalFailure
+            }
+            if (recoveryFailure is CancellationException || recoveryFailure is Error) {
+                recoveryFailure.addSuppressed(originalFailure)
+                throw recoveryFailure
+            }
+            throw TransactionSavepointFailure(originalFailure, recoveryFailure)
+        }
+    }
+}
+
+internal suspend fun <T> executeRetryingTransaction(
+    maxAttempts: Int,
+    isTransactionActive: () -> Boolean,
+    delayMillis: suspend (Long) -> Unit,
+    attemptBlock: suspend () -> T,
+): T {
+    require(maxAttempts >= 1) { "maxAttempts must be at least 1" }
+    if (isTransactionActive()) return attemptBlock()
+
+    var attempt = 1
+    var outcome = runSuspendCatching { attemptBlock() }
+    while (shouldRetryTransaction(outcome, attempt, maxAttempts)) {
+        delayMillis(retryDelayMillis(attempt))
+        attempt++
+        outcome = runSuspendCatching { attemptBlock() }
+    }
+    return outcome.getOrThrow { it }
+}
+
+private fun <T> shouldRetryTransaction(
+    outcome: AppResult<T, Throwable>,
+    attempt: Int,
+    maxAttempts: Int,
+): Boolean {
+    if (outcome !is AppResult.Error || attempt >= maxAttempts) return false
+    return outcome.errorType.isRetryableSqlState()
+}
+
+private fun retryDelayMillis(attempt: Int): Long {
+    val shift = (attempt - 1).coerceAtMost(MAX_RETRY_SHIFT)
+    return BASE_RETRY_DELAY_MS * (1L shl shift) + Random.nextLong(RETRY_JITTER_BOUND_MS)
+}
+
+private fun Throwable.isRetryableSqlState(): Boolean {
+    val visited = Collections.newSetFromMap(IdentityHashMap<Throwable, Boolean>())
+    val queue = ArrayDeque<Throwable>()
+    if (visited.add(this)) queue.addLast(this)
+
+    while (queue.isNotEmpty()) {
+        val current = queue.removeFirst()
+        if (current is SQLException && current.sqlState in RETRYABLE_SQL_STATES) {
+            return true
+        }
+        current.enqueueRelatedThrowables(queue, visited)
+    }
+    return false
+}
+
+private fun Throwable.enqueueRelatedThrowables(
+    queue: ArrayDeque<Throwable>,
+    visited: MutableSet<Throwable>,
+) {
+    enqueueIfUnvisited(cause, queue, visited)
+    enqueueIfUnvisited((this as? SQLException)?.nextException, queue, visited)
+    suppressedExceptions.forEach { suppressed -> enqueueIfUnvisited(suppressed, queue, visited) }
+}
+
+private fun enqueueIfUnvisited(
+    throwable: Throwable?,
+    queue: ArrayDeque<Throwable>,
+    visited: MutableSet<Throwable>,
+) {
+    if (throwable != null && visited.add(throwable)) {
+        queue.addLast(throwable)
+    }
 }

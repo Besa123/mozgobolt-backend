@@ -5,16 +5,24 @@
 package com.mozgobolt.feature.vehiclePing.service
 
 import com.mozgobolt.core.data.messaging.FakeMessageRelay
+import com.mozgobolt.core.domain.messaging.MessageRelay
 import com.mozgobolt.core.utility.ApplicationBackgroundScope
 import com.mozgobolt.feature.vehiclePing.domain.model.VehiclePingNotification
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.async
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.collect
+import kotlinx.coroutines.flow.emptyFlow
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.yield
 import java.time.Instant
+import java.util.concurrent.atomic.AtomicInteger
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertNull
@@ -27,10 +35,32 @@ private val TEST_AWAIT_TIMEOUT = 2.seconds
 // RedisRelayVehicleLocationHubTest for why this stays short rather than reusing TEST_AWAIT_TIMEOUT.
 private val NEGATIVE_CHECK_BUDGET = 200.milliseconds
 
-private fun notification(vehicleId: Int) =
+private fun notification(vehicleId: Long) =
     VehiclePingNotification(vehicleId = vehicleId, sentAt = Instant.now(), latitude = 47.4979, longitude = 19.0402)
 
 class RedisRelayVehiclePingHubTest {
+    private class BlockingMessageRelay : MessageRelay {
+        override val isCrossInstanceRelaySupported = true
+        val publishCount = AtomicInteger()
+        val firstPublishStarted = CompletableDeferred<Unit>()
+        val releasePublishes = CompletableDeferred<Unit>()
+
+        override fun start() = Unit
+
+        override fun stop() = Unit
+
+        override suspend fun publish(
+            channel: String,
+            message: String,
+        ) {
+            publishCount.incrementAndGet()
+            firstPublishStarted.complete(Unit)
+            releasePublishes.await()
+        }
+
+        override fun subscribe(channel: String): Flow<String> = emptyFlow()
+    }
+
     private fun relayHub(relay: FakeMessageRelay) =
         RedisRelayVehiclePingHub(
             delegate = InMemoryVehiclePingHub(),
@@ -47,7 +77,7 @@ class RedisRelayVehiclePingHubTest {
 
             hub.publish(vendorUserId = 1, notification = notification(vehicleId = 10))
 
-            assertEquals(10, received.await().vehicleId)
+            assertEquals(10L, received.await().vehicleId)
         }
 
     @Test
@@ -79,8 +109,49 @@ class RedisRelayVehiclePingHubTest {
 
             hubA.publish(vendorUserId = 5, notification = notification(vehicleId = 99))
 
-            assertEquals(99, onB.await().vehicleId)
+            assertEquals(99L, onB.await().vehicleId)
             hubB.stop()
+        }
+
+    @Test
+    fun `cross-instance ping publishers have bounded in-flight concurrency`() =
+        runBlocking {
+            val relay = BlockingMessageRelay()
+            val backgroundScope = ApplicationBackgroundScope()
+            val delegate = InMemoryVehiclePingHub()
+            val hub =
+                RedisRelayVehiclePingHub(
+                    delegate = delegate,
+                    relay = relay,
+                    backgroundScope = backgroundScope,
+                )
+            val localEvents = Channel<Long>(Channel.UNLIMITED)
+            backgroundScope.launch {
+                hub.subscribe(vendorUserId = 5).collect { notification ->
+                    localEvents.send(notification.vehicleId)
+                }
+            }
+            try {
+                withTimeout(TEST_AWAIT_TIMEOUT) {
+                    while (delegate.activeSubscriberCountForVendor(vendorUserId = 5) != 1) delay(5)
+                }
+                repeat(PING_RELAY_MAX_IN_FLIGHT + 1) { index ->
+                    val vehicleId = index.toLong()
+                    hub.publish(vendorUserId = 5, notification = notification(vehicleId))
+                    assertEquals(vehicleId, withTimeout(TEST_AWAIT_TIMEOUT) { localEvents.receive() })
+                }
+
+                withTimeout(TEST_AWAIT_TIMEOUT) { relay.firstPublishStarted.await() }
+                withTimeout(TEST_AWAIT_TIMEOUT) {
+                    while (relay.publishCount.get() < PING_RELAY_MAX_IN_FLIGHT) delay(5)
+                }
+                delay(NEGATIVE_CHECK_BUDGET)
+                assertEquals(PING_RELAY_MAX_IN_FLIGHT, relay.publishCount.get())
+            } finally {
+                relay.releasePublishes.complete(Unit)
+                localEvents.cancel()
+                backgroundScope.cancelAndJoin()
+            }
         }
 
     @Test
@@ -99,7 +170,7 @@ class RedisRelayVehiclePingHubTest {
             val hubA = relayHub(relay)
             hubA.publish(vendorUserId = 5, notification = notification(vehicleId = 3))
 
-            assertEquals(3, onB.await().vehicleId)
+            assertEquals(3L, onB.await().vehicleId)
             hubB.stop()
         }
 

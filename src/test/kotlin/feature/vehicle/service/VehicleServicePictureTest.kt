@@ -9,10 +9,12 @@ import com.mozgobolt.core.domain.AppResult
 import com.mozgobolt.core.domain.media.ImageSanitizationError
 import com.mozgobolt.core.domain.media.ImageSanitizer
 import com.mozgobolt.core.domain.media.SanitizedImage
+import com.mozgobolt.core.domain.patch.PatchField
 import com.mozgobolt.core.domain.security.VirusScanResult
 import com.mozgobolt.feature.company.domain.model.CompanyRole
 import com.mozgobolt.feature.sync.domain.model.SyncEntityType
 import com.mozgobolt.feature.vehicle.domain.model.VehicleError
+import com.mozgobolt.feature.vehicle.domain.model.VehicleUpdate
 import kotlinx.coroutines.runBlocking
 import java.nio.file.Files
 import java.nio.file.Path
@@ -30,30 +32,36 @@ class VehicleServicePictureTest {
             val imageStorage = FakeImageStorage()
             val fx = VehicleServiceFixture(imageStorage = imageStorage)
             fx.membershipRepository.seed(companyId = 1, userId = 10, role = CompanyRole.ADMIN)
+            fx.membershipRepository.seed(companyId = 1, userId = 11, role = CompanyRole.MEMBER)
             val vehicle =
                 fx.service.createVehicle(10, 1, "Truck", "PLATE-1").fold(
                     onSuccess = { it },
                     onError = { fail("$it") },
                 )
+            fx.syncService.recorded.clear()
             val rawBytes = byteArrayOf(9, 8, 7)
 
             val result =
-                fx.service.uploadVehiclePicture(
-                    adminUserId = 10,
-                    companyId = 1,
-                    vehicleId = vehicle.id,
-                    rawBytes = rawBytes,
-                )
+                withTempUploadFile(rawBytes) { file ->
+                    fx.service.uploadVehiclePicture(
+                        adminUserId = 10,
+                        companyId = 1,
+                        vehicleId = vehicle.id,
+                        file = file,
+                    )
+                }
 
             val updated = result.fold(onSuccess = { it }, onError = { fail("expected success but got $it") })
-            assertEquals("/vehicles/${vehicle.id}/picture", updated.pictureUrl)
+            assertEquals("/api/v1/vehicles/${vehicle.id}/picture", updated.pictureUrl)
             val storageKey = requireNotNull(updated.pictureStorageKey)
             assertTrue(storageKey.startsWith("vehicles/${vehicle.id}/"))
             assertContentEquals(byteArrayOf(1), imageStorage.stored[storageKey])
-            assertTrue(
-                fx.syncService.recorded.any {
-                    it.entityType == SyncEntityType.VEHICLE && it.entityId == vehicle.id
-                },
+            assertEquals(
+                setOf(10L, 11L),
+                fx.syncService.recorded
+                    .filter { it.entityType == SyncEntityType.VEHICLE && it.entityId == vehicle.id }
+                    .map { it.userId }
+                    .toSet(),
             )
 
             val fetched =
@@ -86,8 +94,10 @@ class VehicleServicePictureTest {
                         onError = { fail("$it") },
                     )
 
-                fx.service.uploadVehiclePicture(10, 1, vehicle.id, byteArrayOf(9, 8, 7)).fold(
-                    onSuccess = { assertEquals("/vehicles/${vehicle.id}/picture", it.pictureUrl) },
+                withTempUploadFile(byteArrayOf(9, 8, 7)) { file ->
+                    fx.service.uploadVehiclePicture(10, 1, vehicle.id, file)
+                }.fold(
+                    onSuccess = { assertEquals("/api/v1/vehicles/${vehicle.id}/picture", it.pictureUrl) },
                     onError = { fail("expected local upload success but got $it") },
                 )
 
@@ -111,17 +121,24 @@ class VehicleServicePictureTest {
                     onSuccess = { it },
                     onError = { fail("$it") },
                 )
-            fx.service.uploadVehiclePicture(10, 1, vehicle.id, byteArrayOf(9, 8, 7)).fold(
-                onSuccess = {},
-                onError = { fail("expected upload success but got $it") },
-            )
+            val uploaded =
+                withTempUploadFile(byteArrayOf(9, 8, 7)) { file ->
+                    fx.service.uploadVehiclePicture(10, 1, vehicle.id, file)
+                }.fold(
+                    onSuccess = { it },
+                    onError = { fail("expected upload success but got $it") },
+                )
             fx.service
                 .updateVehicle(
                     adminUserId = 10,
                     companyId = 1,
                     vehicleId = vehicle.id,
-                    licensePlate = vehicle.licensePlate,
-                    pictureUrl = "https://example.com/truck.jpg",
+                    update =
+                        VehicleUpdate(
+                            licensePlate = PatchField.Value(vehicle.licensePlate),
+                            pictureUrl = PatchField.Value("https://example.com/truck.jpg"),
+                        ),
+                    expectedVersion = uploaded.version,
                 ).fold(
                     onSuccess = {},
                     onError = { fail("expected picture URL update but got $it") },
@@ -140,10 +157,10 @@ class VehicleServicePictureTest {
             val imageStorage = FakeImageStorage()
             val sanitizer =
                 object : ImageSanitizer {
-                    override suspend fun sanitize(rawBytes: ByteArray) =
+                    override suspend fun sanitize(file: Path) =
                         AppResult.Success(
                             SanitizedImage(
-                                bytes = rawBytes,
+                                bytes = Files.readAllBytes(file),
                                 width = 1,
                                 height = 1,
                                 contentType = "image/jpeg",
@@ -163,13 +180,17 @@ class VehicleServicePictureTest {
                 )
 
             val first =
-                fx.service.uploadVehiclePicture(10, 1, vehicle.id, byteArrayOf(1)).fold(
+                withTempUploadFile(byteArrayOf(1)) { file ->
+                    fx.service.uploadVehiclePicture(10, 1, vehicle.id, file)
+                }.fold(
                     onSuccess = { it },
                     onError = { fail("expected first upload success but got $it") },
                 )
             val firstKey = requireNotNull(first.pictureStorageKey)
             val second =
-                fx.service.uploadVehiclePicture(10, 1, vehicle.id, byteArrayOf(2)).fold(
+                withTempUploadFile(byteArrayOf(2)) { file ->
+                    fx.service.uploadVehiclePicture(10, 1, vehicle.id, file)
+                }.fold(
                     onSuccess = { it },
                     onError = { fail("expected replacement upload success but got $it") },
                 )
@@ -198,12 +219,12 @@ class VehicleServicePictureTest {
                     onError = { fail("$it") },
                 )
             val uploaded =
-                fx.service
-                    .uploadVehiclePicture(10, 1, vehicle.id, byteArrayOf(1))
-                    .fold(
-                        onSuccess = { it },
-                        onError = { fail("expected upload success but got $it") },
-                    )
+                withTempUploadFile(byteArrayOf(1)) { file ->
+                    fx.service.uploadVehiclePicture(10, 1, vehicle.id, file)
+                }.fold(
+                    onSuccess = { it },
+                    onError = { fail("expected upload success but got $it") },
+                )
             val storageKey = requireNotNull(uploaded.pictureStorageKey)
 
             val plateUpdate =
@@ -212,14 +233,18 @@ class VehicleServicePictureTest {
                         adminUserId = 10,
                         companyId = 1,
                         vehicleId = vehicle.id,
-                        licensePlate = "PLATE-PATCH",
-                        pictureUrl = null,
-                        clearPictureUrl = false,
+                        update =
+                            VehicleUpdate(
+                                licensePlate = PatchField.Value("PLATE-PATCH-2"),
+                                pictureUrl = PatchField.Omitted,
+                            ),
+                        expectedVersion = uploaded.version,
                     ).fold(
                         onSuccess = { it },
                         onError = { fail("expected plate update success but got $it") },
                     )
-            assertEquals("/vehicles/${vehicle.id}/picture", plateUpdate.pictureUrl)
+            assertEquals("PLATE-PATCH-2", plateUpdate.licensePlate)
+            assertEquals("/api/v1/vehicles/${vehicle.id}/picture", plateUpdate.pictureUrl)
             assertEquals(storageKey, plateUpdate.pictureStorageKey)
             assertContentEquals(byteArrayOf(1), imageStorage.stored[storageKey])
 
@@ -229,13 +254,17 @@ class VehicleServicePictureTest {
                         adminUserId = 10,
                         companyId = 1,
                         vehicleId = vehicle.id,
-                        licensePlate = "PLATE-PATCH",
-                        pictureUrl = null,
-                        clearPictureUrl = true,
+                        update =
+                            VehicleUpdate(
+                                licensePlate = PatchField.Omitted,
+                                pictureUrl = PatchField.Null,
+                            ),
+                        expectedVersion = plateUpdate.version,
                     ).fold(
                         onSuccess = { it },
                         onError = { fail("expected picture clear success but got $it") },
                     )
+            assertEquals("PLATE-PATCH-2", pictureCleared.licensePlate)
             assertEquals(null, pictureCleared.pictureUrl)
             assertEquals(null, pictureCleared.pictureStorageKey)
             assertTrue(imageStorage.stored.isEmpty())
@@ -261,12 +290,12 @@ class VehicleServicePictureTest {
                         onError = { fail("$it") },
                     )
 
-                fx.service
-                    .uploadVehiclePicture(10, 1, vehicle.id, byteArrayOf(1, 2, 3))
-                    .fold(
-                        onSuccess = { fail("expected $expectedError but got success") },
-                        onError = { assertEquals(expectedError, it) },
-                    )
+                withTempUploadFile(byteArrayOf(1, 2, 3)) { file ->
+                    fx.service.uploadVehiclePicture(10, 1, vehicle.id, file)
+                }.fold(
+                    onSuccess = { fail("expected $expectedError but got success") },
+                    onError = { assertEquals(expectedError, it) },
+                )
 
                 assertTrue(imageStorage.stored.isEmpty())
             }
@@ -292,12 +321,12 @@ class VehicleServicePictureTest {
                     onError = { fail("$it") },
                 )
 
-            fx.service
-                .uploadVehiclePicture(10, 1, vehicle.id, byteArrayOf(1, 2, 3))
-                .fold(
-                    onSuccess = { fail("expected INVALID_IMAGE but got success") },
-                    onError = { assertEquals(VehicleError.INVALID_IMAGE, it) },
-                )
+            withTempUploadFile(byteArrayOf(1, 2, 3)) { file ->
+                fx.service.uploadVehiclePicture(10, 1, vehicle.id, file)
+            }.fold(
+                onSuccess = { fail("expected INVALID_IMAGE but got success") },
+                onError = { assertEquals(VehicleError.INVALID_IMAGE, it) },
+            )
 
             assertTrue(imageStorage.stored.isEmpty())
         }
@@ -307,21 +336,21 @@ class VehicleServicePictureTest {
     fun `picture uploads reject callers without admin membership and missing or archived vehicles`() {
         runBlocking {
             val nonMember = VehicleServiceFixture()
-            nonMember.service.uploadVehiclePicture(10, 1, 999, byteArrayOf(1)).fold(
+            withTempUploadFile { file -> nonMember.service.uploadVehiclePicture(10, 1, 999, file) }.fold(
                 onSuccess = { fail("expected NOT_A_MEMBER but got success") },
                 onError = { assertEquals(VehicleError.NOT_A_MEMBER, it) },
             )
 
             val member = VehicleServiceFixture()
             member.membershipRepository.seed(companyId = 1, userId = 10, role = CompanyRole.MEMBER)
-            member.service.uploadVehiclePicture(10, 1, 999, byteArrayOf(1)).fold(
+            withTempUploadFile { file -> member.service.uploadVehiclePicture(10, 1, 999, file) }.fold(
                 onSuccess = { fail("expected NOT_ADMIN but got success") },
                 onError = { assertEquals(VehicleError.NOT_ADMIN, it) },
             )
 
             val admin = VehicleServiceFixture()
             admin.membershipRepository.seed(companyId = 1, userId = 10, role = CompanyRole.ADMIN)
-            admin.service.uploadVehiclePicture(10, 1, 999, byteArrayOf(1)).fold(
+            withTempUploadFile { file -> admin.service.uploadVehiclePicture(10, 1, 999, file) }.fold(
                 onSuccess = { fail("expected VEHICLE_NOT_FOUND but got success") },
                 onError = { assertEquals(VehicleError.VEHICLE_NOT_FOUND, it) },
             )
@@ -334,7 +363,9 @@ class VehicleServicePictureTest {
                     onSuccess = { it },
                     onError = { fail("$it") },
                 )
-            otherCompany.service.uploadVehiclePicture(10, 1, foreignVehicle.id, byteArrayOf(1)).fold(
+            withTempUploadFile { file ->
+                otherCompany.service.uploadVehiclePicture(10, 1, foreignVehicle.id, file)
+            }.fold(
                 onSuccess = { fail("expected VEHICLE_NOT_FOUND but got success") },
                 onError = { assertEquals(VehicleError.VEHICLE_NOT_FOUND, it) },
             )
@@ -350,7 +381,9 @@ class VehicleServicePictureTest {
                 onSuccess = {},
                 onError = { fail("$it") },
             )
-            archived.service.uploadVehiclePicture(10, 1, archivedVehicle.id, byteArrayOf(1)).fold(
+            withTempUploadFile { file ->
+                archived.service.uploadVehiclePicture(10, 1, archivedVehicle.id, file)
+            }.fold(
                 onSuccess = { fail("expected VEHICLE_NOT_FOUND but got success") },
                 onError = { assertEquals(VehicleError.VEHICLE_NOT_FOUND, it) },
             )

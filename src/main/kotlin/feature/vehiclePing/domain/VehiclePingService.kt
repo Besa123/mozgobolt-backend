@@ -16,8 +16,8 @@ interface VehiclePingService {
      * Every caller past [ping] itself only ever receives the coarsened point.
      */
     suspend fun ping(
-        buyerUserId: Int,
-        vehicleId: Int,
+        buyerUserId: Long,
+        vehicleId: Long,
         latitude: Double,
         longitude: Double,
     ): AppResult<VehiclePingOutcome, PingError>

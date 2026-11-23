@@ -5,6 +5,7 @@
 package com.mozgobolt.core.modules.plugin
 
 import com.mozgobolt.core.domain.validation.ValidatedRequest
+import com.mozgobolt.core.domain.validation.ValidationIssue
 import io.ktor.client.request.get
 import io.ktor.client.request.post
 import io.ktor.client.request.setBody
@@ -33,7 +34,7 @@ import kotlin.time.Duration.Companion.seconds
 private data class TimeoutTestRequest(
     val value: String = "ok",
 ) : ValidatedRequest {
-    override fun validate() = emptyList<String>()
+    override fun validateIssues() = emptyList<ValidationIssue>()
 }
 
 class RequestTimeoutEnforcementTest {

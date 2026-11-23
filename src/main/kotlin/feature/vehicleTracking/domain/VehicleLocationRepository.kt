@@ -6,19 +6,20 @@ package com.mozgobolt.feature.vehicleTracking.domain
 
 import com.mozgobolt.feature.vehicleTracking.domain.model.VehicleLocationStateSnapshot
 import com.mozgobolt.feature.vehicleTracking.domain.model.VehicleLocationUpdate
+import java.time.Duration
 import java.time.Instant
+import java.util.UUID
 
 /** Persistence operations for assignment-scoped vehicle location history. */
 interface VehicleLocationRepository {
     /**
-     * Reads active assignments and the latest persisted location within [cutoff] and [asOf] for
-     * every consented assignment from one read-only repeatable-read snapshot. Callers must invoke
-     * this within the owning transaction and materialize the result before leaving it.
+     * Reads active assignments and the latest recently received location for each consented
+     * assignment from one read-only repeatable-read snapshot. The cutoff and as-of time both use
+     * PostgreSQL's clock so they share a time source with persisted receipt timestamps. Device
+     * [recordedAt] is event metadata; server receipt time and assignment sequence define current
+     * state. Callers must invoke this within the owning transaction and materialize the result.
      */
-    suspend fun findLiveStateSnapshot(
-        cutoff: Instant,
-        asOf: Instant,
-    ): VehicleLocationStateSnapshot
+    suspend fun findLiveStateSnapshot(staleAfter: Duration): VehicleLocationStateSnapshot
 
     /** Persists a batch of location updates. */
     suspend fun insertAll(updates: List<VehicleLocationUpdate>)
@@ -39,4 +40,7 @@ interface VehicleLocationRepository {
      * its points are. Returns the number of rows deleted.
      */
     suspend fun purgeOlderThan(cutoff: Instant): Int
+
+    /** Returns the subset of [keys] that already exist in persisted location history. */
+    suspend fun findExistingIdempotencyKeys(keys: Set<UUID>): Set<UUID> = emptySet()
 }

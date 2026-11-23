@@ -4,11 +4,12 @@
 
 package com.mozgobolt.feature.company.service
 
-import com.mozgobolt.feature.company.domain.model.CompanyMembershipSummary
 import com.mozgobolt.feature.company.domain.model.CompanyRole
 import kotlinx.coroutines.runBlocking
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFalse
+import kotlin.test.assertTrue
 import kotlin.test.fail
 
 class CompanyServiceListCompaniesTest {
@@ -31,27 +32,21 @@ class CompanyServiceListCompaniesTest {
                 onError = { fail("expected company join to succeed, got $it") },
             )
 
-            val companies =
+            val page =
                 fixture.service.listCompaniesForUser(7).fold(
                     onSuccess = { it },
                     onError = { fail("expected company list to succeed, got $it") },
                 )
 
+            assertFalse(page.hasMore)
             assertEquals(
                 listOf(
-                    CompanyMembershipSummary(
-                        companyId = adminCompany.id,
-                        companyName = "Admin Company",
-                        membershipRole = CompanyRole.ADMIN,
-                    ),
-                    CompanyMembershipSummary(
-                        companyId = memberCompany.id,
-                        companyName = "Member Company",
-                        membershipRole = CompanyRole.MEMBER,
-                    ),
+                    Triple(adminCompany.id, "Admin Company", CompanyRole.ADMIN),
+                    Triple(memberCompany.id, "Member Company", CompanyRole.MEMBER),
                 ),
-                companies,
+                page.items.map { Triple(it.companyId, it.companyName, it.membershipRole) },
             )
+            assertTrue(page.items.all { it.membershipId > 0L })
         }
 
     @Test
@@ -59,12 +54,13 @@ class CompanyServiceListCompaniesTest {
         runBlocking {
             val fixture = CompanyServiceFixture()
 
-            val companies =
+            val page =
                 fixture.service.listCompaniesForUser(99).fold(
                     onSuccess = { it },
                     onError = { fail("expected an empty company list, got $it") },
                 )
 
-            assertEquals(emptyList(), companies)
+            assertEquals(emptyList(), page.items)
+            assertFalse(page.hasMore)
         }
 }

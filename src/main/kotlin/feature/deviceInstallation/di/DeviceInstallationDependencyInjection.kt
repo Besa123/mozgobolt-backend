@@ -6,6 +6,7 @@ package com.mozgobolt.feature.deviceInstallation.di
 
 import com.mozgobolt.core.database.TransactionalRunner
 import com.mozgobolt.core.domain.push.PushNotificationSender
+import com.mozgobolt.core.modules.AppConfig
 import com.mozgobolt.feature.deviceInstallation.data.repository.DeviceInstallationRepositoryI
 import com.mozgobolt.feature.deviceInstallation.domain.DeviceInstallationRepository
 import com.mozgobolt.feature.deviceInstallation.domain.DeviceInstallationService
@@ -15,9 +16,30 @@ import io.ktor.server.plugins.di.dependencies
 import io.ktor.server.plugins.di.provide
 import io.ktor.server.plugins.di.resolve
 
+private const val PRODUCTION_ENVIRONMENT = "production"
+
 fun Application.configureDeviceInstallationDependencyInjection() {
+    val runtimeEnvironment = environment.config.propertyOrNull("ktor.environment")?.getString() ?: "local"
     dependencies {
-        provide<DeviceInstallationRepository> { DeviceInstallationRepositoryI() }
+        provide<DeviceInstallationRepository> {
+            val security = resolve<AppConfig>().security
+            val configured = security.tokenHmacKey.takeIf(String::isNotBlank)
+            val installationHashKey =
+                when {
+                    configured != null -> {
+                        configured
+                    }
+
+                    runtimeEnvironment == PRODUCTION_ENVIRONMENT -> {
+                        error("TOKEN_HMAC_KEY must be configured in production")
+                    }
+
+                    else -> {
+                        "non-prod-device-installation-v1:${security.passwordPepper}"
+                    }
+                }
+            DeviceInstallationRepositoryI(installationHashKey = installationHashKey)
+        }
         provide<DeviceInstallationService> {
             DeviceInstallationServiceI(
                 deviceInstallationRepository = resolve<DeviceInstallationRepository>(),

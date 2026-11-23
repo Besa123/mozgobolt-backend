@@ -15,6 +15,7 @@ fun CompanyEntity.toCompany() =
         name = name,
         inviteCode = inviteCode,
         createdAt = createdAt,
+        version = version,
     )
 
 fun ResultRow.toCompany() =
@@ -23,4 +24,5 @@ fun ResultRow.toCompany() =
         name = this[CompaniesTable.name],
         inviteCode = this[CompaniesTable.inviteCode],
         createdAt = this[CompaniesTable.createdAt],
+        version = this[CompaniesTable.version],
     )

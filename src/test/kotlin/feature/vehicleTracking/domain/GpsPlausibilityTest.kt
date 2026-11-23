@@ -138,6 +138,27 @@ class GpsPlausibilityTest {
     }
 
     @Test
+    fun `a future device clock does not poison later movement checks`() {
+        val receivedAt = Instant.parse("2026-11-24T12:00:00Z")
+        val (lat, lon) = budapest
+        val previous =
+            previousAt(lat, lon, receivedAt.plusSeconds(3_600))
+                .copy(receivedAt = receivedAt)
+        val nextReceivedAt = receivedAt.plusSeconds(30)
+
+        assertTrue(
+            GpsPlausibility.isPlausibleMovement(
+                previous = previous,
+                candidateLatitude = lat + 0.009,
+                candidateLongitude = lon,
+                candidateRecordedAt = receivedAt.minusSeconds(1),
+                candidateReceivedAt = nextReceivedAt,
+            ),
+            "a 1 km move in 30 seconds is plausible despite the previous device timestamp being in the future",
+        )
+    }
+
+    @Test
     fun `a jitter distance exactly at the ceiling is accepted when ordering is ambiguous`() {
         val (lat, lon) = budapest
         val previous = previousAt(lat, lon, Instant.now())

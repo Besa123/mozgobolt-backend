@@ -4,12 +4,20 @@
 
 package com.mozgobolt.feature.companyFavorite.service
 
+import com.mozgobolt.core.domain.pagination.IdKeysetCursor
+import com.mozgobolt.core.domain.pagination.PageResult
+import com.mozgobolt.core.domain.pagination.pageResultFromOversized
 import com.mozgobolt.feature.company.domain.CompanyRepository
 import com.mozgobolt.feature.company.domain.model.Company
 import com.mozgobolt.feature.companyFavorite.domain.CompanyFavoriteRepository
 import com.mozgobolt.feature.companyFavorite.domain.model.CompanyFavorite
 import com.mozgobolt.feature.companyFavorite.domain.model.CompanyFavoriteError
+import com.mozgobolt.feature.proximityNotification.domain.ProximityChunkSequenceFence
+import com.mozgobolt.feature.proximityNotification.domain.ProximityNotificationClaimResult
 import com.mozgobolt.feature.proximityNotification.domain.ProximityNotificationRepository
+import com.mozgobolt.feature.proximityNotification.domain.ProximitySequenceFence
+import com.mozgobolt.feature.proximityNotification.domain.model.ProximityAlertBatch
+import com.mozgobolt.feature.proximityNotification.domain.model.ProximityAlertPoint
 import com.mozgobolt.feature.proximityNotification.domain.model.ProximityNotificationCandidate
 import com.mozgobolt.feature.proximityNotification.domain.model.ProximityNotificationRecord
 import com.mozgobolt.feature.sync.domain.model.SyncEntityType
@@ -26,70 +34,90 @@ import kotlin.test.fail
 class CompanyFavoriteServiceITest {
     private class FakeCompanyFavoriteRepository : CompanyFavoriteRepository {
         private val favorites = mutableListOf<CompanyFavorite>()
-        private var nextId = 1
 
         override suspend fun addIfAbsent(
-            userId: Int,
-            companyId: Int,
+            userId: Long,
+            companyId: Long,
         ): CompanyFavorite? {
             if (favorites.any { it.userId == userId && it.companyId == companyId }) return null
             val favorite =
-                CompanyFavorite(id = nextId++, userId = userId, companyId = companyId, createdAt = Instant.now())
+                CompanyFavorite(userId = userId, companyId = companyId, createdAt = Instant.now())
             favorites += favorite
             return favorite
         }
 
         override suspend fun remove(
-            userId: Int,
-            companyId: Int,
+            userId: Long,
+            companyId: Long,
         ): Boolean = favorites.removeAll { it.userId == userId && it.companyId == companyId }
 
-        override suspend fun findAllForUser(userId: Int): List<CompanyFavorite> =
+        override suspend fun findAllForUser(userId: Long): List<CompanyFavorite> =
             favorites.filter { it.userId == userId }
 
-        override suspend fun findUserIdsFavoritingCompany(companyId: Int): List<Int> =
+        override suspend fun findPageForUser(
+            userId: Long,
+            limit: Int,
+            cursor: IdKeysetCursor?,
+        ): PageResult<CompanyFavorite> {
+            val matching =
+                favorites
+                    .filter { it.userId == userId && (cursor == null || it.companyId > cursor.id) }
+                    .sortedBy(CompanyFavorite::companyId)
+                    .take(limit + 1)
+            return pageResultFromOversized(matching, limit)
+        }
+
+        override suspend fun findUserIdsFavoritingCompany(companyId: Long): List<Long> =
             favorites.filter { it.companyId == companyId }.map { it.userId }
     }
 
     private class FakeProximityNotificationRepository : ProximityNotificationRepository {
-        val deletedFor = mutableListOf<Pair<Int, Int>>()
+        val deletedFor = mutableListOf<Pair<Long, Long>>()
+
+        override suspend fun currentDatabaseTime(): Instant = Instant.now()
 
         override suspend fun find(
-            buyerUserId: Int,
-            savedLocationId: Int,
-            vehicleId: Int,
+            buyerUserId: Long,
+            savedLocationId: Long,
+            vehicleId: Long,
         ): ProximityNotificationRecord? = error("not exercised by this test")
 
         override suspend fun recordEntryAttempted(
-            buyerUserId: Int,
-            savedLocationId: Int,
-            vehicleId: Int,
+            buyerUserId: Long,
+            savedLocationId: Long,
+            vehicleId: Long,
             attemptedAt: Instant,
         ): ProximityNotificationRecord = error("not exercised by this test")
 
-        override suspend fun claimEntryNotification(
-            buyerUserId: Int,
-            savedLocationId: Int,
-            vehicleId: Int,
-            attemptedAt: Instant,
-            cooldownCutoff: Instant,
-        ): Boolean = error("not exercised by this test")
-
         override suspend fun claimEntryNotifications(
-            vehicleId: Int,
+            batch: ProximityAlertBatch,
+            point: ProximityAlertPoint,
             candidates: List<ProximityNotificationCandidate>,
             attemptedAt: Instant,
             cooldownCutoff: Instant,
-        ): Set<Int> = error("not exercised by this test")
+            sequenceFence: ProximitySequenceFence?,
+        ): ProximityNotificationClaimResult = error("not exercised by this test")
+
+        override suspend fun createChunkSequenceFence(
+            batch: ProximityAlertBatch,
+            points: List<ProximityAlertPoint>,
+        ): ProximityChunkSequenceFence = error("not exercised by this test")
+
+        override suspend fun persistChunkSequenceFence(
+            batch: ProximityAlertBatch,
+            sequenceFence: ProximityChunkSequenceFence,
+        ): Boolean = error("not exercised by this test")
 
         override suspend fun markOutside(
-            vehicleId: Int,
-            savedLocationIds: Collection<Int>,
-        ) = error("not exercised by this test")
+            batch: ProximityAlertBatch,
+            point: ProximityAlertPoint,
+            savedLocationIds: Collection<Long>,
+            sequenceFence: ProximitySequenceFence?,
+        ): ProximitySequenceFence? = error("not exercised by this test")
 
         override suspend fun deleteForUserAndCompany(
-            buyerUserId: Int,
-            companyId: Int,
+            buyerUserId: Long,
+            companyId: Long,
         ): Int {
             deletedFor += buyerUserId to companyId
             return 0
@@ -97,9 +125,9 @@ class CompanyFavoriteServiceITest {
     }
 
     private class FakeCompanyRepository : CompanyRepository {
-        private val companiesById = mutableMapOf<Int, Company>()
+        private val companiesById = mutableMapOf<Long, Company>()
 
-        fun seed(id: Int): Company {
+        fun seed(id: Long): Company {
             val company = Company(id = id, name = "Company $id", inviteCode = "code-$id", createdAt = Instant.now())
             companiesById[id] = company
             return company
@@ -112,21 +140,24 @@ class CompanyFavoriteServiceITest {
 
         override suspend fun findByInviteCode(inviteCode: String) = error("not exercised by this test")
 
-        override suspend fun findById(companyId: Int): Company? = companiesById[companyId]
+        override suspend fun findById(companyId: Long): Company? = companiesById[companyId]
 
-        override suspend fun findByIdForUpdate(companyId: Int): Company? = findById(companyId)
+        override suspend fun findByIdForUpdate(companyId: Long): Company? = findById(companyId)
 
         override suspend fun rename(
-            companyId: Int,
+            companyId: Long,
             newName: String,
+            expectedVersion: Long,
         ) = error("not exercised by this test")
 
         override suspend fun updateInviteCode(
-            companyId: Int,
+            companyId: Long,
             newInviteCode: String,
         ) = error("not exercised by this test")
 
-        override suspend fun delete(companyId: Int) = error("not exercised by this test")
+        override suspend fun incrementVersion(companyId: Long) = error("not exercised by this test")
+
+        override suspend fun delete(companyId: Long) = error("not exercised by this test")
     }
 
     private class Fixture {
@@ -153,10 +184,10 @@ class CompanyFavoriteServiceITest {
             val result = fx.service.favoriteCompany(userId = 10, companyId = 42)
 
             result.fold(onSuccess = {}, onError = { fail("expected success but got $it") })
-            assertEquals(listOf(42), fx.service.listFavorites(10).map { it.companyId })
+            assertEquals(listOf(42L), fx.service.listFavorites(10).items.map { it.companyId })
             val favoriteEvent = fx.syncService.recorded.single()
             assertEquals(
-                Triple(10, SyncEntityType.COMPANY_FAVORITE, 42),
+                Triple(10L, SyncEntityType.COMPANY_FAVORITE, 42L),
                 Triple(favoriteEvent.userId, favoriteEvent.entityType, favoriteEvent.entityId),
             )
             assertEquals(SyncOperation.UPSERT, favoriteEvent.operation)
@@ -186,10 +217,10 @@ class CompanyFavoriteServiceITest {
             val result = fx.service.favoriteCompany(10, 42)
 
             result.fold(onSuccess = {}, onError = { fail("expected success but got $it") })
-            assertEquals(1, fx.service.listFavorites(10).size)
+            assertEquals(1, fx.service.listFavorites(10).items.size)
             assertEquals(1, fx.syncService.recorded.size)
             val favoriteEvent = fx.syncService.recorded.single()
-            assertEquals(42, favoriteEvent.entityId)
+            assertEquals(42L, favoriteEvent.entityId)
         }
     }
 
@@ -203,11 +234,11 @@ class CompanyFavoriteServiceITest {
             val result = fx.service.unfavoriteCompany(10, 42)
 
             result.fold(onSuccess = {}, onError = { fail("expected success but got $it") })
-            assertTrue(fx.service.listFavorites(10).isEmpty())
-            assertEquals(listOf(10 to 42), fx.proximityNotificationRepository.deletedFor)
+            assertTrue(fx.service.listFavorites(10).items.isEmpty())
+            assertEquals(listOf(10L to 42L), fx.proximityNotificationRepository.deletedFor)
             val favoriteEvent = fx.syncService.recorded.last()
             assertEquals(
-                Triple(10, SyncEntityType.COMPANY_FAVORITE, 42),
+                Triple(10L, SyncEntityType.COMPANY_FAVORITE, 42L),
                 Triple(favoriteEvent.userId, favoriteEvent.entityType, favoriteEvent.entityId),
             )
             assertEquals(SyncOperation.DELETE, favoriteEvent.operation)
@@ -252,8 +283,8 @@ class CompanyFavoriteServiceITest {
             fx.service.favoriteCompany(10, 1).fold(onSuccess = {}, onError = { fail("$it") })
             fx.service.favoriteCompany(20, 2).fold(onSuccess = {}, onError = { fail("$it") })
 
-            assertEquals(listOf(1), fx.service.listFavorites(10).map { it.companyId })
-            assertEquals(listOf(2), fx.service.listFavorites(20).map { it.companyId })
+            assertEquals(listOf(1L), fx.service.listFavorites(10).items.map { it.companyId })
+            assertEquals(listOf(2L), fx.service.listFavorites(20).items.map { it.companyId })
         }
     }
 
@@ -262,7 +293,7 @@ class CompanyFavoriteServiceITest {
         runBlocking {
             val fx = Fixture()
 
-            assertTrue(fx.service.listFavorites(10).isEmpty())
+            assertTrue(fx.service.listFavorites(10).items.isEmpty())
         }
     }
 }

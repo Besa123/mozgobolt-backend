@@ -1,6 +1,6 @@
 # ADR 0010: UTC policy for timezone-less timestamp storage
 
-**Status:** Accepted for containerized runtimes; historical schema conversion deferred
+**Status:** Superseded by [ADR 0011](0011-timestamptz-for-instant-storage.md)
 
 ## Context
 

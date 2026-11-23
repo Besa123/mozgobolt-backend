@@ -4,10 +4,12 @@
 
 package com.mozgobolt.feature.vehicle.service
 
+import com.mozgobolt.core.domain.patch.PatchField
 import com.mozgobolt.feature.company.domain.model.CompanyRole
 import com.mozgobolt.feature.sync.domain.model.SyncEntityType
 import com.mozgobolt.feature.sync.domain.model.SyncOperation
 import com.mozgobolt.feature.vehicle.domain.model.VehicleError
+import com.mozgobolt.feature.vehicle.domain.model.VehicleUpdate
 import kotlinx.coroutines.runBlocking
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -20,8 +22,10 @@ class VehicleServiceArchiveTest {
         runBlocking {
             val fx = VehicleServiceFixture()
             fx.membershipRepository.seed(companyId = 1, userId = 10, role = CompanyRole.ADMIN)
+            fx.membershipRepository.seed(companyId = 1, userId = 11, role = CompanyRole.MEMBER)
             val vehicle =
                 fx.service.createVehicle(10, 1, "Truck", "PLATE-1").fold(onSuccess = { it }, onError = { fail("$it") })
+            fx.syncService.recorded.clear()
 
             val result = fx.service.archiveVehicle(adminUserId = 10, companyId = 1, vehicleId = vehicle.id)
 
@@ -29,8 +33,13 @@ class VehicleServiceArchiveTest {
             assertTrue(fx.vehicleRepository.findById(vehicle.id)!!.archivedAt != null)
             assertTrue(fx.vehicleRepository.findAllByCompany(1).isEmpty(), "archived vehicles must not be listed")
             assertEquals(0, fx.vehicleAssignmentService.endActiveAssignmentForVendorInCompanyCallCount)
-            assertTrue(
-                fx.syncService.recorded.any { it.entityType == SyncEntityType.VEHICLE && it.entityId == vehicle.id },
+            val vehicleChanges =
+                fx.syncService.recorded.filter {
+                    it.entityType == SyncEntityType.VEHICLE && it.entityId == vehicle.id
+                }
+            assertEquals(
+                setOf(10L, 11L),
+                vehicleChanges.map { it.userId }.toSet(),
             )
             assertTrue(fx.syncService.recorded.none { it.entityType == SyncEntityType.VEHICLE_ASSIGNMENT })
         }
@@ -41,6 +50,7 @@ class VehicleServiceArchiveTest {
         runBlocking {
             val fx = VehicleServiceFixture()
             fx.membershipRepository.seed(companyId = 1, userId = 10, role = CompanyRole.ADMIN)
+            fx.membershipRepository.seed(companyId = 1, userId = 11, role = CompanyRole.MEMBER)
             val vehicle =
                 fx.service.createVehicle(10, 1, "Truck", "PLATE-1").fold(onSuccess = { it }, onError = { fail("$it") })
             fx.vehicleAssignmentService.seedActiveAssignment(
@@ -48,18 +58,22 @@ class VehicleServiceArchiveTest {
                 vehicleId = vehicle.id,
                 vendorUserId = 20,
             )
+            fx.syncService.recorded.clear()
 
             val result = fx.service.archiveVehicle(adminUserId = 10, companyId = 1, vehicleId = vehicle.id)
 
             result.fold(onSuccess = {}, onError = { fail("expected success but got $it") })
             assertEquals(1, fx.vehicleAssignmentService.endActiveAssignmentForVendorInCompanyCallCount)
-            val archiveChanges = fx.syncService.recorded.takeLast(2)
-            assertEquals(listOf(10, 20), archiveChanges.map { it.userId })
-            assertEquals(
-                listOf(SyncEntityType.VEHICLE, SyncEntityType.VEHICLE_ASSIGNMENT),
-                archiveChanges.map { it.entityType },
-            )
-            assertEquals(listOf(SyncOperation.UPSERT, SyncOperation.UPSERT), archiveChanges.map { it.operation })
+            val vehicleChanges =
+                fx.syncService.recorded.filter {
+                    it.entityType == SyncEntityType.VEHICLE && it.entityId == vehicle.id
+                }
+            val assignmentChanges =
+                fx.syncService.recorded.filter { it.entityType == SyncEntityType.VEHICLE_ASSIGNMENT }
+            assertEquals(setOf(10L, 11L), vehicleChanges.map { it.userId }.toSet())
+            assertEquals(setOf(10L, 11L, 20L), assignmentChanges.map { it.userId }.toSet())
+            assertTrue(vehicleChanges.all { it.operation == SyncOperation.UPSERT })
+            assertTrue(assignmentChanges.all { it.operation == SyncOperation.UPSERT })
         }
     }
 
@@ -184,8 +198,8 @@ class VehicleServiceArchiveTest {
                     adminUserId = 10,
                     companyId = 1,
                     vehicleId = vehicle.id,
-                    licensePlate = "NEW-PLATE",
-                    pictureUrl = null,
+                    update = VehicleUpdate(licensePlate = PatchField.Value("NEW-PLATE")),
+                    expectedVersion = vehicle.version,
                 )
 
             result.fold(onSuccess = { fail("expected VEHICLE_NOT_FOUND but got success") }, onError = {

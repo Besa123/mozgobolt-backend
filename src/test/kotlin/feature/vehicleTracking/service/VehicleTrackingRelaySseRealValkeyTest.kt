@@ -24,6 +24,7 @@ import com.mozgobolt.feature.vehicleTracking.domain.model.TelemetryPoint
 import com.mozgobolt.feature.vehicleTracking.domain.model.VehicleLocationUpdate
 import com.mozgobolt.feature.vehicleTracking.routing.dto.request.TelemetryBatchRequestDto
 import com.mozgobolt.feature.vehicleTracking.routing.dto.request.TelemetryPointDto
+import com.mozgobolt.feature.vehicleTracking.routing.dto.response.VehicleLocationBatchResponseDto
 import com.mozgobolt.feature.vehicleTracking.routing.dto.response.VehicleLocationResponseDto
 import com.mozgobolt.feature.vehicleTracking.routing.vehicleTrackingRoutes
 import io.ktor.client.HttpClient
@@ -68,7 +69,7 @@ private typealias TelemetryResult = AppResult<TelemetryDispatchPlan, TelemetryEr
 
 class VehicleTrackingRelaySseRealValkeyTest {
     @Test
-    fun `separate route nodes publish and receive the raw location SSE event`() =
+    fun `separate route nodes publish and receive batched location updates`() =
         testApplication {
             skipIfNoDocker()
             val valkey = GenericContainer(DockerImageName.parse("valkey/valkey:9.2.0-alpine")).withExposedPorts(6379)
@@ -115,6 +116,7 @@ class VehicleTrackingRelaySseRealValkeyTest {
                                     hubA,
                                     testAccessTokenSessionValidator(),
                                     FakeIdempotencyStore(),
+                                    isUserEmailVerified = { true },
                                 )
                             }
                         }
@@ -125,6 +127,7 @@ class VehicleTrackingRelaySseRealValkeyTest {
                                     hubB,
                                     testAccessTokenSessionValidator(),
                                     FakeIdempotencyStore(),
+                                    isUserEmailVerified = { true },
                                 )
                             }
                         }
@@ -174,8 +177,8 @@ class VehicleTrackingRelaySseRealValkeyTest {
                                 }
                             assertEquals(HttpStatusCode.Accepted, response.status)
 
-                            val nodeAEvent = nodeAEvents.receiveLocationEvent()
-                            val nodeBEvent = nodeBEvents.receiveLocationEvent()
+                            val nodeAEvent = nodeAEvents.receiveUpdatesEvent()
+                            val nodeBEvent = nodeBEvents.receiveUpdatesEvent()
                             val publishedUpdate = publisherService.publishedUpdates.single()
                             val expectedResponse =
                                 VehicleLocationResponseDto(
@@ -184,17 +187,33 @@ class VehicleTrackingRelaySseRealValkeyTest {
                                     longitude = publishedUpdate.longitude,
                                     recordedAt = publishedUpdate.recordedAt.toString(),
                                 )
-                            assertEquals("location", nodeAEvent.event)
-                            assertEquals("location", nodeBEvent.event)
-                            val decodedResponse =
-                                Json.decodeFromString<VehicleLocationResponseDto>(requireNotNull(nodeAEvent.data))
-                            assertEquals(expectedResponse, decodedResponse)
+                            assertEquals("updates", nodeAEvent.event)
+                            assertEquals("updates", nodeBEvent.event)
+                            val nodeAData = requireNotNull(nodeAEvent.data)
+                            val decodedBatch = Json.decodeFromString<VehicleLocationBatchResponseDto>(nodeAData)
+                            assertEquals(listOf(expectedResponse), decodedBatch.positions)
+                            assertEquals(emptyList(), decodedBatch.offlineVehicleIds)
+                            val decodedResponse = decodedBatch.positions.single()
                             assertEquals(publishedUpdate.recordedAt, Instant.parse(decodedResponse.recordedAt))
                             assertEquals(nodeAEvent.data, nodeBEvent.data)
-                            assertEquals(1, relayA.publishedCount)
-                            assertEquals(1, relayA.receivedCount)
+                            withTimeout(RELAY_TIMEOUT) {
+                                while (
+                                    relayA.publishedCount < 2 ||
+                                    relayA.receivedCount < 2 ||
+                                    relayB.receivedCount < 2
+                                ) {
+                                    delay(50)
+                                }
+                            }
+                            assertEquals(2, relayA.publishedCount)
+                            assertEquals(2, relayA.receivedCount)
                             assertEquals(0, relayB.publishedCount)
-                            assertEquals(1, relayB.receivedCount)
+                            assertEquals(2, relayB.receivedCount)
+                            withTimeout(RELAY_TIMEOUT) {
+                                while (delegateB.lastKnownLocation(publishedUpdate.vehicleId) != publishedUpdate) {
+                                    delay(50)
+                                }
+                            }
                             assertEquals(publishedUpdate, delegateB.lastKnownLocation(publishedUpdate.vehicleId))
                         } finally {
                             streams.forEach { it.cancelAndJoin() }
@@ -234,9 +253,9 @@ class VehicleTrackingRelaySseRealValkeyTest {
         }
     }
 
-    private suspend fun Channel<ServerSentEvent>.receiveLocationEvent(): ServerSentEvent =
+    private suspend fun Channel<ServerSentEvent>.receiveUpdatesEvent(): ServerSentEvent =
         withTimeout(RELAY_TIMEOUT) {
-            receiveAsFlow().first { it.event == "location" }
+            receiveAsFlow().first { it.event == "updates" }
         }
 
     private suspend fun awaitSubscriberCount(
@@ -316,16 +335,18 @@ class VehicleTrackingRelaySseRealValkeyTest {
             private set
 
         override suspend fun prepareTelemetry(
-            vendorUserId: Int,
+            vendorUserId: Long,
+            sessionFamilyId: String,
             points: List<TelemetryPoint>,
         ): AppResult<TelemetryDispatchPlan, TelemetryError> =
             AppResult.Success(
                 TelemetryDispatchPlan(
                     vehicleId = 42,
+                    assignmentId = 9,
                     companyId = 7,
                     sharesLocationWithCustomers = true,
                     updates =
-                        points.map { point ->
+                        points.mapIndexed { index, point ->
                             VehicleLocationUpdate(
                                 vehicleId = 42,
                                 vendorUserId = vendorUserId,
@@ -334,6 +355,7 @@ class VehicleTrackingRelaySseRealValkeyTest {
                                 recordedAt = point.recordedAt,
                                 cellId = cellIndexer.cellFor(point.latitude, point.longitude),
                                 assignmentId = 9,
+                                locationSequence = index + 1L,
                                 sharesLocationWithCustomers = true,
                             )
                         },
@@ -347,7 +369,8 @@ class VehicleTrackingRelaySseRealValkeyTest {
 
     private object UnusedVehicleTrackingService : VehicleTrackingService {
         override suspend fun prepareTelemetry(
-            vendorUserId: Int,
+            vendorUserId: Long,
+            sessionFamilyId: String,
             points: List<TelemetryPoint>,
         ): TelemetryResult = AppResult.Error(TelemetryError.NOT_LINKED_TO_VEHICLE)
 

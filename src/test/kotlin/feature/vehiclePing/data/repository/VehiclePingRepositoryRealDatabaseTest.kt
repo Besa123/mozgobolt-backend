@@ -75,7 +75,7 @@ class VehiclePingRepositoryRealDatabaseTest {
                         .selectAll()
                         .where {
                             (VehiclePingsTable.vehicleId eq vehicleId) and
-                                (VehiclePingsTable.buyerUserId eq 1)
+                                (VehiclePingsTable.buyerUserId eq 1L)
                         }.count()
                 },
             )
@@ -93,7 +93,7 @@ class VehiclePingRepositoryRealDatabaseTest {
             val missingVehicleFailure =
                 assertFails {
                     harness.tx.transactional {
-                        harness.pingRepository.recordLatest(Int.MAX_VALUE, buyerUserId = 1, sentAt = sentAt)
+                        harness.pingRepository.recordLatest(Long.MAX_VALUE, buyerUserId = 1, sentAt = sentAt)
                     }
                 }
             assertSqlState(missingVehicleFailure, "23503")
@@ -103,7 +103,7 @@ class VehiclePingRepositoryRealDatabaseTest {
                     harness.tx.transactional {
                         harness.pingRepository.recordLatest(
                             vehicleId,
-                            buyerUserId = Int.MAX_VALUE,
+                            buyerUserId = Long.MAX_VALUE,
                             sentAt = sentAt,
                         )
                     }
@@ -118,7 +118,7 @@ class VehiclePingRepositoryRealDatabaseTest {
                         .selectAll()
                         .where {
                             (VehiclePingsTable.vehicleId eq vehicleId) and
-                                (VehiclePingsTable.buyerUserId eq 1)
+                                (VehiclePingsTable.buyerUserId eq 1L)
                         }.count()
                 },
             )

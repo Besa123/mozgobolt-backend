@@ -5,6 +5,7 @@
 package com.mozgobolt.loadtest
 
 import com.mozgobolt.feature.vehicleTracking.domain.model.GeoPoint
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
@@ -12,10 +13,11 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asFlow
+import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.flow.emitAll
 import kotlinx.coroutines.flow.flow
-import kotlinx.coroutines.flow.launchIn
 import kotlinx.coroutines.flow.onEach
+import kotlinx.coroutines.flow.takeWhile
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
@@ -47,6 +49,16 @@ internal data class LiveWatch(
     val map: StateFlow<LiveMapState>,
 )
 
+/** Collects one SSE connection and returns when its server explicitly requests a fresh snapshot. */
+internal suspend fun Flow<LiveFeedEvent>.collectUntilReconnect(onEvent: (LiveFeedEvent) -> Unit): Boolean {
+    var reconnectRequested = false
+    onEach { event ->
+        if (event is LiveFeedEvent.Reconnect) reconnectRequested = true
+        onEvent(event)
+    }.takeWhile { event -> event !is LiveFeedEvent.Reconnect }.collect()
+    return reconnectRequested
+}
+
 private data class WatchPlan(
     val center: GeoPoint,
     val watchFor: Duration,
@@ -60,7 +72,7 @@ private data class WatchPlan(
  */
 internal class ViewerCrowd(
     private val viewers: List<Viewer>,
-    private val apis: List<LiveApi>,
+    private val apis: List<LiveFeedApi>,
     private val sink: ObservationSink,
     private val radiusKm: Double,
     /** Mean time one map stays open before the buyer closes it; `null` keeps every map open for the whole run. */
@@ -88,17 +100,25 @@ internal class ViewerCrowd(
 
     /** Compares every currently open map with the fleet's final positions, once the fleet has stopped. */
     fun checkFinalMaps() {
-        viewers.mapNotNull { it.live.value }.forEach { watch ->
+        var staticViewersWithoutConnection = 0
+        viewers.forEach { viewer ->
+            val watch = viewer.live.value
+            if (watch == null) {
+                if (meanSession == null) staticViewersWithoutConnection++
+                return@forEach
+            }
             sink.record(Observation.MapChecked(watch.sessionId, CheckPhase.FINAL, watch.map.value))
+        }
+        if (staticViewersWithoutConnection > 0) {
+            sink.record(
+                Observation.FunctionalFailure(
+                    "$staticViewersWithoutConnection static viewer(s) had no open live connection at the final check",
+                ),
+            )
         }
     }
 
-    private fun randomFor(viewer: Viewer) =
-        Random(
-            seed xor
-                viewer.buyer.credentials.userId
-                    .toLong(),
-        )
+    private fun randomFor(viewer: Viewer) = Random(seed xor viewer.buyer.credentials.userId)
 
     private fun Viewer.plans(random: Random): Flow<WatchPlan> =
         flow {
@@ -122,49 +142,61 @@ internal class ViewerCrowd(
         meanSession?.let { (it * -ln(1.0 - random.nextDouble())).coerceAtLeast(MIN_SESSION) } ?: Duration.INFINITE
 
     private suspend fun Viewer.watch(
-        api: LiveApi,
+        api: LiveFeedApi,
         plan: WatchPlan,
     ) = coroutineScope {
-        val sessionId = sessionIds.incrementAndGet()
         val map = MutableStateFlow(LiveMapState.EMPTY)
-        sink.record(
-            Observation.ViewerConnecting(
-                sessionId = sessionId,
-                center = plan.center,
-                radiusKm = radiusKm,
-                at = TimeSource.Monotonic.markNow(),
-                nodeName = api.nodeName,
-            ),
-        )
-
-        val feed =
-            api
-                .liveFeed(buyer, plan.center, radiusKm)
-                .onEach { event ->
+        try {
+            withTimeoutOrNull(plan.watchFor) {
+                while (true) {
+                    val sessionId = sessionIds.incrementAndGet()
                     sink.record(
-                        Observation.ViewerEventReceived(
+                        Observation.ViewerConnecting(
                             sessionId = sessionId,
-                            event = event,
+                            center = plan.center,
+                            radiusKm = radiusKm,
                             at = TimeSource.Monotonic.markNow(),
                             nodeName = api.nodeName,
                         ),
                     )
-                    map.update { it.apply(event) }
-                }.launchIn(this)
-        val settledCheck =
-            launch {
-                delay(MAP_SETTLE_DELAY)
-                sink.record(Observation.MapChecked(sessionId, CheckPhase.SETTLED, map.value))
+                    var settledCheck: Job? = null
+                    val reconnectRequested =
+                        try {
+                            api.liveFeed(buyer, plan.center, radiusKm).collectUntilReconnect { event ->
+                                sink.record(
+                                    Observation.ViewerEventReceived(
+                                        sessionId = sessionId,
+                                        event = event,
+                                        at = TimeSource.Monotonic.markNow(),
+                                        nodeName = api.nodeName,
+                                    ),
+                                )
+                                map.update { it.apply(event) }
+                                if (event is LiveFeedEvent.Connected) {
+                                    live.value = LiveWatch(sessionId, map)
+                                    settledCheck =
+                                        launch {
+                                            delay(MAP_SETTLE_DELAY)
+                                            sink.record(
+                                                Observation.MapChecked(
+                                                    sessionId = sessionId,
+                                                    phase = CheckPhase.SETTLED,
+                                                    map = map.value,
+                                                ),
+                                            )
+                                        }
+                                }
+                            }
+                        } finally {
+                            live.value = null
+                            settledCheck?.cancel()
+                            sink.record(Observation.ViewerLeft(sessionId))
+                        }
+                    if (!reconnectRequested) return@withTimeoutOrNull
+                }
             }
-        live.value = LiveWatch(sessionId, map)
-
-        try {
-            withTimeoutOrNull(plan.watchFor) { feed.join() }
         } finally {
             live.value = null
-            settledCheck.cancel()
-            feed.cancel()
-            sink.record(Observation.ViewerLeft(sessionId))
         }
     }
 }

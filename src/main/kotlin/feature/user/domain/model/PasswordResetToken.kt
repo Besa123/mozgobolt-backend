@@ -7,8 +7,8 @@ package com.mozgobolt.feature.user.domain.model
 import java.time.Instant
 
 data class PasswordResetToken(
-    val id: Int,
-    val userId: Int,
+    val id: Long,
+    val userId: Long,
     val token: String,
     val expiresAt: Instant,
     val used: Boolean,

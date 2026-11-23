@@ -13,7 +13,7 @@ enum class UserEmailType {
 
 data class UserEmailOutboxDelivery(
     val id: Long,
-    val userId: Int,
+    val userId: Long,
     val recipientEmail: String,
     val type: UserEmailType,
     val tokenHash: String,
@@ -24,7 +24,7 @@ data class UserEmailOutboxDelivery(
 )
 
 internal fun userEmailOutboxEncryptionContext(
-    userId: Int,
+    userId: Long,
     type: UserEmailType,
     tokenHash: String,
 ): String = "user-email-outbox-v1:$userId:${type.name}:$tokenHash"

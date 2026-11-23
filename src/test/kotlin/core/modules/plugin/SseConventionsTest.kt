@@ -4,11 +4,29 @@
 
 package com.mozgobolt.core.modules.plugin
 
+import io.ktor.client.request.get
+import io.ktor.http.HttpHeaders
+import io.ktor.http.HttpStatusCode
+import io.ktor.server.application.install
+import io.ktor.server.response.respondText
+import io.ktor.server.routing.get
+import io.ktor.server.sse.SSE
+import io.ktor.server.sse.sse
+import io.ktor.server.testing.testApplication
+import io.ktor.sse.ServerSentEvent
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.runTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFalse
+import kotlin.test.assertNull
+import kotlin.test.assertTrue
 import kotlin.time.Duration.Companion.minutes
 import kotlin.time.Duration.Companion.seconds
 
@@ -56,4 +74,128 @@ class SseConventionsTest {
 
             assertEquals(1, reconnectEventsSent)
         }
+
+    @Test
+    fun `SseConnectionLimiter enforces maxPerUser and maxTotal and releases cleanly`() {
+        val limiter = SseConnectionLimiter(maxPerUser = 2, maxTotal = 3)
+
+        assertTrue(limiter.tryAcquire(userId = 1))
+        assertTrue(limiter.tryAcquire(userId = 1))
+        assertFalse(limiter.tryAcquire(userId = 1))
+        assertTrue(limiter.tryAcquire(userId = 2))
+        assertFalse(limiter.tryAcquire(userId = 3))
+
+        limiter.release(userId = 1)
+        assertTrue(limiter.tryAcquire(userId = 3))
+        limiter.release(userId = 999)
+        limiter.release(userId = 1)
+        limiter.release(userId = 2)
+        limiter.release(userId = 3)
+        assertTrue(limiter.tryAcquire(userId = 1))
+    }
+
+    @Test
+    fun `SseConnectionLimiter survives high-concurrency contention without leaking or exceeding maxPerUser`() =
+        runBlocking {
+            val limiter = SseConnectionLimiter(maxPerUser = 3, maxTotal = 50)
+            val successes =
+                coroutineScope {
+                    (1..200)
+                        .map {
+                            async(Dispatchers.Default) {
+                                if (limiter.tryAcquire(userId = 42)) {
+                                    delay(5)
+                                    limiter.release(userId = 42)
+                                    true
+                                } else {
+                                    false
+                                }
+                            }
+                        }.awaitAll()
+                }
+            assertTrue(successes.any { it })
+            assertTrue(limiter.tryAcquire(userId = 42))
+            assertTrue(limiter.tryAcquire(userId = 42))
+            assertTrue(limiter.tryAcquire(userId = 42))
+            assertFalse(limiter.tryAcquire(userId = 42))
+        }
+
+    @Test
+    fun `runSseCollectionWithReconnectWarning applies injected jitter before firing`() =
+        runTest {
+            var reconnectEventsSent = 0
+
+            runSseCollectionWithReconnectWarning(
+                remainingTokenValidity = 90.seconds,
+                sendReconnectEvent = { reconnectEventsSent++ },
+                jitterProvider = { 10.seconds },
+            ) {
+                // Lead time (60s) + jitter (10s) => fires at 90s - 70s = 20s.
+                delay(19.seconds)
+                assertEquals(0, reconnectEventsSent)
+                delay(2.seconds)
+                assertEquals(1, reconnectEventsSent)
+            }
+        }
+
+    @Test
+    fun `runSseCollectionWithReconnectWarning clamps delay to zero when remaining validity is small`() =
+        runTest {
+            var reconnectEventsSent = 0
+
+            runSseCollectionWithReconnectWarning(
+                remainingTokenValidity = 30.seconds,
+                sendReconnectEvent = { reconnectEventsSent++ },
+                jitterProvider = { 15.seconds },
+            ) {
+                delay(1.seconds)
+                assertEquals(1, reconnectEventsSent)
+            }
+        }
+
+    @Test
+    fun `configureSseResponseHeaders sets X-Accel-Buffering and Cache-Control only on SSE responses`() =
+        testApplication {
+            install(SSE)
+            routing {
+                configureSseResponseHeaders()
+                sse("/live") {
+                    send(ServerSentEvent(data = "ok"))
+                }
+                get("/limited") {
+                    call.respondText("too many", status = HttpStatusCode.TooManyRequests)
+                }
+            }
+
+            val sseResponse = client.get("/live")
+            assertEquals(HttpStatusCode.OK, sseResponse.status)
+            assertEquals(
+                listOf(SSE_VALUE_ACCEL_BUFFERING),
+                sseResponse.headers.getAll(SSE_HEADER_ACCEL_BUFFERING),
+            )
+            assertTrue(
+                sseResponse.headers
+                    .getAll(HttpHeaders.CacheControl)
+                    .orEmpty()
+                    .any { it.contains(SSE_VALUE_CACHE_CONTROL) },
+            )
+
+            val limitedResponse = client.get("/limited")
+            assertEquals(HttpStatusCode.TooManyRequests, limitedResponse.status)
+            assertNull(limitedResponse.headers[SSE_HEADER_ACCEL_BUFFERING])
+            assertTrue(
+                limitedResponse.headers
+                    .getAll(HttpHeaders.CacheControl)
+                    .orEmpty()
+                    .none { it.contains(SSE_VALUE_CACHE_CONTROL) },
+            )
+        }
+
+    @Test
+    fun `defaultSseRetryMillis stays within configured bounds`() {
+        repeat(50) {
+            val retry = defaultSseRetryMillis()
+            assertTrue(retry in SSE_RETRY_MIN_MILLIS..SSE_RETRY_MAX_MILLIS)
+        }
+    }
 }

@@ -4,20 +4,27 @@
 
 package com.mozgobolt.feature.savedLocation.data.repository
 
+import com.mozgobolt.core.domain.pagination.IdKeysetCursor
+import com.mozgobolt.core.domain.pagination.PageResult
+import com.mozgobolt.core.domain.pagination.pageResultFromOversized
 import com.mozgobolt.feature.savedLocation.data.database.UserSavedLocationEntity
 import com.mozgobolt.feature.savedLocation.data.database.UserSavedLocationsTable
 import com.mozgobolt.feature.savedLocation.data.mapper.toUserSavedLocation
 import com.mozgobolt.feature.savedLocation.domain.SavedLocationRepository
 import com.mozgobolt.feature.savedLocation.domain.model.UserSavedLocation
+import org.jetbrains.exposed.v1.core.SortOrder
 import org.jetbrains.exposed.v1.core.eq
+import org.jetbrains.exposed.v1.core.greater
 import org.jetbrains.exposed.v1.core.inList
+import org.jetbrains.exposed.v1.jdbc.andWhere
 import org.jetbrains.exposed.v1.jdbc.deleteWhere
+import org.jetbrains.exposed.v1.jdbc.selectAll
 import java.math.BigDecimal
 import java.time.Instant
 
 class SavedLocationRepositoryI : SavedLocationRepository {
     override suspend fun create(
-        userId: Int,
+        userId: Long,
         label: String,
         latitude: Double,
         longitude: Double,
@@ -35,18 +42,38 @@ class SavedLocationRepositoryI : SavedLocationRepository {
         return entity.toUserSavedLocation()
     }
 
-    override suspend fun findById(id: Int): UserSavedLocation? =
+    override suspend fun findById(id: Long): UserSavedLocation? =
         UserSavedLocationEntity.findById(id)?.toUserSavedLocation()
 
-    override suspend fun findAllForUser(userId: Int): List<UserSavedLocation> =
+    override suspend fun findAllForUser(userId: Long): List<UserSavedLocation> =
         UserSavedLocationEntity
             .find { UserSavedLocationsTable.userId eq userId }
             .map { it.toUserSavedLocation() }
 
-    override suspend fun delete(id: Int): Boolean =
+    override suspend fun findPageForUser(
+        userId: Long,
+        limit: Int,
+        cursor: IdKeysetCursor?,
+    ): PageResult<UserSavedLocation> {
+        val query =
+            UserSavedLocationsTable
+                .selectAll()
+                .where { UserSavedLocationsTable.userId eq userId }
+        cursor?.let { seek ->
+            query.andWhere { UserSavedLocationsTable.id greater seek.id }
+        }
+        val rows =
+            query
+                .orderBy(UserSavedLocationsTable.id to SortOrder.ASC)
+                .limit(limit + 1)
+                .map { it.toUserSavedLocation() }
+        return pageResultFromOversized(rows, limit)
+    }
+
+    override suspend fun delete(id: Long): Boolean =
         UserSavedLocationsTable.deleteWhere { UserSavedLocationsTable.id eq id } > 0
 
-    override suspend fun findAllForUsers(userIds: Collection<Int>): List<UserSavedLocation> {
+    override suspend fun findAllForUsers(userIds: Collection<Long>): List<UserSavedLocation> {
         if (userIds.isEmpty()) return emptyList()
         return UserSavedLocationEntity
             .find { UserSavedLocationsTable.userId inList userIds }

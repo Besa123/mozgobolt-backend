@@ -4,30 +4,30 @@
 
 package com.mozgobolt.feature.proximityNotification.data.database
 
+import com.mozgobolt.core.database.timestamptz
 import com.mozgobolt.feature.savedLocation.data.database.UserSavedLocationsTable
 import com.mozgobolt.feature.user.data.database.UsersTable
 import com.mozgobolt.feature.vehicle.data.database.VehiclesTable
 import org.jetbrains.exposed.v1.core.ReferenceOption
-import org.jetbrains.exposed.v1.core.dao.id.IntIdTable
-import org.jetbrains.exposed.v1.javatime.timestamp
+import org.jetbrains.exposed.v1.core.dao.id.LongIdTable
 
-data object ProximityNotificationsTable : IntIdTable("proximity_notifications") {
+data object ProximityNotificationsTable : LongIdTable("proximity_notifications") {
     val buyerUserId =
-        integer("buyer_user_id").references(
+        long("buyer_user_id").references(
             UsersTable.id,
             onDelete = ReferenceOption.CASCADE,
             onUpdate = ReferenceOption.RESTRICT,
         )
     val savedLocationId =
-        integer("saved_location_id")
+        long("saved_location_id")
     val vehicleId =
-        integer("vehicle_id").references(
+        long("vehicle_id").references(
             VehiclesTable.id,
             onDelete = ReferenceOption.CASCADE,
             onUpdate = ReferenceOption.RESTRICT,
         )
     val currentlyInside = bool("currently_inside")
-    val lastAttemptedAt = timestamp("last_attempted_at")
+    val lastAttemptedAt = timestamptz("last_attempted_at")
 
     init {
         foreignKey(

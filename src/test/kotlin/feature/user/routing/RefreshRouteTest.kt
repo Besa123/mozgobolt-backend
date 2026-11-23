@@ -48,7 +48,7 @@ class RefreshRouteTest {
             val response = postJson(AuthPaths.REFRESH, """{"refreshToken":"garbage"}""")
 
             assertEquals(HttpStatusCode.Unauthorized, response.status)
-            assertEquals("INVALID_CREDENTIALS", response.errorBody().error)
+            assertEquals("INVALID_CREDENTIALS", response.errorBody().code)
         }
 
     @Test
@@ -62,7 +62,7 @@ class RefreshRouteTest {
             val response = postJson(AuthPaths.REFRESH, """{"refreshToken":"stolen-token"}""")
 
             assertEquals(HttpStatusCode.Unauthorized, response.status)
-            assertEquals("TOKEN_REUSE_DETECTED", response.errorBody().error)
+            assertEquals("TOKEN_REUSE_DETECTED", response.errorBody().code)
         }
 
     @Test
@@ -75,7 +75,7 @@ class RefreshRouteTest {
             val response = postJson(AuthPaths.REFRESH, """{"refreshToken":""}""")
 
             assertEquals(HttpStatusCode.BadRequest, response.status)
-            assertEquals("VALIDATION_FAILED", response.errorBody().error)
+            assertEquals("VALIDATION_FAILED", response.errorBody().code)
         }
 
     @Test

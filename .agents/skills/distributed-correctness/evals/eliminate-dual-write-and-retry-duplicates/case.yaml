@@ -1,0 +1,4 @@
+schema_version: "1.1"
+name: eliminate-dual-write-and-retry-duplicates
+expected_outcome: |
+  Eliminates dual writes with a transactional outbox (or WAL CDC) plus idempotent consumers, specifies end-to-end client-generated idempotency keys stored atomically in the same DB transaction with payload fingerprinting and concurrent-in-flight protection, removes multi-layer retry amplification (3^3 = 27x) in favor of single-layer capped exponential backoff with jitter, and specifies a read-your-writes mechanism (leader routing or cursor/LSN watermark) for GET /orders after POST /orders.

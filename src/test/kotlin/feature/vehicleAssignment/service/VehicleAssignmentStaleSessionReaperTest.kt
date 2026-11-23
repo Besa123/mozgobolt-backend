@@ -7,9 +7,12 @@ package com.mozgobolt.feature.vehicleAssignment.service
 import com.mozgobolt.core.database.TransactionOutcome
 import com.mozgobolt.core.database.TransactionalRunner
 import com.mozgobolt.core.utility.ApplicationBackgroundScope
+import com.mozgobolt.feature.company.domain.model.CompanyRole
 import com.mozgobolt.feature.sync.domain.model.SyncEntityType
 import com.mozgobolt.feature.sync.domain.model.SyncOperation
 import com.mozgobolt.feature.sync.routing.FakeSyncService
+import com.mozgobolt.feature.vehicle.service.FakeCompanyMembershipRepository
+import com.mozgobolt.feature.vehicle.service.FakeVehicleRepository
 import com.mozgobolt.feature.vehicleAssignment.domain.VehicleAssignmentRepository
 import com.mozgobolt.feature.vehicleAssignment.domain.model.ActiveVehicleAssignment
 import com.mozgobolt.feature.vehicleAssignment.domain.model.VehicleAssignment
@@ -22,17 +25,98 @@ import kotlinx.coroutines.runBlocking
 import java.time.Instant
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
 import kotlin.test.assertTrue
 import kotlin.time.Duration
+import kotlin.time.Duration.Companion.hours
+import kotlin.time.Duration.Companion.milliseconds
+import kotlin.time.Duration.Companion.nanoseconds
 
 class VehicleAssignmentStaleSessionReaperTest {
     @Test
+    fun `nonpositive or infinite reaper windows are rejected`() =
+        runBlocking<Unit> {
+            val backgroundScope = ApplicationBackgroundScope()
+            val repository = FakeVehicleAssignmentRepository(emptyList())
+            val vehicleRepository = FakeVehicleRepository()
+            val membershipRepository = FakeCompanyMembershipRepository()
+            val syncService = FakeSyncService()
+            val hub = RecordingVehicleLocationHub()
+
+            fun reaper(
+                checkInterval: Duration = 1.hours,
+                inactivityWindow: Duration = 12.hours,
+            ) = VehicleAssignmentStaleSessionReaper(
+                vehicleAssignmentRepository = repository,
+                vehicleRepository = vehicleRepository,
+                membershipRepository = membershipRepository,
+                syncService = syncService,
+                hub = hub,
+                tx = InlineTransactionalRunner,
+                backgroundScope = backgroundScope,
+                checkInterval = checkInterval,
+                inactivityWindow = inactivityWindow,
+            )
+
+            try {
+                assertFailsWith<IllegalArgumentException> { reaper(checkInterval = Duration.ZERO) }
+                assertFailsWith<IllegalArgumentException> { reaper(checkInterval = Duration.INFINITE) }
+                assertFailsWith<IllegalArgumentException> { reaper(inactivityWindow = Duration.ZERO) }
+                assertFailsWith<IllegalArgumentException> { reaper(inactivityWindow = Duration.INFINITE) }
+            } finally {
+                backgroundScope.cancel()
+            }
+        }
+
+    @Test
+    fun `stale cutoff uses the repository database clock`() {
+        runBlocking {
+            val databaseTime = Instant.parse("2026-01-01T12:00:00Z")
+            val repository = FakeVehicleAssignmentRepository(emptyList(), databaseTime = databaseTime)
+            val vehicleRepository = FakeVehicleRepository()
+            val membershipRepository = FakeCompanyMembershipRepository()
+            val backgroundScope = ApplicationBackgroundScope()
+            val reaper =
+                VehicleAssignmentStaleSessionReaper(
+                    vehicleAssignmentRepository = repository,
+                    vehicleRepository = vehicleRepository,
+                    membershipRepository = membershipRepository,
+                    syncService = FakeSyncService(),
+                    hub = RecordingVehicleLocationHub(),
+                    tx = InlineTransactionalRunner,
+                    backgroundScope = backgroundScope,
+                    inactivityWindow = 1.nanoseconds,
+                )
+
+            try {
+                assertEquals(0, reaper.expireStaleAssignments())
+                assertEquals(databaseTime.minusNanos(1), repository.lastRequestedCutoff)
+            } finally {
+                backgroundScope.cancel()
+            }
+        }
+    }
+
+    @Test
     fun `successful stale assignment cleanup records sync and clears its live location`() {
         runBlocking {
+            val vehicleRepository = FakeVehicleRepository()
+            val vehicle =
+                checkNotNull(
+                    vehicleRepository.create(
+                        companyId = 1,
+                        label = "Test vehicle",
+                        licensePlate = "STALE-1",
+                    ),
+                )
+            val membershipRepository = FakeCompanyMembershipRepository()
+            membershipRepository.seed(companyId = 1, userId = 8, role = CompanyRole.MEMBER)
+            membershipRepository.seed(companyId = 1, userId = 9, role = CompanyRole.ADMIN)
+            membershipRepository.seed(companyId = 2, userId = 10, role = CompanyRole.ADMIN)
             val assignment =
                 VehicleAssignment(
                     id = 4,
-                    vehicleId = 12,
+                    vehicleId = vehicle.id,
                     vendorUserId = 8,
                     startedAt = Instant.EPOCH,
                 )
@@ -43,11 +127,13 @@ class VehicleAssignmentStaleSessionReaperTest {
             val reaper =
                 VehicleAssignmentStaleSessionReaper(
                     vehicleAssignmentRepository = repository,
+                    vehicleRepository = vehicleRepository,
+                    membershipRepository = membershipRepository,
                     syncService = syncService,
                     hub = hub,
                     tx = InlineTransactionalRunner,
                     backgroundScope = backgroundScope,
-                    inactivityWindow = Duration.ZERO,
+                    inactivityWindow = 1.milliseconds,
                 )
 
             try {
@@ -56,11 +142,11 @@ class VehicleAssignmentStaleSessionReaperTest {
                 assertEquals(1, endedCount)
                 assertEquals(listOf(assignment.id), repository.endedAssignmentIds)
                 assertEquals(100, repository.lastRequestedLimit)
-                assertEquals(1, syncService.recorded.size)
-                assertEquals(SyncEntityType.VEHICLE_ASSIGNMENT, syncService.recorded.single().entityType)
-                assertEquals(SyncOperation.UPSERT, syncService.recorded.single().operation)
-                assertEquals(assignment.id, syncService.recorded.single().entityId)
-                assertEquals(listOf(assignment.vehicleId to assignment.id), hub.endedAssignments)
+                assertEquals(listOf(8L, 9L), syncService.recorded.map { it.userId })
+                assertTrue(syncService.recorded.all { it.entityType == SyncEntityType.VEHICLE_ASSIGNMENT })
+                assertTrue(syncService.recorded.all { it.operation == SyncOperation.UPSERT })
+                assertTrue(syncService.recorded.all { it.entityId == assignment.id })
+                assertEquals(listOf(vehicle.id to assignment.id), hub.endedAssignments)
             } finally {
                 backgroundScope.cancel()
             }
@@ -70,10 +156,21 @@ class VehicleAssignmentStaleSessionReaperTest {
     @Test
     fun `a concurrent assignment end is not recorded or notified twice`() {
         runBlocking {
+            val vehicleRepository = FakeVehicleRepository()
+            val vehicle =
+                checkNotNull(
+                    vehicleRepository.create(
+                        companyId = 1,
+                        label = "Test vehicle",
+                        licensePlate = "STALE-2",
+                    ),
+                )
+            val membershipRepository = FakeCompanyMembershipRepository()
+            membershipRepository.seed(companyId = 1, userId = 8, role = CompanyRole.MEMBER)
             val assignment =
                 VehicleAssignment(
                     id = 4,
-                    vehicleId = 12,
+                    vehicleId = vehicle.id,
                     vendorUserId = 8,
                     startedAt = Instant.EPOCH,
                 )
@@ -84,11 +181,13 @@ class VehicleAssignmentStaleSessionReaperTest {
             val reaper =
                 VehicleAssignmentStaleSessionReaper(
                     vehicleAssignmentRepository = repository,
+                    vehicleRepository = vehicleRepository,
+                    membershipRepository = membershipRepository,
                     syncService = syncService,
                     hub = hub,
                     tx = InlineTransactionalRunner,
                     backgroundScope = backgroundScope,
-                    inactivityWindow = Duration.ZERO,
+                    inactivityWindow = 1.milliseconds,
                 )
 
             try {
@@ -107,36 +206,60 @@ class VehicleAssignmentStaleSessionReaperTest {
 private class FakeVehicleAssignmentRepository(
     private val staleAssignments: List<VehicleAssignment>,
     private val endSucceeds: Boolean = true,
+    private val databaseTime: Instant = Instant.now(),
 ) : VehicleAssignmentRepository {
-    val endedAssignmentIds = mutableListOf<Int>()
+    val endedAssignmentIds = mutableListOf<Long>()
+    var lastRequestedCutoff: Instant? = null
+        private set
     var lastRequestedLimit: Int? = null
         private set
 
-    override suspend fun findActiveForVendor(vendorUserId: Int): VehicleAssignment? = error("not exercised")
+    override suspend fun currentDatabaseTime(): Instant = databaseTime
 
-    override suspend fun findActiveDetailsForVendor(vendorUserId: Int): ActiveVehicleAssignment? =
+    override suspend fun findActiveForVendor(vendorUserId: Long): VehicleAssignment? = error("not exercised")
+
+    override suspend fun findActiveDetailsForVendor(vendorUserId: Long): ActiveVehicleAssignment? =
         error("not exercised")
 
-    override suspend fun findActiveForVehicle(vehicleId: Int): VehicleAssignment? = error("not exercised")
+    override suspend fun findActiveForVehicle(vehicleId: Long): VehicleAssignment? = error("not exercised")
 
-    override suspend fun findAllForCompany(companyId: Int): List<VehicleAssignment> = error("not exercised")
+    override suspend fun findAllForCompany(companyId: Long): List<VehicleAssignment> = error("not exercised")
+
+    override suspend fun findAllForVendor(vendorUserId: Long): List<VehicleAssignment> =
+        staleAssignments.filter { it.vendorUserId == vendorUserId }.sortedBy(VehicleAssignment::id)
 
     override suspend fun findStaleActiveBefore(
         cutoff: Instant,
         limit: Int,
     ): List<VehicleAssignment> {
+        lastRequestedCutoff = cutoff
         lastRequestedLimit = limit
         return staleAssignments.take(limit)
     }
 
     override suspend fun startAssignment(
-        vehicleId: Int,
-        vendorUserId: Int,
+        vehicleId: Long,
+        vendorUserId: Long,
         startedAt: Instant,
     ): VehicleAssignment? = error("not exercised")
 
+    override suspend fun startAssignment(
+        vehicleId: Long,
+        vendorUserId: Long,
+        startedAt: Instant,
+        locationSharingConsentedAt: Instant?,
+    ): VehicleAssignment? = error("not exercised")
+
+    override suspend fun startAssignment(
+        vehicleId: Long,
+        vendorUserId: Long,
+        startedAt: Instant,
+        locationSharingConsentedAt: Instant?,
+        sessionFamilyId: String?,
+    ): VehicleAssignment? = error("not exercised")
+
     override suspend fun endAssignment(
-        id: Int,
+        id: Long,
         endedAt: Instant,
     ): Boolean {
         if (!endSucceeds) return false
@@ -146,21 +269,21 @@ private class FakeVehicleAssignmentRepository(
 }
 
 private class RecordingVehicleLocationHub : VehicleLocationHub {
-    val endedAssignments = mutableListOf<Pair<Int, Int>>()
+    val endedAssignments = mutableListOf<Pair<Long, Long>>()
 
     override fun publish(update: VehicleLocationUpdate) = error("not exercised")
 
-    override fun markOffline(vehicleId: Int) = error("use the assignment-scoped overload")
+    override fun markOffline(vehicleId: Long) = error("use the assignment-scoped overload")
 
     override fun markOffline(
-        vehicleId: Int,
-        assignmentId: Int,
+        vehicleId: Long,
+        assignmentId: Long,
     ): Boolean {
         endedAssignments += vehicleId to assignmentId
         return true
     }
 
-    override fun lastKnownLocation(vehicleId: Int): VehicleLocationUpdate? = error("not exercised")
+    override fun lastKnownLocation(vehicleId: Long): VehicleLocationUpdate? = error("not exercised")
 
     override fun subscribeNear(
         latitude: Double,

@@ -27,14 +27,17 @@ object LockoutPolicy {
     private val MAX_LOCKOUT_DURATION: Duration = Duration.ofMinutes(30)
     private val BASE_LOCKOUT_DURATION: Duration = Duration.ofMinutes(1)
 
-    /** Returns the progressive lockout expiry for [failedAttempts], or `null` before the threshold. */
-    fun calculateLockUntil(failedAttempts: Int): Instant? {
+    /** Returns the progressive lockout expiry relative to [now], or `null` before the threshold. */
+    fun calculateLockUntil(
+        failedAttempts: Int,
+        now: Instant,
+    ): Instant? {
         val attemptsOverThreshold = failedAttempts.coerceAtLeast(0) - MAX_ATTEMPTS_BEFORE_LOCK + 1
 
         return attemptsOverThreshold.takeIf { it > 0 }?.let { over ->
             val multiplier = 1L shl (over - 1).coerceAtMost(MAX_EXPONENT)
             val lockDuration = BASE_LOCKOUT_DURATION.multipliedBy(multiplier).coerceAtMost(MAX_LOCKOUT_DURATION)
-            Instant.now().plus(lockDuration)
+            now.plus(lockDuration)
         }
     }
 }

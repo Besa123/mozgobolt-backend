@@ -5,9 +5,13 @@
 package com.mozgobolt.core.data.push
 
 import com.google.firebase.messaging.AndroidConfig
+import com.google.firebase.messaging.ApnsConfig
+import com.google.firebase.messaging.Aps
 import com.google.firebase.messaging.FirebaseMessagingException
 import com.google.firebase.messaging.Message
 import com.google.firebase.messaging.MessagingErrorCode
+import com.mozgobolt.core.domain.push.PUSH_DATA_KEY_TYPE
+import com.mozgobolt.core.domain.push.PushEventType
 import com.mozgobolt.core.domain.push.PushNotificationSender
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
@@ -20,12 +24,23 @@ private val INVALID_TARGET_CODES = setOf(MessagingErrorCode.UNREGISTERED)
 private val TRANSIENT_CODES =
     setOf(MessagingErrorCode.UNAVAILABLE, MessagingErrorCode.INTERNAL, MessagingErrorCode.QUOTA_EXCEEDED)
 
-// A data-only message (no Notification block) isn't prioritized by FCM the way a notification
-// message is by default — both this app's push events (a buyer's ping, a vehicle entering a
-// watched area) are time-sensitive, so every send asks for high-priority delivery explicitly.
-// One immutable config, built once: AndroidConfig.Builder has no mutable state worth
-// re-allocating per call.
+// Pings and proximity alerts are time-sensitive, user-facing events. Sync wake-ups are explicitly
+// normal priority and collapsible: Android recommends normal priority for background data sync.
 private val HIGH_PRIORITY_ANDROID_CONFIG = AndroidConfig.builder().setPriority(AndroidConfig.Priority.HIGH).build()
+private val SYNC_ANDROID_CONFIG =
+    AndroidConfig
+        .builder()
+        .setPriority(AndroidConfig.Priority.NORMAL)
+        .setCollapseKey("sync")
+        .build()
+private val SYNC_APNS_CONFIG =
+    ApnsConfig
+        .builder()
+        .putHeader("apns-push-type", "background")
+        .putHeader("apns-priority", "5")
+        .putHeader("apns-collapse-id", "sync")
+        .setAps(Aps.builder().setContentAvailable(true).build())
+        .build()
 
 /**
  * The real FCM sender, backed by the official firebase-admin SDK (see [FcmMessageSender] for why
@@ -56,13 +71,16 @@ class FcmPushNotificationSender(
         installationId: String,
         data: Map<String, String>,
     ) {
-        val message =
+        val builder =
             Message
                 .builder()
                 .setFid(installationId)
                 .putAllData(data)
-                .setAndroidConfig(HIGH_PRIORITY_ANDROID_CONFIG)
-                .build()
+                .setAndroidConfig(androidConfigFor(data))
+        if (data[PUSH_DATA_KEY_TYPE] == PushEventType.SYNC_CHANGED.name) {
+            builder.setApnsConfig(SYNC_APNS_CONFIG)
+        }
+        val message = builder.build()
 
         try {
             runInterruptible(ioDispatcher) { messageSender.send(message) }
@@ -73,6 +91,16 @@ class FcmPushNotificationSender(
         }
     }
 }
+
+internal fun androidPriorityFor(data: Map<String, String>): AndroidConfig.Priority =
+    if (data[PUSH_DATA_KEY_TYPE] == PushEventType.SYNC_CHANGED.name) {
+        AndroidConfig.Priority.NORMAL
+    } else {
+        AndroidConfig.Priority.HIGH
+    }
+
+internal fun androidConfigFor(data: Map<String, String>): AndroidConfig =
+    if (androidPriorityFor(data) == AndroidConfig.Priority.NORMAL) SYNC_ANDROID_CONFIG else HIGH_PRIORITY_ANDROID_CONFIG
 
 private fun FirebaseMessagingException.toPushDeliveryException(): PushDeliveryException =
     messagingErrorCode.toPushDeliveryException(message ?: toString(), this)

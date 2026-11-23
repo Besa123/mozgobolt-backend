@@ -9,7 +9,7 @@ import kotlinx.serialization.Serializable
 
 @Serializable
 data class VehiclePingNotificationResponseDto(
-    val vehicleId: Int,
+    val vehicleId: Long,
     val sentAt: String,
     val latitude: Double,
     val longitude: Double,

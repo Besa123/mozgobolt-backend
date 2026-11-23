@@ -7,9 +7,18 @@ package com.mozgobolt.feature.vehicle.routing
 import com.mozgobolt.core.configureTestEnvironment
 import com.mozgobolt.core.data.idempotency.FakeIdempotencyStore
 import com.mozgobolt.core.domain.AppResult
+import com.mozgobolt.core.domain.pagination.IdKeysetCursor
+import com.mozgobolt.core.domain.pagination.PageResult
+import com.mozgobolt.core.domain.pagination.pageResultFromOversized
+import com.mozgobolt.core.domain.patch.PatchField
+import com.mozgobolt.core.domain.validation.ValidationCodes
 import com.mozgobolt.core.installTestModules
 import com.mozgobolt.core.routing.apiV1
+import com.mozgobolt.core.routing.dto.response.ProblemDetails
+import com.mozgobolt.core.routing.dto.response.ProblemFieldError
+import com.mozgobolt.core.routing.pagination.PaginatedResponseDto
 import com.mozgobolt.core.testAccessTokenFor
+import com.mozgobolt.core.testPaginationCursorCodec
 import com.mozgobolt.feature.user.domain.model.DriverContactInfo
 import com.mozgobolt.feature.user.routing.FakeUserService
 import com.mozgobolt.feature.user.routing.patchJson
@@ -17,6 +26,8 @@ import com.mozgobolt.feature.user.routing.postJson
 import com.mozgobolt.feature.vehicle.domain.VehicleService
 import com.mozgobolt.feature.vehicle.domain.model.Vehicle
 import com.mozgobolt.feature.vehicle.domain.model.VehicleError
+import com.mozgobolt.feature.vehicle.domain.model.VehiclePicture
+import com.mozgobolt.feature.vehicle.domain.model.VehicleUpdate
 import com.mozgobolt.feature.vehicle.routing.dto.response.CompanyVehicleResponseDto
 import com.mozgobolt.feature.vehicle.routing.dto.response.VehicleAvailability
 import com.mozgobolt.feature.vehicleAssignment.domain.VehicleAssignmentService
@@ -37,9 +48,14 @@ import io.ktor.server.routing.routing
 import io.ktor.server.testing.testApplication
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.jsonObject
+import java.nio.file.Files
+import java.nio.file.Path
 import java.time.Instant
+import java.util.UUID
 import kotlin.test.Test
+import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
+import kotlin.test.assertFalse
 import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
@@ -47,12 +63,12 @@ import kotlin.test.assertTrue
 class VehicleRoutesTest {
     internal class FakeVehicleService : VehicleService {
         data class UpdateVehicleCall(
-            val adminUserId: Int,
-            val companyId: Int,
-            val vehicleId: Int,
-            val licensePlate: String,
-            val pictureUrl: String?,
-            val clearPictureUrl: Boolean,
+            val adminUserId: Long,
+            val companyId: Long,
+            val vehicleId: Long,
+            val licensePlate: PatchField<String>,
+            val pictureUrl: PatchField<String>,
+            val expectedVersion: Long,
         )
 
         var createVehicleCallCount = 0
@@ -72,7 +88,7 @@ class VehicleRoutesTest {
         var lastUpdateVehicleCall: UpdateVehicleCall? = null
             private set
         var listCompanyVehiclesResult: AppResult<List<Vehicle>, VehicleError> = AppResult.Success(emptyList())
-        val listCompanyVehiclesCalls = mutableListOf<Pair<Int, Int>>()
+        val listCompanyVehiclesCalls = mutableListOf<Pair<Long, Long>>()
         var findVehicleResult: AppResult<Vehicle, VehicleError> = AppResult.Error(VehicleError.VEHICLE_NOT_FOUND)
         var findVehicleCallCount = 0
             private set
@@ -81,8 +97,12 @@ class VehicleRoutesTest {
         var archiveVehicleResult: AppResult<Unit, VehicleError> = AppResult.Success(Unit)
         var uploadVehiclePictureCallCount = 0
             private set
+        var lastUploadedFile: Path? = null
+            private set
+        var lastUploadedBytes: ByteArray? = null
+            private set
         var uploadVehiclePictureResult: AppResult<Vehicle, VehicleError> = createVehicleResult
-        var getVehiclePictureResult: AppResult<ByteArray, VehicleError> =
+        var getVehiclePictureResult: AppResult<VehiclePicture, VehicleError> =
             AppResult.Error(
                 VehicleError.VEHICLE_NOT_FOUND,
             )
@@ -90,8 +110,8 @@ class VehicleRoutesTest {
             private set
 
         override suspend fun createVehicle(
-            adminUserId: Int,
-            companyId: Int,
+            adminUserId: Long,
+            companyId: Long,
             label: String,
             licensePlate: String,
             pictureUrl: String?,
@@ -101,51 +121,77 @@ class VehicleRoutesTest {
         }
 
         override suspend fun updateVehicle(
-            adminUserId: Int,
-            companyId: Int,
-            vehicleId: Int,
-            licensePlate: String,
-            pictureUrl: String?,
-            clearPictureUrl: Boolean,
+            adminUserId: Long,
+            companyId: Long,
+            vehicleId: Long,
+            update: VehicleUpdate,
+            expectedVersion: Long,
         ): AppResult<Vehicle, VehicleError> {
             lastUpdateVehicleCall =
-                UpdateVehicleCall(adminUserId, companyId, vehicleId, licensePlate, pictureUrl, clearPictureUrl)
+                UpdateVehicleCall(
+                    adminUserId = adminUserId,
+                    companyId = companyId,
+                    vehicleId = vehicleId,
+                    licensePlate = update.licensePlate,
+                    pictureUrl = update.pictureUrl,
+                    expectedVersion = expectedVersion,
+                )
             return updateVehicleResult
         }
 
         override suspend fun listCompanyVehicles(
-            userId: Int,
-            companyId: Int,
-        ): AppResult<List<Vehicle>, VehicleError> {
+            userId: Long,
+            companyId: Long,
+            maxPageSize: Int,
+            cursor: IdKeysetCursor?,
+        ): AppResult<PageResult<Vehicle>, VehicleError> {
             listCompanyVehiclesCalls += userId to companyId
-            return listCompanyVehiclesResult
+            return listCompanyVehiclesResult.map { vehicles ->
+                val matching =
+                    vehicles
+                        .filter { cursor == null || it.id > cursor.id }
+                        .sortedBy(Vehicle::id)
+                        .take(maxPageSize + 1)
+                pageResultFromOversized(matching, maxPageSize)
+            }
         }
 
-        override suspend fun findVehicle(vehicleId: Int): AppResult<Vehicle, VehicleError> {
+        override suspend fun findVehicle(vehicleId: Long): AppResult<Vehicle, VehicleError> {
             findVehicleCallCount++
             return findVehicleResult
         }
 
         override suspend fun archiveVehicle(
-            adminUserId: Int,
-            companyId: Int,
-            vehicleId: Int,
+            adminUserId: Long,
+            companyId: Long,
+            vehicleId: Long,
         ): AppResult<Unit, VehicleError> {
             archiveVehicleCallCount++
             return archiveVehicleResult
         }
 
         override suspend fun uploadVehiclePicture(
-            adminUserId: Int,
-            companyId: Int,
-            vehicleId: Int,
-            rawBytes: ByteArray,
+            adminUserId: Long,
+            companyId: Long,
+            vehicleId: Long,
+            file: Path,
         ): AppResult<Vehicle, VehicleError> {
             uploadVehiclePictureCallCount++
+            lastUploadedFile = file
+            lastUploadedBytes = Files.readAllBytes(file)
             return uploadVehiclePictureResult
         }
 
-        override suspend fun getVehiclePicture(vehicleId: Int): AppResult<ByteArray, VehicleError> {
+        override suspend fun getVehiclePicture(vehicleId: Long): AppResult<ByteArray, VehicleError> =
+            getVehiclePictureResult.fold(
+                onSuccess = { picture -> AppResult.Success(picture.bytes) },
+                onError = { error -> AppResult.Error(error) },
+            )
+
+        override suspend fun getVehiclePictureForViewer(
+            viewerUserId: Long,
+            vehicleId: Long,
+        ): AppResult<VehiclePicture, VehicleError> {
             getVehiclePictureCallCount++
             return getVehiclePictureResult
         }
@@ -153,39 +199,45 @@ class VehicleRoutesTest {
 
     internal class FakeVehicleAssignmentService : VehicleAssignmentService {
         var activeAssignmentForVehicle: VehicleAssignment? = null
-        val findActiveForVehicleCalls = mutableListOf<Int>()
+        val findActiveForVehicleCalls = mutableListOf<Long>()
 
         override suspend fun link(
-            vendorUserId: Int,
-            vehicleId: Int,
+            vendorUserId: Long,
+            vehicleId: Long,
+            sessionFamilyId: String,
+            shareLocationWithCustomers: Boolean,
+            expectedCurrentAssignmentId: Long?,
         ): AppResult<VehicleAssignment, VehicleAssignmentError> = error("not exercised by this test")
 
         override suspend fun unlink(
-            vendorUserId: Int,
-            vehicleId: Int,
+            vendorUserId: Long,
+            vehicleId: Long,
         ): AppResult<Unit, VehicleAssignmentError> = error("not exercised by this test")
 
         override suspend fun endActiveAssignment(
-            adminUserId: Int,
-            vehicleId: Int,
+            adminUserId: Long,
+            vehicleId: Long,
         ): AppResult<Unit, VehicleAssignmentError> = error("not exercised by this test")
 
         override suspend fun endActiveAssignmentForVendorInCompany(
-            vendorUserId: Int,
-            companyId: Int,
+            vendorUserId: Long,
+            companyId: Long,
         ) = error("not exercised by this test")
 
-        override suspend fun endAllActiveAssignmentsForCompany(companyId: Int) = error("not exercised by this test")
+        override suspend fun endAllActiveAssignmentsForCompany(companyId: Long) = error("not exercised by this test")
 
-        override suspend fun findAllForCompany(companyId: Int) = error("not exercised by this test")
+        override suspend fun findAllForCompany(companyId: Long) = error("not exercised by this test")
 
         override fun notifyEndedAssignments(assignments: List<VehicleAssignment>) = Unit
 
-        override suspend fun findActiveForVendor(vendorUserId: Int): VehicleAssignment? = null
+        override suspend fun findActiveForVendor(vendorUserId: Long): VehicleAssignment? = null
 
-        override suspend fun findActiveDetailsForVendor(vendorUserId: Int): ActiveVehicleAssignment? = null
+        override suspend fun findActiveDetailsForVendor(
+            vendorUserId: Long,
+            sessionFamilyId: String?,
+        ): ActiveVehicleAssignment? = null
 
-        override suspend fun findActiveForVehicle(vehicleId: Int): VehicleAssignment? {
+        override suspend fun findActiveForVehicle(vehicleId: Long): VehicleAssignment? {
             findActiveForVehicleCalls += vehicleId
             return activeAssignmentForVehicle
         }
@@ -205,6 +257,8 @@ class VehicleRoutesTest {
                             FakeVehicleAssignmentService(),
                             FakeUserService(),
                             FakeIdempotencyStore(),
+                            isUserEmailVerified = { true },
+                            paginationCursorCodec = testPaginationCursorCodec(),
                         )
                     }
                 }
@@ -224,13 +278,17 @@ class VehicleRoutesTest {
                 }
 
             assertEquals(HttpStatusCode.Created, first.status)
+            assertEquals("\"v1\"", first.headers[HttpHeaders.ETag])
+            assertEquals("/api/v1/vehicles/1", first.headers[HttpHeaders.Location])
             assertEquals(HttpStatusCode.Created, second.status)
+            assertEquals("\"v1\"", second.headers[HttpHeaders.ETag])
+            assertEquals("/api/v1/vehicles/1", second.headers[HttpHeaders.Location])
             assertEquals("true", second.headers["X-Idempotency-Replayed"])
             assertEquals(1, service.createVehicleCallCount, "the handler must not run a second time on replay")
         }
 
     @Test
-    fun `creating a vehicle without an idempotency key calls the service every time, as normal`() =
+    fun `creating a vehicle without an idempotency key returns 400 MISSING_IDEMPOTENCY_KEY`() =
         testApplication {
             configureTestEnvironment()
             val service = FakeVehicleService()
@@ -243,6 +301,8 @@ class VehicleRoutesTest {
                             FakeVehicleAssignmentService(),
                             FakeUserService(),
                             FakeIdempotencyStore(),
+                            isUserEmailVerified = { true },
+                            paginationCursorCodec = testPaginationCursorCodec(),
                         )
                     }
                 }
@@ -250,10 +310,45 @@ class VehicleRoutesTest {
             val token = testAccessTokenFor(userId = 1, role = "VENDOR")
             val body = """{"label":"Truck 1","licensePlate":"ABC-123"}"""
 
-            postJson("/api/v1/companies/1/vehicles", body) { bearerAuth(token) }
-            postJson("/api/v1/companies/1/vehicles", body) { bearerAuth(token) }
+            val response = postJson("/api/v1/companies/1/vehicles", body) { bearerAuth(token) }
 
-            assertEquals(2, service.createVehicleCallCount, "idempotency is opt-in via the header, never the default")
+            assertEquals(HttpStatusCode.BadRequest, response.status)
+            assertEquals("MISSING_IDEMPOTENCY_KEY", Json.decodeFromString<ProblemDetails>(response.bodyAsText()).code)
+            assertEquals(0, service.createVehicleCallCount)
+        }
+
+    @Test
+    fun `creating a vehicle with a blank idempotency key returns 400 INVALID_IDEMPOTENCY_KEY`() =
+        testApplication {
+            configureTestEnvironment()
+            val service = FakeVehicleService()
+            application {
+                installTestModules()
+                routing {
+                    apiV1 {
+                        vehicleRoutes(
+                            service,
+                            FakeVehicleAssignmentService(),
+                            FakeUserService(),
+                            FakeIdempotencyStore(),
+                            isUserEmailVerified = { true },
+                            paginationCursorCodec = testPaginationCursorCodec(),
+                        )
+                    }
+                }
+            }
+            val token = testAccessTokenFor(userId = 1, role = "VENDOR")
+            val body = """{"label":"Truck 1","licensePlate":"ABC-123"}"""
+
+            val response =
+                postJson("/api/v1/companies/1/vehicles", body) {
+                    bearerAuth(token)
+                    header("Idempotency-Key", " ")
+                }
+
+            assertEquals(HttpStatusCode.BadRequest, response.status)
+            assertEquals("INVALID_IDEMPOTENCY_KEY", Json.decodeFromString<ProblemDetails>(response.bodyAsText()).code)
+            assertEquals(0, service.createVehicleCallCount)
         }
 
     @Test
@@ -293,6 +388,8 @@ class VehicleRoutesTest {
                             assignments,
                             users,
                             FakeIdempotencyStore(),
+                            isUserEmailVerified = { true },
+                            paginationCursorCodec = testPaginationCursorCodec(),
                         )
                     }
                 }
@@ -302,6 +399,7 @@ class VehicleRoutesTest {
             val response = client.get("/api/v1/vehicles/1") { bearerAuth(token) }
 
             assertEquals(HttpStatusCode.OK, response.status)
+            assertEquals("\"v1\"", response.headers[HttpHeaders.ETag])
             val responseJson = Json.parseToJsonElement(response.bodyAsText()).jsonObject
             assertEquals(false, "availability" in responseJson)
             assertEquals(false, "currentDriverName" in responseJson)
@@ -320,6 +418,8 @@ class VehicleRoutesTest {
                             FakeVehicleAssignmentService(),
                             FakeUserService(),
                             FakeIdempotencyStore(),
+                            isUserEmailVerified = { true },
+                            paginationCursorCodec = testPaginationCursorCodec(),
                         )
                     }
                 }
@@ -345,6 +445,8 @@ class VehicleRoutesTest {
                             FakeVehicleAssignmentService(),
                             FakeUserService(),
                             FakeIdempotencyStore(),
+                            isUserEmailVerified = { true },
+                            paginationCursorCodec = testPaginationCursorCodec(),
                         )
                     }
                 }
@@ -370,6 +472,8 @@ class VehicleRoutesTest {
                             FakeVehicleAssignmentService(),
                             FakeUserService(),
                             FakeIdempotencyStore(),
+                            isUserEmailVerified = { true },
+                            paginationCursorCodec = testPaginationCursorCodec(),
                         )
                     }
                 }
@@ -397,6 +501,8 @@ class VehicleRoutesTest {
                             FakeVehicleAssignmentService(),
                             FakeUserService(),
                             FakeIdempotencyStore(),
+                            isUserEmailVerified = { true },
+                            paginationCursorCodec = testPaginationCursorCodec(),
                         )
                     }
                 }
@@ -421,6 +527,8 @@ class VehicleRoutesTest {
                             FakeVehicleAssignmentService(),
                             FakeUserService(),
                             FakeIdempotencyStore(),
+                            isUserEmailVerified = { true },
+                            paginationCursorCodec = testPaginationCursorCodec(),
                         )
                     }
                 }
@@ -445,6 +553,8 @@ class VehicleRoutesTest {
                             FakeVehicleAssignmentService(),
                             FakeUserService(),
                             FakeIdempotencyStore(),
+                            isUserEmailVerified = { true },
+                            paginationCursorCodec = testPaginationCursorCodec(),
                         )
                     }
                 }
@@ -455,6 +565,8 @@ class VehicleRoutesTest {
 
             assertEquals(HttpStatusCode.OK, response.status)
             assertEquals(1, service.uploadVehiclePictureCallCount)
+            assertContentEquals(byteArrayOf(1, 2, 3), service.lastUploadedBytes)
+            assertFalse(Files.exists(assertNotNull(service.lastUploadedFile)))
         }
 
     @Test
@@ -472,6 +584,8 @@ class VehicleRoutesTest {
                             FakeVehicleAssignmentService(),
                             FakeUserService(),
                             FakeIdempotencyStore(),
+                            isUserEmailVerified = { true },
+                            paginationCursorCodec = testPaginationCursorCodec(),
                         )
                     }
                 }
@@ -498,6 +612,8 @@ class VehicleRoutesTest {
                             FakeVehicleAssignmentService(),
                             FakeUserService(),
                             FakeIdempotencyStore(),
+                            isUserEmailVerified = { true },
+                            paginationCursorCodec = testPaginationCursorCodec(),
                         )
                     }
                 }
@@ -524,6 +640,8 @@ class VehicleRoutesTest {
                             FakeVehicleAssignmentService(),
                             FakeUserService(),
                             FakeIdempotencyStore(),
+                            isUserEmailVerified = { true },
+                            paginationCursorCodec = testPaginationCursorCodec(),
                         )
                     }
                 }
@@ -533,6 +651,7 @@ class VehicleRoutesTest {
             val response = client.uploadPicture(token, "/api/v1/companies/1/vehicles/1/picture")
 
             assertEquals(HttpStatusCode.ServiceUnavailable, response.status)
+            assertEquals("5", response.headers[io.ktor.http.HttpHeaders.RetryAfter])
             assertTrue(response.bodyAsText().contains("VIRUS_SCANNER_UNAVAILABLE"))
         }
 
@@ -541,7 +660,7 @@ class VehicleRoutesTest {
         testApplication {
             configureTestEnvironment()
             val service = FakeVehicleService()
-            service.getVehiclePictureResult = AppResult.Success(byteArrayOf(1, 2, 3))
+            service.getVehiclePictureResult = AppResult.Success(VehiclePicture(byteArrayOf(1, 2, 3), version = 7L))
             application {
                 installTestModules()
                 routing {
@@ -551,6 +670,8 @@ class VehicleRoutesTest {
                             FakeVehicleAssignmentService(),
                             FakeUserService(),
                             FakeIdempotencyStore(),
+                            isUserEmailVerified = { true },
+                            paginationCursorCodec = testPaginationCursorCodec(),
                         )
                     }
                 }
@@ -560,6 +681,21 @@ class VehicleRoutesTest {
             val response = client.get("/api/v1/vehicles/1/picture") { bearerAuth(token) }
 
             assertEquals(HttpStatusCode.OK, response.status)
+            assertEquals("private, no-cache", response.headers[io.ktor.http.HttpHeaders.CacheControl])
+            assertEquals("\"v7\"", response.headers[io.ktor.http.HttpHeaders.ETag])
+            assertEquals(
+                "attachment; filename=vehicle-1.jpg",
+                response.headers[io.ktor.http.HttpHeaders.ContentDisposition],
+            )
+
+            val notModified =
+                client.get("/api/v1/vehicles/1/picture") {
+                    bearerAuth(token)
+                    header(io.ktor.http.HttpHeaders.IfNoneMatch, "\"v7\"")
+                }
+            assertEquals(HttpStatusCode.NotModified, notModified.status)
+            assertEquals("private, no-cache", notModified.headers[io.ktor.http.HttpHeaders.CacheControl])
+            assertEquals("\"v7\"", notModified.headers[io.ktor.http.HttpHeaders.ETag])
         }
 
     @Test
@@ -575,6 +711,8 @@ class VehicleRoutesTest {
                             FakeVehicleAssignmentService(),
                             FakeUserService(),
                             FakeIdempotencyStore(),
+                            isUserEmailVerified = { true },
+                            paginationCursorCodec = testPaginationCursorCodec(),
                         )
                     }
                 }
@@ -584,6 +722,257 @@ class VehicleRoutesTest {
             val response = client.get("/api/v1/vehicles/1/picture") { bearerAuth(token) }
 
             assertEquals(HttpStatusCode.NotFound, response.status)
+        }
+
+    @Test
+    fun `unverified buyer receives 403 EMAIL_NOT_VERIFIED on vehicle details and picture before service calls`() =
+        testApplication {
+            configureTestEnvironment()
+            val service = FakeVehicleService()
+            application {
+                installTestModules()
+                routing {
+                    apiV1 {
+                        vehicleRoutes(
+                            service,
+                            FakeVehicleAssignmentService(),
+                            FakeUserService(),
+                            FakeIdempotencyStore(),
+                            isUserEmailVerified = { false },
+                            paginationCursorCodec = testPaginationCursorCodec(),
+                        )
+                    }
+                }
+            }
+            val token = testAccessTokenFor(userId = 1, role = "BUYER")
+
+            val vehicleResponse = client.get("/api/v1/vehicles/1") { bearerAuth(token) }
+            val pictureResponse = client.get("/api/v1/vehicles/1/picture") { bearerAuth(token) }
+
+            assertEquals(HttpStatusCode.Forbidden, vehicleResponse.status)
+            assertEquals(
+                "EMAIL_NOT_VERIFIED",
+                Json.decodeFromString<ProblemDetails>(vehicleResponse.bodyAsText()).code,
+            )
+            assertEquals(HttpStatusCode.Forbidden, pictureResponse.status)
+            assertEquals(
+                "EMAIL_NOT_VERIFIED",
+                Json.decodeFromString<ProblemDetails>(pictureResponse.bodyAsText()).code,
+            )
+            assertEquals(0, service.findVehicleCallCount)
+            assertEquals(0, service.getVehiclePictureCallCount)
+        }
+
+    @Test
+    fun `verified buyer can fetch vehicle details and picture`() =
+        testApplication {
+            configureTestEnvironment()
+            val service = FakeVehicleService()
+            service.findVehicleResult =
+                AppResult.Success(
+                    Vehicle(
+                        id = 1,
+                        companyId = 1,
+                        label = "Truck 1",
+                        licensePlate = "ABC-123",
+                        pictureUrl = null,
+                        createdAt = Instant.now(),
+                    ),
+                )
+            service.getVehiclePictureResult = AppResult.Success(VehiclePicture(byteArrayOf(1, 2, 3), version = 1L))
+            application {
+                installTestModules()
+                routing {
+                    apiV1 {
+                        vehicleRoutes(
+                            service,
+                            FakeVehicleAssignmentService(),
+                            FakeUserService(),
+                            FakeIdempotencyStore(),
+                            isUserEmailVerified = { userId -> userId == 1L },
+                            paginationCursorCodec = testPaginationCursorCodec(),
+                        )
+                    }
+                }
+            }
+            val token = testAccessTokenFor(userId = 1, role = "BUYER")
+
+            val vehicleResponse = client.get("/api/v1/vehicles/1") { bearerAuth(token) }
+            val pictureResponse = client.get("/api/v1/vehicles/1/picture") { bearerAuth(token) }
+
+            assertEquals(HttpStatusCode.OK, vehicleResponse.status)
+            assertEquals(HttpStatusCode.OK, pictureResponse.status)
+            assertEquals(1, service.findVehicleCallCount)
+            assertEquals(1, service.getVehiclePictureCallCount)
+        }
+
+    @Test
+    fun `unverified vendor is not blocked by email verification on vehicle details or picture`() =
+        testApplication {
+            configureTestEnvironment()
+            val service = FakeVehicleService()
+            service.findVehicleResult =
+                AppResult.Success(
+                    Vehicle(
+                        id = 1,
+                        companyId = 1,
+                        label = "Truck 1",
+                        licensePlate = "ABC-123",
+                        pictureUrl = null,
+                        createdAt = Instant.now(),
+                    ),
+                )
+            service.getVehiclePictureResult = AppResult.Success(VehiclePicture(byteArrayOf(1, 2, 3), version = 1L))
+            var emailCheckCalls = 0
+            application {
+                installTestModules()
+                routing {
+                    apiV1 {
+                        vehicleRoutes(
+                            service,
+                            FakeVehicleAssignmentService(),
+                            FakeUserService(),
+                            FakeIdempotencyStore(),
+                            isUserEmailVerified = {
+                                emailCheckCalls++
+                                false
+                            },
+                            paginationCursorCodec = testPaginationCursorCodec(),
+                        )
+                    }
+                }
+            }
+            val token = testAccessTokenFor(userId = 2, role = "VENDOR")
+
+            val vehicleResponse = client.get("/api/v1/vehicles/1") { bearerAuth(token) }
+            val pictureResponse = client.get("/api/v1/vehicles/1/picture") { bearerAuth(token) }
+
+            assertEquals(HttpStatusCode.OK, vehicleResponse.status)
+            assertEquals(HttpStatusCode.OK, pictureResponse.status)
+            assertEquals(0, emailCheckCalls)
+            assertEquals(1, service.findVehicleCallCount)
+            assertEquals(1, service.getVehiclePictureCallCount)
+        }
+
+    @Test
+    fun `fetching vehicle picture without authentication returns 401 before email check or service call`() =
+        testApplication {
+            configureTestEnvironment()
+            val service = FakeVehicleService()
+            var emailCheckCalls = 0
+            application {
+                installTestModules()
+                routing {
+                    apiV1 {
+                        vehicleRoutes(
+                            service,
+                            FakeVehicleAssignmentService(),
+                            FakeUserService(),
+                            FakeIdempotencyStore(),
+                            isUserEmailVerified = {
+                                emailCheckCalls++
+                                false
+                            },
+                            paginationCursorCodec = testPaginationCursorCodec(),
+                        )
+                    }
+                }
+            }
+
+            val response = client.get("/api/v1/vehicles/1/picture")
+
+            assertEquals(HttpStatusCode.Unauthorized, response.status)
+            assertEquals(0, emailCheckCalls)
+            assertEquals(0, service.getVehiclePictureCallCount)
+        }
+
+    @Test
+    fun `unknown role is rejected with 403 FORBIDDEN on vehicle details and picture before email check`() =
+        testApplication {
+            configureTestEnvironment()
+            val service = FakeVehicleService()
+            var emailCheckCalls = 0
+            application {
+                installTestModules()
+                routing {
+                    apiV1 {
+                        vehicleRoutes(
+                            service,
+                            FakeVehicleAssignmentService(),
+                            FakeUserService(),
+                            FakeIdempotencyStore(),
+                            isUserEmailVerified = {
+                                emailCheckCalls++
+                                false
+                            },
+                            paginationCursorCodec = testPaginationCursorCodec(),
+                        )
+                    }
+                }
+            }
+            val token = testAccessTokenFor(userId = 1, role = "UNKNOWN_ROLE")
+
+            val vehicleResponse = client.get("/api/v1/vehicles/1") { bearerAuth(token) }
+            val pictureResponse = client.get("/api/v1/vehicles/1/picture") { bearerAuth(token) }
+
+            assertEquals(HttpStatusCode.Forbidden, vehicleResponse.status)
+            assertEquals("FORBIDDEN", Json.decodeFromString<ProblemDetails>(vehicleResponse.bodyAsText()).code)
+            assertEquals(HttpStatusCode.Forbidden, pictureResponse.status)
+            assertEquals("FORBIDDEN", Json.decodeFromString<ProblemDetails>(pictureResponse.bodyAsText()).code)
+            assertEquals(0, emailCheckCalls)
+            assertEquals(0, service.findVehicleCallCount)
+            assertEquals(0, service.getVehiclePictureCallCount)
+        }
+
+    @Test
+    fun `creating and updating a vehicle reject invalid pictureUrl with 400 VALIDATION_FAILED`() =
+        testApplication {
+            configureTestEnvironment()
+            val service = FakeVehicleService()
+            application {
+                installTestModules()
+                routing {
+                    apiV1 {
+                        vehicleRoutes(
+                            service,
+                            FakeVehicleAssignmentService(),
+                            FakeUserService(),
+                            FakeIdempotencyStore(),
+                            isUserEmailVerified = { true },
+                            paginationCursorCodec = testPaginationCursorCodec(),
+                        )
+                    }
+                }
+            }
+            val token = testAccessTokenFor(userId = 42, role = "VENDOR")
+
+            val createResponse =
+                postJson(
+                    "/api/v1/companies/5/vehicles",
+                    """{"label":"Truck","licensePlate":"ABC-123","pictureUrl":"https://127.0.0.1/a.jpg"}""",
+                ) {
+                    bearerAuth(token)
+                }
+            val patchResponse =
+                patchJson(
+                    "/api/v1/companies/5/vehicles/3",
+                    """{"licensePlate":"ABC-123","pictureUrl":"https://metadata.google.internal/a.jpg"}""",
+                ) {
+                    bearerAuth(token)
+                }
+
+            assertEquals(HttpStatusCode.BadRequest, createResponse.status)
+            assertEquals(
+                "VALIDATION_FAILED",
+                Json.decodeFromString<ProblemDetails>(createResponse.bodyAsText()).code,
+            )
+            assertEquals(HttpStatusCode.BadRequest, patchResponse.status)
+            assertEquals(
+                "VALIDATION_FAILED",
+                Json.decodeFromString<ProblemDetails>(patchResponse.bodyAsText()).code,
+            )
+            assertEquals(0, service.createVehicleCallCount)
+            assertNull(service.lastUpdateVehicleCall)
         }
 
     @Test
@@ -600,6 +989,8 @@ class VehicleRoutesTest {
                             FakeVehicleAssignmentService(),
                             FakeUserService(),
                             FakeIdempotencyStore(),
+                            isUserEmailVerified = { true },
+                            paginationCursorCodec = testPaginationCursorCodec(),
                         )
                     }
                 }
@@ -610,7 +1001,10 @@ class VehicleRoutesTest {
 
             val responses =
                 listOf(
-                    postJson("/api/v1/companies/not-an-id/vehicles", createBody) { bearerAuth(token) },
+                    postJson("/api/v1/companies/not-an-id/vehicles", createBody) {
+                        bearerAuth(token)
+                        header("Idempotency-Key", UUID.randomUUID().toString())
+                    },
                     patchJson("/api/v1/companies/not-an-id/vehicles/1", updateBody) { bearerAuth(token) },
                     patchJson("/api/v1/companies/1/vehicles/not-an-id", updateBody) { bearerAuth(token) },
                     client.post("/api/v1/companies/not-an-id/vehicles/1/archive") { bearerAuth(token) },
@@ -662,6 +1056,7 @@ class VehicleRoutesAdditionalTest {
                     licensePlate = "NEW-123",
                     pictureUrl = "https://example.com/truck.jpg",
                     createdAt = Instant.now(),
+                    version = 2L,
                 )
             service.updateVehicleResult = AppResult.Success(updatedVehicle)
             application {
@@ -673,6 +1068,8 @@ class VehicleRoutesAdditionalTest {
                             VehicleRoutesTest.FakeVehicleAssignmentService(),
                             FakeUserService(),
                             FakeIdempotencyStore(),
+                            isUserEmailVerified = { true },
+                            paginationCursorCodec = testPaginationCursorCodec(),
                         )
                     }
                 }
@@ -684,24 +1081,26 @@ class VehicleRoutesAdditionalTest {
                     """{"licensePlate":"NEW-123","pictureUrl":"https://example.com/truck.jpg"}""",
                 ) {
                     bearerAuth(testAccessTokenFor(userId = 42, role = "VENDOR"))
+                    header(HttpHeaders.IfMatch, "\"v1\"")
                 }
 
             assertEquals(HttpStatusCode.OK, response.status)
+            assertEquals("\"v2\"", response.headers[HttpHeaders.ETag])
             assertEquals(
                 VehicleRoutesTest.FakeVehicleService.UpdateVehicleCall(
                     adminUserId = 42,
                     companyId = 5,
                     vehicleId = 3,
-                    licensePlate = "NEW-123",
-                    pictureUrl = "https://example.com/truck.jpg",
-                    clearPictureUrl = false,
+                    licensePlate = PatchField.Value("NEW-123"),
+                    pictureUrl = PatchField.Value("https://example.com/truck.jpg"),
+                    expectedVersion = 1L,
                 ),
                 service.lastUpdateVehicleCall,
             )
         }
 
     @Test
-    fun `patching a vehicle without clearPictureUrl preserves its current picture`() =
+    fun `patching a vehicle forwards omitted and explicit null fields distinctly`() =
         testApplication {
             configureTestEnvironment()
             val service = VehicleRoutesTest.FakeVehicleService()
@@ -714,6 +1113,103 @@ class VehicleRoutesAdditionalTest {
                             VehicleRoutesTest.FakeVehicleAssignmentService(),
                             FakeUserService(),
                             FakeIdempotencyStore(),
+                            isUserEmailVerified = { true },
+                            paginationCursorCodec = testPaginationCursorCodec(),
+                        )
+                    }
+                }
+            }
+
+            val omittedPictureResponse =
+                patchJson(
+                    "/api/v1/companies/5/vehicles/3",
+                    """{"licensePlate":"NEW-123"}""",
+                ) {
+                    bearerAuth(testAccessTokenFor(userId = 42, role = "VENDOR"))
+                    header(HttpHeaders.IfMatch, "\"v1\"")
+                }
+
+            assertEquals(HttpStatusCode.OK, omittedPictureResponse.status)
+            assertEquals(PatchField.Value("NEW-123"), service.lastUpdateVehicleCall?.licensePlate)
+            assertEquals(PatchField.Omitted, service.lastUpdateVehicleCall?.pictureUrl)
+
+            val clearPictureResponse =
+                patchJson(
+                    "/api/v1/companies/5/vehicles/3",
+                    """{"pictureUrl":null}""",
+                ) {
+                    bearerAuth(testAccessTokenFor(userId = 42, role = "VENDOR"))
+                    header(HttpHeaders.IfMatch, "\"v1\"")
+                }
+
+            assertEquals(HttpStatusCode.OK, clearPictureResponse.status)
+            assertEquals(PatchField.Omitted, service.lastUpdateVehicleCall?.licensePlate)
+            assertEquals(PatchField.Null, service.lastUpdateVehicleCall?.pictureUrl)
+        }
+
+    @Test
+    fun `patching a vehicle with null licensePlate fails validation with 400`() =
+        testApplication {
+            configureTestEnvironment()
+            val service = VehicleRoutesTest.FakeVehicleService()
+            application {
+                installTestModules()
+                routing {
+                    apiV1 {
+                        vehicleRoutes(
+                            service,
+                            VehicleRoutesTest.FakeVehicleAssignmentService(),
+                            FakeUserService(),
+                            FakeIdempotencyStore(),
+                            isUserEmailVerified = { true },
+                            paginationCursorCodec = testPaginationCursorCodec(),
+                        )
+                    }
+                }
+            }
+
+            val response =
+                patchJson(
+                    "/api/v1/companies/5/vehicles/3",
+                    """{"licensePlate":null}""",
+                ) {
+                    bearerAuth(testAccessTokenFor(userId = 42, role = "VENDOR"))
+                    header(HttpHeaders.IfMatch, "\"v1\"")
+                }
+
+            assertEquals(HttpStatusCode.BadRequest, response.status)
+            val problem = Json.decodeFromString<ProblemDetails>(response.bodyAsText())
+            assertEquals("VALIDATION_FAILED", problem.code)
+            assertEquals(
+                listOf(
+                    ProblemFieldError(
+                        pointer = "/licensePlate",
+                        code = ValidationCodes.INVALID_VALUE,
+                        detail = "licensePlate cannot be null",
+                    ),
+                ),
+                problem.errors,
+            )
+            assertNull(service.lastUpdateVehicleCall)
+        }
+
+    @Test
+    fun `invalid licensePlate domain error maps to 400`() =
+        testApplication {
+            configureTestEnvironment()
+            val service = VehicleRoutesTest.FakeVehicleService()
+            service.updateVehicleResult = AppResult.Error(VehicleError.INVALID_LICENSE_PLATE)
+            application {
+                installTestModules()
+                routing {
+                    apiV1 {
+                        vehicleRoutes(
+                            service,
+                            VehicleRoutesTest.FakeVehicleAssignmentService(),
+                            FakeUserService(),
+                            FakeIdempotencyStore(),
+                            isUserEmailVerified = { true },
+                            paginationCursorCodec = testPaginationCursorCodec(),
                         )
                     }
                 }
@@ -725,10 +1221,11 @@ class VehicleRoutesAdditionalTest {
                     """{"licensePlate":"NEW-123"}""",
                 ) {
                     bearerAuth(testAccessTokenFor(userId = 42, role = "VENDOR"))
+                    header(HttpHeaders.IfMatch, "\"v1\"")
                 }
 
-            assertEquals(HttpStatusCode.OK, response.status)
-            assertEquals(false, service.lastUpdateVehicleCall?.clearPictureUrl)
+            assertEquals(HttpStatusCode.BadRequest, response.status)
+            assertEquals("INVALID_LICENSE_PLATE", Json.decodeFromString<ProblemDetails>(response.bodyAsText()).code)
         }
 
     @Test
@@ -769,35 +1266,50 @@ class VehicleRoutesAdditionalTest {
                 )
             application {
                 installTestModules()
-                routing { apiV1 { vehicleRoutes(service, assignments, users, FakeIdempotencyStore()) } }
+                routing {
+                    apiV1 {
+                        vehicleRoutes(
+                            service,
+                            assignments,
+                            users,
+                            FakeIdempotencyStore(),
+                            isUserEmailVerified = { true },
+                            paginationCursorCodec = testPaginationCursorCodec(),
+                        )
+                    }
+                }
             }
             val vendorToken = testAccessTokenFor(userId = 42, role = "VENDOR")
 
             val response = client.get("/api/v1/companies/5/vehicles") { bearerAuth(vendorToken) }
 
             assertEquals(HttpStatusCode.OK, response.status)
-            val vehicle = Json.decodeFromString<List<CompanyVehicleResponseDto>>(response.bodyAsText()).single()
+            val vehicle =
+                Json
+                    .decodeFromString<PaginatedResponseDto<CompanyVehicleResponseDto>>(response.bodyAsText())
+                    .data
+                    .single()
             assertEquals(VehicleAvailability.IN_USE, vehicle.availability)
             assertEquals("Alex Vendor", vehicle.currentDriverName)
             assertEquals("+3612345678", vehicle.currentDriverPhoneNumber)
             assertNotNull(vehicle.currentDriverWhatsAppLink)
             assertNull(vehicle.currentDriverViberLink)
             assertNotNull(vehicle.currentDriverMessengerLink)
-            assertEquals(listOf(42 to 5), service.listCompanyVehiclesCalls)
-            assertEquals(listOf(3), assignments.findActiveForVehicleCalls)
-            assertEquals(listOf(77), users.findContactInfoCalls)
+            assertEquals(listOf(42L to 5L), service.listCompanyVehiclesCalls)
+            assertEquals(listOf(3L), assignments.findActiveForVehicleCalls)
+            assertEquals(listOf(77L), users.findContactInfoCalls)
 
             val buyerResponse =
                 client.get("/api/v1/companies/5/vehicles") {
                     bearerAuth(testAccessTokenFor(userId = 1, role = "BUYER"))
                 }
             assertEquals(HttpStatusCode.Forbidden, buyerResponse.status)
-            assertEquals(listOf(42 to 5), service.listCompanyVehiclesCalls)
+            assertEquals(listOf(42L to 5L), service.listCompanyVehiclesCalls)
 
             service.listCompanyVehiclesResult = AppResult.Error(VehicleError.NOT_A_MEMBER)
             val notAMemberResponse = client.get("/api/v1/companies/5/vehicles") { bearerAuth(vendorToken) }
             assertEquals(HttpStatusCode.Forbidden, notAMemberResponse.status)
-            assertEquals(listOf(42 to 5, 42 to 5), service.listCompanyVehiclesCalls)
+            assertEquals(listOf(42L to 5L, 42L to 5L), service.listCompanyVehiclesCalls)
         }
 
     @Test
@@ -832,7 +1344,18 @@ class VehicleRoutesAdditionalTest {
                 )
             application {
                 installTestModules()
-                routing { apiV1 { vehicleRoutes(service, assignments, users, FakeIdempotencyStore()) } }
+                routing {
+                    apiV1 {
+                        vehicleRoutes(
+                            service,
+                            assignments,
+                            users,
+                            FakeIdempotencyStore(),
+                            isUserEmailVerified = { true },
+                            paginationCursorCodec = testPaginationCursorCodec(),
+                        )
+                    }
+                }
             }
 
             val response =
@@ -841,7 +1364,11 @@ class VehicleRoutesAdditionalTest {
                 }
 
             assertEquals(HttpStatusCode.OK, response.status)
-            val vehicle = Json.decodeFromString<List<CompanyVehicleResponseDto>>(response.bodyAsText()).single()
+            val vehicle =
+                Json
+                    .decodeFromString<PaginatedResponseDto<CompanyVehicleResponseDto>>(response.bodyAsText())
+                    .data
+                    .single()
             assertEquals(VehicleAvailability.IN_USE, vehicle.availability)
             assertEquals("Sam Vendor", vehicle.currentDriverName)
             assertNull(vehicle.currentDriverPhoneNumber)
@@ -872,7 +1399,18 @@ class VehicleRoutesAdditionalTest {
             val users = FakeUserService()
             application {
                 installTestModules()
-                routing { apiV1 { vehicleRoutes(service, assignments, users, FakeIdempotencyStore()) } }
+                routing {
+                    apiV1 {
+                        vehicleRoutes(
+                            service,
+                            assignments,
+                            users,
+                            FakeIdempotencyStore(),
+                            isUserEmailVerified = { true },
+                            paginationCursorCodec = testPaginationCursorCodec(),
+                        )
+                    }
+                }
             }
 
             val response =
@@ -881,11 +1419,15 @@ class VehicleRoutesAdditionalTest {
                 }
 
             assertEquals(HttpStatusCode.OK, response.status)
-            val vehicle = Json.decodeFromString<List<CompanyVehicleResponseDto>>(response.bodyAsText()).single()
+            val vehicle =
+                Json
+                    .decodeFromString<PaginatedResponseDto<CompanyVehicleResponseDto>>(response.bodyAsText())
+                    .data
+                    .single()
             assertEquals(VehicleAvailability.AVAILABLE, vehicle.availability)
             assertNull(vehicle.currentDriverName)
             assertNull(vehicle.currentDriverPhoneNumber)
-            assertEquals(listOf(3), assignments.findActiveForVehicleCalls)
+            assertEquals(listOf(3L), assignments.findActiveForVehicleCalls)
             assertEquals(emptyList(), users.findContactInfoCalls)
         }
 
@@ -898,7 +1440,18 @@ class VehicleRoutesAdditionalTest {
             val users = FakeUserService()
             application {
                 installTestModules()
-                routing { apiV1 { vehicleRoutes(service, assignments, users, FakeIdempotencyStore()) } }
+                routing {
+                    apiV1 {
+                        vehicleRoutes(
+                            service,
+                            assignments,
+                            users,
+                            FakeIdempotencyStore(),
+                            isUserEmailVerified = { true },
+                            paginationCursorCodec = testPaginationCursorCodec(),
+                        )
+                    }
+                }
             }
 
             val response =
@@ -907,9 +1460,64 @@ class VehicleRoutesAdditionalTest {
                 }
 
             assertEquals(HttpStatusCode.OK, response.status)
-            assertEquals("[]", response.bodyAsText())
+            assertEquals(
+                PaginatedResponseDto(data = emptyList<CompanyVehicleResponseDto>()),
+                Json.decodeFromString<PaginatedResponseDto<CompanyVehicleResponseDto>>(response.bodyAsText()),
+            )
+            assertFalse("nextPageToken" in Json.parseToJsonElement(response.bodyAsText()).jsonObject)
             assertEquals(emptyList(), assignments.findActiveForVehicleCalls)
             assertEquals(emptyList(), users.findContactInfoCalls)
+        }
+
+    @Test
+    fun `company vehicles pagination traverses pages with driver enrichment and rejects cross-company tokens`() =
+        testApplication {
+            configureTestEnvironment()
+            val service = VehicleRoutesTest.FakeVehicleService()
+            service.listCompanyVehiclesResult =
+                AppResult.Success(
+                    listOf(
+                        Vehicle(1, 5, "Truck 1", "ABC-1", null, Instant.now()),
+                        Vehicle(2, 5, "Truck 2", "ABC-2", null, Instant.now()),
+                        Vehicle(3, 5, "Truck 3", "ABC-3", null, Instant.now()),
+                    ),
+                )
+            val assignments = VehicleRoutesTest.FakeVehicleAssignmentService()
+            val users = FakeUserService()
+            val codec = testPaginationCursorCodec()
+            application {
+                installTestModules()
+                routing {
+                    apiV1 {
+                        vehicleRoutes(
+                            service,
+                            assignments,
+                            users,
+                            FakeIdempotencyStore(),
+                            isUserEmailVerified = { true },
+                            paginationCursorCodec = codec,
+                        )
+                    }
+                }
+            }
+            val token = testAccessTokenFor(userId = 42, role = "VENDOR")
+
+            val page1 = client.get("/api/v1/companies/5/vehicles?maxPageSize=2") { bearerAuth(token) }
+            assertEquals(HttpStatusCode.OK, page1.status)
+            val dto1 = Json.decodeFromString<PaginatedResponseDto<CompanyVehicleResponseDto>>(page1.bodyAsText())
+            assertEquals(listOf(1L, 2L), dto1.data.map { it.id })
+            val nextToken = assertNotNull(dto1.nextPageToken)
+
+            val page2 =
+                client.get("/api/v1/companies/5/vehicles?maxPageSize=2&pageToken=$nextToken") { bearerAuth(token) }
+            assertEquals(HttpStatusCode.OK, page2.status)
+            val dto2 = Json.decodeFromString<PaginatedResponseDto<CompanyVehicleResponseDto>>(page2.bodyAsText())
+            assertEquals(listOf(3L), dto2.data.map { it.id })
+            assertNull(dto2.nextPageToken)
+
+            val crossCompany = client.get("/api/v1/companies/6/vehicles?pageToken=$nextToken") { bearerAuth(token) }
+            assertEquals(HttpStatusCode.BadRequest, crossCompany.status)
+            assertEquals("INVALID_PAGE_TOKEN", Json.decodeFromString<ProblemDetails>(crossCompany.bodyAsText()).code)
         }
 
     @Test
@@ -927,6 +1535,8 @@ class VehicleRoutesAdditionalTest {
                             VehicleRoutesTest.FakeVehicleAssignmentService(),
                             FakeUserService(),
                             FakeIdempotencyStore(),
+                            isUserEmailVerified = { true },
+                            paginationCursorCodec = testPaginationCursorCodec(),
                         )
                     }
                 }
@@ -935,8 +1545,119 @@ class VehicleRoutesAdditionalTest {
             val response =
                 postJson("/api/v1/companies/5/vehicles", """{"label":"Truck","licensePlate":"ABC-123"}""") {
                     bearerAuth(testAccessTokenFor(userId = 42, role = "VENDOR"))
+                    header("Idempotency-Key", UUID.randomUUID().toString())
                 }
 
             assertEquals(HttpStatusCode.Conflict, response.status)
+        }
+
+    @Test
+    fun `get vehicle emits ETag without stale 304 on If-None-Match and upload picture emits updated ETag`() =
+        testApplication {
+            configureTestEnvironment()
+            val service = VehicleRoutesTest.FakeVehicleService()
+            val vehicle =
+                Vehicle(
+                    id = 3,
+                    companyId = 5,
+                    label = "Truck",
+                    licensePlate = "ABC-123",
+                    pictureUrl = "/api/v1/vehicles/3/picture",
+                    createdAt = Instant.now(),
+                    version = 4L,
+                )
+            service.findVehicleResult = AppResult.Success(vehicle)
+            service.uploadVehiclePictureResult = AppResult.Success(vehicle.copy(version = 5L))
+            application {
+                installTestModules()
+                routing {
+                    apiV1 {
+                        vehicleRoutes(
+                            service,
+                            VehicleRoutesTest.FakeVehicleAssignmentService(),
+                            FakeUserService(),
+                            FakeIdempotencyStore(),
+                            isUserEmailVerified = { true },
+                            paginationCursorCodec = testPaginationCursorCodec(),
+                        )
+                    }
+                }
+            }
+            val token = testAccessTokenFor(userId = 42, role = "VENDOR")
+
+            val response =
+                client.get("/api/v1/vehicles/3") {
+                    bearerAuth(token)
+                    header(HttpHeaders.IfNoneMatch, "\"v4\"")
+                }
+            assertEquals(HttpStatusCode.OK, response.status)
+            assertEquals("\"v4\"", response.headers[HttpHeaders.ETag])
+
+            val uploaded =
+                client.submitFormWithBinaryData(
+                    url = "/api/v1/companies/5/vehicles/3/picture",
+                    formData =
+                        formData {
+                            append(
+                                "file",
+                                byteArrayOf(1, 2, 3),
+                                Headers.build {
+                                    append(HttpHeaders.ContentType, "image/jpeg")
+                                    append(HttpHeaders.ContentDisposition, "filename=\"truck.jpg\"")
+                                },
+                            )
+                        },
+                ) {
+                    bearerAuth(token)
+                }
+            assertEquals(HttpStatusCode.OK, uploaded.status)
+            assertEquals("\"v5\"", uploaded.headers[HttpHeaders.ETag])
+        }
+
+    @Test
+    fun `updating a vehicle enforces If-Match and maps stale versions to 412`() =
+        testApplication {
+            configureTestEnvironment()
+            val service = VehicleRoutesTest.FakeVehicleService()
+            application {
+                installTestModules()
+                routing {
+                    apiV1 {
+                        vehicleRoutes(
+                            service,
+                            VehicleRoutesTest.FakeVehicleAssignmentService(),
+                            FakeUserService(),
+                            FakeIdempotencyStore(),
+                            isUserEmailVerified = { true },
+                            paginationCursorCodec = testPaginationCursorCodec(),
+                        )
+                    }
+                }
+            }
+            val token = testAccessTokenFor(userId = 42, role = "VENDOR")
+            val body = """{"licensePlate":"NEW-123"}"""
+
+            val missing = patchJson("/api/v1/companies/5/vehicles/3", body) { bearerAuth(token) }
+            assertEquals(HttpStatusCode.PreconditionRequired, missing.status)
+            assertEquals("PRECONDITION_REQUIRED", Json.decodeFromString<ProblemDetails>(missing.bodyAsText()).code)
+            assertNull(service.lastUpdateVehicleCall)
+
+            val weak =
+                patchJson("/api/v1/companies/5/vehicles/3", body) {
+                    bearerAuth(token)
+                    header(HttpHeaders.IfMatch, "W/\"v1\"")
+                }
+            assertEquals(HttpStatusCode.PreconditionFailed, weak.status)
+            assertEquals("PRECONDITION_FAILED", Json.decodeFromString<ProblemDetails>(weak.bodyAsText()).code)
+            assertNull(service.lastUpdateVehicleCall)
+
+            service.updateVehicleResult = AppResult.Error(VehicleError.PRECONDITION_FAILED)
+            val stale =
+                patchJson("/api/v1/companies/5/vehicles/3", body) {
+                    bearerAuth(token)
+                    header(HttpHeaders.IfMatch, "\"v1\"")
+                }
+            assertEquals(HttpStatusCode.PreconditionFailed, stale.status)
+            assertEquals("PRECONDITION_FAILED", Json.decodeFromString<ProblemDetails>(stale.bodyAsText()).code)
         }
 }

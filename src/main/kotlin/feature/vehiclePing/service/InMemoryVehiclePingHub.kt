@@ -9,43 +9,79 @@ import com.mozgobolt.feature.vehiclePing.domain.model.VehiclePingNotification
 import kotlinx.coroutines.channels.BufferOverflow
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableSharedFlow
-import kotlinx.coroutines.flow.asSharedFlow
-import java.util.concurrent.ConcurrentHashMap
+import kotlinx.coroutines.flow.collect
+import kotlinx.coroutines.flow.flow
 
 private const val BROADCAST_BUFFER_CAPACITY = 64
+
+private fun newBroadcastFlow() =
+    MutableSharedFlow<VehiclePingNotification>(
+        replay = 0,
+        extraBufferCapacity = BROADCAST_BUFFER_CAPACITY,
+        onBufferOverflow = BufferOverflow.DROP_OLDEST,
+    )
 
 /**
  * [VehiclePingHub] keyed by vendor user id and backed by one bounded `MutableSharedFlow` per
  * recipient, since a ping has exactly one intended recipient rather than every buyer watching a
  * region.
  *
- * `flowsByVendorUserId` grows with the number of *distinct* vendors who have ever connected to
- * the live-pings stream — in practice bounded by this app's actual vendor count, not by ping
- * volume. A vendor's flow is reclaimed once nobody is subscribed to it (they've disconnected and
- * aren't currently listening) by a [com.mozgobolt.core.utility.IdleSharedFlowSweeper] wired over
- * this map (see the vehiclePing DI module). `internal`, not `private`, only so that sweeper can be
- * constructed with a reference to it.
+ * The registry contains only vendors who have connected since the last maintenance sweep. Flow
+ * registration and the active-subscriber count share one lock, so a sweep cannot detach a cold
+ * subscription between lookup and collection.
  */
 class InMemoryVehiclePingHub : VehiclePingHub {
-    internal val flowsByVendorUserId = ConcurrentHashMap<Int, MutableSharedFlow<VehiclePingNotification>>()
+    private class VendorChannel {
+        val flow = newBroadcastFlow()
+        var subscriberCount = 0
+    }
+
+    private val channelsLock = Any()
+    private val channels = mutableMapOf<Long, VendorChannel>()
+
+    internal val activeVendorChannelCount: Int
+        get() = synchronized(channelsLock) { channels.size }
+
+    internal fun activeSubscriberCountForVendor(vendorUserId: Long): Int =
+        synchronized(channelsLock) { channels[vendorUserId]?.subscriberCount ?: 0 }
 
     override fun publish(
-        vendorUserId: Int,
+        vendorUserId: Long,
         notification: VehiclePingNotification,
     ) {
         // No-op if this vendor has never subscribed — nothing to create a flow for yet, and
         // nothing durable backs a ping, so a vendor who isn't connected right now simply misses
         // it (see VehiclePingHub's kdoc).
-        flowsByVendorUserId[vendorUserId]?.tryEmit(notification)
+        synchronized(channelsLock) {
+            channels[vendorUserId]?.flow?.tryEmit(notification)
+        }
     }
 
-    override fun subscribe(vendorUserId: Int): Flow<VehiclePingNotification> =
-        flowsByVendorUserId.computeIfAbsent(vendorUserId) { newBroadcastFlow() }.asSharedFlow()
+    override fun subscribe(vendorUserId: Long): Flow<VehiclePingNotification> =
+        flow {
+            val channel =
+                synchronized(channelsLock) {
+                    channels
+                        .getOrPut(vendorUserId) { VendorChannel() }
+                        .also { it.subscriberCount++ }
+                }
 
-    private fun newBroadcastFlow() =
-        MutableSharedFlow<VehiclePingNotification>(
-            replay = 0,
-            extraBufferCapacity = BROADCAST_BUFFER_CAPACITY,
-            onBufferOverflow = BufferOverflow.DROP_OLDEST,
-        )
+            try {
+                channel.flow.collect { emit(it) }
+            } finally {
+                synchronized(channelsLock) {
+                    channel.subscriberCount--
+                }
+            }
+        }
+
+    /** Removes idle channels while holding the same lock used by subscription registration. */
+    internal fun sweepIdleFlows() {
+        synchronized(channelsLock) {
+            val channelsIterator = channels.entries.iterator()
+            while (channelsIterator.hasNext()) {
+                if (channelsIterator.next().value.subscriberCount == 0) channelsIterator.remove()
+            }
+        }
+    }
 }

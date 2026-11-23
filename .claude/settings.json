@@ -1,4 +1,40 @@
 {
+    "permissions": {
+        "deny": [
+            "Read(.env)",
+            "Read(.env.*)",
+            "Read(**/.env)",
+            "Read(**/.env.*)",
+            "Edit(.env)",
+            "Edit(.env.*)",
+            "Edit(**/.env)",
+            "Edit(**/.env.*)",
+            "Write(.env)",
+            "Write(.env.*)",
+            "Write(**/.env)",
+            "Write(**/.env.*)",
+            "Read(secrets.properties)",
+            "Read(**/secrets.properties)",
+            "Edit(secrets.properties)",
+            "Edit(**/secrets.properties)",
+            "Write(secrets.properties)",
+            "Write(**/secrets.properties)",
+            "Read(**/*.jks)",
+            "Read(**/*.keystore)",
+            "Read(**/*.pem)",
+            "Read(**/*.key)",
+            "Read(**/*.p12)",
+            "Bash(env)",
+            "Bash(printenv)",
+            "Bash(printenv *)",
+            "Bash(cat .env*)",
+            "Bash(head *.env*)",
+            "Bash(tail *.env*)",
+            "Bash(less *.env*)",
+            "Bash(grep * .env*)",
+            "Bash(rg * .env*)"
+        ]
+    },
     "hooks": {
         "Stop": [
             {

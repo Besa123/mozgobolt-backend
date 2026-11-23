@@ -9,14 +9,15 @@ import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import java.time.Instant
+import java.util.UUID
 
 private const val HTTP_FORBIDDEN = 403
 private const val HTTP_NOT_FOUND = 404
 
 private data class VendorFixture(
     val account: ProbeAccount,
-    val companyId: Int,
-    val vehicleId: Int,
+    val companyId: Long,
+    val vehicleId: Long,
 )
 
 /**
@@ -36,18 +37,24 @@ internal suspend fun authorizationProbes(
     val buyerA = accounts.register("BUYER")
     val buyerB = accounts.register("BUYER")
     val buyerASavedLocationId = api.createSavedLocation(buyerA.accessToken)
-    val buyerAInstallationId = "probe-device-${buyerA.userId}"
-    api.postJson(
-        "/api/v1/device-installations",
-        json =
-            JsonObject(
-                mapOf(
-                    "installationId" to JsonPrimitive(buyerAInstallationId),
-                    "platform" to JsonPrimitive("ANDROID"),
-                ),
-            ).toString(),
-        accessToken = buyerA.accessToken,
-    )
+    val buyerAInstallationId = UUID.randomUUID().toString()
+    val installationResponse =
+        api.postJson(
+            "/api/v1/device-installations",
+            json =
+                JsonObject(
+                    mapOf(
+                        "installationId" to JsonPrimitive(buyerAInstallationId),
+                        "platform" to JsonPrimitive("ANDROID"),
+                    ),
+                ).toString(),
+            accessToken = buyerA.accessToken,
+        )
+    val buyerAInstallationRecordId =
+        checkNotNull(installationResponse.field("id")?.toString()?.toLongOrNull()) {
+            "could not register probe device installation: " +
+                "HTTP ${installationResponse.status} ${installationResponse.body}"
+        }
 
     return listOf(
         functionLevelProbe(
@@ -139,6 +146,7 @@ internal suspend fun authorizationProbes(
                     "/api/v1/companies/${vendorB.companyId}/vehicles/${vendorB.vehicleId}",
                     json = JsonObject(mapOf("licensePlate" to JsonPrimitive("HACKED-1"))).toString(),
                     accessToken = vendorA.account.accessToken,
+                    headers = mapOf("If-Match" to "\"v1\""),
                 )
             expectForbidden(response)
         },
@@ -167,6 +175,19 @@ internal suspend fun authorizationProbes(
         },
         probe(
             ProbeCategory.BROKEN_OBJECT_LEVEL_AUTHORIZATION,
+            "a vendor cannot read another company's details",
+            "GET /companies/{id} for a company the caller never joined -> 403/404",
+        ) {
+            val response =
+                api.get("/api/v1/companies/${vendorB.companyId}", accessToken = vendorA.account.accessToken)
+            if (response.status == HTTP_FORBIDDEN || response.status == HTTP_NOT_FOUND) {
+                pass()
+            } else {
+                fail("expected 403 or 404, got HTTP ${response.status} ${response.body}")
+            }
+        },
+        probe(
+            ProbeCategory.BROKEN_OBJECT_LEVEL_AUTHORIZATION,
             "a buyer cannot delete another buyer's saved location",
             "DELETE /saved-locations/{id} for buyer A's saved location using buyer B's token -> 404 " +
                 "(never a silent 204), and the location still belongs to buyer A afterward",
@@ -190,17 +211,35 @@ internal suspend fun authorizationProbes(
         },
         probe(
             ProbeCategory.BROKEN_OBJECT_LEVEL_AUTHORIZATION,
-            "a buyer cannot unregister another buyer's device installation",
-            "DELETE /device-installations/{installationId} for buyer A's installation id using buyer B's token -> 404",
+            "a buyer cannot unregister another buyer's device installation by record id",
+            "DELETE /device-installations/{id} for buyer A's installation id using buyer B's token -> 404",
         ) {
             val response =
                 api.delete(
-                    "/api/v1/device-installations/$buyerAInstallationId",
+                    "/api/v1/device-installations/$buyerAInstallationRecordId",
                     accessToken = buyerB.accessToken,
                 )
-            if (response.status ==
-                HTTP_NOT_FOUND
-            ) {
+            if (response.status == HTTP_NOT_FOUND) {
+                pass()
+            } else {
+                fail("expected 404, got HTTP ${response.status} ${response.body}")
+            }
+        },
+        probe(
+            ProbeCategory.BROKEN_OBJECT_LEVEL_AUTHORIZATION,
+            "a buyer cannot unregister another buyer's device installation by token",
+            "POST /device-installations/unregister for buyer A's installation token using buyer B's token -> 404",
+        ) {
+            val response =
+                api.postJson(
+                    "/api/v1/device-installations/unregister",
+                    json =
+                        JsonObject(
+                            mapOf("installationId" to JsonPrimitive(buyerAInstallationId)),
+                        ).toString(),
+                    accessToken = buyerB.accessToken,
+                )
+            if (response.status == HTTP_NOT_FOUND) {
                 pass()
             } else {
                 fail("expected 404, got HTTP ${response.status} ${response.body}")
@@ -219,8 +258,9 @@ private suspend fun ProbeAccountFactory.vendorFixture(
             "/api/v1/companies",
             JsonObject(mapOf("name" to JsonPrimitive(companyName))).toString(),
             account.accessToken,
+            headers = mapOf("Idempotency-Key" to UUID.randomUUID().toString()),
         )
-    val companyId = companyResponse.field("id")?.toString()?.toIntOrNull()
+    val companyId = companyResponse.field("id")?.toString()?.toLongOrNull()
     checkNotNull(companyId) {
         "could not create a probe fixture company: HTTP ${companyResponse.status} ${companyResponse.body}"
     }
@@ -235,8 +275,9 @@ private suspend fun ProbeAccountFactory.vendorFixture(
                 ),
             ).toString(),
             account.accessToken,
+            headers = mapOf("Idempotency-Key" to UUID.randomUUID().toString()),
         )
-    val vehicleId = vehicleResponse.field("id")?.toString()?.toIntOrNull()
+    val vehicleId = vehicleResponse.field("id")?.toString()?.toLongOrNull()
     checkNotNull(vehicleId) {
         "could not create a probe fixture vehicle: HTTP ${vehicleResponse.status} ${vehicleResponse.body}"
     }
@@ -244,7 +285,7 @@ private suspend fun ProbeAccountFactory.vendorFixture(
     return VendorFixture(account, companyId, vehicleId)
 }
 
-private suspend fun ProbeApi.createSavedLocation(accessToken: String): Int {
+private suspend fun ProbeApi.createSavedLocation(accessToken: String): Long {
     val body =
         JsonObject(
             mapOf(
@@ -254,8 +295,14 @@ private suspend fun ProbeApi.createSavedLocation(accessToken: String): Int {
                 "radiusKm" to JsonPrimitive(1.0),
             ),
         )
-    val response = postJson("/api/v1/saved-locations", body.toString(), accessToken)
-    return checkNotNull(response.field("id")?.toString()?.toIntOrNull()) {
+    val response =
+        postJson(
+            "/api/v1/saved-locations",
+            body.toString(),
+            accessToken,
+            headers = mapOf("Idempotency-Key" to UUID.randomUUID().toString()),
+        )
+    return checkNotNull(response.field("id")?.toString()?.toLongOrNull()) {
         "could not create a probe fixture saved location: HTTP ${response.status} ${response.body}"
     }
 }

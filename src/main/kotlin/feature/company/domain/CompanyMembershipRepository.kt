@@ -4,6 +4,8 @@
 
 package com.mozgobolt.feature.company.domain
 
+import com.mozgobolt.core.domain.pagination.JoinedAtIdKeysetCursor
+import com.mozgobolt.core.domain.pagination.PageResult
 import com.mozgobolt.feature.company.domain.model.CompanyMemberSummary
 import com.mozgobolt.feature.company.domain.model.CompanyMembership
 import com.mozgobolt.feature.company.domain.model.CompanyMembershipSummary
@@ -20,36 +22,62 @@ interface CompanyMembershipRepository {
      * a raw constraint violation surface.
      */
     suspend fun addIfAbsent(
-        companyId: Int,
-        userId: Int,
+        companyId: Long,
+        userId: Long,
         role: CompanyRole,
     ): CompanyMembership?
 
     /** Finds a user's membership in a company. */
     suspend fun find(
-        companyId: Int,
-        userId: Int,
+        companyId: Long,
+        userId: Long,
     ): CompanyMembership?
 
     /** Lists the members of a company. */
-    suspend fun findAllForCompany(companyId: Int): List<CompanyMemberSummary>
+    suspend fun findAllForCompany(companyId: Long): List<CompanyMemberSummary>
+
+    /** Lists a keyset-paginated slice of a company's members ordered by `(joinedAt, id)` ascending. */
+    suspend fun findPageForCompany(
+        companyId: Long,
+        limit: Int,
+        cursor: JoinedAtIdKeysetCursor? = null,
+    ): PageResult<CompanyMemberSummary>
+
+    /** Lists only the user IDs of a company's current members. */
+    suspend fun findUserIdsForCompany(companyId: Long): List<Long>
+
+    /** Lists member IDs for several companies in one query when supported. */
+    suspend fun findUserIdsForCompanies(companyIds: Set<Long>): Map<Long, List<Long>> {
+        val userIdsByCompanyId = mutableMapOf<Long, List<Long>>()
+        for (companyId in companyIds) {
+            userIdsByCompanyId[companyId] = findUserIdsForCompany(companyId)
+        }
+        return userIdsByCompanyId
+    }
 
     /** Lists the companies and roles associated with a user. */
-    suspend fun findCompanySummariesForUser(userId: Int): List<CompanyMembershipSummary>
+    suspend fun findCompanySummariesForUser(userId: Long): List<CompanyMembershipSummary>
+
+    /** Lists a keyset-paginated slice of a user's companies ordered by `(joinedAt, id)` ascending. */
+    suspend fun findCompanySummariesPageForUser(
+        userId: Long,
+        limit: Int,
+        cursor: JoinedAtIdKeysetCursor? = null,
+    ): PageResult<CompanyMembershipSummary>
 
     /** Counts administrators currently assigned to a company. */
-    suspend fun countAdmins(companyId: Int): Int
+    suspend fun countAdmins(companyId: Long): Int
 
     /** Replaces a member's role in a company. */
     suspend fun updateRole(
-        companyId: Int,
-        userId: Int,
+        companyId: Long,
+        userId: Long,
         role: CompanyRole,
     )
 
     /** Removes a user's membership from a company. */
     suspend fun remove(
-        companyId: Int,
-        userId: Int,
+        companyId: Long,
+        userId: Long,
     )
 }

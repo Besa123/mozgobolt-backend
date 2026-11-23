@@ -133,7 +133,7 @@ internal suspend fun authenticationProbes(
                             json = "{}",
                             accessToken = account.accessToken,
                         )
-                    check(logoutAll.status == HttpStatusCode.OK.value) {
+                    check(logoutAll.status == HttpStatusCode.NoContent.value) {
                         "logout-all itself failed: HTTP ${logoutAll.status} ${logoutAll.body}"
                     }
                 }

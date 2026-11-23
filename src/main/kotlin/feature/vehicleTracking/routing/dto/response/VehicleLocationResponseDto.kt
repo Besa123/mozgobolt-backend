@@ -6,19 +6,31 @@ package com.mozgobolt.feature.vehicleTracking.routing.dto.response
 
 import com.mozgobolt.feature.vehicleTracking.domain.model.VehicleLocationUpdate
 import kotlinx.serialization.Serializable
+import kotlin.math.round
+
+private const val BUYER_COORDINATE_PRECISION_SCALE = 10_000.0 // ~11m (4 decimal places) for street-level pickup
+
+private fun coarsenCoordinate(value: Double): Double =
+    round(value * BUYER_COORDINATE_PRECISION_SCALE) / BUYER_COORDINATE_PRECISION_SCALE
 
 @Serializable
 data class VehicleLocationResponseDto(
-    val vehicleId: Int,
+    val vehicleId: Long,
     val latitude: Double,
     val longitude: Double,
     val recordedAt: String,
 )
 
+@Serializable
+data class VehicleLocationBatchResponseDto(
+    val positions: List<VehicleLocationResponseDto>,
+    val offlineVehicleIds: List<Long>,
+)
+
 fun VehicleLocationUpdate.toResponseDto() =
     VehicleLocationResponseDto(
         vehicleId = vehicleId,
-        latitude = latitude,
-        longitude = longitude,
+        latitude = coarsenCoordinate(latitude),
+        longitude = coarsenCoordinate(longitude),
         recordedAt = recordedAt.toString(),
     )

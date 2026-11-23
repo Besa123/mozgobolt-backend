@@ -34,6 +34,7 @@ import kotlin.test.assertNull
 import kotlin.test.assertTrue
 import kotlin.time.Duration
 import kotlin.time.Duration.Companion.milliseconds
+import kotlin.time.Duration.Companion.minutes
 import kotlin.time.Duration.Companion.seconds
 
 private val START_TIME = Instant.parse("2026-01-01T10:00:00Z")
@@ -54,11 +55,11 @@ private class MutableClock(
 
 private class FakeEmailOutboxRepository(
     private val cipher: EmailTokenCipher,
-    private val recipients: Map<Int, String>,
+    private val recipients: Map<Long, String>,
 ) : UserEmailOutboxRepository {
     data class Message(
         val id: Long,
-        val userId: Int,
+        val userId: Long,
         val type: UserEmailType,
         val tokenHash: String,
         val encryptedToken: String,
@@ -75,13 +76,21 @@ private class FakeEmailOutboxRepository(
 
     val messages = mutableListOf<Message>()
     private var nextId = 1L
+    private var databaseClock: Clock = Clock.systemUTC()
     private val staleTokenHashesAfterClaim = mutableSetOf<String>()
+    var afterNextClaim: (() -> Unit)? = null
     var onDelivered: (() -> Unit)? = null
     var failureBeforeClaim: Throwable? = null
     var failNextDeliveryAcknowledgement = false
 
+    override suspend fun currentDatabaseTime(): Instant = databaseClock.instant()
+
+    fun useDatabaseClock(clock: Clock) {
+        databaseClock = clock
+    }
+
     override suspend fun enqueue(
-        userId: Int,
+        userId: Long,
         type: UserEmailType,
         tokenHash: String,
         rawToken: String,
@@ -118,7 +127,7 @@ private class FakeEmailOutboxRepository(
     }
 
     override suspend fun cancelPending(
-        userId: Int,
+        userId: Long,
         type: UserEmailType,
     ) {
         messages.removeAll { it.userId == userId && it.type == type }
@@ -135,12 +144,14 @@ private class FakeEmailOutboxRepository(
         leaseUntil: Instant,
         limit: Int,
     ): List<UserEmailOutboxDelivery> {
+        require(limit > 0) { "Email outbox batch limit must be positive" }
+        require(leaseUntil > now) { "Email outbox lease must expire after claim time" }
         failureBeforeClaim?.let {
             failureBeforeClaim = null
             throw it
         }
         messages.removeAll { it.expiresAt.isBefore(now) }
-        val candidates =
+        val eligibleCandidates =
             messages
                 .filter {
                     it.failedAt == null &&
@@ -148,6 +159,16 @@ private class FakeEmailOutboxRepository(
                         (it.leaseUntil == null || !it.leaseUntil.isAfter(now))
                 }.sortedWith(compareBy<Message> { it.nextAttemptAt }.thenBy { it.id })
                 .take(limit)
+        val candidates =
+            buildList {
+                eligibleCandidates.forEach { candidate ->
+                    if (candidate.tokenCurrent) {
+                        add(candidate)
+                    } else {
+                        messages.remove(candidate)
+                    }
+                }
+            }
         val claimed =
             candidates.map { candidate ->
                 val leaseToken = UUID.randomUUID().toString()
@@ -180,6 +201,10 @@ private class FakeEmailOutboxRepository(
                 replaceMessage(delivery.id) { it.copy(tokenCurrent = false) }
                 staleTokenHashesAfterClaim.remove(delivery.tokenHash)
             }
+        afterNextClaim?.also {
+            afterNextClaim = null
+            it()
+        }
         return claimed
     }
 
@@ -306,6 +331,35 @@ private class RecordingEmailService : EmailService {
 }
 
 class UserEmailOutboxWorkerTest {
+    @Test
+    fun `worker rejects invalid scheduling configuration`() {
+        val repository = newRepository()
+        val emailService = RecordingEmailService()
+        val clock = MutableClock(START_TIME)
+
+        assertFailsWith<IllegalArgumentException> {
+            newWorker(repository, emailService, clock, pollInterval = Duration.ZERO)
+        }
+        assertFailsWith<IllegalArgumentException> {
+            newWorker(repository, emailService, clock, pollInterval = -1.seconds)
+        }
+        assertFailsWith<IllegalArgumentException> {
+            newWorker(repository, emailService, clock, pollInterval = Duration.INFINITE)
+        }
+        assertFailsWith<IllegalArgumentException> {
+            newWorker(repository, emailService, clock, leaseDuration = Duration.ZERO)
+        }
+        assertFailsWith<IllegalArgumentException> {
+            newWorker(repository, emailService, clock, leaseDuration = -1.seconds)
+        }
+        assertFailsWith<IllegalArgumentException> {
+            newWorker(repository, emailService, clock, leaseDuration = Duration.INFINITE)
+        }
+        assertFailsWith<IllegalArgumentException> {
+            newWorker(repository, emailService, clock, batchSize = 0)
+        }
+    }
+
     private val cipher = UserEmailTokenCipherI("worker-test-password-pepper")
 
     @Test
@@ -314,7 +368,7 @@ class UserEmailOutboxWorkerTest {
             val repository =
                 FakeEmailOutboxRepository(
                     cipher,
-                    mapOf(1 to "verify@example.test", 2 to "reset@example.test"),
+                    mapOf(1L to "verify@example.test", 2L to "reset@example.test"),
                 )
             repository.enqueue(
                 1,
@@ -468,7 +522,7 @@ class UserEmailOutboxWorkerTest {
         }
 
     @Test
-    fun `a token consumed after claim is rechecked and discarded before delivery`() =
+    fun `a token consumed after claim is rechecked before delivery and later removed`() =
         kotlinx.coroutines.runBlocking {
             val repository = newRepository()
             repository.enqueue(
@@ -480,12 +534,46 @@ class UserEmailOutboxWorkerTest {
             )
             repository.markStaleAfterNextClaim("hash:consumed-after-claim")
             val emailService = RecordingEmailService()
-            val worker = newWorker(repository, emailService, MutableClock(START_TIME))
+            val clock = MutableClock(START_TIME)
+            val worker = newWorker(repository, emailService, clock)
 
             worker.processAvailableOnce()
 
             assertEquals(0, emailService.sendCallCount)
             assertTrue(emailService.sent.isEmpty())
+            assertEquals(1, repository.messages.size)
+
+            clock.advanceSeconds(301)
+            worker.processAvailableOnce()
+
+            assertTrue(repository.messages.isEmpty())
+        }
+
+    @Test
+    fun `an expired lease is left claimable when a worker resumes after a long pause`() =
+        kotlinx.coroutines.runBlocking {
+            val repository = newRepository()
+            repository.enqueue(
+                1,
+                UserEmailType.VERIFICATION,
+                "hash:expired-lease",
+                "lease-recovery-token",
+                START_TIME.plusSeconds(3600),
+            )
+            val clock = MutableClock(START_TIME)
+            repository.afterNextClaim = { clock.advanceSeconds(301) }
+            val emailService = RecordingEmailService()
+            val worker = newWorker(repository, emailService, clock)
+
+            worker.processAvailableOnce()
+
+            assertEquals(0, emailService.sendCallCount)
+            assertEquals(1, repository.messages.single().attemptCount)
+
+            worker.processAvailableOnce()
+
+            assertEquals(1, emailService.sendCallCount)
+            assertEquals("lease-recovery-token", emailService.sent.single().token)
             assertTrue(repository.messages.isEmpty())
         }
 
@@ -522,11 +610,14 @@ class UserEmailOutboxWorkerTest {
                 "tampered-token",
                 START_TIME.plusSeconds(3600),
             )
-            val encryptedBytes = Base64.getUrlDecoder().decode(repository.messages.single().encryptedToken)
+            val parts = repository.messages.single().encryptedToken.split(':')
+            assertEquals(3, parts.size)
+            val encryptedBytes = Base64.getUrlDecoder().decode(parts[2])
             encryptedBytes[encryptedBytes.lastIndex] = (encryptedBytes.last().toInt() xor 1).toByte()
+            val tamperedPayload = Base64.getUrlEncoder().withoutPadding().encodeToString(encryptedBytes)
             repository.replaceEncryptedToken(
                 "hash:tampered",
-                Base64.getUrlEncoder().withoutPadding().encodeToString(encryptedBytes),
+                "${parts[0]}:${parts[1]}:$tamperedPayload",
             )
             val emailService = RecordingEmailService()
             val worker = newWorker(repository, emailService, MutableClock(START_TIME))
@@ -654,20 +745,26 @@ class UserEmailOutboxWorkerTest {
             assertTrue(repository.messages.isEmpty())
         }
 
-    private fun newRepository() = FakeEmailOutboxRepository(cipher, mapOf(1 to "user@example.test"))
+    private fun newRepository() = FakeEmailOutboxRepository(cipher, mapOf(1L to "user@example.test"))
 
     private fun newWorker(
         repository: FakeEmailOutboxRepository,
         emailService: RecordingEmailService,
         clock: Clock,
         pollInterval: Duration = 2.seconds,
-    ) = UserEmailOutboxWorker(
-        repository = repository,
-        tokenCipher = cipher,
-        emailService = emailService,
-        tx = NoopTransactionalRunner(),
-        backgroundScope = ApplicationBackgroundScope(),
-        clock = clock,
-        pollInterval = pollInterval,
-    )
+        leaseDuration: Duration = 5.minutes,
+        batchSize: Int = 20,
+    ): UserEmailOutboxWorker {
+        repository.useDatabaseClock(clock)
+        return UserEmailOutboxWorker(
+            repository = repository,
+            tokenCipher = cipher,
+            emailService = emailService,
+            tx = NoopTransactionalRunner(),
+            backgroundScope = ApplicationBackgroundScope(),
+            pollInterval = pollInterval,
+            leaseDuration = leaseDuration,
+            batchSize = batchSize,
+        )
+    }
 }

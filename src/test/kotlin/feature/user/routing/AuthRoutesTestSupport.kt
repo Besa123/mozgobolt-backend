@@ -7,9 +7,11 @@ package com.mozgobolt.feature.user.routing
 import com.mozgobolt.core.data.idempotency.FakeIdempotencyStore
 import com.mozgobolt.core.data.idempotency.IdempotencyStore
 import com.mozgobolt.core.domain.AppResult
+import com.mozgobolt.core.domain.security.AccessTokenSessionValidator
 import com.mozgobolt.core.installTestModules
 import com.mozgobolt.core.routing.apiV1
-import com.mozgobolt.core.routing.dto.response.ErrorResponse
+import com.mozgobolt.core.routing.dto.response.ProblemDetails
+import com.mozgobolt.core.testAccessTokenSessionValidator
 import com.mozgobolt.feature.user.domain.UserSessionService
 import com.mozgobolt.feature.user.domain.model.AccountDeletionError
 import io.ktor.client.request.HttpRequestBuilder
@@ -29,44 +31,45 @@ fun Application.installAuthRoutesTestApp(
     userService: FakeUserService = FakeUserService(),
     idempotencyStore: IdempotencyStore = FakeIdempotencyStore(),
     userSessionService: FakeUserSessionService = FakeUserSessionService(),
+    accessTokenSessionValidator: AccessTokenSessionValidator = testAccessTokenSessionValidator(),
 ) {
-    installTestModules()
+    installTestModules(accessTokenSessionValidator = accessTokenSessionValidator)
     routing {
         apiV1 {
-            authRoutes(userService, userSessionService, idempotencyStore)
+            authRoutes(userService, userSessionService, idempotencyStore, userService)
         }
     }
 }
 
 class FakeUserSessionService : UserSessionService {
     data class LogoutCall(
-        val userId: Int,
+        val userId: Long,
         val familyId: String,
     )
 
     data class DeleteAccountCall(
-        val userId: Int,
+        val userId: Long,
         val currentPassword: String,
     )
 
     val logoutUserCalls = mutableListOf<LogoutCall>()
-    val logoutAllSessionsCalls = mutableListOf<Int>()
+    val logoutAllSessionsCalls = mutableListOf<Long>()
     val deleteAccountCalls = mutableListOf<DeleteAccountCall>()
     var deleteAccountResult: AppResult<Unit, AccountDeletionError> = AppResult.Success(Unit)
 
     override suspend fun logoutUser(
-        userId: Int,
+        userId: Long,
         familyId: String,
     ) {
         logoutUserCalls += LogoutCall(userId, familyId)
     }
 
-    override suspend fun logoutAllSessions(userId: Int) {
+    override suspend fun logoutAllSessions(userId: Long) {
         logoutAllSessionsCalls += userId
     }
 
     override suspend fun deleteAccount(
-        userId: Int,
+        userId: Long,
         currentPassword: String,
     ): AppResult<Unit, AccountDeletionError> {
         deleteAccountCalls += DeleteAccountCall(userId, currentPassword)
@@ -96,4 +99,4 @@ suspend fun ApplicationTestBuilder.patchJson(
         block()
     }
 
-suspend fun HttpResponse.errorBody(): ErrorResponse = Json.decodeFromString(bodyAsText())
+suspend fun HttpResponse.errorBody(): ProblemDetails = Json.decodeFromString(bodyAsText())

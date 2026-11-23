@@ -1,0 +1,4 @@
+schema_version: "1.1"
+name: prevent-write-skew-and-phantoms
+expected_outcome: |
+  Explains the phantom bug where SELECT ... FOR UPDATE acquires zero row locks when no overlapping booking exists yet, and prescribes a PostgreSQL GiST EXCLUDE constraint (or locking the parent room row / SERIALIZABLE SSI with 40001 retry). Explains the write-skew bug where PostgreSQL REPEATABLE READ (Snapshot Isolation) allows two transactions to update disjoint engineer rows leaving 0 on-call, and prescribes either locking the shift/on-call rows FOR UPDATE (before snapshot freeze or under Read Committed) or SERIALIZABLE (SSI) with full-transaction retry on SQLSTATE 40001.

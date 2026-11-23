@@ -23,13 +23,10 @@ import kotlinx.coroutines.withTimeoutOrNull
 import org.jetbrains.exposed.v1.core.and
 import org.jetbrains.exposed.v1.core.eq
 import org.jetbrains.exposed.v1.jdbc.selectAll
-import java.time.Clock
-import java.time.Instant
-import java.time.ZoneOffset
-import java.time.temporal.ChronoUnit
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertTrue
 import kotlin.time.toJavaDuration
 
 /**
@@ -46,7 +43,7 @@ class VehiclePingServiceRealDatabaseTest {
 
         fun wrap(delegate: VehicleRepository): VehicleRepository =
             object : VehicleRepository by delegate {
-                override suspend fun findByIdForUpdate(vehicleId: Int): Vehicle? {
+                override suspend fun findByIdForUpdate(vehicleId: Long): Vehicle? {
                     when (findForUpdateCalls.incrementAndGet()) {
                         1 -> {
                             val vehicle = delegate.findByIdForUpdate(vehicleId)
@@ -111,25 +108,30 @@ class VehiclePingServiceRealDatabaseTest {
     }
 
     @Test
-    fun `the exact cooldown boundary is allowed using persisted PostgreSQL timestamps`() {
+    fun `cooldown state and current time use the same PostgreSQL clock`() {
         skipIfNoDocker()
 
-        val now = Instant.now().plusSeconds(60).truncatedTo(ChronoUnit.MICROS)
-        withRealVehiclePingDatabase(clock = Clock.fixed(now, ZoneOffset.UTC)) { harness ->
+        withRealVehiclePingDatabase { harness ->
             val vehicleId = harness.seedActiveVehicleDrivenByUserTwo()
-            harness.tx.transactional {
-                harness.pingRepository.recordLatest(
-                    vehicleId = vehicleId,
-                    buyerUserId = 1,
-                    sentAt = now.minus(PING_COOLDOWN.toJavaDuration()),
-                )
-            }
+            val lastSentAt =
+                harness.tx.transactional {
+                    val cooldownBoundary = harness.pingRepository.currentDatabaseTime()
+                    val sentAt = cooldownBoundary.minus(PING_COOLDOWN.toJavaDuration()).minusSeconds(1)
+                    harness.pingRepository.recordLatest(
+                        vehicleId = vehicleId,
+                        buyerUserId = 1,
+                        sentAt = sentAt,
+                    )
+                    sentAt
+                }
 
             val result = harness.ping(1, vehicleId, 47.4979, 19.0402)
 
             result.fold(
-                onSuccess = { assertEquals(now, it.sentAt) },
-                onError = { error("the exact five-minute cooldown boundary should be allowed: $it") },
+                onSuccess = {
+                    assertTrue(it.sentAt.isAfter(lastSentAt.plus(PING_COOLDOWN.toJavaDuration())))
+                },
+                onError = { error("a cooldown boundary based on PostgreSQL time should be allowed: $it") },
             )
         }
     }
@@ -229,7 +231,7 @@ class VehiclePingServiceRealDatabaseTest {
                         .selectAll()
                         .where {
                             (VehiclePingsTable.vehicleId eq vehicleId) and
-                                (VehiclePingsTable.buyerUserId eq 1)
+                                (VehiclePingsTable.buyerUserId eq 1L)
                         }.count()
                 },
                 "only the winning request may persist a ping",

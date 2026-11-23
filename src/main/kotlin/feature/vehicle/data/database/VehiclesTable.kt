@@ -4,20 +4,22 @@
 
 package com.mozgobolt.feature.vehicle.data.database
 
+import com.mozgobolt.core.database.timestamptz
 import com.mozgobolt.core.domain.media.IMAGE_STORAGE_KEY_MAX_LENGTH
 import com.mozgobolt.core.domain.validation.DISPLAY_NAME_MAX_LENGTH
 import com.mozgobolt.feature.company.data.database.CompaniesTable
 import com.mozgobolt.feature.vehicle.domain.model.VehicleConstraints
 import org.jetbrains.exposed.v1.core.ReferenceOption
 import org.jetbrains.exposed.v1.core.dao.id.EntityID
-import org.jetbrains.exposed.v1.core.dao.id.IntIdTable
-import org.jetbrains.exposed.v1.dao.IntEntity
-import org.jetbrains.exposed.v1.dao.IntEntityClass
-import org.jetbrains.exposed.v1.javatime.timestamp
+import org.jetbrains.exposed.v1.core.dao.id.LongIdTable
+import org.jetbrains.exposed.v1.core.greaterEq
+import org.jetbrains.exposed.v1.core.isNull
+import org.jetbrains.exposed.v1.dao.LongEntity
+import org.jetbrains.exposed.v1.dao.LongEntityClass
 
-data object VehiclesTable : IntIdTable("vehicles") {
+data object VehiclesTable : LongIdTable("vehicles") {
     val companyId =
-        integer("company_id")
+        long("company_id")
             .references(
                 CompaniesTable.id,
                 onDelete = ReferenceOption.CASCADE,
@@ -27,17 +29,28 @@ data object VehiclesTable : IntIdTable("vehicles") {
     val licensePlate = varchar("license_plate", VehicleConstraints.LICENSE_PLATE_MAX_LENGTH)
     val pictureUrl = text("picture_url").nullable()
     val pictureStorageKey = varchar("picture_storage_key", IMAGE_STORAGE_KEY_MAX_LENGTH).nullable()
-    val createdAt = timestamp("created_at")
-    val archivedAt = timestamp("archived_at").nullable()
+    val createdAt = timestamptz("created_at")
+    val archivedAt = timestamptz("archived_at").nullable()
+    val version = long("version").default(1L)
 
     init {
         uniqueIndex(companyId, licensePlate)
+        index(
+            "vehicles_company_id_active_id_idx",
+            false,
+            companyId,
+            id,
+            filterCondition = { archivedAt.isNull() },
+        )
+        check("vehicles_version_positive_check") {
+            version greaterEq 1L
+        }
     }
 }
 
 class VehicleEntity(
-    id: EntityID<Int>,
-) : IntEntity(id) {
+    id: EntityID<Long>,
+) : LongEntity(id) {
     var companyId by VehiclesTable.companyId
     var label by VehiclesTable.label
     var licensePlate by VehiclesTable.licensePlate
@@ -45,6 +58,7 @@ class VehicleEntity(
     var pictureStorageKey by VehiclesTable.pictureStorageKey
     var createdAt by VehiclesTable.createdAt
     var archivedAt by VehiclesTable.archivedAt
+    var version by VehiclesTable.version
 
-    companion object : IntEntityClass<VehicleEntity>(VehiclesTable)
+    companion object : LongEntityClass<VehicleEntity>(VehiclesTable)
 }

@@ -28,11 +28,12 @@ fun withRealCompanyDatabase(block: suspend (CompanyTestHarness) -> Unit) {
     withRealDatabase { _, tx ->
         val companyRepository = CompanyRepositoryI()
         val membershipRepository = CompanyMembershipRepositoryI()
+        val vehicleRepository = VehicleRepositoryI()
         val vehicleAssignmentService =
             VehicleAssignmentServiceI(
                 vehicleAssignmentRepository = VehicleAssignmentRepositoryI(),
                 companyRepository = companyRepository,
-                vehicleRepository = VehicleRepositoryI(),
+                vehicleRepository = vehicleRepository,
                 membershipRepository = membershipRepository,
                 syncService = FakeSyncService(),
                 hub = InMemoryVehicleLocationHub(H3CellIndexer()),
@@ -44,6 +45,7 @@ fun withRealCompanyDatabase(block: suspend (CompanyTestHarness) -> Unit) {
                 companyRepository = companyRepository,
                 membershipRepository = membershipRepository,
                 companyFavoriteRepository = CompanyFavoriteRepositoryI(),
+                vehicleRepository = vehicleRepository,
                 vehicleAssignmentService = vehicleAssignmentService,
                 syncService = companyServiceSyncService,
                 tx = tx,

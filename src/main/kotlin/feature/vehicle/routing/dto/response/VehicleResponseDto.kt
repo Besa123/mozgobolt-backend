@@ -9,8 +9,8 @@ import kotlinx.serialization.Serializable
 
 @Serializable
 data class VehicleResponseDto(
-    val id: Int,
-    val companyId: Int,
+    val id: Long,
+    val companyId: Long,
     val label: String,
     val licensePlate: String,
     val pictureUrl: String?,

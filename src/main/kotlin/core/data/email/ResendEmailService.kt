@@ -25,6 +25,15 @@ private val logger = KotlinLogging.logger {}
 
 private val RESEND_CONNECT_TIMEOUT = Duration.ofSeconds(2)
 private val RESEND_CALL_TIMEOUT = Duration.ofSeconds(4)
+private const val ANTI_PHISHING_NOTICE = "MozgoBolt will never ask for your password by email."
+private val HTML_ESCAPE_MAP =
+    mapOf(
+        '&' to "&amp;",
+        '<' to "&lt;",
+        '>' to "&gt;",
+        '"' to "&quot;",
+        '\'' to "&#39;",
+    )
 
 class ResendEmailService internal constructor(
     private val config: AppConfig,
@@ -36,11 +45,10 @@ class ResendEmailService internal constructor(
         to: String,
         token: String,
     ) {
-        val verificationUrl = "${config.baseUrl}/api/v1/auth/verify-email?token=$token"
+        val verificationUrl = "${config.baseUrl.trimEnd('/')}/verify-email#token=$token"
         sendEmail(
             to = to,
-            subject = "Verify your email address",
-            html = buildVerificationHtml(verificationUrl),
+            content = buildVerificationEmail(verificationUrl),
             logLabel = "Verification email",
             idempotencyKey = emailIdempotencyKey("verify-email", to, token),
         )
@@ -50,11 +58,10 @@ class ResendEmailService internal constructor(
         to: String,
         token: String,
     ) {
-        val resetUrl = "${config.baseUrl}/reset#token=$token"
+        val resetUrl = "${config.baseUrl.trimEnd('/')}/reset#token=$token"
         sendEmail(
             to = to,
-            subject = "Reset your password",
-            html = buildPasswordResetHtml(resetUrl),
+            content = buildPasswordResetEmail(resetUrl),
             logLabel = "Password reset email",
             idempotencyKey = emailIdempotencyKey("reset-password", to, token),
         )
@@ -62,8 +69,7 @@ class ResendEmailService internal constructor(
 
     private suspend fun sendEmail(
         to: String,
-        subject: String,
-        html: String,
+        content: EmailContent,
         logLabel: String,
         idempotencyKey: String,
     ) {
@@ -72,8 +78,9 @@ class ResendEmailService internal constructor(
                 idempotencyKey = idempotencyKey,
                 fromAddress = config.email.fromAddress,
                 recipient = to,
-                subject = subject,
-                html = html,
+                subject = content.subject,
+                html = content.html,
+                text = content.text,
             )
 
         val messageId = emailSender.send(email)
@@ -81,26 +88,94 @@ class ResendEmailService internal constructor(
         logger.info { "$logLabel sent [id=$messageId]" }
     }
 
+    private fun buildVerificationEmail(url: String): EmailContent {
+        val escapedUrl = escapeHtml(url)
+        val hours = config.email.verificationTokenExpirationHours
+        return EmailContent(
+            subject = "Verify your email address",
+            html = buildVerificationHtml(escapedUrl, hours),
+            text = buildVerificationText(url, hours),
+        )
+    }
+
+    private fun buildPasswordResetEmail(url: String): EmailContent {
+        val escapedUrl = escapeHtml(url)
+        val minutes = config.email.resetTokenExpirationMinutes
+        return EmailContent(
+            subject = "Reset your password",
+            html = buildPasswordResetHtml(escapedUrl, minutes),
+            text = buildPasswordResetText(url, minutes),
+        )
+    }
+
     @Suppress("MultilineRawStringIndentation")
-    private fun buildVerificationHtml(url: String): String =
+    private fun buildVerificationHtml(
+        escapedUrl: String,
+        expirationHours: Long,
+    ): String =
         """
-        <h2>Welcome!</h2>
-        <p>Click the link below to verify your email:</p>
-        <p><a href="$url">Verify Email</a></p>
-        <p>This link expires in ${config.email.verificationTokenExpirationHours} hours.</p>
-        <p>If you didn't create an account, ignore this email.</p>
+        <h2>Verify your MozgoBolt email address</h2>
+        <p>Open the link below to verify your email address for MozgoBolt:</p>
+        <p><a href="$escapedUrl">Verify Email</a></p>
+        <p>Or copy and paste this full URL into your browser:<br>$escapedUrl</p>
+        <p>This link expires in $expirationHours hours.</p>
+        <p>$ANTI_PHISHING_NOTICE</p>
+        <p>If you didn't create a MozgoBolt account, you can safely ignore this email.</p>
         """.trimIndent()
 
     @Suppress("MultilineRawStringIndentation")
-    private fun buildPasswordResetHtml(url: String): String =
+    private fun buildVerificationText(
+        url: String,
+        expirationHours: Long,
+    ): String =
         """
-        <h2>Reset Your Password</h2>
-        <p>Click the link below to reset your password:</p>
-        <p><a href="$url">Reset Password</a></p>
-        <p>This link expires in ${config.email.resetTokenExpirationMinutes} minutes.</p>
+        Verify your MozgoBolt email address
+
+        Open this link in your browser to verify your email address for MozgoBolt:
+        $url
+
+        This link expires in $expirationHours hours.
+        $ANTI_PHISHING_NOTICE
+        If you didn't create a MozgoBolt account, you can safely ignore this email.
+        """.trimIndent()
+
+    @Suppress("MultilineRawStringIndentation")
+    private fun buildPasswordResetHtml(
+        escapedUrl: String,
+        expirationMinutes: Long,
+    ): String =
+        """
+        <h2>Reset your MozgoBolt password</h2>
+        <p>Open the link below to reset your MozgoBolt password:</p>
+        <p><a href="$escapedUrl">Reset Password</a></p>
+        <p>Or copy and paste this full URL into your browser:<br>$escapedUrl</p>
+        <p>This link expires in $expirationMinutes minutes.</p>
+        <p>$ANTI_PHISHING_NOTICE</p>
         <p>If you didn't request a password reset, you can safely ignore this email.</p>
         """.trimIndent()
+
+    @Suppress("MultilineRawStringIndentation")
+    private fun buildPasswordResetText(
+        url: String,
+        expirationMinutes: Long,
+    ): String =
+        """
+        Reset your MozgoBolt password
+
+        Open this link in your browser to reset your MozgoBolt password:
+        $url
+
+        This link expires in $expirationMinutes minutes.
+        $ANTI_PHISHING_NOTICE
+        If you didn't request a password reset, you can safely ignore this email.
+        """.trimIndent()
 }
+
+private data class EmailContent(
+    val subject: String,
+    val html: String,
+    val text: String,
+)
 
 internal data class OutgoingEmail(
     val idempotencyKey: String,
@@ -108,6 +183,7 @@ internal data class OutgoingEmail(
     val recipient: String,
     val subject: String,
     val html: String,
+    val text: String,
 )
 
 internal fun interface EmailSender {
@@ -140,6 +216,7 @@ private class ResendEmailSender(
                         .to(email.recipient)
                         .subject(email.subject)
                         .html(email.html)
+                        .text(email.text)
                         .build()
 
                 val requestOptions =
@@ -152,6 +229,13 @@ private class ResendEmailSender(
             }
         }.getOrThrow { it }
 }
+
+private fun escapeHtml(value: String): String =
+    buildString(value.length) {
+        for (ch in value) {
+            append(HTML_ESCAPE_MAP[ch] ?: ch)
+        }
+    }
 
 private fun emailIdempotencyKey(
     emailKind: String,

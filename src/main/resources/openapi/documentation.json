@@ -2,7 +2,7 @@
   "openapi": "3.0.0",
   "info": {
     "title": "MozgoBolt API",
-    "description": "Backend API for MozgoBolt \u2014 real-time GPS tracking for mobile vendors (e.g. moving food trucks/bakeries) so buyers can see nearby vendor vehicles on a live map, ping a vehicle they're interested in, and get notified when a favorited company's vehicle enters an area they've saved.\n\nDomain model: a vendor's first company creation makes them its admin; other vendors join via invite code. A company owns vehicles; a vendor links themself to a vehicle for a driving session (an active `VehicleAssignment`) and unlinks at the end of it \u2014 all GPS telemetry is tied to whichever vehicle currently has an active assignment for the calling vendor, never directly to the vendor. A buyer favorites companies (not individual vehicles) and can save named locations to be notified about.\n\nRate limits: a global 150 requests/minute per client; public authentication endpoints use `AUTH_LIMIT` (5 requests/minute); authenticated API endpoints, including protected auth endpoints, use `API_LIMIT` (60 requests/minute keyed by user id); file-upload endpoints use `UPLOAD_LIMIT` (10 requests/minute). These limiter responses use `429 RATE_LIMITED`; domain 429s retain their specific codes, such as `ACCOUNT_LOCKED` and `COOLDOWN_ACTIVE`. POST/PATCH bodies are size-limited (413 when exceeded) and requests time out server-side (504). All API errors use the `ErrorResponse` envelope; authentication failures use generic `UNAUTHORIZED`, `INVALID_CREDENTIALS`, or `TOKEN_REUSE_DETECTED` codes. `error` is the machine-readable code to switch on; `message`/`details` are human-readable context only.\n\nThree endpoints are Server-Sent Events (SSE) streams, not typical request/response \u2014 `GET /api/v1/vehicle-tracking/live`, `GET /api/v1/vehicle-tracking/pings/live`, and `GET /api/v1/sync/live` \u2014 documented below with the event types each one emits, since OpenAPI has no first-class SSE modeling.",
+    "description": "Backend API for MozgoBolt \u2014 real-time GPS tracking for mobile vendors (e.g. moving food trucks/bakeries) so buyers can see nearby vendor vehicles on a live map, ping a vehicle they're interested in, and get notified when a favorited company's vehicle enters an area they've saved.\n\nDomain model: a vendor's first company creation makes them its admin; other vendors join via invite code. A company owns vehicles; a vendor links themself to a vehicle for a driving session (an active `VehicleAssignment`) and unlinks at the end of it. An active shift is bound to the authenticated login session that started it, so a second login for the same account cannot submit GPS or start another shift until the active one is explicitly ended. Telemetry is tied to that active assignment, never directly to the vendor. A buyer favorites companies (not individual vehicles) and can save named locations to be notified about.\n\nRate limits: a global 150 requests/minute per client; public authentication endpoints use `AUTH_LIMIT` (5 requests/minute); authenticated API endpoints, including protected auth endpoints, use `API_LIMIT` (60 requests/minute keyed by user id); file-upload endpoints use `UPLOAD_LIMIT` (10 requests/minute). These limiter responses use `429 RATE_LIMITED`; domain 429s retain their specific codes, such as `ACCOUNT_LOCKED` and `COOLDOWN_ACTIVE`. POST/PATCH bodies are size-limited (413 when exceeded) and requests time out server-side (504). All API errors use the `ErrorResponse` envelope; authentication failures use generic `UNAUTHORIZED`, `INVALID_CREDENTIALS`, or `TOKEN_REUSE_DETECTED` codes. `error` is the machine-readable code to switch on; `message`/`details` are human-readable context only.\n\nThree endpoints are Server-Sent Events (SSE) streams, not typical request/response \u2014 `GET /api/v1/vehicle-tracking/live`, `GET /api/v1/vehicle-tracking/pings/live`, and `GET /api/v1/sync/live` \u2014 documented below with the event types each one emits, since OpenAPI has no first-class SSE modeling.",
     "version": "1.0.0"
   },
   "servers": [
@@ -73,7 +73,17 @@
           "messengerVisible": {
             "type": "boolean"
           }
-        }
+        },
+        "required": [
+          "phoneNumber",
+          "phoneNumberVisible",
+          "whatsappNumber",
+          "whatsappVisible",
+          "viberNumber",
+          "viberVisible",
+          "messengerUsername",
+          "messengerVisible"
+        ]
       },
       "Company": {
         "type": "object",
@@ -130,6 +140,14 @@
           },
           "licensePlate": {
             "type": "string"
+          },
+          "sharesLocationWithCustomers": {
+            "type": "boolean",
+            "default": false
+          },
+          "canSubmitTelemetry": {
+            "type": "boolean",
+            "description": "True when this login session owns the shift or may claim a legacy unbound shift on first telemetry. A different bound session may explicitly end the shift, but cannot submit GPS or take it over."
           }
         },
         "required": [
@@ -137,7 +155,8 @@
           "vehicleId",
           "companyId",
           "vehicleLabel",
-          "licensePlate"
+          "licensePlate",
+          "canSubmitTelemetry"
         ]
       },
       "CurrentVendorAssignment": {
@@ -276,8 +295,17 @@
           },
           "vendorUserId": {
             "type": "integer"
+          },
+          "sharesLocationWithCustomers": {
+            "type": "boolean",
+            "default": false
           }
-        }
+        },
+        "required": [
+          "id",
+          "vehicleId",
+          "vendorUserId"
+        ]
       },
       "TelemetryPoint": {
         "type": "object",
@@ -389,7 +417,16 @@
             "format": "int64"
           },
           "entityType": {
-            "type": "string"
+            "type": "string",
+            "enum": [
+              "COMPANY",
+              "COMPANY_MEMBERSHIP",
+              "VEHICLE",
+              "VEHICLE_ASSIGNMENT",
+              "COMPANY_FAVORITE",
+              "USER_SAVED_LOCATION",
+              "USER_PROFILE"
+            ]
           },
           "entityId": {
             "type": "integer",
@@ -491,11 +528,16 @@
     "/metrics": {
       "get": {
         "summary": "Prometheus metrics",
-        "description": "Exposes metrics only when METRICS_ENABLED=true. This endpoint has no application authentication and must be restricted to a trusted monitoring network.",
+        "description": "Exposes metrics only when METRICS_ENABLED=true. Bearer authentication (METRICS_AUTH_TOKEN) is enforced whenever configured and is mandatory in production (failing closed with 401 if unset in production).",
         "tags": [
           "Infrastructure"
         ],
         "operationId": "getMetrics",
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
         "responses": {
           "200": {
             "description": "Prometheus text exposition format",
@@ -507,8 +549,52 @@
               }
             }
           },
+          "401": {
+            "description": "Missing or invalid metrics bearer token (or unset METRICS_AUTH_TOKEN in production)",
+            "headers": {
+              "WWW-Authenticate": {
+                "description": "Bearer authentication challenge",
+                "schema": {
+                  "type": "string",
+                  "example": "Bearer realm=\"metrics\""
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                },
+                "example": {
+                  "error": "UNAUTHORIZED"
+                }
+              }
+            }
+          },
           "404": {
             "description": "Metrics are disabled"
+          }
+        }
+      }
+    },
+    "/.well-known/security.txt": {
+      "get": {
+        "summary": "Security disclosure policy",
+        "description": "Returns the RFC 9116 security disclosure policy as UTF-8 plain text.",
+        "tags": [
+          "Infrastructure"
+        ],
+        "operationId": "getSecurityTxt",
+        "responses": {
+          "200": {
+            "description": "RFC 9116 security disclosure policy",
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
           }
         }
       }
@@ -684,23 +770,14 @@
             }
           },
           "429": {
-            "description": "Account temporarily locked after too many failed attempts, or rate limited",
+            "description": "Authentication rate limit exceeded",
             "content": {
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorResponse"
                 },
-                "examples": {
-                  "accountLocked": {
-                    "value": {
-                      "error": "ACCOUNT_LOCKED"
-                    }
-                  },
-                  "rateLimited": {
-                    "value": {
-                      "error": "RATE_LIMITED"
-                    }
-                  }
+                "example": {
+                  "error": "RATE_LIMITED"
                 }
               }
             }
@@ -716,9 +793,30 @@
           "Auth"
         ],
         "operationId": "getCurrentUser",
+        "parameters": [
+          {
+            "name": "If-None-Match",
+            "in": "header",
+            "required": false,
+            "description": "Optional strong/weak ETag from a prior response for conditional 304 revalidation.",
+            "schema": {
+              "type": "string",
+              "example": "\"v1\""
+            }
+          }
+        ],
         "responses": {
           "200": {
             "description": "Current account",
+            "headers": {
+              "ETag": {
+                "description": "Strong quoted entity version tag (e.g. \"v1\").",
+                "schema": {
+                  "type": "string",
+                  "example": "\"v1\""
+                }
+              }
+            },
             "content": {
               "application/json": {
                 "schema": {
@@ -755,6 +853,18 @@
                     "emailVerified",
                     "contactInfo"
                   ]
+                }
+              }
+            }
+          },
+          "304": {
+            "description": "Not Modified (ETag matched If-None-Match)",
+            "headers": {
+              "ETag": {
+                "description": "Strong quoted entity version tag (e.g. \"v1\").",
+                "schema": {
+                  "type": "string",
+                  "example": "\"v1\""
                 }
               }
             }
@@ -855,24 +965,31 @@
       }
     },
     "/api/v1/auth/verify-email": {
-      "get": {
+      "post": {
         "summary": "Verify email address",
         "description": "Consumes a one-time email-verification token sent at registration.",
         "tags": [
           "Auth"
         ],
         "operationId": "verifyEmail",
-        "parameters": [
-          {
-            "name": "token",
-            "in": "query",
-            "required": true,
-            "description": "The verification token from the email link",
-            "schema": {
-              "type": "string"
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "token": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "token"
+                ]
+              }
             }
           }
-        ],
+        },
         "responses": {
           "200": {
             "description": "Email verified"
@@ -988,10 +1105,6 @@
                   "properties": {
                     "valid": {
                       "type": "boolean"
-                    },
-                    "email": {
-                      "type": "string",
-                      "nullable": true
                     }
                   }
                 }
@@ -1088,23 +1201,14 @@
             }
           },
           "429": {
-            "description": "Account locked or authentication rate limit exceeded",
+            "description": "Authentication rate limit exceeded",
             "content": {
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorResponse"
                 },
-                "examples": {
-                  "accountLocked": {
-                    "value": {
-                      "error": "ACCOUNT_LOCKED"
-                    }
-                  },
-                  "rateLimited": {
-                    "value": {
-                      "error": "RATE_LIMITED"
-                    }
-                  }
+                "example": {
+                  "error": "RATE_LIMITED"
                 }
               }
             }
@@ -1196,6 +1300,115 @@
         ]
       }
     },
+    "/api/v1/auth/delete-account": {
+      "post": {
+        "summary": "Delete my account",
+        "description": "Deletes the authenticated account after verifying the current password. Deletion is rejected when the caller is the last administrator of a company.",
+        "tags": [
+          "Auth",
+          "Users"
+        ],
+        "operationId": "deleteAccount",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "currentPassword": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "currentPassword"
+                ]
+              }
+            }
+          }
+        },
+        "responses": {
+          "204": {
+            "description": "Account deleted"
+          },
+          "400": {
+            "description": "Missing or invalid request body",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                },
+                "examples": {
+                  "invalidBody": {
+                    "value": {
+                      "error": "INVALID_BODY"
+                    }
+                  },
+                  "validationFailed": {
+                    "value": {
+                      "error": "VALIDATION_FAILED"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or invalid access token, or current password is incorrect",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                },
+                "examples": {
+                  "unauthorized": {
+                    "value": {
+                      "error": "UNAUTHORIZED"
+                    }
+                  },
+                  "invalidCredentials": {
+                    "value": {
+                      "error": "INVALID_CREDENTIALS"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Account not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                },
+                "example": {
+                  "error": "USER_NOT_FOUND"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Caller is the last administrator of a company",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                },
+                "example": {
+                  "error": "LAST_COMPANY_ADMIN"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ]
+      }
+    },
     "/api/v1/auth/resend-verification": {
       "post": {
         "summary": "Resend the verification email",
@@ -1258,12 +1471,24 @@
     "/api/v1/users/me/contact-info": {
       "patch": {
         "summary": "Update my contact info",
-        "description": "Full-replace, not a partial patch \u2014 the client always sends every field's current desired state. Setting a field to `null` removes it entirely; setting its matching `*Visible` flag to `false` hides an already-set value from buyers without deleting it (independent controls). `phoneNumber` validates as Hungary-only; `whatsappNumber`/`viberNumber` validate as any valid international number.",
+        "description": "Full-replace, not a partial patch \u2014 omitted contact values default to null and omitted visibility flags default to false. Setting a field to `null` removes it entirely; setting its matching `*Visible` flag to `false` hides an already-set value from buyers without deleting it (independent controls). `phoneNumber` validates as Hungary-only; `whatsappNumber`/`viberNumber` validate as any valid international number. A successful change records a private `USER_PROFILE` sync event for this account's other devices; the event contains no contact value.",
         "tags": [
           "Auth",
           "Users"
         ],
         "operationId": "updateContactInfo",
+        "parameters": [
+          {
+            "name": "If-Match",
+            "in": "header",
+            "required": true,
+            "description": "Strong quoted version ETag from GET /api/v1/auth/me or a prior mutation.",
+            "schema": {
+              "type": "string",
+              "example": "\"v1\""
+            }
+          }
+        ],
         "requestBody": {
           "required": true,
           "content": {
@@ -1277,7 +1502,7 @@
                   },
                   "phoneNumberVisible": {
                     "type": "boolean",
-                    "default": true
+                    "default": false
                   },
                   "whatsappNumber": {
                     "type": "string",
@@ -1285,7 +1510,7 @@
                   },
                   "whatsappVisible": {
                     "type": "boolean",
-                    "default": true
+                    "default": false
                   },
                   "viberNumber": {
                     "type": "string",
@@ -1293,7 +1518,7 @@
                   },
                   "viberVisible": {
                     "type": "boolean",
-                    "default": true
+                    "default": false
                   },
                   "messengerUsername": {
                     "type": "string",
@@ -1301,7 +1526,7 @@
                   },
                   "messengerVisible": {
                     "type": "boolean",
-                    "default": true
+                    "default": false
                   }
                 }
               }
@@ -1311,6 +1536,15 @@
         "responses": {
           "200": {
             "description": "Updated contact info",
+            "headers": {
+              "ETag": {
+                "description": "Updated strong quoted entity version tag (e.g. \"v2\").",
+                "schema": {
+                  "type": "string",
+                  "example": "\"v2\""
+                }
+              }
+            },
             "content": {
               "application/json": {
                 "schema": {
@@ -1341,6 +1575,45 @@
                 },
                 "example": {
                   "error": "UNAUTHORIZED"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Account not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                },
+                "example": {
+                  "error": "USER_NOT_FOUND"
+                }
+              }
+            }
+          },
+          "412": {
+            "description": "If-Match failed validation or did not match the current resource version",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                },
+                "example": {
+                  "error": "PRECONDITION_FAILED"
+                }
+              }
+            }
+          },
+          "428": {
+            "description": "Missing required If-Match header",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                },
+                "example": {
+                  "error": "PRECONDITION_REQUIRED"
                 }
               }
             }
@@ -1639,6 +1912,106 @@
           }
         }
       ],
+      "get": {
+        "summary": "Get a company",
+        "description": "Vendor-only. Returns the company details for a member; inviteCode is included only for ADMINs. Supports ETag and If-None-Match.",
+        "tags": [
+          "Companies"
+        ],
+        "operationId": "getCompany",
+        "parameters": [
+          {
+            "name": "If-None-Match",
+            "in": "header",
+            "required": false,
+            "description": "Optional strong/weak ETag from a prior response for conditional 304 revalidation.",
+            "schema": {
+              "type": "string",
+              "example": "\"v1\""
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Company details",
+            "headers": {
+              "ETag": {
+                "description": "Strong quoted entity version tag (e.g. \"v1\").",
+                "schema": {
+                  "type": "string",
+                  "example": "\"v1\""
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Company"
+                }
+              }
+            }
+          },
+          "304": {
+            "description": "Not Modified (ETag matched If-None-Match)",
+            "headers": {
+              "ETag": {
+                "description": "Strong quoted entity version tag (e.g. \"v1\").",
+                "schema": {
+                  "type": "string",
+                  "example": "\"v1\""
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid company id",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                },
+                "example": {
+                  "error": "INVALID_COMPANY_ID"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or invalid access token",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                },
+                "example": {
+                  "error": "UNAUTHORIZED"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Caller's role is not permitted, or not a member of this company"
+          },
+          "404": {
+            "description": "Company not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                },
+                "example": {
+                  "error": "COMPANY_NOT_FOUND"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ]
+      },
       "patch": {
         "summary": "Rename a company",
         "description": "Admin-of-this-company only.",
@@ -1646,6 +2019,18 @@
           "Companies"
         ],
         "operationId": "renameCompany",
+        "parameters": [
+          {
+            "name": "If-Match",
+            "in": "header",
+            "required": true,
+            "description": "Strong quoted version ETag from GET /api/v1/companies/{id} or a prior mutation.",
+            "schema": {
+              "type": "string",
+              "example": "\"v1\""
+            }
+          }
+        ],
         "requestBody": {
           "required": true,
           "content": {
@@ -1667,6 +2052,15 @@
         "responses": {
           "200": {
             "description": "Renamed",
+            "headers": {
+              "ETag": {
+                "description": "Updated strong quoted entity version tag (e.g. \"v2\").",
+                "schema": {
+                  "type": "string",
+                  "example": "\"v2\""
+                }
+              }
+            },
             "content": {
               "application/json": {
                 "schema": {
@@ -1713,6 +2107,32 @@
                 },
                 "example": {
                   "error": "COMPANY_NOT_FOUND"
+                }
+              }
+            }
+          },
+          "412": {
+            "description": "If-Match failed validation or did not match the current resource version",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                },
+                "example": {
+                  "error": "PRECONDITION_FAILED"
+                }
+              }
+            }
+          },
+          "428": {
+            "description": "Missing required If-Match header",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                },
+                "example": {
+                  "error": "PRECONDITION_REQUIRED"
                 }
               }
             }
@@ -2699,6 +3119,16 @@
             "schema": {
               "type": "integer"
             }
+          },
+          {
+            "name": "If-Match",
+            "in": "header",
+            "required": true,
+            "description": "Strong quoted version ETag from GET /api/v1/vehicles/{id} or a prior mutation.",
+            "schema": {
+              "type": "string",
+              "example": "\"v1\""
+            }
           }
         ],
         "requestBody": {
@@ -2732,6 +3162,15 @@
         "responses": {
           "200": {
             "description": "Updated",
+            "headers": {
+              "ETag": {
+                "description": "Updated strong quoted entity version tag (e.g. \"v2\").",
+                "schema": {
+                  "type": "string",
+                  "example": "\"v2\""
+                }
+              }
+            },
             "content": {
               "application/json": {
                 "schema": {
@@ -2791,6 +3230,32 @@
                 },
                 "example": {
                   "error": "LICENSE_PLATE_TAKEN"
+                }
+              }
+            }
+          },
+          "412": {
+            "description": "If-Match failed validation or did not match the current resource version",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                },
+                "example": {
+                  "error": "PRECONDITION_FAILED"
+                }
+              }
+            }
+          },
+          "428": {
+            "description": "Missing required If-Match header",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                },
+                "example": {
+                  "error": "PRECONDITION_REQUIRED"
                 }
               }
             }
@@ -2999,7 +3464,7 @@
     "/api/v1/vehicles/assignments/me": {
       "get": {
         "summary": "Read my active vehicle assignment",
-        "description": "Vendor-only. Returns the authenticated vendor's current assignment with vehicle and company details. activeAssignment is null when the vendor is not currently linked. Rate limit: 60/min.",
+        "description": "Vendor-only. Returns the authenticated vendor's current assignment with vehicle and company details. `canSubmitTelemetry` is false when a different login session started the active shift; only the starter session may submit GPS. It is true for legacy unbound shifts until the first telemetry request atomically claims them. `activeAssignment` is null when the vendor is not currently linked. Rate limit: 60/min.",
         "tags": [
           "Vehicle Assignments"
         ],
@@ -3020,7 +3485,8 @@
                         "vehicleId": 8,
                         "companyId": 3,
                         "vehicleLabel": "Bakery Van",
-                        "licensePlate": "ABC-123"
+                        "licensePlate": "ABC-123",
+                        "canSubmitTelemetry": true
                       }
                     }
                   },
@@ -3199,7 +3665,7 @@
     "/api/v1/vehicles/{id}/link": {
       "post": {
         "summary": "Start a driving session",
-        "description": "Vendor-only. Ends the vendor's own previous active session (on another vehicle) if any, atomically with starting this one \u2014 losing a race for this vehicle never costs the vendor their prior session. Idempotent: re-linking to the vehicle you're already on is a clean success. Rejected for an archived vehicle.",
+        "description": "Vendor-only. The backend binds each new shift to the authenticated access-token family that starts it; the family is server-issued and is never accepted from the request body. Another login session for the same account cannot reuse or replace the active shift. It may explicitly end the shift, but must start a new one afterward. Only the starter session may submit GPS. `expectedCurrentAssignmentId` must match the caller session's active assignment before a different vehicle is linked; send null when there is no active assignment. A mismatch returns `STALE_ASSIGNMENT` without changing assignments. Linking to the already-active target in the same session is an unchanged success that preserves its original sharing consent. Otherwise, the previous assignment is ended atomically with starting this one \u2014 losing a race for the target never costs the vendor their prior session. Rejected for an archived vehicle.",
         "tags": [
           "Vehicle Assignments"
         ],
@@ -3215,6 +3681,30 @@
             }
           }
         ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "shareLocationWithCustomers": {
+                    "type": "boolean"
+                  },
+                  "expectedCurrentAssignmentId": {
+                    "type": "integer",
+                    "nullable": true,
+                    "description": "Current assignment ID from GET /api/v1/vehicles/assignments/me, or null when no assignment is active."
+                  }
+                },
+                "required": [
+                  "shareLocationWithCustomers",
+                  "expectedCurrentAssignmentId"
+                ]
+              }
+            }
+          }
+        },
         "responses": {
           "200": {
             "description": "Active assignment",
@@ -3222,6 +3712,33 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/VehicleAssignment"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid vehicle ID, missing or malformed request body, or a non-positive expected assignment ID",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                },
+                "examples": {
+                  "invalidVehicleId": {
+                    "value": {
+                      "error": "INVALID_VEHICLE_ID"
+                    }
+                  },
+                  "invalidBody": {
+                    "value": {
+                      "error": "INVALID_BODY"
+                    }
+                  },
+                  "validationFailed": {
+                    "value": {
+                      "error": "VALIDATION_FAILED"
+                    }
+                  }
                 }
               }
             }
@@ -3240,7 +3757,17 @@
             }
           },
           "403": {
-            "description": "Not a member of this vehicle's company"
+            "description": "Caller role is not permitted or caller is not a member of this vehicle's company",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                },
+                "example": {
+                  "error": "FORBIDDEN"
+                }
+              }
+            }
           },
           "404": {
             "description": "Vehicle not found",
@@ -3256,14 +3783,33 @@
             }
           },
           "409": {
-            "description": "Already actively assigned to someone else, or archived",
+            "description": "Expected assignment is stale, target vehicle is already assigned, or target vehicle is archived",
             "content": {
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorResponse"
                 },
-                "example": {
-                  "error": "VEHICLE_ALREADY_ASSIGNED"
+                "examples": {
+                  "staleAssignment": {
+                    "value": {
+                      "error": "STALE_ASSIGNMENT"
+                    }
+                  },
+                  "vehicleAlreadyAssigned": {
+                    "value": {
+                      "error": "VEHICLE_ALREADY_ASSIGNED"
+                    }
+                  },
+                  "vehicleArchived": {
+                    "value": {
+                      "error": "VEHICLE_ARCHIVED"
+                    }
+                  },
+                  "shiftOwnedByAnotherSession": {
+                    "value": {
+                      "error": "SHIFT_OWNED_BY_ANOTHER_SESSION"
+                    }
+                  }
                 }
               }
             }
@@ -3336,7 +3882,7 @@
     "/api/v1/vehicles/{id}/assignments/end-active": {
       "post": {
         "summary": "Force-end a vehicle's active session",
-        "description": "Admin-only \u2014 ends whoever currently has the active assignment on this vehicle, not just the caller's own.",
+        "description": "Admin-only \u2014 the caller must be a VENDOR and an admin of this vehicle's company. Ends only the active assignment on this vehicle, records a vendor-scoped VEHICLE_ASSIGNMENT UPSERT in the same transaction, and marks the vehicle offline after commit.",
         "tags": [
           "Vehicle Assignments"
         ],
@@ -3369,8 +3915,40 @@
               }
             }
           },
+          "400": {
+            "description": "Invalid vehicle ID",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                },
+                "example": {
+                  "error": "INVALID_VEHICLE_ID"
+                }
+              }
+            }
+          },
           "403": {
-            "description": "Caller's role is not permitted, or not an admin of this company"
+            "description": "Caller's role is not permitted, or not an admin of this company",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                },
+                "examples": {
+                  "roleForbidden": {
+                    "value": {
+                      "error": "FORBIDDEN"
+                    }
+                  },
+                  "notAdmin": {
+                    "value": {
+                      "error": "NOT_ADMIN"
+                    }
+                  }
+                }
+              }
+            }
           },
           "404": {
             "description": "Vehicle not found",
@@ -3409,7 +3987,7 @@
     "/api/v1/vehicle-tracking/telemetry": {
       "post": {
         "summary": "Submit a GPS telemetry batch",
-        "description": "Vendor-only. Tied to the caller's currently active vehicle assignment \u2014 there is no vehicle id parameter; the backend resolves it server-side, so a vendor cannot report telemetry for a vehicle they're not driving. Points implausible relative to the previous accepted point (e.g. faster than 200 km/h, allowing ~500m of GPS jitter for ambiguously-ordered timestamps) are silently dropped, not rejected. Max 100 points per batch. For an uncertain network retry, an optional Idempotency-Key replays the accepted response without publishing the batch twice.",
+        "description": "Vendor-only. Tied to the caller's currently active vehicle assignment and the authenticated login session that started that shift \u2014 there is no vehicle or device id parameter. A different login session for the same account cannot submit GPS for the active shift. Points recorded before shift start or implausible relative to the previous accepted point (e.g. faster than 200 km/h, allowing ~500m of GPS jitter for ambiguously-ordered timestamps) are silently dropped, not rejected. Points surviving those filters are staged in the PostgreSQL history outbox in the same transaction as their assignment sequence before the response. A worker copies staged points into vehicle history and retries transient database failures; permanent row failures remain marked in the outbox. The 202 response has no per-point outcome and does not guarantee every submitted point passed filtering or was published to live subscribers. Live-map and proximity delivery are separate best-effort post-commit paths. Max 100 points per batch. For an uncertain network retry, an optional Idempotency-Key replays the accepted response without publishing the batch twice.",
         "tags": [
           "Vehicle Tracking"
         ],
@@ -3488,7 +4066,7 @@
             }
           },
           "409": {
-            "description": "Caller has no active vehicle assignment",
+            "description": "Caller has no active vehicle assignment or the active shift belongs to another login session",
             "content": {
               "application/json": {
                 "schema": {
@@ -3498,6 +4076,11 @@
                   "notLinked": {
                     "value": {
                       "error": "NOT_LINKED_TO_VEHICLE"
+                    }
+                  },
+                  "shiftOwnedByAnotherSession": {
+                    "value": {
+                      "error": "SHIFT_OWNED_BY_ANOTHER_SESSION"
                     }
                   },
                   "requestInProgress": {
@@ -3546,7 +4129,7 @@
     "/api/v1/vehicle-tracking/live": {
       "get": {
         "summary": "Live vehicle positions (SSE)",
-        "description": "Server-Sent Events stream. Buyer-only. Only `scope=nearby` is supported (the default); there is no nationwide `scope=all` mode. `lat` and `lon` are required. `radiusKm` defaults to 5 and must be greater than 0 and no more than 25.\n\nOn connect, sends the current snapshot as a burst of `location` events, then streams live updates. Only vehicle assignments with customer-sharing consent are included. Event types:\n- `location`: a `VehicleLocation` \u2014 a vehicle moved.\n- `offline`: `{\"vehicleId\": <int>}` \u2014 a vehicle's driving session ended; the client should remove its pin immediately rather than waiting for it to go stale.\n- `reconnect`: no data \u2014 sent shortly before the access token expires, so the client reconnects with a fresh one.\n- `error`: an `ErrorResponse` \u2014 sent once and the stream ends, if `scope`/`lat`/`lon`/`radiusKm` failed validation.",
+        "description": "Server-Sent Events stream. Buyer-only. Only `scope=nearby` is supported (the default); there is no nationwide `scope=all` mode. `lat` and `lon` are required. `radiusKm` defaults to 5 and must be greater than 0 and no more than 25.\n\nOn connect, sends one `snapshot` event and then `updates` events. Both use `VehicleLocationBatchResponseDto`: `{\"positions\":[{\"vehicleId\":8,\"latitude\":47.4979,\"longitude\":19.0402,\"recordedAt\":\"<ISO-8601 instant>\"}],\"offlineVehicleIds\":[]}`. Initialize/replace visible state from `snapshot.positions`; for each `updates` event, upsert `positions` and remove every ID in `offlineVehicleIds`. No separate `location` or `offline` SSE events are sent. Only vehicle assignments with customer-sharing consent are included. Intermediate positions may be coalesced to the final state for each vehicle. A position is removed when it leaves the requested radius, becomes stale after five minutes without accepted telemetry, or its shift ends. Event types:\n- `snapshot`: the current batch of nearby positions with an empty `offlineVehicleIds` list.\n- `updates`: a batch of new positions and/or offline vehicle IDs.\n- `reconnect`: no data \u2014 sent shortly before token expiry or when a slow subscriber exceeds the 512-distinct-vehicle pending-state capacity; reopen the stream and apply the fresh snapshot (refresh the token first if expired).\n- `error`: an `ErrorResponse` \u2014 sent once and the stream ends, if `scope`/`lat`/`lon`/`radiusKm` failed validation.",
         "tags": [
           "Vehicle Tracking"
         ],
@@ -3894,28 +4477,119 @@
         ]
       }
     },
-    "/api/v1/device-installations/{installationId}": {
-      "delete": {
-        "summary": "Unregister a device",
-        "description": "Only the owning user can remove their own installation.",
+    "/api/v1/device-installations/unregister": {
+      "post": {
+        "summary": "Unregister a device by installation ID",
+        "description": "Only the owning user can remove their own installation. Accepting `installationId` in the JSON body keeps raw push installation tokens out of URL paths and access logs.",
         "tags": [
           "Device Installations"
         ],
         "operationId": "unregisterDeviceInstallation",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "installationId": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "installationId"
+                ]
+              }
+            }
+          }
+        },
+        "responses": {
+          "204": {
+            "description": "Unregistered"
+          },
+          "400": {
+            "description": "Request failed validation",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                },
+                "example": {
+                  "error": "VALIDATION_FAILED"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or invalid access token",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                },
+                "example": {
+                  "error": "UNAUTHORIZED"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                },
+                "example": {
+                  "error": "NOT_FOUND"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ]
+      }
+    },
+    "/api/v1/device-installations/{id}": {
+      "delete": {
+        "summary": "Unregister a device by record ID",
+        "description": "Only the owning user can remove their own installation.",
+        "tags": [
+          "Device Installations"
+        ],
+        "operationId": "unregisterDeviceInstallationById",
         "parameters": [
           {
-            "name": "installationId",
+            "name": "id",
             "in": "path",
             "required": true,
-            "description": "Firebase Installation ID",
+            "description": "Device installation record ID",
             "schema": {
-              "type": "string"
+              "type": "integer",
+              "format": "int64"
             }
           }
         ],
         "responses": {
           "204": {
             "description": "Unregistered"
+          },
+          "400": {
+            "description": "Invalid device installation ID",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                },
+                "example": {
+                  "error": "INVALID_DEVICE_INSTALLATION_ID"
+                }
+              }
+            }
           },
           "401": {
             "description": "Missing or invalid access token",
@@ -4138,7 +4812,7 @@
     "/api/v1/sync": {
       "get": {
         "summary": "Pull changes since a cursor",
-        "description": "Multi-device sync outbox (ADR 0006) for the caller's own low-frequency CRUD entities (companies, vehicles, vehicle assignments, memberships, favorites, saved locations) \u2014 never high-frequency GPS telemetry, which is exempt by design.",
+        "description": "Durable cursor page of the caller's low-frequency sync changes (companies, vehicles, assignments, memberships, favorites, saved locations, and the caller's own profile). Company and shared-fleet changes are recorded for affected current company members; membership changes also reach the affected user, and invite-code changes are limited to company admins. Profile events are private to the account owner. Events contain entity IDs and operations, never location or contact values. GPS telemetry is exempt.",
         "tags": [
           "Sync"
         ],
@@ -4195,10 +4869,99 @@
         ]
       }
     },
+    "/api/v1/sync/pubnub-access": {
+      "get": {
+        "summary": "Get scoped PubNub sync access",
+        "description": "Returns a short-lived PubNub read token for the caller's opaque, per-user sync channel. The token is bound to the current access-token family and has no publish permission. Subscribe to receive only `SYNC_CHANGED` wake-up hints, then pull `/api/v1/sync` from the saved cursor. External hints carry the highest durable event ID for that recipient in each `recordChanges` batch; the sync log retains every entity change. The PubNub secret key and entity data are never returned. Requires PubNub Access Manager v3 to be enabled and configured.",
+        "tags": [
+          "Sync"
+        ],
+        "operationId": "getPubNubSyncAccess",
+        "responses": {
+          "200": {
+            "description": "Short-lived read-only subscription credentials",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "subscribeKey": {
+                      "type": "string"
+                    },
+                    "userId": {
+                      "type": "string",
+                      "description": "PubNub user id bound to the current token family"
+                    },
+                    "channel": {
+                      "type": "string",
+                      "description": "The caller's private sync channel"
+                    },
+                    "token": {
+                      "type": "string",
+                      "description": "Short-lived bearer token; do not log or persist"
+                    },
+                    "ttlMinutes": {
+                      "type": "integer"
+                    }
+                  },
+                  "required": [
+                    "subscribeKey",
+                    "userId",
+                    "channel",
+                    "token",
+                    "ttlMinutes"
+                  ]
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing, expired, or revoked access session",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                },
+                "example": {
+                  "error": "UNAUTHORIZED"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "PubNub sync is disabled or its access token could not be issued",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                },
+                "examples": {
+                  "disabled": {
+                    "value": {
+                      "error": "DISABLED"
+                    }
+                  },
+                  "unavailable": {
+                    "value": {
+                      "error": "TOKEN_UNAVAILABLE"
+                    }
+                  }
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ]
+      }
+    },
     "/api/v1/sync/live": {
       "get": {
         "summary": "Live sync hint stream (SSE)",
-        "description": "Server-Sent Events stream. Emits a `changed` event (data: the sync event id) as a hint to re-pull via `GET /api/v1/sync` \u2014 never the changed data itself. A hint is suppressed when its recorded origin device ID matches the connecting device ID; most current mutations do not supply an origin device ID, so clients must still deduplicate by cursor/event ID. Also emits `reconnect` (no data) shortly before token expiry. Backed by Postgres LISTEN/NOTIFY, so this works across multiple backend instances without needing Redis.",
+        "description": "Server-Sent Events stream. Emits a `changed` event whose SSE `id` and `data` are the same durable sync event id, as a hint to re-pull via `GET /api/v1/sync` \u2014 never the changed data itself. A hint is suppressed when its recorded origin device ID matches the connecting device ID; most current mutations do not supply an origin device ID, so clients must still deduplicate by cursor/event ID. Also emits `reconnect` (no data) shortly before token expiry. Backed by Postgres LISTEN/NOTIFY, so this works across multiple backend instances without needing Redis.",
         "tags": [
           "Sync"
         ],

@@ -4,71 +4,129 @@
 
 package com.mozgobolt.feature.sync.routing
 
+import com.mozgobolt.core.domain.AppResult
 import com.mozgobolt.core.domain.security.AccessTokenSessionValidator
 import com.mozgobolt.core.modules.plugin.SSE_EVENT_RECONNECT
 import com.mozgobolt.core.modules.plugin.SSE_HEARTBEAT_PERIOD
+import com.mozgobolt.core.modules.plugin.SseConnectionLimiter
+import com.mozgobolt.core.modules.plugin.defaultSseRetryMillis
+import com.mozgobolt.core.modules.plugin.enforceSseConnectionLimit
 import com.mozgobolt.core.modules.plugin.runSseCollectionWithReconnectWarning
+import com.mozgobolt.core.routing.dto.response.ProblemFieldError
+import com.mozgobolt.core.routing.dto.response.respondProblem
+import com.mozgobolt.core.utility.functions.DeviceIdHeaderResult
 import com.mozgobolt.core.utility.functions.collectWhileAccessSessionActive
-import com.mozgobolt.core.utility.functions.currentDeviceIdOrNull
+import com.mozgobolt.core.utility.functions.currentJwtExpiresAtOrNull
 import com.mozgobolt.core.utility.functions.currentTokenFamilyIdOrNull
 import com.mozgobolt.core.utility.functions.currentUserIdOrNull
+import com.mozgobolt.core.utility.functions.parseDeviceIdHeader
 import com.mozgobolt.core.utility.functions.protectedApi
-import com.mozgobolt.core.utility.functions.remainingJwtValidityOrNull
 import com.mozgobolt.core.utility.functions.respondUnauthorized
+import com.mozgobolt.feature.sync.domain.PubNubSyncService
 import com.mozgobolt.feature.sync.domain.SyncEventHub
 import com.mozgobolt.feature.sync.domain.SyncService
+import com.mozgobolt.feature.sync.domain.model.PubNubSyncError
 import com.mozgobolt.feature.sync.routing.dto.response.toResponseDto
+import com.mozgobolt.feature.user.routing.anyAuthenticatedRole
 import io.ktor.http.HttpStatusCode
+import io.ktor.server.application.ApplicationCall
+import io.ktor.server.application.createRouteScopedPlugin
+import io.ktor.server.auth.AuthenticationChecked
 import io.ktor.server.response.respond
 import io.ktor.server.routing.Route
 import io.ktor.server.routing.get
+import io.ktor.server.routing.route
 import io.ktor.server.sse.heartbeat
 import io.ktor.server.sse.sse
 import io.ktor.sse.ServerSentEvent
 import kotlinx.coroutines.withTimeoutOrNull
-import kotlin.time.Duration
 
 const val SYNC_LIVE_PATH = "/sync/live"
+const val PUBNUB_SYNC_ACCESS_PATH = "/sync/pubnub-access"
 
 private const val SSE_EVENT_CHANGED = "changed"
+private const val PUBNUB_SYNC_TOKEN_TTL_MINUTES = 15L
+private const val INVALID_SYNC_CURSOR_CODE = "INVALID_SYNC_CURSOR"
+private const val INVALID_SYNC_LIMIT_CODE = "INVALID_SYNC_LIMIT"
+private const val SINCE_PARAM = "since"
+private const val LIMIT_PARAM = "limit"
+private const val SINCE_POINTER = "/since"
+private const val LIMIT_POINTER = "/limit"
+private const val MAX_SYNC_PAGE_SIZE = 500
 
 fun Route.syncRoutes(
     syncService: SyncService,
     syncEventHub: SyncEventHub,
     accessTokenSessionValidator: AccessTokenSessionValidator,
+    pubNubSyncService: PubNubSyncService,
+    sseLimiter: SseConnectionLimiter = SseConnectionLimiter(),
 ) {
     protectedApi {
-        get("/sync") {
-            val userId = call.currentUserIdOrNull() ?: return@get call.respondUnauthorized()
-            val since = call.request.queryParameters["since"]?.toLongOrNull() ?: 0L
-            val limit = call.request.queryParameters["limit"]?.toIntOrNull()
+        anyAuthenticatedRole {
+            get(PUBNUB_SYNC_ACCESS_PATH) {
+                respondPubNubSyncAccess(call, pubNubSyncService, accessTokenSessionValidator)
+            }
 
-            val page = syncService.changesSince(userId = userId, cursor = since, limit = limit)
-            call.respond(HttpStatusCode.OK, page.toResponseDto())
-        }
+            get("/sync") {
+                val userId = call.currentUserIdOrNull() ?: return@get call.respondUnauthorized()
+                val query = parseSyncQueryOrRespond(call) ?: return@get
 
-        sse(SYNC_LIVE_PATH) {
-            val userId = call.currentUserIdOrNull() ?: return@sse
-            val familyId = call.currentTokenFamilyIdOrNull() ?: return@sse
-            val myDeviceId = call.currentDeviceIdOrNull()
-            val remainingTokenValidity = call.remainingJwtValidityOrNull() ?: return@sse
+                val page = syncService.changesSince(userId = userId, cursor = query.since, limit = query.limit)
+                call.respond(HttpStatusCode.OK, page.toResponseDto())
+            }
 
-            if (remainingTokenValidity <= Duration.ZERO) return@sse
+            route(SYNC_LIVE_PATH) {
+                install(
+                    createRouteScopedPlugin("DeviceIdHeaderValidation") {
+                        on(AuthenticationChecked) { call ->
+                            if (call.parseDeviceIdHeader() is DeviceIdHeaderResult.Invalid) {
+                                call.respondProblem(
+                                    status = HttpStatusCode.BadRequest,
+                                    code = "INVALID_DEVICE_ID",
+                                    detail = "X-Device-Id header is invalid",
+                                )
+                            }
+                        }
+                    },
+                )
+                enforceSseConnectionLimit(sseLimiter)
+                sse {
+                    val userId = call.currentUserIdOrNull() ?: return@sse
+                    val familyId = call.currentTokenFamilyIdOrNull() ?: return@sse
+                    val accessTokenExpiresAt = call.currentJwtExpiresAtOrNull() ?: return@sse
+                    val myDeviceId = (call.parseDeviceIdHeader() as? DeviceIdHeaderResult.Valid)?.value
+                    val remainingTokenValidity =
+                        accessTokenSessionValidator.remainingValidity(
+                            userId = userId,
+                            familyId = familyId,
+                            expiresAt = accessTokenExpiresAt,
+                        ) ?: return@sse
 
-            heartbeat { period = SSE_HEARTBEAT_PERIOD }
+                    heartbeat { period = SSE_HEARTBEAT_PERIOD }
+                    send(ServerSentEvent(retry = defaultSseRetryMillis()))
 
-            withTimeoutOrNull(remainingTokenValidity) {
-                runSseCollectionWithReconnectWarning(
-                    remainingTokenValidity = remainingTokenValidity,
-                    sendReconnectEvent = { send(ServerSentEvent(event = SSE_EVENT_RECONNECT)) },
-                ) {
-                    syncEventHub.subscribe(userId).collectWhileAccessSessionActive(
-                        userId = userId,
-                        familyId = familyId,
-                        validator = accessTokenSessionValidator,
-                    ) { hint ->
-                        if (!hint.isOwnAction(myDeviceId)) {
-                            send(ServerSentEvent(data = hint.eventId.toString(), event = SSE_EVENT_CHANGED))
+                    withTimeoutOrNull(remainingTokenValidity) {
+                        runSseCollectionWithReconnectWarning(
+                            remainingTokenValidity = remainingTokenValidity,
+                            sendReconnectEvent = { send(ServerSentEvent(event = SSE_EVENT_RECONNECT)) },
+                        ) {
+                            syncEventHub.subscribe(userId).collectWhileAccessSessionActive(
+                                userId = userId,
+                                familyId = familyId,
+                                accessTokenExpiresAt = accessTokenExpiresAt,
+                                validator = accessTokenSessionValidator,
+                            ) { hint ->
+                                if (!hint.isOwnAction(myDeviceId)) {
+                                    val eventId = hint.eventId.toString()
+                                    send(
+                                        ServerSentEvent(
+                                            id = eventId,
+                                            data = eventId,
+                                            event = SSE_EVENT_CHANGED,
+                                        ),
+                                    )
+                                }
+                            }
                         }
                     }
                 }
@@ -76,3 +134,164 @@ fun Route.syncRoutes(
         }
     }
 }
+
+private suspend fun respondPubNubSyncAccess(
+    call: ApplicationCall,
+    pubNubSyncService: PubNubSyncService,
+    accessTokenSessionValidator: AccessTokenSessionValidator,
+) {
+    val userId = call.currentUserIdOrNull() ?: return call.respondUnauthorized()
+    val familyId = call.currentTokenFamilyIdOrNull() ?: return call.respondUnauthorized()
+    val accessTokenExpiresAt = call.currentJwtExpiresAtOrNull() ?: return call.respondUnauthorized()
+    val remainingTokenValidity =
+        accessTokenSessionValidator.remainingValidity(
+            userId = userId,
+            familyId = familyId,
+            expiresAt = accessTokenExpiresAt,
+        ) ?: return call.respondUnauthorized()
+
+    if (!pubNubSyncService.enabled) {
+        return call.respondProblem(
+            status = HttpStatusCode.ServiceUnavailable,
+            code = PubNubSyncError.DISABLED.name,
+        )
+    }
+
+    val tokenTtlMinutes = minOf(PUBNUB_SYNC_TOKEN_TTL_MINUTES, remainingTokenValidity.inWholeMinutes)
+    if (tokenTtlMinutes < 1) return call.respondUnauthorized()
+
+    val result =
+        pubNubSyncService.issueReadAccess(
+            userId = userId,
+            clientUserId = familyId,
+            ttlMinutes = tokenTtlMinutes.toInt(),
+        )
+    result.fold(
+        onSuccess = { access -> call.respond(HttpStatusCode.OK, access.toResponseDto()) },
+        onError = { error ->
+            call.respondProblem(status = HttpStatusCode.ServiceUnavailable, code = error.name)
+        },
+    )
+}
+
+private data class SyncPullQuery(
+    val since: Long,
+    val limit: Int?,
+)
+
+private data class SyncQueryFailure(
+    val pointer: String,
+    val code: String,
+    val detail: String,
+)
+
+private suspend fun parseSyncQueryOrRespond(call: ApplicationCall): SyncPullQuery? {
+    val since =
+        when (val sinceResult = parseSyncSince(call.request.queryParameters.getAll(SINCE_PARAM))) {
+            is AppResult.Success -> {
+                sinceResult.data
+            }
+
+            is AppResult.Error -> {
+                respondSyncQueryFailure(call, sinceResult.errorType)
+                return null
+            }
+        }
+    val limit =
+        when (val limitResult = parseSyncLimit(call.request.queryParameters.getAll(LIMIT_PARAM))) {
+            is AppResult.Success -> {
+                limitResult.data
+            }
+
+            is AppResult.Error -> {
+                respondSyncQueryFailure(call, limitResult.errorType)
+                return null
+            }
+        }
+    return SyncPullQuery(since = since, limit = limit)
+}
+
+private suspend fun respondSyncQueryFailure(
+    call: ApplicationCall,
+    failure: SyncQueryFailure,
+) {
+    call.respondProblem(
+        status = HttpStatusCode.BadRequest,
+        code = failure.code,
+        detail = failure.detail,
+        errors =
+            listOf(
+                ProblemFieldError(
+                    pointer = failure.pointer,
+                    code = failure.code,
+                    detail = failure.detail,
+                ),
+            ),
+    )
+}
+
+private fun parseSyncSince(rawValues: List<String>?): AppResult<Long, SyncQueryFailure> =
+    when {
+        rawValues.isNullOrEmpty() -> {
+            AppResult.Success(0L)
+        }
+
+        rawValues.size > 1 -> {
+            AppResult.Error(
+                SyncQueryFailure(
+                    pointer = SINCE_POINTER,
+                    code = INVALID_SYNC_CURSOR_CODE,
+                    detail = "Duplicate since query parameter",
+                ),
+            )
+        }
+
+        else -> {
+            val raw = rawValues.single()
+            val parsed = raw.toLongOrNull()?.takeIf { raw.trim() == raw && it >= 0L }
+            if (parsed == null) {
+                AppResult.Error(
+                    SyncQueryFailure(
+                        pointer = SINCE_POINTER,
+                        code = INVALID_SYNC_CURSOR_CODE,
+                        detail = "since must be a non-negative integer",
+                    ),
+                )
+            } else {
+                AppResult.Success(parsed)
+            }
+        }
+    }
+
+private fun parseSyncLimit(rawValues: List<String>?): AppResult<Int?, SyncQueryFailure> =
+    when {
+        rawValues.isNullOrEmpty() -> {
+            AppResult.Success(null)
+        }
+
+        rawValues.size > 1 -> {
+            AppResult.Error(
+                SyncQueryFailure(
+                    pointer = LIMIT_POINTER,
+                    code = INVALID_SYNC_LIMIT_CODE,
+                    detail = "Duplicate limit query parameter",
+                ),
+            )
+        }
+
+        else -> {
+            val raw = rawValues.single()
+            val parsed = raw.toIntOrNull()?.takeIf { raw.trim() == raw && it >= 1 }
+            if (parsed == null) {
+                AppResult.Error(
+                    SyncQueryFailure(
+                        pointer = LIMIT_POINTER,
+                        code = INVALID_SYNC_LIMIT_CODE,
+                        detail = "limit must be a positive integer",
+                    ),
+                )
+            } else {
+                AppResult.Success(parsed.coerceAtMost(MAX_SYNC_PAGE_SIZE))
+            }
+        }
+    }

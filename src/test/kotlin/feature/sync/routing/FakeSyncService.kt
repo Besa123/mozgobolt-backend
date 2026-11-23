@@ -12,9 +12,12 @@ import com.mozgobolt.feature.sync.domain.model.SyncOperation
 import com.mozgobolt.feature.sync.domain.model.SyncPage
 import java.time.Instant
 
+private const val DEFAULT_SYNC_PAGE_SIZE = 200
+private const val MAX_SYNC_PAGE_SIZE = 500
+
 class FakeSyncService : SyncService {
     data class ChangesSinceCall(
-        val userId: Int,
+        val userId: Long,
         val cursor: Long,
         val limit: Int?,
     )
@@ -32,9 +35,9 @@ class FakeSyncService : SyncService {
     private var nextId = 1L
 
     override suspend fun recordChange(
-        userId: Int,
+        userId: Long,
         entityType: SyncEntityType,
-        entityId: Int,
+        entityId: Long,
         operation: SyncOperation,
         originDeviceId: String?,
     ) {
@@ -65,14 +68,20 @@ class FakeSyncService : SyncService {
     }
 
     override suspend fun changesSince(
-        userId: Int,
+        userId: Long,
         cursor: Long,
         limit: Int?,
     ): SyncPage {
         changesSinceCalls += ChangesSinceCall(userId, cursor, limit)
         return changesSinceResult ?: run {
-            val events = recorded.filter { it.userId == userId && it.id > cursor }
-            SyncPage(events = events, nextCursor = events.lastOrNull()?.id ?: cursor)
+            val effectiveLimit = (limit ?: DEFAULT_SYNC_PAGE_SIZE).coerceIn(1, MAX_SYNC_PAGE_SIZE)
+            val matching = recorded.filter { it.userId == userId && it.id > cursor }
+            val pageEvents = matching.take(effectiveLimit)
+            SyncPage(
+                events = pageEvents,
+                nextCursor = pageEvents.lastOrNull()?.id ?: cursor,
+                hasMore = matching.size > effectiveLimit,
+            )
         }
     }
 }

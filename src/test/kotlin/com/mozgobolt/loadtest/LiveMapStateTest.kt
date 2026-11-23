@@ -12,7 +12,7 @@ import kotlin.test.assertSame
 
 class LiveMapStateTest {
     private fun fix(
-        vehicleId: Int,
+        vehicleId: Long,
         latitude: Double = 47.0,
     ) = VehicleFix(vehicleId, GeoPoint(latitude, 19.0), Instant.EPOCH)
 
@@ -20,30 +20,47 @@ class LiveMapStateTest {
     fun `a location adds the pin and a newer one replaces it`() {
         val map =
             LiveMapState.EMPTY
-                .apply(LiveFeedEvent.Location(fix(1, 47.0)))
-                .apply(LiveFeedEvent.Location(fix(2)))
-                .apply(LiveFeedEvent.Location(fix(1, 47.5)))
+                .apply(LiveFeedEvent.Location(fix(1L, 47.0)))
+                .apply(LiveFeedEvent.Location(fix(2L)))
+                .apply(LiveFeedEvent.Location(fix(1L, 47.5)))
 
-        assertEquals(setOf(1, 2), map.vehicles.keys)
+        assertEquals(setOf(1L, 2L), map.vehicles.keys)
         assertEquals(
             47.5,
             map.vehicles
-                .getValue(1)
+                .getValue(1L)
                 .position.latitude,
         )
     }
 
     @Test
     fun `an offline event removes the pin and unknown vehicles are ignored`() {
-        val map = LiveMapState.EMPTY.apply(LiveFeedEvent.Location(fix(1)))
+        val map = LiveMapState.EMPTY.apply(LiveFeedEvent.Location(fix(1L)))
 
-        assertEquals(emptySet(), map.apply(LiveFeedEvent.Offline(1)).vehicles.keys)
-        assertEquals(setOf(1), map.apply(LiveFeedEvent.Offline(99)).vehicles.keys)
+        assertEquals(emptySet(), map.apply(LiveFeedEvent.Offline(1L)).vehicles.keys)
+        assertEquals(setOf(1L), map.apply(LiveFeedEvent.Offline(99L)).vehicles.keys)
+    }
+
+    @Test
+    fun `a snapshot replaces the map instead of retaining stale pins`() {
+        val map =
+            LiveMapState.EMPTY
+                .apply(LiveFeedEvent.Location(fix(1L)))
+                .apply(LiveFeedEvent.Location(fix(2L)))
+
+        assertEquals(
+            setOf(3L),
+            map
+                .apply(LiveFeedEvent.Snapshot)
+                .apply(LiveFeedEvent.Location(fix(3L)))
+                .vehicles
+                .keys,
+        )
     }
 
     @Test
     fun `events that do not change the map return the same state`() {
-        val map = LiveMapState.EMPTY.apply(LiveFeedEvent.Location(fix(1)))
+        val map = LiveMapState.EMPTY.apply(LiveFeedEvent.Location(fix(1L)))
 
         assertSame(map, map.apply(LiveFeedEvent.Reconnect))
         assertSame(map, map.apply(LiveFeedEvent.Rejected(429)))

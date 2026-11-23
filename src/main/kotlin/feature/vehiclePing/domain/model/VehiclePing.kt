@@ -7,7 +7,7 @@ package com.mozgobolt.feature.vehiclePing.domain.model
 import java.time.Instant
 
 data class VehiclePing(
-    val vehicleId: Int,
-    val buyerUserId: Int,
+    val vehicleId: Long,
+    val buyerUserId: Long,
     val sentAt: Instant,
 )

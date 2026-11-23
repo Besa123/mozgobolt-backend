@@ -16,33 +16,39 @@ interface DeviceInstallationRepository {
      * ownership rather than allowing pushes to reach multiple accounts on the same app install.
      */
     suspend fun register(
-        userId: Int,
+        userId: Long,
         installationId: String,
         platform: DevicePlatform,
         now: Instant,
     ): DeviceInstallation
 
     /** Lists the device installations currently owned by [userId]. */
-    suspend fun findAllForUser(userId: Int): List<DeviceInstallation>
+    suspend fun findAllForUser(userId: Long): List<DeviceInstallation>
 
     /** Returns the greatest persisted installation ID currently owned by [userId], or `null` when none exist. */
-    suspend fun findLatestIdForUser(userId: Int): Int?
+    suspend fun findLatestIdForUser(userId: Long): Long?
 
     /**
      * Reads at most [limit] installations for [userId], ordered by ID, after [afterId] and no later than
      * [throughId]. The upper bound lets a caller page a finite snapshot without holding a transaction open.
      */
     suspend fun findPageForUser(
-        userId: Int,
-        afterId: Int?,
-        throughId: Int,
+        userId: Long,
+        afterId: Long?,
+        throughId: Long,
         limit: Int,
     ): List<DeviceInstallation>
 
     /** `true` if a matching row owned by [userId] existed and was deleted. */
     suspend fun deleteForUser(
-        userId: Int,
+        userId: Long,
         installationId: String,
+    ): Boolean
+
+    /** `true` if the row with [id] owned by [userId] existed and was deleted. */
+    suspend fun deleteByIdForUser(
+        userId: Long,
+        id: Long,
     ): Boolean
 
     /**

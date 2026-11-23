@@ -4,6 +4,7 @@
 
 package com.mozgobolt.feature.vehicle.data.repository
 
+import com.mozgobolt.core.domain.pagination.IdKeysetCursor
 import com.mozgobolt.core.domain.security.SecureTokenGenerator
 import com.mozgobolt.core.skipIfNoDocker
 import com.mozgobolt.core.withRealDatabase
@@ -15,6 +16,7 @@ import java.sql.SQLException
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFails
+import kotlin.test.assertFalse
 import kotlin.test.assertNotNull
 import kotlin.test.assertTrue
 
@@ -110,7 +112,7 @@ class VehicleRepositoryRealDatabaseTest {
                 assertFails {
                     tx.transactional {
                         vehicleRepository.create(
-                            companyId = Int.MAX_VALUE,
+                            companyId = Long.MAX_VALUE,
                             label = "Orphan vehicle",
                             licensePlate = "ORPHAN-PLATE",
                         )
@@ -217,35 +219,106 @@ class VehicleRepositoryRealDatabaseTest {
             )
             assertEquals(null, tx.transactional { repository.findByCompanyAndPlate(companyId, "MISSING-PLATE") })
             assertEquals(null, tx.transactional { repository.findByCompanyAndPlate(companyId + 1, "ORIGINAL-PLATE") })
-            assertEquals(null, tx.transactional { repository.updateDetails(-1, "MISSING", null) })
+            assertEquals(
+                null,
+                tx.transactional { repository.updateDetails(-1, companyId, "MISSING", null, expectedVersion = 1L) },
+            )
             assertEquals(null, tx.transactional { repository.updatePictureUrl(-1, "https://example.test/missing.jpg") })
             assertEquals(false, tx.transactional { repository.archive(-1) })
 
+            assertEquals(
+                null,
+                tx.transactional {
+                    repository.updateDetails(vehicleId, companyId, "STALE-PLATE", null, expectedVersion = 99L)
+                },
+            )
+            assertEquals("ORIGINAL-PLATE", tx.transactional { repository.findById(vehicleId)?.licensePlate })
+
             val updated =
                 tx.transactional {
-                    repository.updateDetails(vehicleId, "UPDATED-PLATE", "https://example.test/vehicle.jpg")
+                    repository.updateDetails(
+                        vehicleId,
+                        companyId,
+                        "UPDATED-PLATE",
+                        "https://example.test/vehicle.jpg",
+                        expectedVersion = 1L,
+                    )
                 }
             assertEquals("UPDATED-PLATE", updated?.licensePlate)
             assertEquals("https://example.test/vehicle.jpg", updated?.pictureUrl)
+            assertEquals(2L, updated?.version)
+
+            assertEquals(
+                null,
+                tx.transactional {
+                    repository.updateDetails(vehicleId, companyId, "STALE-AGAIN", null, expectedVersion = 1L)
+                },
+            )
 
             val storageKey = "vehicles/$vehicleId/8f8a6c38-4538-44c8-8ac3-6d3ea2a0ef5d"
             val pictureAdded =
                 tx.transactional {
                     repository.updatePictureUrl(
                         vehicleId,
-                        "/vehicles/$vehicleId/picture",
+                        "/api/v1/vehicles/$vehicleId/picture",
                         storageKey,
                     )
                 }
             assertEquals(storageKey, pictureAdded?.pictureStorageKey)
+            assertEquals(3L, pictureAdded?.version)
 
             val pictureRemoved = tx.transactional { repository.updatePictureUrl(vehicleId, null) }
             assertEquals(null, pictureRemoved?.pictureUrl)
             assertEquals(null, pictureRemoved?.pictureStorageKey)
+            assertEquals(4L, pictureRemoved?.version)
             assertEquals(
                 null,
                 tx.transactional { repository.findByCompanyAndPlate(companyId + 1, "UPDATED-PLATE") },
             )
+        }
+    }
+
+    @Test
+    fun `findPageByCompany paginates active vehicles by id ascending and excludes archived rows`() {
+        skipIfNoDocker()
+
+        withRealDatabase { _, tx ->
+            val repository = VehicleRepositoryI()
+            val companyId =
+                tx.transactional {
+                    CompanyRepositoryI()
+                        .create(
+                            name = "Fleet Co",
+                            inviteCode = SecureTokenGenerator.generate(CompanyConstraints.INVITE_CODE_BYTE_LENGTH),
+                        ).id
+                }
+            val activeIds =
+                tx.transactional {
+                    val v1 = repository.create(companyId, "Truck 1", "P-1")!!.id
+                    val archived = repository.create(companyId, "Truck Archived", "P-ARC")!!.id
+                    val v2 = repository.create(companyId, "Truck 2", "P-2")!!.id
+                    val v3 = repository.create(companyId, "Truck 3", "P-3")!!.id
+                    repository.archive(archived)
+                    listOf(v1, v2, v3)
+                }
+
+            val page1 = tx.transactional { repository.findPageByCompany(companyId, limit = 2) }
+            assertEquals(activeIds.take(2), page1.items.map { it.id })
+            assertTrue(page1.hasMore)
+
+            val page2 =
+                tx.transactional {
+                    repository.findPageByCompany(companyId, limit = 2, cursor = IdKeysetCursor(page1.items.last().id))
+                }
+            assertEquals(listOf(activeIds[2]), page2.items.map { it.id })
+            assertFalse(page2.hasMore)
+
+            val empty =
+                tx.transactional {
+                    repository.findPageByCompany(companyId, limit = 2, cursor = IdKeysetCursor(activeIds[2]))
+                }
+            assertTrue(empty.items.isEmpty())
+            assertFalse(empty.hasMore)
         }
     }
 }

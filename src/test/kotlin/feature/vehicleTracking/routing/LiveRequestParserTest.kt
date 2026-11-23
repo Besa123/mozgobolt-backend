@@ -23,8 +23,8 @@ class LiveRequestParserTest {
         val result = parseLiveRequest(scope = "nearby", lat = "47.4979", lon = "19.0402", radiusKm = null)
 
         val nearby = assertIs<LiveRequest.Nearby>(result)
-        assertEquals(47.4979, nearby.latitude)
-        assertEquals(19.0402, nearby.longitude)
+        assertEquals(47.5, nearby.latitude)
+        assertEquals(19.04, nearby.longitude)
         assertEquals(DEFAULT_RADIUS_KM, nearby.radiusKm)
     }
 

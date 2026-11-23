@@ -1,0 +1,4 @@
+schema_version: "1.1"
+name: audit-distributed-lease-and-clock
+expected_outcome: |
+  Identifies GC/process pause breaking the client-side lease check and prescribes server-enforced monotonic fencing tokens, flags wall-clock System.currentTimeMillis() NTP jump issues in elapsed-time checks (prescribing monotonic clock), flags cross-node clock skew in JVM Instant.now() expiry checks (prescribing authoritative DB NOW() or fencing), flags synchronized cron alignment (prescribing deterministic per-host jitter), and flags non-atomic payment gateway + DB update (requiring end-to-end idempotency key / outbox).

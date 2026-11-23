@@ -5,10 +5,11 @@
 package com.mozgobolt.feature.vehicleAssignment.domain.model
 
 data class ActiveVehicleAssignment(
-    val id: Int,
-    val vehicleId: Int,
-    val companyId: Int,
+    val id: Long,
+    val vehicleId: Long,
+    val companyId: Long,
     val vehicleLabel: String,
     val licensePlate: String,
     val sharesLocationWithCustomers: Boolean = false,
+    val canSubmitTelemetry: Boolean = true,
 )

@@ -37,10 +37,28 @@ class TelemetryScheduleTest {
     }
 
     @Test
+    fun `multiple requests per interval preserve the fleet cadence`() {
+        val schedule =
+            TelemetrySchedule(
+                interval = 5.seconds,
+                pointsPerBatch = 100,
+                synchronizeTrucks = true,
+                batchesPerInterval = 2,
+            )
+
+        assertEquals(2.5.seconds, schedule.requestInterval)
+        assertEquals(12, schedule.batchCount(startOffset = 0.seconds, runDuration = 30.seconds))
+        assertEquals(0, schedule.batchCount(startOffset = 0.seconds, runDuration = 2.4.seconds))
+    }
+
+    @Test
     fun `start offset rejects invalid fleet indices`() {
         val schedule = TelemetrySchedule(interval = 5.seconds, pointsPerBatch = 1)
 
         assertFailsWith<IllegalArgumentException> { schedule.startOffset(truckIndex = 0, truckCount = 0) }
         assertFailsWith<IllegalArgumentException> { schedule.startOffset(truckIndex = 2, truckCount = 2) }
+        assertFailsWith<IllegalArgumentException> {
+            TelemetrySchedule(interval = 5.seconds, pointsPerBatch = 1, batchesPerInterval = 0)
+        }
     }
 }

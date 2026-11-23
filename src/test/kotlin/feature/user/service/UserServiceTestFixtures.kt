@@ -8,6 +8,7 @@ import com.mozgobolt.core.data.validator.StandardEmailValidator
 import com.mozgobolt.core.database.TransactionOutcome
 import com.mozgobolt.core.database.TransactionalRunner
 import com.mozgobolt.core.domain.AppResult
+import com.mozgobolt.core.domain.security.GeneratedRefreshToken
 import com.mozgobolt.core.domain.security.PasswordBreachCheckError
 import com.mozgobolt.core.domain.security.PasswordPolicy
 import com.mozgobolt.core.domain.security.PasswordService
@@ -15,6 +16,7 @@ import com.mozgobolt.core.domain.security.TokenManager
 import com.mozgobolt.core.domain.validation.PasswordValidationError
 import com.mozgobolt.core.domain.validation.PasswordValidator
 import com.mozgobolt.core.modules.AppConfig
+import com.mozgobolt.feature.sync.routing.FakeSyncService
 import com.mozgobolt.feature.user.domain.UserEmailOutboxRepository
 import com.mozgobolt.feature.user.domain.UserRepository
 import com.mozgobolt.feature.user.domain.model.PasswordResetToken
@@ -28,7 +30,9 @@ import com.mozgobolt.feature.user.domain.model.VerificationTokenRecord
 import com.mozgobolt.feature.vehicleAssignment.domain.VehicleAssignmentSessionTerminator
 import com.mozgobolt.feature.vehicleAssignment.domain.model.VehicleAssignment
 import kotlinx.coroutines.delay
+import java.time.Duration
 import java.time.Instant
+import java.time.temporal.ChronoUnit
 import kotlin.test.assertEquals
 import kotlin.test.fail
 
@@ -41,6 +45,8 @@ data class Harness(
     val passwordService: CountingPasswordService,
     val tokenManager: FakeTokenManager,
     val assignmentTerminator: FakeVehicleAssignmentSessionTerminator,
+    val syncService: FakeSyncService,
+    val appConfig: AppConfig,
 )
 
 fun newHarness(): Harness {
@@ -50,6 +56,7 @@ fun newHarness(): Harness {
     val tokenManager = FakeTokenManager()
     val passwordValidator = FakePasswordValidator()
     val assignmentTerminator = FakeVehicleAssignmentSessionTerminator()
+    val syncService = FakeSyncService()
     val appConfig =
         AppConfig(
             database = AppConfig.Database(url = "unused", user = "unused", password = "unused"),
@@ -67,6 +74,7 @@ fun newHarness(): Harness {
             emailValidator = StandardEmailValidator(),
             emailOutboxRepository = emailOutbox,
             appConfig = appConfig,
+            syncService = syncService,
             tx = NoopTransactionalRunner(),
         )
     val sessionService =
@@ -74,6 +82,8 @@ fun newHarness(): Harness {
             userRepository = repository,
             passwordService = passwordService,
             vehicleAssignmentSessionTerminator = assignmentTerminator,
+            accountDeletionSyncChangePlanner = { emptyList() },
+            syncService = syncService,
             tx = NoopTransactionalRunner(),
         )
     return Harness(
@@ -85,6 +95,8 @@ fun newHarness(): Harness {
         passwordService,
         tokenManager,
         assignmentTerminator,
+        syncService,
+        appConfig,
     )
 }
 
@@ -140,43 +152,72 @@ class CountingPasswordService : PasswordService {
 
 class FakeTokenManager : TokenManager {
     private var counter = 0
+    val generatedRefreshTokens = mutableListOf<GeneratedRefreshToken>()
     var lastGeneratedAccessFamilyId: String? = null
+        private set
+    var lastAccessTokenIssuedAt: Instant? = null
+        private set
+    var hashTokenForStorageCallCount: Int = 0
         private set
 
     override fun generateAccessToken(
-        userId: Int,
+        userId: Long,
         role: String,
         familyId: String,
+        issuedAt: Instant,
     ): String {
         lastGeneratedAccessFamilyId = familyId
+        lastAccessTokenIssuedAt = issuedAt
         return "access:$userId:$role:$familyId:${counter++}"
     }
 
     override fun generateRefreshToken(
-        userId: Int,
+        userId: Long,
+        issuedAt: Instant,
         familyExpiresAt: Instant?,
-    ): String = "refresh:$userId:${counter++}"
+    ): GeneratedRefreshToken {
+        val rollingExpiry = issuedAt.plus(Duration.ofDays(7)).truncatedTo(ChronoUnit.SECONDS)
+        val expiresAt =
+            familyExpiresAt
+                ?.truncatedTo(ChronoUnit.SECONDS)
+                ?.let { minOf(rollingExpiry, it) }
+                ?: rollingExpiry
+        return GeneratedRefreshToken("refresh:$userId:${counter++}", expiresAt)
+            .also(generatedRefreshTokens::add)
+    }
 
-    override fun verifyAndGetUserIdFromRefreshToken(token: String): Int? =
+    override fun verifyAndGetUserIdFromRefreshToken(token: String): Long? =
         token
             .takeIf { it.startsWith("refresh:") }
             ?.split(":")
             ?.getOrNull(1)
-            ?.toIntOrNull()
+            ?.toLongOrNull()
 
-    override fun hashTokenForStorage(token: String): String = "hash:$token"
+    override fun hashTokenForStorage(token: String): String {
+        hashTokenForStorageCallCount++
+        return "hash:$token"
+    }
 }
 
 class FakeVehicleAssignmentSessionTerminator : VehicleAssignmentSessionTerminator {
-    val endedForUsers = mutableListOf<Int>()
+    val endedForUsers = mutableListOf<Long>()
     val notifiedAssignments = mutableListOf<VehicleAssignment>()
     var activeAssignment: VehicleAssignment? = null
 
-    override suspend fun findActiveForVendor(vendorUserId: Int): VehicleAssignment? =
+    override suspend fun findActiveForVendor(vendorUserId: Long): VehicleAssignment? =
         activeAssignment?.takeIf { it.vendorUserId == vendorUserId }
 
-    override suspend fun endActiveAssignmentForVendor(vendorUserId: Int): VehicleAssignment? {
+    override suspend fun endActiveAssignmentForVendor(vendorUserId: Long): VehicleAssignment? {
         endedForUsers += vendorUserId
+        return activeAssignment.also { activeAssignment = null }
+    }
+
+    override suspend fun endActiveAssignmentForSession(
+        vendorUserId: Long,
+        sessionFamilyId: String,
+    ): VehicleAssignment? {
+        endedForUsers += vendorUserId
+        if (activeAssignment?.sessionFamilyId != sessionFamilyId) return null
         return activeAssignment.also { activeAssignment = null }
     }
 
@@ -188,7 +229,7 @@ class FakeVehicleAssignmentSessionTerminator : VehicleAssignmentSessionTerminato
 class RecordingUserEmailOutboxRepository : UserEmailOutboxRepository {
     data class QueuedEmail(
         val id: Long,
-        val userId: Int,
+        val userId: Long,
         val type: UserEmailType,
         val tokenHash: String,
         val rawToken: String,
@@ -206,8 +247,10 @@ class RecordingUserEmailOutboxRepository : UserEmailOutboxRepository {
     var failureToThrow: Throwable? = null
     private var nextId = 1L
 
+    override suspend fun currentDatabaseTime(): Instant = Instant.now()
+
     override suspend fun enqueue(
-        userId: Int,
+        userId: Long,
         type: UserEmailType,
         tokenHash: String,
         rawToken: String,
@@ -218,7 +261,7 @@ class RecordingUserEmailOutboxRepository : UserEmailOutboxRepository {
     }
 
     override suspend fun cancelPending(
-        userId: Int,
+        userId: Long,
         type: UserEmailType,
     ) {
         history.filter { it.userId == userId && it.type == type }.forEach { cancelledIds += it.id }
@@ -276,18 +319,19 @@ class NoopTransactionalRunner : TransactionalRunner {
 
 class FakeUserRepository : UserRepository {
     private data class RefreshTokenRecord(
-        val id: Int,
-        val userId: Int,
+        val id: Long,
+        val userId: Long,
         val token: String,
         val familyId: String,
+        val expiresAt: Instant,
         val familyExpiresAt: Instant,
         val isRevoked: Boolean,
     )
 
-    private val usersById = mutableMapOf<Int, User>()
-    private val refreshTokens = mutableMapOf<Int, RefreshTokenRecord>()
-    private val verificationTokens = mutableMapOf<Int, VerificationTokenRecord>()
-    private val passwordResetTokens = mutableMapOf<Int, PasswordResetToken>()
+    private val usersById = mutableMapOf<Long, User>()
+    private val refreshTokens = mutableMapOf<Long, RefreshTokenRecord>()
+    private val verificationTokens = mutableMapOf<Long, VerificationTokenRecord>()
+    private val passwordResetTokens = mutableMapOf<Long, PasswordResetToken>()
     var failNextVerificationTokenClaim = false
     var failNextPasswordResetTokenClaim = false
     var returnNullOnNextLockedUserRead = false
@@ -298,14 +342,18 @@ class FakeUserRepository : UserRepository {
     var expireVerificationTokenOnSecondLookup = false
     var removePasswordResetTokenOnSecondLookup = false
     var expirePasswordResetTokenOnSecondLookup = false
+    var databaseNow: Instant? = null
+    var databaseNowAfterNextRefreshTokenClaim: Instant? = null
     val authenticationTokenPurgeCutoffs = mutableListOf<Pair<Instant, Instant>>()
     var authenticationTokensToPurge = 0
+    val storedRefreshTokenExpirations: List<Pair<Instant, Instant>>
+        get() = refreshTokens.values.map { it.expiresAt to it.familyExpiresAt }
     private var verificationTokenLookupCount = 0
     private var passwordResetTokenLookupCount = 0
-    private var nextUserId = 1
-    private var nextRefreshTokenId = 1
-    private var nextVerificationTokenId = 1
-    private var nextPasswordResetTokenId = 1
+    private var nextUserId = 1L
+    private var nextRefreshTokenId = 1L
+    private var nextVerificationTokenId = 1L
+    private var nextPasswordResetTokenId = 1L
 
     fun seedVerifiedUser(
         email: String,
@@ -326,17 +374,24 @@ class FakeUserRepository : UserRepository {
         return user
     }
 
-    fun hasVerificationToken(userId: Int): Boolean = verificationTokens.values.any { it.userId == userId }
+    fun hasVerificationToken(userId: Long): Boolean = verificationTokens.values.any { it.userId == userId }
 
-    fun hasPasswordResetToken(userId: Int): Boolean = passwordResetTokens.values.any { it.userId == userId }
+    fun hasPasswordResetToken(userId: Long): Boolean = passwordResetTokens.values.any { it.userId == userId }
 
     override suspend fun findUser(email: String): User? = usersById.values.find { it.email == email }
 
+    override suspend fun findUserByEmailForUpdate(email: String): User? =
+        usersById.values.find { it.email.equals(email, ignoreCase = true) }
+
+    override suspend fun currentDatabaseTime(): Instant = databaseNow ?: Instant.now()
+
     override suspend fun updateContactInfo(
-        userId: Int,
+        userId: Long,
         contactInfo: UserContactInfo,
+        expectedVersion: Long,
     ): Boolean {
         val user = usersById[userId] ?: return false
+        if (user.version != expectedVersion) return false
         usersById[userId] =
             user.copy(
                 phoneNumber = contactInfo.phoneNumber,
@@ -347,13 +402,14 @@ class FakeUserRepository : UserRepository {
                 viberVisible = contactInfo.viberVisible,
                 messengerUsername = contactInfo.messengerUsername,
                 messengerVisible = contactInfo.messengerVisible,
+                version = expectedVersion + 1L,
             )
         return true
     }
 
-    override suspend fun findUserById(userId: Int): User? = usersById[userId]
+    override suspend fun findUserById(userId: Long): User? = usersById[userId]
 
-    override suspend fun deleteUser(userId: Int): Boolean {
+    override suspend fun deleteUser(userId: Long): Boolean {
         if (usersById.remove(userId) == null) return false
         refreshTokens.entries.removeAll { it.value.userId == userId }
         verificationTokens.entries.removeAll { it.value.userId == userId }
@@ -362,14 +418,14 @@ class FakeUserRepository : UserRepository {
     }
 
     override suspend fun purgeExpiredAuthenticationTokens(
-        now: Instant,
+        databaseNow: Instant,
         oneTimeTokenRetentionCutoff: Instant,
     ): Int {
-        authenticationTokenPurgeCutoffs += now to oneTimeTokenRetentionCutoff
+        authenticationTokenPurgeCutoffs += databaseNow to oneTimeTokenRetentionCutoff
         return authenticationTokensToPurge
     }
 
-    override suspend fun findUserByIdForUpdate(userId: Int): User? {
+    override suspend fun findUserByIdForUpdate(userId: Long): User? {
         if (returnNullOnNextLockedUserRead) {
             returnNullOnNextLockedUserRead = false
             return null
@@ -418,20 +474,31 @@ class FakeUserRepository : UserRepository {
     }
 
     override suspend fun saveRefreshToken(
-        userId: Int,
+        userId: Long,
         token: String,
         familyId: String,
-        familyExpiresAt: Instant?,
-    ): Instant {
+        tokenExpiresAt: Instant,
+        familyExpiresAt: Instant,
+    ) {
+        require(tokenExpiresAt <= familyExpiresAt) {
+            "Refresh-token expiry must not exceed its family expiry"
+        }
+
         val id = nextRefreshTokenId++
-        val absoluteExpiry = familyExpiresAt ?: Instant.MAX
         refreshTokens[id] =
-            RefreshTokenRecord(id, userId, token, familyId, absoluteExpiry, isRevoked = false)
-        return absoluteExpiry
+            RefreshTokenRecord(
+                id = id,
+                userId = userId,
+                token = token,
+                familyId = familyId,
+                expiresAt = tokenExpiresAt,
+                familyExpiresAt = familyExpiresAt,
+                isRevoked = false,
+            )
     }
 
     override suspend fun validateAndRevokeRefreshToken(
-        userId: Int,
+        userId: Long,
         token: String,
     ): TokenValidationResult {
         val entry =
@@ -439,36 +506,57 @@ class FakeUserRepository : UserRepository {
                 ?: return TokenValidationResult.NotFound
         val record = entry.value
 
+        val now = currentDatabaseTime()
+        val tokenAndFamilyAreUnexpired = record.expiresAt.isAfter(now) && record.familyExpiresAt.isAfter(now)
+        if (!tokenAndFamilyAreUnexpired) {
+            return TokenValidationResult.NotFound
+        }
+
         if (record.isRevoked) return TokenValidationResult.AlreadyRevoked(familyId = record.familyId)
 
         refreshTokens[entry.key] = record.copy(isRevoked = true)
+        databaseNowAfterNextRefreshTokenClaim?.let {
+            databaseNow = it
+            databaseNowAfterNextRefreshTokenClaim = null
+        }
         return TokenValidationResult.Valid(
             familyId = record.familyId,
             familyExpiresAt = record.familyExpiresAt,
         )
     }
 
-    override suspend fun isTokenFamilyActive(
-        userId: Int,
+    override suspend fun activeTokenFamilyExpiresAt(
+        userId: Long,
         familyId: String,
-        now: Instant,
-    ): Boolean =
-        refreshTokens.values.any {
-            it.userId == userId &&
-                it.familyId == familyId &&
-                !it.isRevoked &&
-                it.familyExpiresAt.isAfter(now)
-        }
+        databaseNow: Instant,
+    ): Instant? =
+        refreshTokens.values
+            .firstOrNull {
+                it.userId == userId &&
+                    it.familyId == familyId &&
+                    !it.isRevoked &&
+                    it.expiresAt.isAfter(databaseNow) &&
+                    it.familyExpiresAt.isAfter(databaseNow)
+            }?.familyExpiresAt
 
     override suspend fun recordFailedLogin(
-        userId: Int,
+        userId: Long,
         lockUntil: Instant?,
     ) {
         val user = usersById[userId] ?: return
         usersById[userId] = user.copy(failedLoginAttempts = user.failedLoginAttempts + 1, lockedUntil = lockUntil)
     }
 
-    override suspend fun resetFailedLogins(userId: Int) {
+    override suspend fun updateLoginFailureState(
+        userId: Long,
+        failedAttempts: Int,
+        lockedUntil: Instant?,
+    ) {
+        val user = usersById[userId] ?: return
+        usersById[userId] = user.copy(failedLoginAttempts = failedAttempts, lockedUntil = lockedUntil)
+    }
+
+    override suspend fun resetFailedLogins(userId: Long) {
         val user = usersById[userId] ?: return
         usersById[userId] = user.copy(failedLoginAttempts = 0, lockedUntil = null)
     }
@@ -477,12 +565,12 @@ class FakeUserRepository : UserRepository {
         revokeWhere { it.familyId == familyId }
     }
 
-    override suspend fun revokeAllTokensForUser(userId: Int) {
+    override suspend fun revokeAllTokensForUser(userId: Long) {
         revokeWhere { it.userId == userId }
     }
 
     override suspend fun revokeSpecificRefreshToken(
-        userId: Int,
+        userId: Long,
         token: String,
     ) {
         revokeWhere { it.userId == userId && it.token == token }
@@ -495,7 +583,7 @@ class FakeUserRepository : UserRepository {
     }
 
     override suspend fun createVerificationToken(
-        userId: Int,
+        userId: Long,
         token: String,
         expiresAt: Instant,
     ) {
@@ -511,14 +599,14 @@ class FakeUserRepository : UserRepository {
             return null
         }
         if (verificationTokenLookupCount == 2 && expireVerificationTokenOnSecondLookup) {
-            val expired = entry.value.copy(expiresAt = Instant.now().minusSeconds(1))
+            val expired = entry.value.copy(expiresAt = currentDatabaseTime().minusSeconds(1))
             verificationTokens[entry.key] = expired
             return expired
         }
         return entry.value
     }
 
-    override suspend fun markTokenUsed(tokenId: Int): Boolean {
+    override suspend fun markTokenUsed(tokenId: Long): Boolean {
         if (failNextVerificationTokenClaim) {
             failNextVerificationTokenClaim = false
             return false
@@ -529,17 +617,17 @@ class FakeUserRepository : UserRepository {
         return true
     }
 
-    override suspend fun markEmailVerified(userId: Int) {
+    override suspend fun markEmailVerified(userId: Long) {
         val user = usersById[userId] ?: return
-        usersById[userId] = user.copy(isEmailVerified = true)
+        usersById[userId] = user.copy(isEmailVerified = true, version = user.version + 1L)
     }
 
-    override suspend fun invalidateVerificationTokens(userId: Int) {
+    override suspend fun invalidateVerificationTokens(userId: Long) {
         verificationTokens.replaceAll { _, record -> if (record.userId == userId) record.copy(used = true) else record }
     }
 
     override suspend fun createPasswordResetToken(
-        userId: Int,
+        userId: Long,
         token: String,
         expiresAt: Instant,
     ) {
@@ -552,7 +640,7 @@ class FakeUserRepository : UserRepository {
                 expiresAt = expiresAt,
                 used = false,
                 usedAt = null,
-                createdAt = Instant.now(),
+                createdAt = currentDatabaseTime(),
             )
     }
 
@@ -564,7 +652,7 @@ class FakeUserRepository : UserRepository {
             return null
         }
         if (passwordResetTokenLookupCount == 2 && expirePasswordResetTokenOnSecondLookup) {
-            val expired = entry.value.copy(expiresAt = Instant.now().minusSeconds(1))
+            val expired = entry.value.copy(expiresAt = currentDatabaseTime().minusSeconds(1))
             passwordResetTokens[entry.key] = expired
             return expired
         }
@@ -572,7 +660,7 @@ class FakeUserRepository : UserRepository {
     }
 
     override suspend fun markPasswordResetTokenUsed(
-        tokenId: Int,
+        tokenId: Long,
         usedAt: Instant,
     ): Boolean {
         if (failNextPasswordResetTokenClaim) {
@@ -585,14 +673,14 @@ class FakeUserRepository : UserRepository {
         return true
     }
 
-    override suspend fun invalidatePasswordResetTokens(userId: Int) {
+    override suspend fun invalidatePasswordResetTokens(userId: Long) {
         passwordResetTokens.replaceAll { _, record ->
             if (record.userId == userId) record.copy(used = true) else record
         }
     }
 
     override suspend fun updatePassword(
-        userId: Int,
+        userId: Long,
         newPasswordHash: String,
     ) {
         val user = usersById[userId] ?: return

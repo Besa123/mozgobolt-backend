@@ -5,6 +5,7 @@
 package com.mozgobolt.feature.companyFavorite.data.repository
 
 import com.mozgobolt.core.domain.AppResult
+import com.mozgobolt.core.domain.pagination.IdKeysetCursor
 import com.mozgobolt.core.domain.security.SecureTokenGenerator
 import com.mozgobolt.core.skipIfNoDocker
 import com.mozgobolt.core.withRealDatabase
@@ -37,6 +38,7 @@ import org.jetbrains.exposed.v1.jdbc.selectAll
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFalse
 import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
@@ -54,9 +56,9 @@ class CompanyFavoriteRepositoryRealDatabaseTest {
         private val lookupStarted: CompletableDeferred<Unit>,
         private val lookupCompleted: CompletableDeferred<Company?>,
     ) : CompanyRepository by delegate {
-        override suspend fun findById(companyId: Int): Company? = observe { delegate.findById(companyId) }
+        override suspend fun findById(companyId: Long): Company? = observe { delegate.findById(companyId) }
 
-        override suspend fun findByIdForUpdate(companyId: Int): Company? =
+        override suspend fun findByIdForUpdate(companyId: Long): Company? =
             observe { delegate.findByIdForUpdate(companyId) }
 
         private suspend fun observe(lookup: suspend () -> Company?): Company? {
@@ -161,7 +163,7 @@ class CompanyFavoriteRepositoryRealDatabaseTest {
                     SyncEventsTable
                         .selectAll()
                         .where {
-                            (SyncEventsTable.userId eq 1) and
+                            (SyncEventsTable.userId eq 1L) and
                                 (SyncEventsTable.entityType eq SyncEntityType.COMPANY_FAVORITE.name) and
                                 (SyncEventsTable.entityId eq companyId)
                         }.toList()
@@ -195,7 +197,7 @@ class CompanyFavoriteRepositoryRealDatabaseTest {
 
             assertEquals(true, tx.transactional { favoriteRepository.remove(1, companyId) })
             assertEquals(false, tx.transactional { favoriteRepository.remove(1, companyId) })
-            assertEquals(listOf(2), tx.transactional { favoriteRepository.findUserIdsFavoritingCompany(companyId) })
+            assertEquals(listOf(2L), tx.transactional { favoriteRepository.findUserIdsFavoritingCompany(companyId) })
         }
     }
 
@@ -217,10 +219,10 @@ class CompanyFavoriteRepositoryRealDatabaseTest {
             assertNotNull(tx.transactional { favoriteRepository.addIfAbsent(1, companyId) })
             assertNotNull(tx.transactional { favoriteRepository.addIfAbsent(2, companyId) })
 
-            assertEquals(1, tx.transactional { UsersTable.deleteWhere { UsersTable.id eq 1 } })
+            assertEquals(1, tx.transactional { UsersTable.deleteWhere { UsersTable.id eq 1L } })
 
             assertTrue(tx.transactional { favoriteRepository.findAllForUser(1) }.isEmpty())
-            assertEquals(listOf(2), tx.transactional { favoriteRepository.findUserIdsFavoritingCompany(companyId) })
+            assertEquals(listOf(2L), tx.transactional { favoriteRepository.findUserIdsFavoritingCompany(companyId) })
             assertNotNull(tx.transactional { companyRepository.findById(companyId) })
         }
     }
@@ -356,6 +358,49 @@ class CompanyFavoriteRepositoryRealDatabaseTest {
             assertNull(tx.transactional { proximityRepository.find(1, savedLocationId, removedVehicleId) })
             assertNotNull(tx.transactional { proximityRepository.find(1, savedLocationId, retainedVehicleId) })
             assertNotNull(tx.transactional { companyRepository.findById(retainedCompanyId) })
+        }
+    }
+
+    @Test
+    fun `findPageForUser paginates deterministically by companyId ascending`() {
+        skipIfNoDocker()
+
+        withRealDatabase { _, tx ->
+            val companyRepo = CompanyRepositoryI()
+            val favoriteRepo = CompanyFavoriteRepositoryI()
+            val companyIds =
+                tx.transactional {
+                    (1..3).map { idx ->
+                        val id =
+                            companyRepo
+                                .create(
+                                    name = "Fav Co $idx",
+                                    inviteCode =
+                                        SecureTokenGenerator.generate(CompanyConstraints.INVITE_CODE_BYTE_LENGTH),
+                                ).id
+                        favoriteRepo.addIfAbsent(1L, id)
+                        id
+                    }.sorted()
+                }
+            tx.transactional { favoriteRepo.addIfAbsent(2L, companyIds.first()) }
+
+            val page1 = tx.transactional { favoriteRepo.findPageForUser(1L, limit = 2) }
+            assertEquals(companyIds.take(2), page1.items.map { it.companyId })
+            assertTrue(page1.hasMore)
+
+            val page2 =
+                tx.transactional {
+                    favoriteRepo.findPageForUser(1L, limit = 2, cursor = IdKeysetCursor(page1.items.last().companyId))
+                }
+            assertEquals(listOf(companyIds[2]), page2.items.map { it.companyId })
+            assertFalse(page2.hasMore)
+
+            val empty =
+                tx.transactional {
+                    favoriteRepo.findPageForUser(1L, limit = 2, cursor = IdKeysetCursor(companyIds[2]))
+                }
+            assertTrue(empty.items.isEmpty())
+            assertFalse(empty.hasMore)
         }
     }
 }

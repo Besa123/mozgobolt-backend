@@ -14,9 +14,9 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
-import java.time.Clock
 import kotlin.time.Duration
 import kotlin.time.Duration.Companion.seconds
+import java.time.Duration as JavaDuration
 
 private val logger = KotlinLogging.logger {}
 private val DEFAULT_RECONCILIATION_INTERVAL = 30.seconds
@@ -27,26 +27,30 @@ class VehicleLocationStateReconciler(
     private val tx: TransactionalRunner,
     private val hub: InMemoryVehicleLocationHub,
     private val backgroundScope: ApplicationBackgroundScope,
-    private val clock: Clock = Clock.systemUTC(),
     private val reconciliationInterval: Duration = DEFAULT_RECONCILIATION_INTERVAL,
+    private val initialDelay: Duration = defaultPerHostJitter(reconciliationInterval / 2),
 ) {
     private var job: Job? = null
 
     init {
-        require(reconciliationInterval > Duration.ZERO) { "Reconciliation interval must be positive" }
+        require(reconciliationInterval.isFinite() && reconciliationInterval > Duration.ZERO) {
+            "Reconciliation interval must be finite and positive"
+        }
+        require(initialDelay.isFinite() && initialDelay >= Duration.ZERO) {
+            "Initial delay must be finite and non-negative"
+        }
     }
 
     /** Loads persisted state before the instance begins serving live-map requests. */
     suspend fun reconcile() {
-        val asOf = clock.instant()
+        val snapshotStartedAtNanos = System.nanoTime()
         val snapshot =
             tx.transactionalReadOnlySnapshot {
                 repository.findLiveStateSnapshot(
-                    cutoff = asOf.minusMillis(LIVE_LOCATION_STALE_AFTER_MILLIS),
-                    asOf = asOf,
+                    staleAfter = JavaDuration.ofMillis(LIVE_LOCATION_STALE_AFTER_MILLIS),
                 )
             }
-        hub.reconcileSnapshot(snapshot, asOf.toEpochMilli())
+        hub.reconcileSnapshot(snapshot, snapshotStartedAtNanos)
     }
 
     /** Repairs events missed during a Valkey reconnect from the durable latest-history snapshot. */
@@ -56,6 +60,9 @@ class VehicleLocationStateReconciler(
 
         job =
             backgroundScope.launch(CoroutineName("vehicle-location-state-reconciler")) {
+                if (initialDelay > Duration.ZERO) {
+                    delay(initialDelay)
+                }
                 while (isActive) {
                     delay(reconciliationInterval)
                     runSuspendCatching { reconcile() }

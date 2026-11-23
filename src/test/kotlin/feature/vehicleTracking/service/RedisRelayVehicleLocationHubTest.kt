@@ -5,14 +5,25 @@
 package com.mozgobolt.feature.vehicleTracking.service
 
 import com.mozgobolt.core.data.messaging.FakeMessageRelay
+import com.mozgobolt.core.domain.messaging.MessageRelay
 import com.mozgobolt.core.utility.ApplicationBackgroundScope
 import com.mozgobolt.feature.vehicleTracking.domain.VehicleLocationHub
 import com.mozgobolt.feature.vehicleTracking.domain.model.VehicleLocationUpdate
+import io.micrometer.core.instrument.simple.SimpleMeterRegistry
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.emptyFlow
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.jsonArray
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
 import java.time.Instant
 import java.util.UUID
+import java.util.concurrent.CopyOnWriteArrayList
+import kotlin.test.AfterTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
@@ -32,18 +43,57 @@ private val TEST_AWAIT_TIMEOUT = 2.seconds
 private val NEGATIVE_CHECK_BUDGET = 200.milliseconds
 private const val TEST_LATITUDE = 47.4979
 private const val TEST_LONGITUDE = 19.0402
+private const val LEGACY_BATCH_SERIAL_NAME =
+    "com.mozgobolt.feature.vehicleTracking.service.VehicleLocationRelayMessage.Batch"
+private const val LEGACY_OFFLINE_SERIAL_NAME =
+    "com.mozgobolt.feature.vehicleTracking.service.VehicleLocationRelayMessage.Offline"
+
+private class BlockingMessageRelay : MessageRelay {
+    data class Published(
+        val channel: String,
+        val message: String,
+    )
+
+    val firstPublishStarted = CompletableDeferred<Unit>()
+    val releaseFirstPublish = CompletableDeferred<Unit>()
+    val published = CopyOnWriteArrayList<Published>()
+
+    override fun start() = Unit
+
+    override fun stop() = Unit
+
+    override suspend fun publish(
+        channel: String,
+        message: String,
+    ) {
+        if (firstPublishStarted.complete(Unit)) releaseFirstPublish.await()
+        published += Published(channel, message)
+    }
+
+    override fun subscribe(channel: String): Flow<String> = emptyFlow()
+}
 
 class RedisRelayVehicleLocationHubTest {
     private val cellIndexer = H3CellIndexer()
+    private val backgroundScopes = mutableListOf<ApplicationBackgroundScope>()
 
-    private fun relayHub(relay: FakeMessageRelay) =
-        RedisRelayVehicleLocationHub(
+    private fun relayHub(relay: FakeMessageRelay): RedisRelayVehicleLocationHub {
+        val backgroundScope = ApplicationBackgroundScope()
+        backgroundScopes += backgroundScope
+        return RedisRelayVehicleLocationHub(
             delegate = InMemoryVehicleLocationHub(cellIndexer),
             relay = relay,
-            backgroundScope = ApplicationBackgroundScope(),
+            backgroundScope = backgroundScope,
         )
+    }
 
-    private fun update(vehicleId: Int) =
+    @AfterTest
+    fun cancelBackgroundScopes() {
+        backgroundScopes.forEach { it.cancel() }
+        backgroundScopes.clear()
+    }
+
+    private fun update(vehicleId: Long) =
         VehicleLocationUpdate(
             vehicleId = vehicleId,
             vendorUserId = vehicleId,
@@ -59,7 +109,7 @@ class RedisRelayVehicleLocationHubTest {
 
         hub.publish(update(vehicleId = 1))
 
-        assertEquals(1, hub.lastKnownLocation(vehicleId = 1)?.vehicleId)
+        assertEquals(1L, hub.lastKnownLocation(vehicleId = 1)?.vehicleId)
     }
 
     @Test
@@ -73,41 +123,218 @@ class RedisRelayVehicleLocationHubTest {
             // publish() relays on a background coroutine launched from hub's own scope — poll
             // briefly rather than assuming it's already landed by the time publish() returns.
             withTimeout(TEST_AWAIT_TIMEOUT) {
-                while (relay.published.isEmpty()) delay(10)
+                while (relay.published.none { it.channel == VEHICLE_LOCATION_CHANNEL_V2 }) delay(10)
             }
-            assertEquals(VEHICLE_LOCATION_CHANNEL, relay.published.single().channel)
+            assertEquals(
+                setOf(VEHICLE_LOCATION_CHANNEL, VEHICLE_LOCATION_CHANNEL_V2),
+                relay.published.map { it.channel }.toSet(),
+            )
+            val v1Payload = relay.published.single { it.channel == VEHICLE_LOCATION_CHANNEL }.message
+            assertEquals(
+                LEGACY_BATCH_SERIAL_NAME,
+                Json.parseToJsonElement(v1Payload).jsonObject["type"]?.jsonPrimitive?.content,
+            )
+            val legacyMessage = relay.published.single { it.channel == VEHICLE_LOCATION_CHANNEL }.message
+            assertEquals(
+                LEGACY_BATCH_SERIAL_NAME,
+                Json.parseToJsonElement(legacyMessage).jsonObject["type"]?.jsonPrimitive?.content,
+            )
         }
 
     @Test
-    fun `batch publish relays one ordered message and updates the receiving instance`() =
+    fun `batch publish relays the final per-vehicle position while returning every accepted point`() =
         runBlocking {
             val relay = FakeMessageRelay()
             val hubA = relayHub(relay)
             val hubB = relayHub(relay)
             val first = update(vehicleId = 42).copy(sharesLocationWithCustomers = true)
+            val otherVehicle = update(vehicleId = 43).copy(sharesLocationWithCustomers = true, locationSequence = 1)
             val updates =
-                (0L until 100L).map { offset ->
-                    first.copy(
-                        recordedAt = first.recordedAt.plusMillis(offset),
-                        idempotencyKey = UUID.randomUUID(),
-                    )
-                }
+                listOf(first.copy(locationSequence = 1), otherVehicle) +
+                    (2L..100L).map { sequence ->
+                        first.copy(
+                            recordedAt = first.recordedAt.plusMillis(sequence),
+                            idempotencyKey = UUID.randomUUID(),
+                            locationSequence = sequence,
+                        )
+                    }
 
             hubB.start()
             try {
-                withTimeout(TEST_AWAIT_TIMEOUT) { relay.awaitSubscriber(VEHICLE_LOCATION_CHANNEL) }
+                awaitLocationSubscriptions(relay)
 
                 assertEquals(updates, hubA.publishBatchIfCurrent(updates))
                 awaitRelayCount(relay, expectedCount = 1)
                 withTimeout(TEST_AWAIT_TIMEOUT) {
-                    while (hubB.lastKnownLocation(vehicleId = 42)?.recordedAt != updates.last().recordedAt) {
+                    while (hubB.lastKnownLocation(vehicleId = 42)?.locationSequence !=
+                        updates.last().locationSequence
+                    ) {
                         delay(10)
                     }
                 }
-                assertEquals(1, relay.published.size)
+                assertEquals(2, relay.published.size)
+                val publishedPositions =
+                    relay.published.map { published ->
+                        Json
+                            .parseToJsonElement(published.message)
+                            .jsonObject["positions"]!!
+                            .jsonArray
+                    }
+                assertEquals(listOf(2, 2), publishedPositions.map { it.size })
+                val expectedIdempotencyKeys =
+                    listOf(otherVehicle.idempotencyKey.toString(), updates.last().idempotencyKey.toString())
+                val relayedIdempotencyKeys =
+                    publishedPositions.map { positions ->
+                        positions.map { position ->
+                            position.jsonObject["idempotencyKey"]?.jsonPrimitive?.content
+                        }
+                    }
+                assertEquals(List(2) { expectedIdempotencyKeys }, relayedIdempotencyKeys)
                 assertEquals(updates.last(), hubB.lastKnownLocation(vehicleId = 42))
+                assertEquals(otherVehicle, hubB.lastKnownLocation(vehicleId = 43))
             } finally {
                 hubB.stop()
+            }
+        }
+
+    @Test
+    fun `relay publisher bounds queued work and counts the newest dropped message`() =
+        runBlocking {
+            val relay = BlockingMessageRelay()
+            val registry = SimpleMeterRegistry()
+            val metrics = MicrometerVehicleTrackingMetrics(registry)
+            val backgroundScope = ApplicationBackgroundScope()
+            backgroundScopes += backgroundScope
+            val hub =
+                RedisRelayVehicleLocationHub(
+                    delegate = InMemoryVehicleLocationHub(cellIndexer),
+                    relay = relay,
+                    backgroundScope = backgroundScope,
+                    metrics = metrics,
+                )
+            val queuedUpdates =
+                (2L..(RELAY_PUBLISH_QUEUE_CAPACITY + 1).toLong()).map { vehicleId ->
+                    update(vehicleId)
+                }
+
+            try {
+                relay.start()
+                assertTrue(hub.publishIfCurrent(update(vehicleId = 1)))
+                withTimeout(TEST_AWAIT_TIMEOUT) { relay.firstPublishStarted.await() }
+
+                queuedUpdates.forEach { assertTrue(hub.publishIfCurrent(it)) }
+                val overflowedUpdate = update(vehicleId = (RELAY_PUBLISH_QUEUE_CAPACITY + 2).toLong())
+                assertTrue(hub.publishIfCurrent(overflowedUpdate))
+                assertEquals(overflowedUpdate, hub.lastKnownLocation(overflowedUpdate.vehicleId))
+                assertEquals(
+                    1.0,
+                    registry
+                        .get("mozgobolt.vehicle_tracking.live_map.relay.publish.dropped")
+                        .counter()
+                        .count(),
+                )
+
+                relay.releaseFirstPublish.complete(Unit)
+                withTimeout(TEST_AWAIT_TIMEOUT) {
+                    while (relay.published.count { it.channel == VEHICLE_LOCATION_CHANNEL_V2 } <
+                        RELAY_PUBLISH_QUEUE_CAPACITY + 1
+                    ) {
+                        delay(10)
+                    }
+                }
+                val relayedVehicleIds =
+                    relay.published
+                        .filter { it.channel == VEHICLE_LOCATION_CHANNEL_V2 }
+                        .flatMap { publication ->
+                            Json
+                                .parseToJsonElement(publication.message)
+                                .jsonObject["positions"]!!
+                                .jsonArray
+                                .map { position ->
+                                    position.jsonObject["vehicleId"]!!.jsonPrimitive.content.toLong()
+                                }
+                        }
+                assertEquals((1L..(RELAY_PUBLISH_QUEUE_CAPACITY + 1).toLong()).toList(), relayedVehicleIds)
+            } finally {
+                relay.releaseFirstPublish.complete(Unit)
+                backgroundScope.cancelAndJoin()
+                registry.close()
+            }
+        }
+
+    @Test
+    fun `relay publisher absorbs a 300-vehicle burst of 200-point batches`() =
+        runBlocking {
+            val relay = BlockingMessageRelay()
+            val registry = SimpleMeterRegistry()
+            val metrics = MicrometerVehicleTrackingMetrics(registry)
+            val backgroundScope = ApplicationBackgroundScope()
+            backgroundScopes += backgroundScope
+            val hub =
+                RedisRelayVehicleLocationHub(
+                    delegate = InMemoryVehicleLocationHub(cellIndexer),
+                    relay = relay,
+                    backgroundScope = backgroundScope,
+                    metrics = metrics,
+                )
+            val batches =
+                (1L..300L).map { vehicleId ->
+                    val firstPoint = update(vehicleId)
+                    (1L..200L).map { sequence ->
+                        firstPoint.copy(
+                            recordedAt = firstPoint.recordedAt.plusMillis(sequence),
+                            idempotencyKey = UUID.randomUUID(),
+                            locationSequence = sequence,
+                        )
+                    }
+                }
+
+            try {
+                relay.start()
+                assertEquals(batches.first(), hub.publishBatchIfCurrent(batches.first()))
+                withTimeout(TEST_AWAIT_TIMEOUT) { relay.firstPublishStarted.await() }
+
+                batches.drop(1).forEach { batch ->
+                    assertEquals(batch, hub.publishBatchIfCurrent(batch))
+                }
+                assertEquals(
+                    0.0,
+                    registry
+                        .get("mozgobolt.vehicle_tracking.live_map.relay.publish.dropped")
+                        .counter()
+                        .count(),
+                )
+
+                relay.releaseFirstPublish.complete(Unit)
+                withTimeout(TEST_AWAIT_TIMEOUT) {
+                    while (relay.published.count { it.channel == VEHICLE_LOCATION_CHANNEL_V2 } < batches.size) {
+                        delay(10)
+                    }
+                }
+                val relayedPositions =
+                    relay.published
+                        .filter { it.channel == VEHICLE_LOCATION_CHANNEL_V2 }
+                        .flatMap { publication ->
+                            Json
+                                .parseToJsonElement(publication.message)
+                                .jsonObject["positions"]!!
+                                .jsonArray
+                        }
+
+                assertEquals(300, relayedPositions.size)
+                assertTrue(
+                    relayedPositions.all { position ->
+                        position
+                            .jsonObject["locationSequence"]
+                            ?.jsonPrimitive
+                            ?.content
+                            ?.toLong() == 200L
+                    },
+                )
+            } finally {
+                relay.releaseFirstPublish.complete(Unit)
+                backgroundScope.cancelAndJoin()
+                registry.close()
             }
         }
 
@@ -122,7 +349,7 @@ class RedisRelayVehicleLocationHubTest {
     // propagates straight through as an uncaught failure instead of yielding null.
     private suspend fun pollLastKnownLocation(
         hub: VehicleLocationHub,
-        vehicleId: Int,
+        vehicleId: Long,
         budget: Duration = TEST_AWAIT_TIMEOUT,
     ): VehicleLocationUpdate? {
         val deadline = TimeSource.Monotonic.markNow() + budget
@@ -141,13 +368,17 @@ class RedisRelayVehicleLocationHubTest {
             val hubB = relayHub(relay)
 
             hubB.start()
-            withTimeout(TEST_AWAIT_TIMEOUT) { relay.awaitSubscriber(VEHICLE_LOCATION_CHANNEL) }
+            awaitLocationSubscriptions(relay)
 
-            val update = update(vehicleId = 42)
+            val update = update(vehicleId = 42).copy(locationSequence = 1)
             hubA.publish(update)
 
-            assertEquals(update, pollLastKnownLocation(hubB, vehicleId = 42))
-            assertEquals(1, relay.published.size)
+            awaitRelayCount(relay, expectedCount = 1)
+            withTimeout(TEST_AWAIT_TIMEOUT) {
+                while (hubB.lastKnownLocation(vehicleId = 42)?.locationSequence != update.locationSequence) delay(10)
+            }
+            assertEquals(update, hubB.lastKnownLocation(vehicleId = 42))
+            assertEquals(2, relay.published.size)
             hubB.stop()
         }
 
@@ -162,7 +393,7 @@ class RedisRelayVehicleLocationHubTest {
 
             hubB.start()
             try {
-                withTimeout(TEST_AWAIT_TIMEOUT) { relay.awaitSubscriber(VEHICLE_LOCATION_CHANNEL) }
+                awaitLocationSubscriptions(relay)
 
                 assertTrue(hubA.publishIfCurrent(oldAssignment))
                 awaitRelayCount(relay, 1)
@@ -170,19 +401,25 @@ class RedisRelayVehicleLocationHubTest {
 
                 assertTrue(hubA.markOffline(vehicleId = 42, assignmentId = 10))
                 awaitRelayCount(relay, 2)
+                val v1OfflinePayload =
+                    relay.published.last { it.channel == VEHICLE_LOCATION_CHANNEL }.message
+                assertEquals(
+                    LEGACY_OFFLINE_SERIAL_NAME,
+                    Json.parseToJsonElement(v1OfflinePayload).jsonObject["type"]?.jsonPrimitive?.content,
+                )
                 awaitOffline(hubB, vehicleId = 42)
                 assertNull(hubB.lastKnownLocation(vehicleId = 42))
 
                 assertFalse(hubA.publishIfCurrent(oldAssignment.copy(recordedAt = Instant.now().plusSeconds(1))))
-                assertEquals(2, relay.published.size, "an ended assignment must not relay another location")
+                assertEquals(4, relay.published.size, "an ended assignment must not relay another location")
 
                 assertTrue(hubA.publishIfCurrent(newAssignment))
                 awaitRelayCount(relay, 3)
                 awaitAssignment(hubB, vehicleId = 42, assignmentId = 11)
 
                 assertFalse(hubA.markOffline(vehicleId = 42, assignmentId = 10))
-                assertEquals(3, relay.published.size, "an old offline signal must not be relayed")
-                assertEquals(11, hubB.lastKnownLocation(vehicleId = 42)?.assignmentId)
+                assertEquals(6, relay.published.size, "an old offline signal must not be relayed")
+                assertEquals(11L, hubB.lastKnownLocation(vehicleId = 42)?.assignmentId)
             } finally {
                 hubB.stop()
             }
@@ -193,14 +430,21 @@ class RedisRelayVehicleLocationHubTest {
         expectedCount: Int,
     ) {
         withTimeout(TEST_AWAIT_TIMEOUT) {
-            while (relay.published.size < expectedCount) delay(10)
+            while (relay.published.count { it.channel == VEHICLE_LOCATION_CHANNEL_V2 } < expectedCount) delay(10)
+        }
+    }
+
+    private suspend fun awaitLocationSubscriptions(relay: FakeMessageRelay) {
+        withTimeout(TEST_AWAIT_TIMEOUT) {
+            relay.awaitSubscriber(VEHICLE_LOCATION_CHANNEL)
+            relay.awaitSubscriber(VEHICLE_LOCATION_CHANNEL_V2)
         }
     }
 
     private suspend fun awaitAssignment(
         hub: VehicleLocationHub,
-        vehicleId: Int,
-        assignmentId: Int,
+        vehicleId: Long,
+        assignmentId: Long,
     ) {
         withTimeout(TEST_AWAIT_TIMEOUT) {
             while (hub.lastKnownLocation(vehicleId)?.assignmentId != assignmentId) delay(10)
@@ -209,7 +453,7 @@ class RedisRelayVehicleLocationHubTest {
 
     private suspend fun awaitOffline(
         hub: VehicleLocationHub,
-        vehicleId: Int,
+        vehicleId: Long,
     ) {
         withTimeout(TEST_AWAIT_TIMEOUT) {
             while (hub.lastKnownLocation(vehicleId) != null) delay(10)
@@ -222,15 +466,63 @@ class RedisRelayVehicleLocationHubTest {
             val relay = FakeMessageRelay()
             val hubB = relayHub(relay)
             hubB.start()
-            withTimeout(TEST_AWAIT_TIMEOUT) { relay.awaitSubscriber(VEHICLE_LOCATION_CHANNEL) }
+            awaitLocationSubscriptions(relay)
 
             relay.publish(VEHICLE_LOCATION_CHANNEL, "not valid json")
 
             val hubA = relayHub(relay)
             hubA.publish(update(vehicleId = 5))
 
-            assertEquals(5, pollLastKnownLocation(hubB, vehicleId = 5)?.vehicleId)
+            assertEquals(5L, pollLastKnownLocation(hubB, vehicleId = 5)?.vehicleId)
             hubB.stop()
+        }
+
+    @Test
+    fun `new instances decode legacy V1 batch and offline discriminator values`() =
+        runBlocking {
+            val relay = FakeMessageRelay()
+            val hub = relayHub(relay)
+            hub.start()
+            try {
+                awaitLocationSubscriptions(relay)
+                val expected =
+                    update(vehicleId = 42).copy(
+                        assignmentId = 10,
+                        sharesLocationWithCustomers = true,
+                    )
+                val assignmentId = checkNotNull(expected.assignmentId)
+                val legacyBatch =
+                    """
+                        {"type":"$LEGACY_BATCH_SERIAL_NAME","positions":[{
+                            "vehicleId":${expected.vehicleId},
+                            "vendorUserId":${expected.vendorUserId},
+                            "latitude":${expected.latitude},
+                            "longitude":${expected.longitude},
+                            "recordedAt":"${expected.recordedAt}",
+                            "cellId":"${expected.cellId.value}",
+                            "assignmentId":$assignmentId,
+                            "sharesLocationWithCustomers":true,
+                            "idempotencyKey":"${expected.idempotencyKey}"
+                        }]}
+                    """.trimIndent()
+
+                relay.publish(VEHICLE_LOCATION_CHANNEL, legacyBatch)
+
+                val actual = requireNotNull(pollLastKnownLocation(hub, vehicleId = expected.vehicleId))
+                assertEquals(expected.copy(receivedAt = expected.recordedAt), actual)
+                val legacyOffline =
+                    """
+                        {"type":"$LEGACY_OFFLINE_SERIAL_NAME","vehicleId":${expected.vehicleId},"assignmentId":$assignmentId}
+                    """.trimIndent()
+                relay.publish(
+                    VEHICLE_LOCATION_CHANNEL,
+                    legacyOffline,
+                )
+                awaitOffline(hub, expected.vehicleId)
+                assertNull(hub.lastKnownLocation(expected.vehicleId))
+            } finally {
+                hub.stop()
+            }
         }
 
     @Test
@@ -239,7 +531,7 @@ class RedisRelayVehicleLocationHubTest {
             val relay = FakeMessageRelay()
             val hubB = relayHub(relay)
             hubB.start()
-            withTimeout(TEST_AWAIT_TIMEOUT) { relay.awaitSubscriber(VEHICLE_LOCATION_CHANNEL) }
+            awaitLocationSubscriptions(relay)
             hubB.stop()
 
             val hubA = relayHub(relay)

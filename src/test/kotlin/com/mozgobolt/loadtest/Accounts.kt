@@ -53,7 +53,7 @@ internal fun syntheticClientAddress(
 internal fun forwardedFor(clientAddress: String): String = "$clientAddress, $LOCAL_PROXY_ADDRESS"
 
 internal data class Credentials(
-    val userId: Int,
+    val userId: Long,
     val email: String,
     val password: String,
     val accessToken: String,
@@ -61,7 +61,7 @@ internal data class Credentials(
 
 internal data class VendorAccount(
     val credentials: Credentials,
-    val vehicleId: Int,
+    val vehicleId: Long,
     val regionIndex: Int,
     val clientAddress: String,
 )
@@ -109,7 +109,7 @@ internal data class AccountBook(
                     vendors.mapIndexed { index, row ->
                         VendorAccount(
                             credentials = row.credentials(),
-                            vehicleId = row[VEHICLE_ID].toInt(),
+                            vehicleId = row[VEHICLE_ID].toLong(),
                             regionIndex = row[REGION_INDEX].toInt(),
                             clientAddress = syntheticClientAddress(AddressBlock.VENDORS, index),
                         )
@@ -128,7 +128,7 @@ internal data class AccountBook(
 
         private fun List<String>.credentials() =
             Credentials(
-                userId = this[USER_ID].toInt(),
+                userId = this[USER_ID].toLong(),
                 email = this[EMAIL],
                 password = this[PASSWORD],
                 accessToken = this[ACCESS_TOKEN],

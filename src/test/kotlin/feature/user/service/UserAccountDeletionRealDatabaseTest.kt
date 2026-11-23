@@ -12,7 +12,14 @@ import com.mozgobolt.feature.company.data.repository.CompanyMembershipRepository
 import com.mozgobolt.feature.company.data.repository.CompanyRepositoryI
 import com.mozgobolt.feature.company.domain.model.CompanyConstraints
 import com.mozgobolt.feature.company.domain.model.CompanyRole
+import com.mozgobolt.feature.sync.data.repository.SyncRepositoryI
+import com.mozgobolt.feature.sync.domain.SyncService
+import com.mozgobolt.feature.sync.domain.model.SyncChange
+import com.mozgobolt.feature.sync.domain.model.SyncEntityType
+import com.mozgobolt.feature.sync.domain.model.SyncOperation
 import com.mozgobolt.feature.sync.routing.FakeSyncService
+import com.mozgobolt.feature.sync.service.SyncServiceI
+import com.mozgobolt.feature.user.data.database.RefreshTokensTable
 import com.mozgobolt.feature.user.data.repository.UserRepositoryI
 import com.mozgobolt.feature.user.domain.model.AccountDeletionError
 import com.mozgobolt.feature.user.domain.model.UserRole
@@ -28,8 +35,10 @@ import org.jetbrains.exposed.v1.jdbc.selectAll
 import java.time.Instant
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFalse
 import kotlin.test.assertNotNull
 import kotlin.test.assertNull
+import kotlin.test.assertTrue
 import kotlin.test.fail
 
 class UserAccountDeletionRealDatabaseTest {
@@ -54,7 +63,8 @@ class UserAccountDeletionRealDatabaseTest {
             val vehicleRepository = VehicleRepositoryI()
             val assignmentRepository = VehicleAssignmentRepositoryI()
             val locationHub = InMemoryVehicleLocationHub(H3CellIndexer())
-            val (userId, companyId) =
+            val syncService = SyncServiceI(SyncRepositoryI(), tx)
+            val (userId, companyId, assignmentId) =
                 tx.transactional {
                     val user =
                         checkNotNull(
@@ -100,7 +110,7 @@ class UserAccountDeletionRealDatabaseTest {
                             assignmentId = assignment.id,
                         ),
                     )
-                    user.id to company.id
+                    Triple(user.id, company.id, assignment.id)
                 }
             val assignmentService =
                 VehicleAssignmentServiceI(
@@ -112,15 +122,30 @@ class UserAccountDeletionRealDatabaseTest {
                     hub = locationHub,
                     tx = tx,
                 )
+            val accountDeletionSyncChangePlanner =
+                AccountDeletionSyncChangePlannerI(
+                    membershipRepository = membershipRepository,
+                    vehicleAssignmentRepository = assignmentRepository,
+                    vehicleRepository = vehicleRepository,
+                )
             val sessionService =
                 UserSessionServiceI(
                     userRepository = userRepository,
                     passwordService = passwordService,
                     vehicleAssignmentSessionTerminator = assignmentService,
+                    accountDeletionSyncChangePlanner = accountDeletionSyncChangePlanner::plan,
+                    syncService = syncService,
                     tx = tx,
                 )
             tx.transactional {
-                userRepository.saveRefreshToken(userId, "stored-refresh-token-hash", "account-family")
+                val expiresAt = userRepository.currentDatabaseTime().plusSeconds(3600)
+                userRepository.saveRefreshToken(
+                    userId,
+                    "stored-refresh-token-hash",
+                    "account-family",
+                    tokenExpiresAt = expiresAt,
+                    familyExpiresAt = expiresAt,
+                )
             }
             val activeAssignment = tx.transactional { assignmentRepository.findActiveForVendor(userId) }
             val vehicleId = checkNotNull(activeAssignment).vehicleId
@@ -148,6 +173,146 @@ class UserAccountDeletionRealDatabaseTest {
                     userRepository.validateAndRevokeRefreshToken(userId, "stored-refresh-token-hash")
                 },
             )
+            val memberSyncChanges = syncService.changesSince(userId = 2, cursor = 0, limit = null).events
+            assertEquals(
+                setOf(
+                    Triple(SyncEntityType.COMPANY_MEMBERSHIP, companyId, SyncOperation.DELETE),
+                    Triple(SyncEntityType.VEHICLE_ASSIGNMENT, assignmentId, SyncOperation.DELETE),
+                ),
+                memberSyncChanges
+                    .map { event -> Triple(event.entityType, event.entityId, event.operation) }
+                    .toSet(),
+            )
+            assertTrue(syncService.changesSince(userId = userId, cursor = 0, limit = null).events.isEmpty())
+        }
+    }
+
+    @Test
+    fun `account deletion and sync tombstones roll back together if sync persistence fails`() {
+        skipIfNoDocker()
+
+        withRealDatabase { _, tx ->
+            val userRepository = UserRepositoryI()
+            val companyRepository = CompanyRepositoryI()
+            val membershipRepository = CompanyMembershipRepositoryI()
+            val vehicleRepository = VehicleRepositoryI()
+            val assignmentRepository = VehicleAssignmentRepositoryI()
+            val syncService = SyncServiceI(SyncRepositoryI(), tx)
+            val locationHub = InMemoryVehicleLocationHub(H3CellIndexer())
+            val (userId, vehicleId) =
+                tx.transactional {
+                    val user =
+                        checkNotNull(
+                            userRepository.createUser(
+                                email = "rollback-delete@example.test",
+                                password = passwordService.hashPassword("current passphrase"),
+                                name = "Account Owner",
+                                role = UserRole.VENDOR,
+                            ),
+                        )
+                    val company =
+                        companyRepository.create(
+                            "Rollback company",
+                            SecureTokenGenerator.generate(CompanyConstraints.INVITE_CODE_BYTE_LENGTH),
+                        )
+                    membershipRepository.addIfAbsent(company.id, user.id, CompanyRole.ADMIN)
+                    membershipRepository.addIfAbsent(company.id, 2, CompanyRole.ADMIN)
+                    val vehicle =
+                        checkNotNull(
+                            vehicleRepository.create(
+                                companyId = company.id,
+                                label = "Rollback vehicle",
+                                licensePlate = "ROLLBACK-DELETE",
+                            ),
+                        )
+                    val assignment =
+                        checkNotNull(
+                            assignmentRepository.startAssignment(
+                                vehicleId = vehicle.id,
+                                vendorUserId = user.id,
+                                startedAt = Instant.now(),
+                            ),
+                        )
+                    locationHub.publish(
+                        VehicleLocationUpdate(
+                            vehicleId = vehicle.id,
+                            vendorUserId = user.id,
+                            latitude = 47.4979,
+                            longitude = 19.0402,
+                            recordedAt = Instant.now(),
+                            cellId = H3CellIndexer().cellFor(47.4979, 19.0402),
+                            assignmentId = assignment.id,
+                        ),
+                    )
+                    user.id to vehicle.id
+                }
+            val assignmentService =
+                VehicleAssignmentServiceI(
+                    vehicleAssignmentRepository = assignmentRepository,
+                    companyRepository = companyRepository,
+                    vehicleRepository = vehicleRepository,
+                    membershipRepository = membershipRepository,
+                    syncService = FakeSyncService(),
+                    hub = locationHub,
+                    tx = tx,
+                )
+            val failingSyncService =
+                object : SyncService by syncService {
+                    override suspend fun recordChanges(changes: List<SyncChange>) {
+                        syncService.recordChanges(changes)
+                        error("simulated sync persistence failure after writing tombstones")
+                    }
+                }
+            val sessionService =
+                UserSessionServiceI(
+                    userRepository = userRepository,
+                    passwordService = passwordService,
+                    vehicleAssignmentSessionTerminator = assignmentService,
+                    accountDeletionSyncChangePlanner =
+                        AccountDeletionSyncChangePlannerI(
+                            membershipRepository = membershipRepository,
+                            vehicleAssignmentRepository = assignmentRepository,
+                            vehicleRepository = vehicleRepository,
+                        )::plan,
+                    syncService = failingSyncService,
+                    tx = tx,
+                )
+            tx.transactional {
+                val expiresAt = userRepository.currentDatabaseTime().plusSeconds(3600)
+                userRepository.saveRefreshToken(
+                    userId,
+                    "rollback-refresh-token-hash",
+                    "rollback-family",
+                    tokenExpiresAt = expiresAt,
+                    familyExpiresAt = expiresAt,
+                )
+            }
+
+            val failure =
+                assertNotNull(
+                    try {
+                        sessionService.deleteAccount(userId, "current passphrase")
+                        null
+                    } catch (caught: IllegalStateException) {
+                        caught
+                    },
+                )
+            assertEquals(
+                "simulated sync persistence failure after writing tombstones",
+                failure.message,
+            )
+            assertNotNull(tx.transactional { userRepository.findUserById(userId) })
+            assertNotNull(tx.transactional { assignmentRepository.findActiveForVendor(userId) })
+            assertFalse(
+                tx.transactional {
+                    RefreshTokensTable
+                        .selectAll()
+                        .where { RefreshTokensTable.userId eq userId }
+                        .single()[RefreshTokensTable.isRevoked]
+                },
+            )
+            assertTrue(syncService.changesSince(userId = 2, cursor = 0, limit = null).events.isEmpty())
+            assertNotNull(locationHub.lastKnownLocation(vehicleId))
         }
     }
 
@@ -159,6 +324,9 @@ class UserAccountDeletionRealDatabaseTest {
             val userRepository = UserRepositoryI()
             val companyRepository = CompanyRepositoryI()
             val membershipRepository = CompanyMembershipRepositoryI()
+            val vehicleRepository = VehicleRepositoryI()
+            val assignmentRepository = VehicleAssignmentRepositoryI()
+            val syncService = SyncServiceI(SyncRepositoryI(), tx)
             val (userId, companyId) =
                 tx.transactional {
                     val user =
@@ -176,24 +344,43 @@ class UserAccountDeletionRealDatabaseTest {
                             SecureTokenGenerator.generate(CompanyConstraints.INVITE_CODE_BYTE_LENGTH),
                         )
                     membershipRepository.addIfAbsent(company.id, user.id, CompanyRole.ADMIN)
+                    membershipRepository.addIfAbsent(company.id, 2, CompanyRole.MEMBER)
                     user.id to company.id
                 }
+            val accountDeletionSyncChangePlanner =
+                AccountDeletionSyncChangePlannerI(
+                    membershipRepository = membershipRepository,
+                    vehicleAssignmentRepository = assignmentRepository,
+                    vehicleRepository = vehicleRepository,
+                )
             val sessionService =
                 UserSessionServiceI(
                     userRepository = userRepository,
                     passwordService = passwordService,
                     vehicleAssignmentSessionTerminator =
                         VehicleAssignmentServiceI(
-                            vehicleAssignmentRepository = VehicleAssignmentRepositoryI(),
+                            vehicleAssignmentRepository = assignmentRepository,
                             companyRepository = companyRepository,
-                            vehicleRepository = VehicleRepositoryI(),
+                            vehicleRepository = vehicleRepository,
                             membershipRepository = membershipRepository,
                             syncService = FakeSyncService(),
                             hub = InMemoryVehicleLocationHub(H3CellIndexer()),
                             tx = tx,
                         ),
+                    accountDeletionSyncChangePlanner = accountDeletionSyncChangePlanner::plan,
+                    syncService = syncService,
                     tx = tx,
                 )
+            tx.transactional {
+                val expiresAt = userRepository.currentDatabaseTime().plusSeconds(3600)
+                userRepository.saveRefreshToken(
+                    userId,
+                    "last-admin-refresh-token-hash",
+                    "last-admin-family",
+                    tokenExpiresAt = expiresAt,
+                    familyExpiresAt = expiresAt,
+                )
+            }
 
             sessionService.deleteAccount(userId, "current passphrase").fold(
                 onSuccess = { fail("last company admin must transfer admin first") },
@@ -202,6 +389,15 @@ class UserAccountDeletionRealDatabaseTest {
 
             assertNotNull(tx.transactional { userRepository.findUserById(userId) })
             assertEquals(1, tx.transactional { membershipRepository.countAdmins(companyId) })
+            assertFalse(
+                tx.transactional {
+                    RefreshTokensTable
+                        .selectAll()
+                        .where { RefreshTokensTable.userId eq userId }
+                        .single()[RefreshTokensTable.isRevoked]
+                },
+            )
+            assertTrue(syncService.changesSince(userId = 2, cursor = 0, limit = null).events.isEmpty())
         }
     }
 }

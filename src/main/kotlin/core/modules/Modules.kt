@@ -9,6 +9,7 @@ import com.mozgobolt.core.modules.plugin.configureCallLogging
 import com.mozgobolt.core.modules.plugin.configureContentNegotiation
 import com.mozgobolt.core.modules.plugin.configureCors
 import com.mozgobolt.core.modules.plugin.configureDefaultHeaders
+import com.mozgobolt.core.modules.plugin.configureEarlyDataGuard
 import com.mozgobolt.core.modules.plugin.configureForwardedHeaders
 import com.mozgobolt.core.modules.plugin.configureGlobalBodyLimit
 import com.mozgobolt.core.modules.plugin.configureHttpRequestLifecycle
@@ -43,6 +44,7 @@ fun Application.configureModules() {
     configureContentNegotiation()
     configureRateLimit()
     configureCallId()
+    configureEarlyDataGuard()
     configureCallLogging()
     configureRequestValidation()
     configureStatusPages()

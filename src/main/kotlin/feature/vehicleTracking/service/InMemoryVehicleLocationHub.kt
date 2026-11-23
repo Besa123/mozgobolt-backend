@@ -7,284 +7,332 @@ package com.mozgobolt.feature.vehicleTracking.service
 import com.mozgobolt.feature.vehicleTracking.domain.CellIndexer
 import com.mozgobolt.feature.vehicleTracking.domain.NearbyLocationFeed
 import com.mozgobolt.feature.vehicleTracking.domain.NoOpVehicleTrackingMetrics
+import com.mozgobolt.feature.vehicleTracking.domain.SphericalPoint
+import com.mozgobolt.feature.vehicleTracking.domain.SphericalRadius
 import com.mozgobolt.feature.vehicleTracking.domain.VehicleLocationHub
 import com.mozgobolt.feature.vehicleTracking.domain.VehicleTrackingMetrics
-import com.mozgobolt.feature.vehicleTracking.domain.haversineKm
-import com.mozgobolt.feature.vehicleTracking.domain.model.ActiveVehicleLocationAssignmentSnapshot
 import com.mozgobolt.feature.vehicleTracking.domain.model.CellId
 import com.mozgobolt.feature.vehicleTracking.domain.model.VehicleLiveEvent
 import com.mozgobolt.feature.vehicleTracking.domain.model.VehicleLocationStateSnapshot
 import com.mozgobolt.feature.vehicleTracking.domain.model.VehicleLocationUpdate
-import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.emitAll
 import kotlinx.coroutines.flow.emptyFlow
 import kotlinx.coroutines.flow.flow
-import kotlinx.coroutines.flow.onCompletion
-import java.time.Instant
-import java.util.UUID
+import kotlin.time.TimeSource
 
 internal const val LIVE_LOCATION_STALE_AFTER_MILLIS = 5 * 60 * 1000L
+internal const val LIVE_LOCATION_STALE_AFTER_NANOS = LIVE_LOCATION_STALE_AFTER_MILLIS * 1_000_000L
 
-// Keep an ended-session fence longer than any in-flight telemetry request or ordinary relay attempt
-// can remain outstanding.
-internal const val ASSIGNMENT_FENCE_RETENTION_SECONDS = 300L
-private const val ASSIGNMENT_FENCE_SWEEP_INTERVAL_MILLIS = 60_000L
-
-/**
- * Keeps one conflated pending-event set per live client and routes updates through H3-cell subscriber
- * sets. Public locations are indexed by cell so a new feed examines only nearby candidates. The subscriber
- * map contains only cells with active subscribers; closing a feed removes its registrations.
- */
-@Suppress("TooManyFunctions") // State mutation, nearby-feed routing, and bounded cache cleanup share one lock.
+/** Owns latest live locations, assignment fences, and their H3 index. */
+@Suppress("TooManyFunctions") // Read, write, and reconciliation transitions share one stateLock.
 class InMemoryVehicleLocationHub(
     private val cellIndexer: CellIndexer,
-    private val metrics: VehicleTrackingMetrics = NoOpVehicleTrackingMetrics,
+    internal val metrics: VehicleTrackingMetrics = NoOpVehicleTrackingMetrics,
 ) : VehicleLocationHub {
-    private data class AssignmentFence(
-        val assignmentId: Int,
+    internal data class AssignmentFence(
+        val assignmentId: Long,
         val isEnded: Boolean,
-        val endedAt: Instant? = null,
+        val updatedAtNanos: Long,
+        val sharesLocationWithCustomers: Boolean?,
+        val lastLocationSequence: Long,
     )
 
-    private data class PublishedLocation(
+    internal data class PublishedLocation(
         val update: VehicleLocationUpdate,
-        val receivedAtMillis: Long,
+        val receivedAtNanos: Long,
+        val sphericalPoint: SphericalPoint,
     )
 
-    /**
-     * What one subscriber has not consumed yet, conflated per vehicle: a newer event for a vehicle
-     * replaces that vehicle's older pending one. A slow consumer therefore skips intermediate
-     * positions but can never lose the latest state of any vehicle (in particular an [VehicleLiveEvent.Offline]
-     * that a fixed FIFO buffer would silently drop, leaving a ghost pin on the map), and memory stays
-     * bounded by the number of vehicles the subscriber can see.
-     */
-    private class PendingLiveEvents {
-        private val latestByVehicle = LinkedHashMap<Int, VehicleLiveEvent>()
-        private val wakeUp = Channel<Unit>(Channel.CONFLATED)
+    internal data class BatchVehicleChange(
+        val previousLocation: VehicleLocationUpdate?,
+        val finalLocation: VehicleLocationUpdate,
+    )
 
-        fun offer(event: VehicleLiveEvent) {
-            val vehicleId = event.vehicleId
-            synchronized(latestByVehicle) {
-                latestByVehicle.remove(vehicleId)
-                latestByVehicle[vehicleId] = event
+    private data class BatchPublication(
+        val acceptedUpdates: List<VehicleLocationUpdate>,
+        val subscriberCandidates: Int,
+    )
+
+    internal val stateLock = Any()
+    internal val latestByVehicleId = HashMap<Long, PublishedLocation>()
+    private val publiclyVisibleVehicleIdsByCell = HashMap<CellId, MutableSet<Long>>()
+
+    // Retain one assignment epoch per observed vehicle so a delayed relay cannot resurrect an ended shift.
+    internal val assignmentFences = HashMap<Long, AssignmentFence>()
+    private val nearbySubscribers = NearbySubscriberRegistry(stateLock, metrics)
+    private val snapshotReconciler = InMemoryVehicleLocationSnapshotReconciler(this)
+
+    private fun VehicleLocationUpdate.isOlderThan(previous: VehicleLocationUpdate?): Boolean {
+        if (previous == null || previous.assignmentId != assignmentId) return false
+
+        return when {
+            previous.locationSequence > 0 && locationSequence == 0L -> {
+                true
             }
-            wakeUp.trySend(Unit)
+
+            previous.locationSequence > 0 && locationSequence > 0 -> {
+                locationSequence < previous.locationSequence ||
+                    (locationSequence == previous.locationSequence && !sameTelemetryAs(previous))
+            }
+
+            locationSequence > 0 && previous.locationSequence == 0L -> {
+                false
+            }
+
+            else -> {
+                recordedAt.isBefore(previous.recordedAt)
+            }
         }
-
-        /** Returns `true` only for the call that actually closed it, so closing is idempotent. */
-        fun close(): Boolean = wakeUp.close()
-
-        /**
-         * Emits pending events as they arrive and completes once [close]d and fully drained: each pass
-         * takes everything pending, and only waits for the next offer when nothing is.
-         */
-        fun asFlow(): Flow<VehicleLiveEvent> =
-            flow {
-                while (true) {
-                    val batch = takePending()
-                    if (batch.isNotEmpty()) {
-                        batch.forEach { emit(it) }
-                    } else if (wakeUp.receiveCatching().isClosed) {
-                        return@flow
-                    }
-                }
-            }
-
-        private fun takePending(): List<VehicleLiveEvent> =
-            synchronized(latestByVehicle) {
-                latestByVehicle.values.toList().also { latestByVehicle.clear() }
-            }
     }
 
-    private class NearbySubscriber(
-        val latitude: Double,
-        val longitude: Double,
-        val radiusKm: Double,
-        val cells: Set<CellId>,
-        initialVehicleIds: Collection<Int>,
-    ) {
-        val pending = PendingLiveEvents()
-        val visibleVehicleIds = initialVehicleIds.toMutableSet()
-        val lastForwardedUpdateByVehicle = HashMap<Int, UUID>()
-    }
-
-    private val stateLock = Any()
-    private val latestByVehicleId = HashMap<Int, PublishedLocation>()
-    private val publiclyVisibleVehicleIdsByCell = HashMap<CellId, MutableSet<Int>>()
-    private val assignmentFences = HashMap<Int, AssignmentFence>()
-    private val subscribersByCell = HashMap<CellId, MutableSet<NearbySubscriber>>()
-    private var lastFenceSweepAtMillis = 0L
-
-    private fun PublishedLocation.belongsTo(assignment: ActiveVehicleLocationAssignmentSnapshot?): Boolean =
-        assignment?.let {
-            it.assignmentId == update.assignmentId && it.vendorUserId == update.vendorUserId
-        } == true
-
-    private fun VehicleLocationUpdate.isOlderThan(previous: VehicleLocationUpdate?): Boolean =
-        previous?.let { it.assignmentId == assignmentId && recordedAt.isBefore(it.recordedAt) } == true
+    private fun VehicleLocationUpdate.sameTelemetryAs(previous: VehicleLocationUpdate): Boolean =
+        idempotencyKey == previous.idempotencyKey &&
+            vehicleId == previous.vehicleId &&
+            vendorUserId == previous.vendorUserId &&
+            assignmentId == previous.assignmentId &&
+            locationSequence == previous.locationSequence
 
     override fun publish(update: VehicleLocationUpdate) {
         publishIfCurrent(update)
     }
 
     override fun publishIfCurrent(update: VehicleLocationUpdate): Boolean =
-        synchronized(stateLock) {
-            sweepExpiredAssignmentFencesLocked()
-            val previous = latestByVehicleId[update.vehicleId]?.update
-            if (update.isOlderThan(previous)) return@synchronized false
+        publishBatchIfCurrent(listOf(update)).isNotEmpty()
 
+    override fun publishBatchIfCurrent(updates: List<VehicleLocationUpdate>): List<VehicleLocationUpdate> {
+        if (updates.isEmpty()) return emptyList()
+
+        val startedAt = TimeSource.Monotonic.markNow()
+        val publication = synchronized(stateLock) { publishBatchLocked(updates) }
+
+        metrics.recordLiveMapPublication(
+            updateCount = updates.size,
+            acceptedUpdateCount = publication.acceptedUpdates.size,
+            subscriberCandidates = publication.subscriberCandidates,
+            elapsedNanos = startedAt.elapsedNow().inWholeNanoseconds,
+        )
+        return publication.acceptedUpdates
+    }
+
+    private fun publishBatchLocked(updates: List<VehicleLocationUpdate>): BatchPublication {
+        val acceptedUpdates = ArrayList<VehicleLocationUpdate>(updates.size)
+        val changesByVehicle = LinkedHashMap<Long, BatchVehicleChange>()
+
+        for (update in updates) {
+            val previousLocation = latestByVehicleId[update.vehicleId]?.update
             val fence = assignmentFences[update.vehicleId]
-            val assignmentId = update.assignmentId
-            when {
-                fence != null && (assignmentId == null || assignmentId < fence.assignmentId) -> {
-                    false
-                }
+            if (update.isOlderThan(previousLocation) || fence.rejects(update)) continue
 
-                fence != null && assignmentId == fence.assignmentId && fence.isEnded -> {
-                    false
-                }
+            val finalLocation = publishCurrentLocationLocked(update, previousLocation, fence)
+            acceptedUpdates += update
 
-                else -> {
-                    latestByVehicleId[update.vehicleId] =
-                        PublishedLocation(update, System.currentTimeMillis())
-                    if (update.sharesLocationWithCustomers) {
-                        indexPublicLocationLocked(update, previous)
-                        emitPosition(update, previous?.cellId)
-                    } else if (previous != null && removePubliclyVisibleVehicleLocked(previous)) {
-                        emitOffline(previous)
-                    }
-                    assignmentId?.let { assignmentFences[update.vehicleId] = AssignmentFence(it, isEnded = false) }
-                    true
-                }
-            }
+            // Reinsert so cross-vehicle event order follows the last accepted update.
+            val previousChange = changesByVehicle.remove(update.vehicleId)
+            changesByVehicle[update.vehicleId] =
+                previousChange?.copy(finalLocation = finalLocation)
+                    ?: BatchVehicleChange(previousLocation, finalLocation)
         }
 
-    /**
-     * Reconciles this process's volatile cache with a database snapshot. Updates received after
-     * [snapshotStartedAtMillis] win over the snapshot; same-assignment positions also never move
-     * backward in recorded time.
-     */
+        val subscriberCandidates =
+            changesByVehicle.values.fold(0) { count, change ->
+                count + publishFinalBatchChangeLocked(change)
+            }
+        return BatchPublication(acceptedUpdates, subscriberCandidates)
+    }
+
+    internal fun publishFinalBatchChangeLocked(change: BatchVehicleChange): Int {
+        val previousPublicLocation =
+            change.previousLocation?.takeIf(VehicleLocationUpdate::sharesLocationWithCustomers)
+        val finalLocation = change.finalLocation
+
+        if (finalLocation.sharesLocationWithCustomers) {
+            val publishedLocation = checkNotNull(latestByVehicleId[finalLocation.vehicleId])
+            return nearbySubscribers.publishPositionLocked(
+                update = finalLocation,
+                previousCell = previousPublicLocation?.cellId,
+                point = publishedLocation.sphericalPoint,
+            )
+        }
+        if (previousPublicLocation == null) return 0
+        return nearbySubscribers.publishOfflineLocked(previousPublicLocation)
+    }
+
+    private fun AssignmentFence?.rejects(update: VehicleLocationUpdate): Boolean {
+        if (this == null) return false
+        val updateAssignmentId = update.assignmentId ?: return true
+
+        return when {
+            updateAssignmentId < assignmentId -> true
+            updateAssignmentId > assignmentId -> false
+            isEnded -> true
+            update.locationSequence == 0L -> lastLocationSequence > 0L
+            else -> update.locationSequence <= lastLocationSequence
+        }
+    }
+
+    internal fun publishCurrentLocationLocked(
+        update: VehicleLocationUpdate,
+        previous: VehicleLocationUpdate?,
+        fence: AssignmentFence?,
+    ): VehicleLocationUpdate {
+        val assignmentId = update.assignmentId
+        val currentSharingPolicy =
+            fence?.run {
+                if (this.assignmentId == assignmentId) sharesLocationWithCustomers else null
+            }
+        val currentUpdate =
+            currentSharingPolicy?.let { update.copy(sharesLocationWithCustomers = it) } ?: update
+        val receivedAtNanos = System.nanoTime()
+        latestByVehicleId[update.vehicleId] =
+            PublishedLocation(
+                update = currentUpdate,
+                receivedAtNanos = receivedAtNanos,
+                sphericalPoint = SphericalPoint.fromDegrees(currentUpdate.latitude, currentUpdate.longitude),
+            )
+        if (currentUpdate.sharesLocationWithCustomers) {
+            indexPublicLocationLocked(currentUpdate, previous)
+        } else if (previous != null) {
+            removePubliclyVisibleVehicleLocked(previous)
+        }
+
+        assignmentId?.let {
+            val lastLocationSequence =
+                fence
+                    ?.takeIf { it.assignmentId == assignmentId }
+                    ?.lastLocationSequence
+                    ?: 0L
+            assignmentFences[update.vehicleId] =
+                AssignmentFence(
+                    assignmentId = it,
+                    isEnded = false,
+                    updatedAtNanos = receivedAtNanos,
+                    sharesLocationWithCustomers = currentUpdate.sharesLocationWithCustomers,
+                    lastLocationSequence = maxOf(lastLocationSequence, update.locationSequence),
+                )
+        }
+        return currentUpdate
+    }
+
+    /** Reconciles the volatile location cache with a persisted database snapshot. */
     fun reconcileSnapshot(
         snapshot: VehicleLocationStateSnapshot,
-        snapshotStartedAtMillis: Long,
+        snapshotStartedAtNanos: Long,
+    ) = snapshotReconciler.reconcile(snapshot, snapshotStartedAtNanos)
+
+    private fun removeLocationLocked(
+        vehicleId: Long,
+        assignmentId: Long?,
     ) {
-        synchronized(stateLock) {
-            sweepExpiredAssignmentFencesLocked()
-            sweepStaleLocationsLocked(System.currentTimeMillis())
+        val latest = latestByVehicleId[vehicleId]?.update ?: return
+        if (assignmentId != null && latest.assignmentId?.let { it != assignmentId } == true) return
 
-            val activeAssignmentsByVehicle = snapshot.activeAssignments.associateBy { it.vehicleId }
-            latestByVehicleId.entries
-                .toList()
-                .filter { (_, location) -> location.receivedAtMillis <= snapshotStartedAtMillis }
-                .forEach { (vehicleId, location) ->
-                    val currentAssignment = activeAssignmentsByVehicle[vehicleId]
-                    if (!location.belongsTo(currentAssignment)) {
-                        location.update.assignmentId?.let { markOffline(vehicleId, it) } ?: markOffline(vehicleId)
-                    } else if (currentAssignment?.sharesLocationWithCustomers !=
-                        location.update.sharesLocationWithCustomers
-                    ) {
-                        publishIfCurrent(
-                            location.update.copy(
-                                sharesLocationWithCustomers = currentAssignment?.sharesLocationWithCustomers == true,
-                            ),
-                        )
-                    }
-                }
-
-            snapshot.latestLocations.forEach(::publishIfCurrent)
-            sweepStaleLocationsLocked(System.currentTimeMillis())
-        }
-    }
-
-    override fun markOffline(vehicleId: Int) {
-        synchronized(stateLock) {
-            sweepExpiredAssignmentFencesLocked()
-            val endedAt = Instant.now()
-            val fence = assignmentFences[vehicleId]
-            when {
-                fence == null -> {
-                    val removedLocation = latestByVehicleId.remove(vehicleId)
-                    if (removedLocation != null && removePubliclyVisibleVehicleLocked(removedLocation.update)) {
-                        emitOffline(removedLocation.update)
-                    }
-                }
-
-                fence.isEnded -> {}
-
-                else -> {
-                    val latest = latestByVehicleId[vehicleId]?.update
-                    val isLatestForAssignment =
-                        latest?.assignmentId == null || latest.assignmentId == fence.assignmentId
-                    if (latest != null && isLatestForAssignment) {
-                        val removedLocation = latestByVehicleId.remove(vehicleId)
-                        if (removedLocation != null && removePubliclyVisibleVehicleLocked(removedLocation.update)) {
-                            emitOffline(removedLocation.update)
-                        }
-                    }
-                    assignmentFences[vehicleId] = fence.copy(isEnded = true, endedAt = endedAt)
-                }
+        latestByVehicleId.remove(vehicleId)?.let { removed ->
+            if (removePubliclyVisibleVehicleLocked(removed.update)) {
+                nearbySubscribers.publishOfflineLocked(removed.update)
             }
         }
+
+        assignmentId?.let { markAssignmentEndedLocked(vehicleId, it, latest) }
     }
 
-    @Suppress("CognitiveComplexMethod", "CyclomaticComplexMethod") // Branches model assignment-fence states atomically.
+    internal fun markAssignmentEndedLocked(
+        vehicleId: Long,
+        assignmentId: Long,
+        latest: VehicleLocationUpdate,
+    ) {
+        val fence = assignmentFences[vehicleId]
+        if (fence != null && assignmentId < fence.assignmentId) return
+        if (fence?.assignmentId == assignmentId && fence.isEnded) return
+
+        val sharesLocationWithCustomers =
+            fence?.run {
+                if (this.assignmentId == assignmentId) this.sharesLocationWithCustomers else null
+            } ?: latest.sharesLocationWithCustomers
+        assignmentFences[vehicleId] =
+            AssignmentFence(
+                assignmentId = assignmentId,
+                isEnded = true,
+                updatedAtNanos = System.nanoTime(),
+                sharesLocationWithCustomers = sharesLocationWithCustomers,
+                lastLocationSequence =
+                    fence
+                        ?.takeIf { it.assignmentId == assignmentId }
+                        ?.lastLocationSequence
+                        ?: latest.locationSequence,
+            )
+    }
+
+    override fun markOffline(vehicleId: Long) {
+        synchronized(stateLock) {
+            if (assignmentFences[vehicleId] != null) return@synchronized
+            if (latestByVehicleId[vehicleId]?.update?.assignmentId != null) return@synchronized
+            removeLocationLocked(vehicleId, assignmentId = null)
+        }
+    }
+
     override fun markOffline(
-        vehicleId: Int,
-        assignmentId: Int,
+        vehicleId: Long,
+        assignmentId: Long,
     ): Boolean =
         synchronized(stateLock) {
-            sweepExpiredAssignmentFencesLocked()
-            val endedAt = Instant.now()
+            val nowNanos = System.nanoTime()
             val fence = assignmentFences[vehicleId]
-            when {
-                fence != null && assignmentId < fence.assignmentId -> {
-                    false
-                }
+            if (fence != null && assignmentId < fence.assignmentId) return@synchronized false
 
-                fence != null && assignmentId == fence.assignmentId && fence.isEnded -> {
-                    true
-                }
-
-                else -> {
-                    val latest = latestByVehicleId[vehicleId]?.update
-                    if (latest?.assignmentId != null && latest.assignmentId > assignmentId) {
-                        assignmentFences[vehicleId] = AssignmentFence(latest.assignmentId, isEnded = false)
-                        false
-                    } else {
-                        val isLatestForAssignment =
-                            latest?.assignmentId == null || latest.assignmentId == assignmentId
-                        if (latest != null && isLatestForAssignment) {
-                            val removedLocation = latestByVehicleId.remove(vehicleId)
-                            if (removedLocation != null && removePubliclyVisibleVehicleLocked(removedLocation.update)) {
-                                emitOffline(removedLocation.update)
-                            }
-                        }
-                        assignmentFences[vehicleId] =
-                            AssignmentFence(assignmentId, isEnded = true, endedAt = endedAt)
-                        true
-                    }
-                }
+            val latestLocation = latestByVehicleId[vehicleId]
+            val latestAssignmentId = latestLocation?.update?.assignmentId
+            if (latestAssignmentId != null && latestAssignmentId > assignmentId) {
+                assignmentFences[vehicleId] =
+                    AssignmentFence(
+                        assignmentId = latestAssignmentId,
+                        isEnded = false,
+                        updatedAtNanos = nowNanos,
+                        sharesLocationWithCustomers = latestLocation.update.sharesLocationWithCustomers,
+                        lastLocationSequence =
+                            maxOf(
+                                fence
+                                    ?.takeIf { it.assignmentId == latestAssignmentId }
+                                    ?.lastLocationSequence
+                                    ?: 0L,
+                                latestLocation.update.locationSequence,
+                            ),
+                    )
+                return@synchronized false
             }
+
+            removeLocationLocked(vehicleId, assignmentId)
+            val endedFence =
+                assignmentFences[vehicleId]
+                    ?.takeIf { it.assignmentId == assignmentId }
+            assignmentFences[vehicleId] =
+                AssignmentFence(
+                    assignmentId = assignmentId,
+                    isEnded = true,
+                    updatedAtNanos = nowNanos,
+                    sharesLocationWithCustomers =
+                        assignmentFences[vehicleId]?.run {
+                            if (this.assignmentId == assignmentId) sharesLocationWithCustomers else null
+                        },
+                    lastLocationSequence = endedFence?.lastLocationSequence ?: 0L,
+                )
+            true
         }
 
-    internal fun sweepExpiredAssignmentFences() {
-        synchronized(stateLock) { sweepExpiredAssignmentFencesLocked() }
+    internal fun sweepStaleLocations(nowNanos: Long = System.nanoTime()) {
+        synchronized(stateLock) { sweepStaleLocationsLocked(nowNanos) }
     }
 
-    internal fun pruneExpiredAssignmentFences(now: Instant) {
-        synchronized(stateLock) { pruneExpiredAssignmentFencesLocked(now) }
-    }
+    internal fun indexedNearbyCellCount(): Int = nearbySubscribers.indexedCellCount()
 
-    internal fun sweepStaleLocations(nowMillis: Long = System.currentTimeMillis()) {
-        synchronized(stateLock) { sweepStaleLocationsLocked(nowMillis) }
-    }
+    internal fun indexedNearbyQueryGroupCount(): Int = nearbySubscribers.indexedQueryGroupCount()
 
-    internal fun indexedNearbyCellCount(): Int = synchronized(stateLock) { subscribersByCell.size }
+    internal fun indexedPublicVehicleCount(): Int =
+        synchronized(stateLock) { publiclyVisibleVehicleIdsByCell.values.sumOf { it.size } }
 
-    override fun lastKnownLocation(vehicleId: Int): VehicleLocationUpdate? =
+    override fun lastKnownLocation(vehicleId: Long): VehicleLocationUpdate? =
         synchronized(stateLock) {
-            sweepStaleLocationsLocked(System.currentTimeMillis())
+            sweepStaleLocationsLocked(System.nanoTime())
             latestByVehicleId[vehicleId]?.update
         }
 
@@ -294,12 +342,7 @@ class InMemoryVehicleLocationHub(
         radiusKm: Double,
     ): Flow<VehicleLiveEvent> =
         flow {
-            val feed = openNearby(latitude, longitude, radiusKm)
-            try {
-                feed.events.collect { event -> emit(event) }
-            } finally {
-                feed.close()
-            }
+            openNearby(latitude, longitude, radiusKm).use { feed -> emitAll(feed.individualEvents()) }
         }
 
     override fun openNearby(
@@ -310,29 +353,16 @@ class InMemoryVehicleLocationHub(
         val cells = cellIndexer.cellsWithin(latitude, longitude, radiusKm).toSet()
         if (cells.isEmpty()) return NearbyLocationFeed(emptyList(), emptyFlow())
 
-        val (snapshot, subscriber) =
-            synchronized(stateLock) {
-                sweepStaleLocationsLocked(System.currentTimeMillis())
-                val updates = snapshotNearLocked(latitude, longitude, radiusKm, cells)
-                val nearbySubscriber =
-                    NearbySubscriber(
-                        latitude = latitude,
-                        longitude = longitude,
-                        radiusKm = radiusKm,
-                        cells = cells,
-                        initialVehicleIds = updates.map(VehicleLocationUpdate::vehicleId),
-                    )
-                cells.forEach { cell ->
-                    subscribersByCell.getOrPut(cell) { HashSet() }.add(nearbySubscriber)
-                }
-                metrics.liveMapSubscriberOpened()
-                updates to nearbySubscriber
-            }
-
-        val eventFlow =
-            flow { emitAll(subscriber.pending.asFlow()) }
-                .onCompletion { removeSubscriber(subscriber) }
-        return NearbyLocationFeed(snapshot, eventFlow) { removeSubscriber(subscriber) }
+        return synchronized(stateLock) {
+            sweepStaleLocationsLocked(System.nanoTime())
+            nearbySubscribers.openLocked(
+                snapshotProvider = { snapshotNearLocked(latitude, longitude, radiusKm, cells) },
+                latitude = latitude,
+                longitude = longitude,
+                radiusKm = radiusKm,
+                cells = cells,
+            )
+        }
     }
 
     override fun snapshotNear(
@@ -344,7 +374,7 @@ class InMemoryVehicleLocationHub(
         if (cells.isEmpty()) return emptyList()
 
         return synchronized(stateLock) {
-            sweepStaleLocationsLocked(System.currentTimeMillis())
+            sweepStaleLocationsLocked(System.nanoTime())
             snapshotNearLocked(latitude, longitude, radiusKm, cells)
         }
     }
@@ -356,8 +386,9 @@ class InMemoryVehicleLocationHub(
         cells: Set<CellId>,
     ): List<VehicleLocationUpdate> {
         val candidates = ArrayList<VehicleLocationUpdate>()
+        val radius = SphericalRadius(latitude, longitude, radiusKm)
         for (cell in cells) {
-            appendNearbyCandidates(cell, latitude, longitude, radiusKm, candidates)
+            appendNearbyCandidates(cell, radius, candidates)
         }
         return candidates
     }
@@ -374,37 +405,24 @@ class InMemoryVehicleLocationHub(
 
     private fun appendNearbyCandidates(
         cell: CellId,
-        latitude: Double,
-        longitude: Double,
-        radiusKm: Double,
+        radius: SphericalRadius,
         candidates: MutableList<VehicleLocationUpdate>,
     ) {
         val vehicleIds = publiclyVisibleVehicleIdsByCell[cell] ?: return
         for (vehicleId in vehicleIds) {
-            val update = latestByVehicleId[vehicleId]?.update
-            if (update != null && isNearbySnapshotCandidate(update, cell, latitude, longitude, radiusKm)) {
+            val location = latestByVehicleId[vehicleId] ?: continue
+            val update = location.update
+            if (
+                update.sharesLocationWithCustomers &&
+                update.cellId == cell &&
+                radius.contains(location.sphericalPoint)
+            ) {
                 candidates.add(update)
             }
         }
     }
 
-    private fun isNearbySnapshotCandidate(
-        update: VehicleLocationUpdate,
-        cell: CellId,
-        latitude: Double,
-        longitude: Double,
-        radiusKm: Double,
-    ): Boolean {
-        if (!update.sharesLocationWithCustomers || update.cellId != cell) return false
-        return haversineKm(
-            lat1 = latitude,
-            lon1 = longitude,
-            lat2 = update.latitude,
-            lon2 = update.longitude,
-        ) <= radiusKm
-    }
-
-    private fun removePubliclyVisibleVehicleLocked(update: VehicleLocationUpdate): Boolean {
+    internal fun removePubliclyVisibleVehicleLocked(update: VehicleLocationUpdate): Boolean {
         if (!update.sharesLocationWithCustomers) return false
         removePublicVehicleFromCellLocked(update.cellId, update.vehicleId)
         return true
@@ -412,125 +430,23 @@ class InMemoryVehicleLocationHub(
 
     private fun removePublicVehicleFromCellLocked(
         cellId: CellId,
-        vehicleId: Int,
+        vehicleId: Long,
     ) {
         val vehicleIds = publiclyVisibleVehicleIdsByCell[cellId] ?: return
         vehicleIds.remove(vehicleId)
         if (vehicleIds.isEmpty()) publiclyVisibleVehicleIdsByCell.remove(cellId)
     }
 
-    private fun removeSubscriber(subscriber: NearbySubscriber) {
-        synchronized(stateLock) {
-            if (!subscriber.pending.close()) return@synchronized
-
-            subscriber.cells.forEach { cell ->
-                val cellSubscribers = subscribersByCell[cell] ?: return@forEach
-                cellSubscribers.remove(subscriber)
-                if (cellSubscribers.isEmpty()) subscribersByCell.remove(cell)
-            }
-            metrics.liveMapSubscriberClosed()
-        }
-    }
-
-    private fun emitPosition(
-        update: VehicleLocationUpdate,
-        previousCell: CellId?,
-    ) {
-        val event = VehicleLiveEvent.Position(update)
-        notifySubscribers(update.cellId, event)
-        if (previousCell != null && previousCell != update.cellId) notifySubscribers(previousCell, event)
-    }
-
-    private fun emitOffline(update: VehicleLocationUpdate) {
-        notifySubscribers(update.cellId, VehicleLiveEvent.Offline(update.vehicleId))
-    }
-
-    private fun notifySubscribers(
-        cell: CellId,
-        event: VehicleLiveEvent,
-    ) {
-        subscribersByCell[cell]?.forEach { subscriber -> deliver(subscriber, event) }
-    }
-
-    private fun deliver(
-        subscriber: NearbySubscriber,
-        event: VehicleLiveEvent,
-    ) {
-        when (event) {
-            is VehicleLiveEvent.Position -> {
-                deliverPosition(subscriber, event)
-            }
-
-            is VehicleLiveEvent.Offline -> {
-                deliverOffline(subscriber, event)
-            }
-        }
-    }
-
-    private fun deliverPosition(
-        subscriber: NearbySubscriber,
-        event: VehicleLiveEvent.Position,
-    ) {
-        val update = event.update
-        val isWithinRadius =
-            haversineKm(
-                lat1 = subscriber.latitude,
-                lon1 = subscriber.longitude,
-                lat2 = update.latitude,
-                lon2 = update.longitude,
-            ) <= subscriber.radiusKm
-
-        if (isWithinRadius) {
-            val previousKey =
-                subscriber.lastForwardedUpdateByVehicle
-                    .put(update.vehicleId, update.idempotencyKey)
-            subscriber.visibleVehicleIds.add(update.vehicleId)
-            if (previousKey != update.idempotencyKey) subscriber.pending.offer(event)
-        } else {
-            subscriber.lastForwardedUpdateByVehicle.remove(update.vehicleId)
-            if (subscriber.visibleVehicleIds.remove(update.vehicleId)) {
-                subscriber.pending.offer(VehicleLiveEvent.Offline(update.vehicleId))
-            }
-        }
-    }
-
-    private fun deliverOffline(
-        subscriber: NearbySubscriber,
-        event: VehicleLiveEvent.Offline,
-    ) {
-        subscriber.lastForwardedUpdateByVehicle.remove(event.vehicleId)
-        if (subscriber.visibleVehicleIds.remove(event.vehicleId)) subscriber.pending.offer(event)
-    }
-
-    private fun sweepExpiredAssignmentFencesLocked() {
-        val nowMillis = System.currentTimeMillis()
-        if (nowMillis - lastFenceSweepAtMillis < ASSIGNMENT_FENCE_SWEEP_INTERVAL_MILLIS) return
-        lastFenceSweepAtMillis = nowMillis
-        pruneExpiredAssignmentFencesLocked(Instant.ofEpochMilli(nowMillis))
-    }
-
-    private fun pruneExpiredAssignmentFencesLocked(now: Instant) {
-        val cutoff = now.minusSeconds(ASSIGNMENT_FENCE_RETENTION_SECONDS)
-        assignmentFences.entries.removeIf { (_, fence) ->
-            fence.endedAt?.isBefore(cutoff) == true
-        }
-    }
-
-    private fun sweepStaleLocationsLocked(nowMillis: Long) {
+    internal fun sweepStaleLocationsLocked(nowNanos: Long) {
         val iterator = latestByVehicleId.entries.iterator()
         while (iterator.hasNext()) {
             val observed = iterator.next().value
-            if (nowMillis - observed.receivedAtMillis < LIVE_LOCATION_STALE_AFTER_MILLIS) continue
+            if (nowNanos - observed.receivedAtNanos < LIVE_LOCATION_STALE_AFTER_NANOS) continue
 
             iterator.remove()
-            if (removePubliclyVisibleVehicleLocked(observed.update)) emitOffline(observed.update)
+            if (removePubliclyVisibleVehicleLocked(observed.update)) {
+                nearbySubscribers.publishOfflineLocked(observed.update)
+            }
         }
     }
 }
-
-private val VehicleLiveEvent.vehicleId: Int
-    get() =
-        when (this) {
-            is VehicleLiveEvent.Position -> update.vehicleId
-            is VehicleLiveEvent.Offline -> vehicleId
-        }

@@ -8,6 +8,7 @@ import com.mozgobolt.core.configureTestEnvironment
 import com.mozgobolt.core.testAccessTokenFor
 import io.ktor.client.request.bearerAuth
 import io.ktor.client.request.post
+import io.ktor.client.statement.bodyAsText
 import io.ktor.http.HttpStatusCode
 import io.ktor.server.testing.testApplication
 import kotlin.test.Test
@@ -26,7 +27,8 @@ class LogoutRouteTest {
                     bearerAuth(testAccessTokenFor(userId = 1, familyId = "family-1"))
                 }
 
-            assertEquals(HttpStatusCode.OK, response.status)
+            assertEquals(HttpStatusCode.NoContent, response.status)
+            assertEquals("", response.bodyAsText())
             assertEquals(
                 listOf(FakeUserSessionService.LogoutCall(userId = 1, familyId = "family-1")),
                 userSessionService.logoutUserCalls,
@@ -70,8 +72,9 @@ class LogoutRouteTest {
 
             val response = client.post(AuthPaths.LOGOUT_ALL) { bearerAuth(testAccessTokenFor(userId = 42)) }
 
-            assertEquals(HttpStatusCode.OK, response.status)
-            assertEquals(listOf(42), userSessionService.logoutAllSessionsCalls)
+            assertEquals(HttpStatusCode.NoContent, response.status)
+            assertEquals("", response.bodyAsText())
+            assertEquals(listOf(42L), userSessionService.logoutAllSessionsCalls)
         }
 
     @Test

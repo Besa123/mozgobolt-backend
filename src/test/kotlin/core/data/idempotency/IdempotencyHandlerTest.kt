@@ -4,23 +4,63 @@
 
 package com.mozgobolt.core.data.idempotency
 
+import com.mozgobolt.core.configureTestEnvironment
+import com.mozgobolt.core.installTestModules
 import com.mozgobolt.core.modules.plugin.configureContentNegotiation
+import com.mozgobolt.core.routing.dto.response.PROBLEM_JSON_CONTENT_TYPE
+import com.mozgobolt.core.routing.dto.response.ProblemDetails
+import com.mozgobolt.core.routing.dto.response.idempotentProblem
+import com.mozgobolt.core.testAccessTokenFor
+import com.mozgobolt.core.utility.functions.protectedApi
+import io.ktor.client.request.bearerAuth
 import io.ktor.client.request.header
 import io.ktor.client.request.post
+import io.ktor.client.request.put
 import io.ktor.client.statement.bodyAsText
+import io.ktor.http.ContentType
+import io.ktor.http.HttpHeaders
 import io.ktor.http.HttpStatusCode
+import io.ktor.http.contentType
+import io.ktor.http.withCharset
 import io.ktor.server.application.Application
 import io.ktor.server.routing.post
+import io.ktor.server.routing.put
 import io.ktor.server.routing.routing
 import io.ktor.server.testing.testApplication
+import kotlinx.serialization.json.Json
 import java.time.Instant
+import java.util.UUID
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
+import kotlin.test.assertFalse
 import kotlin.test.assertNotEquals
 import kotlin.test.assertNull
+import kotlin.time.Duration.Companion.hours
+import kotlin.time.toJavaDuration
 
 class IdempotencyHandlerTest {
+    private val defaultTestScope =
+        IdempotencyScope(
+            principalScope = "anon",
+            httpMethod = "POST",
+            routeTemplate = "/idempotent-test",
+            key = "key-1",
+        )
+
+    @Test
+    fun `non-cacheable responses cannot schedule post-commit actions`() {
+        assertFailsWith<IllegalArgumentException> {
+            IdempotentResult(
+                statusCode = HttpStatusCode.ServiceUnavailable,
+                body = """{"error":"TEMPORARY_FAILURE"}""",
+                afterCommitBestEffort = {},
+                shouldCacheResponse = false,
+            )
+        }
+    }
+
     @Test
     fun `request fingerprints are stable with one secret and unlinkable across secrets`() {
         val requestFingerprint = """{"email":"user@example.com","password":"Str0ngPass1"}"""
@@ -29,21 +69,120 @@ class IdempotencyHandlerTest {
         assertEquals(firstSecretFingerprint, keyedFingerprintHash("first-test-secret", requestFingerprint))
         assertNotEquals(firstSecretFingerprint, keyedFingerprintHash("second-test-secret", requestFingerprint))
         assertNotEquals(requestFingerprint, firstSecretFingerprint)
-        assertEquals("", keyedFingerprintHash("first-test-secret", ""))
+        assertFailsWith<IllegalArgumentException> {
+            keyedFingerprintHash("first-test-secret", "")
+        }
+        assertFailsWith<IllegalArgumentException> {
+            keyedFingerprintHash("first-test-secret", " \t")
+        }
     }
 
     @Test
-    fun `without an idempotency key header the handler just runs normally`() =
+    fun `without an idempotency key header an optional-key handler just runs normally`() =
         testApplication {
             val store = FakeIdempotencyStore()
             val invocations = AtomicInteger(0)
-            application { installIdempotentTestRoute(store, invocations) }
+            application { installIdempotentTestRoute(store, invocations, fingerprintFromHeader = false) }
 
-            val response = client.post("/idempotent-test") { header("X-Fingerprint", "a") }
+            val response = client.post("/idempotent-test") {}
 
             assertEquals(HttpStatusCode.Created, response.status)
             assertEquals(1, invocations.get())
             assertNull(response.headers["X-Idempotency-Replayed"])
+        }
+
+    @Test
+    fun `without an idempotency key header a mandatory-key handler returns 400 MISSING_IDEMPOTENCY_KEY`() =
+        testApplication {
+            val store = FakeIdempotencyStore()
+            val invocations = AtomicInteger(0)
+            application {
+                installIdempotentTestRoute(
+                    store = store,
+                    invocations = invocations,
+                    shouldRequireKey = true,
+                )
+            }
+
+            val response = client.post("/idempotent-test") { header("X-Fingerprint", "a") }
+
+            assertEquals(HttpStatusCode.BadRequest, response.status)
+            assertEquals(PROBLEM_JSON_CONTENT_TYPE, response.contentType())
+            assertEquals("MISSING_IDEMPOTENCY_KEY", Json.decodeFromString<ProblemDetails>(response.bodyAsText()).code)
+            assertEquals(0, invocations.get())
+        }
+
+    @Test
+    fun `present-but-blank idempotency key returns 400 INVALID_IDEMPOTENCY_KEY even when key is optional`() =
+        testApplication {
+            val store = FakeIdempotencyStore()
+            val invocations = AtomicInteger(0)
+            application { installIdempotentTestRoute(store, invocations, shouldRequireKey = false) }
+
+            listOf("", "   ", "\t").forEach { blankValue ->
+                val response =
+                    client.post("/idempotent-test") {
+                        header(IDEMPOTENCY_KEY_HEADER, blankValue)
+                        header("X-Fingerprint", "a")
+                    }
+                assertEquals(HttpStatusCode.BadRequest, response.status)
+                assertEquals(PROBLEM_JSON_CONTENT_TYPE, response.contentType())
+                assertEquals(
+                    "INVALID_IDEMPOTENCY_KEY",
+                    Json.decodeFromString<ProblemDetails>(response.bodyAsText()).code,
+                )
+            }
+            assertNull(validIdempotencyKeyOrNull(listOf("key-1\n")))
+            val duplicateHeaderResponse =
+                client.post("/idempotent-test") {
+                    header(IDEMPOTENCY_KEY_HEADER, "dup-key-1")
+                    header(IDEMPOTENCY_KEY_HEADER, "dup-key-2")
+                    header("X-Fingerprint", "a")
+                }
+            assertEquals(HttpStatusCode.BadRequest, duplicateHeaderResponse.status)
+            assertEquals(PROBLEM_JSON_CONTENT_TYPE, duplicateHeaderResponse.contentType())
+            assertEquals(
+                "INVALID_IDEMPOTENCY_KEY",
+                Json.decodeFromString<ProblemDetails>(duplicateHeaderResponse.bodyAsText()).code,
+            )
+            assertEquals(0, invocations.get())
+        }
+
+    @Test
+    fun `prepared route rejects missing key with MISSING_IDEMPOTENCY_KEY and blank key with INVALID_IDEMPOTENCY_KEY`() =
+        testApplication {
+            val store = FakeIdempotencyStore()
+            val prepareCalls = AtomicInteger()
+            val handlerCalls = AtomicInteger()
+            application {
+                configureContentNegotiation()
+                routing {
+                    post("/prepared-required-test") {
+                        idempotentPrepared(
+                            store = store,
+                            requestFingerprint = "request",
+                            prepare = { prepareCalls.incrementAndGet() },
+                            shouldRequireKey = true,
+                        ) { prepared ->
+                            handlerCalls.incrementAndGet()
+                            idempotentResult(HttpStatusCode.Created, mapOf("prepared" to prepared))
+                        }
+                    }
+                }
+            }
+
+            val missing = client.post("/prepared-required-test") {}
+            val blank =
+                client.post("/prepared-required-test") {
+                    header(IDEMPOTENCY_KEY_HEADER, "   ")
+                }
+
+            assertEquals(HttpStatusCode.BadRequest, missing.status)
+            assertEquals("MISSING_IDEMPOTENCY_KEY", Json.decodeFromString<ProblemDetails>(missing.bodyAsText()).code)
+            assertEquals(HttpStatusCode.BadRequest, blank.status)
+            assertEquals("INVALID_IDEMPOTENCY_KEY", Json.decodeFromString<ProblemDetails>(blank.bodyAsText()).code)
+            assertEquals(0, prepareCalls.get())
+            assertEquals(0, handlerCalls.get())
         }
 
     @Test
@@ -61,30 +200,157 @@ class IdempotencyHandlerTest {
 
             assertEquals(HttpStatusCode.Created, response.status)
             assertEquals(1, invocations.get())
-            assertEquals(201, store.find("key-1")?.statusCode)
+            assertEquals(201, store.find(defaultTestScope)?.statusCode)
         }
 
     @Test
-    fun `replaying the same key and fingerprint returns the stored response without re-running the handler`() =
+    fun `replaying the same key and fingerprint returns stored response and headers without re-running handler`() =
         testApplication {
             val store = FakeIdempotencyStore()
             val invocations = AtomicInteger(0)
-            application { installIdempotentTestRoute(store, invocations) }
-
-            client.post("/idempotent-test") {
-                header(IDEMPOTENCY_KEY_HEADER, "key-1")
-                header("X-Fingerprint", "a")
+            application {
+                installIdempotentTestRoute(
+                    store = store,
+                    invocations = invocations,
+                    responseHeaders = mapOf(HttpHeaders.Location to "/api/v1/items/42"),
+                )
             }
+
+            val first =
+                client.post("/idempotent-test") {
+                    header(IDEMPOTENCY_KEY_HEADER, "key-1")
+                    header("X-Fingerprint", "a")
+                }
             val replay =
                 client.post("/idempotent-test") {
                     header(IDEMPOTENCY_KEY_HEADER, "key-1")
                     header("X-Fingerprint", "a")
                 }
 
+            assertEquals(HttpStatusCode.Created, first.status)
+            assertEquals("/api/v1/items/42", first.headers[HttpHeaders.Location])
             assertEquals(HttpStatusCode.Created, replay.status)
             assertEquals(1, invocations.get(), "handler must not run a second time on replay")
             assertEquals("true", replay.headers["X-Idempotency-Replayed"])
+            assertEquals("/api/v1/items/42", replay.headers[HttpHeaders.Location])
             assertEquals("""{"call":1}""", replay.bodyAsText())
+        }
+
+    @Test
+    fun `empty-body 202 response and replay omit Content-Type application json`() =
+        testApplication {
+            val store = FakeIdempotencyStore()
+            val invocations = AtomicInteger(0)
+            application {
+                configureContentNegotiation()
+                routing {
+                    post("/empty-accepted") {
+                        idempotent(store, requestFingerprint = "empty-accepted") {
+                            invocations.incrementAndGet()
+                            IdempotentResult(
+                                statusCode = HttpStatusCode.Accepted,
+                                body = "",
+                            )
+                        }
+                    }
+                }
+            }
+            val key = UUID.randomUUID().toString()
+
+            val first = client.post("/empty-accepted") { header(IDEMPOTENCY_KEY_HEADER, key) }
+            val replay = client.post("/empty-accepted") { header(IDEMPOTENCY_KEY_HEADER, key) }
+
+            assertEquals(HttpStatusCode.Accepted, first.status)
+            assertEquals("", first.bodyAsText())
+            assertFalse(first.headers[HttpHeaders.ContentType]?.contains("application/json") == true)
+
+            assertEquals(HttpStatusCode.Accepted, replay.status)
+            assertEquals("true", replay.headers["X-Idempotency-Replayed"])
+            assertEquals("", replay.bodyAsText())
+            assertFalse(replay.headers[HttpHeaders.ContentType]?.contains("application/json") == true)
+            assertEquals(1, invocations.get())
+        }
+
+    @Test
+    fun `same idempotency key is isolated across routes and HTTP methods`() =
+        testApplication {
+            val store = FakeIdempotencyStore()
+            val postACount = AtomicInteger(0)
+            val postBCount = AtomicInteger(0)
+            val putACount = AtomicInteger(0)
+            application {
+                configureContentNegotiation()
+                routing {
+                    post("/items/{id}/action-a") {
+                        idempotent(store, requestFingerprint = "a:${call.parameters["id"]}") {
+                            idempotentResult(HttpStatusCode.OK, mapOf("a" to postACount.incrementAndGet()))
+                        }
+                    }
+                    post("/items/{id}/action-b") {
+                        idempotent(store, requestFingerprint = "b:${call.parameters["id"]}") {
+                            idempotentResult(HttpStatusCode.OK, mapOf("b" to postBCount.incrementAndGet()))
+                        }
+                    }
+                    put("/items/{id}/action-a") {
+                        idempotent(store, requestFingerprint = "put:${call.parameters["id"]}") {
+                            idempotentResult(HttpStatusCode.OK, mapOf("put" to putACount.incrementAndGet()))
+                        }
+                    }
+                }
+            }
+            val sharedKey = UUID.randomUUID().toString()
+
+            val resPostA = client.post("/items/1/action-a") { header(IDEMPOTENCY_KEY_HEADER, sharedKey) }
+            val resPostB = client.post("/items/1/action-b") { header(IDEMPOTENCY_KEY_HEADER, sharedKey) }
+            val resPutA = client.put("/items/1/action-a") { header(IDEMPOTENCY_KEY_HEADER, sharedKey) }
+
+            assertEquals(HttpStatusCode.OK, resPostA.status)
+            assertEquals(HttpStatusCode.OK, resPostB.status)
+            assertEquals(HttpStatusCode.OK, resPutA.status)
+            assertNull(resPostB.headers["X-Idempotency-Replayed"])
+            assertNull(resPutA.headers["X-Idempotency-Replayed"])
+            assertEquals(1, postACount.get())
+            assertEquals(1, postBCount.get())
+            assertEquals(1, putACount.get())
+        }
+
+    @Test
+    fun `same idempotency key on same route is isolated across principals`() =
+        testApplication {
+            configureTestEnvironment()
+            val store = FakeIdempotencyStore()
+            val invocations = AtomicInteger(0)
+            application {
+                installTestModules()
+                routing {
+                    protectedApi {
+                        post("/scoped-principal-test") {
+                            idempotent(store, requestFingerprint = "same-payload") {
+                                idempotentResult(HttpStatusCode.Created, mapOf("call" to invocations.incrementAndGet()))
+                            }
+                        }
+                    }
+                }
+            }
+            val sharedKey = UUID.randomUUID().toString()
+            val user1Token = testAccessTokenFor(userId = 1, role = "BUYER")
+            val user2Token = testAccessTokenFor(userId = 2, role = "BUYER")
+
+            val firstUser =
+                client.post("/scoped-principal-test") {
+                    bearerAuth(user1Token)
+                    header(IDEMPOTENCY_KEY_HEADER, sharedKey)
+                }
+            val secondUser =
+                client.post("/scoped-principal-test") {
+                    bearerAuth(user2Token)
+                    header(IDEMPOTENCY_KEY_HEADER, sharedKey)
+                }
+
+            assertEquals(HttpStatusCode.Created, firstUser.status)
+            assertEquals(HttpStatusCode.Created, secondUser.status)
+            assertNull(secondUser.headers["X-Idempotency-Replayed"])
+            assertEquals(2, invocations.get())
         }
 
     @Test
@@ -113,6 +379,44 @@ class IdempotencyHandlerTest {
         }
 
     @Test
+    fun `prepared work is skipped for an already completed idempotency key`() =
+        testApplication {
+            val store = FakeIdempotencyStore()
+            val prepareCalls = AtomicInteger()
+            val handlerCalls = AtomicInteger()
+            application {
+                configureContentNegotiation()
+                routing {
+                    post("/prepared-idempotent-test") {
+                        idempotentPrepared(
+                            store = store,
+                            requestFingerprint = "request",
+                            prepare = { prepareCalls.incrementAndGet() },
+                        ) { prepared ->
+                            handlerCalls.incrementAndGet()
+                            idempotentResult(HttpStatusCode.Created, mapOf("prepared" to prepared))
+                        }
+                    }
+                }
+            }
+
+            val first =
+                client.post("/prepared-idempotent-test") {
+                    header(IDEMPOTENCY_KEY_HEADER, "prepared-key")
+                }
+            val replay =
+                client.post("/prepared-idempotent-test") {
+                    header(IDEMPOTENCY_KEY_HEADER, "prepared-key")
+                }
+
+            assertEquals(HttpStatusCode.Created, first.status)
+            assertEquals(HttpStatusCode.Created, replay.status)
+            assertEquals(1, prepareCalls.get())
+            assertEquals(1, handlerCalls.get())
+            assertEquals("true", replay.headers["X-Idempotency-Replayed"])
+        }
+
+    @Test
     fun `reusing the same key with a different payload fingerprint is rejected`() =
         testApplication {
             val store = FakeIdempotencyStore()
@@ -130,11 +434,117 @@ class IdempotencyHandlerTest {
                 }
 
             assertEquals(HttpStatusCode.UnprocessableEntity, conflicting.status)
+            assertEquals(PROBLEM_JSON_CONTENT_TYPE, conflicting.contentType())
+            val problem = Json.decodeFromString<ProblemDetails>(conflicting.bodyAsText())
+            assertEquals("IDEMPOTENCY_KEY_REUSED_WITH_DIFFERENT_PAYLOAD", problem.code)
+            assertEquals(422, problem.status)
+            assertEquals("/idempotent-test", problem.instance)
             assertEquals(1, invocations.get(), "handler must not run for a rejected key reuse")
         }
 
     @Test
-    fun `a key that is still locked and not stale is rejected as in-progress`() =
+    fun `cached idempotentProblem response preserves application problem+json content type on replay`() =
+        testApplication {
+            val store = FakeIdempotencyStore()
+            val invocations = AtomicInteger(0)
+            application {
+                configureContentNegotiation()
+                routing {
+                    post("/idempotent-problem-test") {
+                        idempotent(store, requestFingerprint = "conflict-payload") {
+                            invocations.incrementAndGet()
+                            idempotentProblem(
+                                statusCode = HttpStatusCode.Conflict,
+                                code = "ALREADY_EXISTS",
+                                detail = "Account already exists",
+                            )
+                        }
+                    }
+                }
+            }
+            val key = UUID.randomUUID().toString()
+
+            val first = client.post("/idempotent-problem-test") { header(IDEMPOTENCY_KEY_HEADER, key) }
+            val replay = client.post("/idempotent-problem-test") { header(IDEMPOTENCY_KEY_HEADER, key) }
+
+            assertEquals(HttpStatusCode.Conflict, first.status)
+            assertEquals(PROBLEM_JSON_CONTENT_TYPE, first.contentType())
+            assertEquals(HttpStatusCode.Conflict, replay.status)
+            assertEquals(PROBLEM_JSON_CONTENT_TYPE, replay.contentType())
+            assertEquals("true", replay.headers["X-Idempotency-Replayed"])
+            assertEquals(1, replay.headers.getAll(HttpHeaders.ContentType)?.size)
+            val replayedProblem = Json.decodeFromString<ProblemDetails>(replay.bodyAsText())
+            assertEquals("ALREADY_EXISTS", replayedProblem.code)
+            assertEquals("Account already exists", replayedProblem.detail)
+            assertEquals("/idempotent-problem-test", replayedProblem.instance)
+            assertEquals(1, invocations.get())
+        }
+
+    @Test
+    fun `malformed stored Content-Type header on replay falls back safely to JSON instead of 500`() =
+        testApplication {
+            val store = FakeIdempotencyStore()
+            val invocations = AtomicInteger(0)
+            val now = Instant.now()
+            store.seed(
+                IdempotencyRecord(
+                    scope = defaultTestScope,
+                    requestHash = store.hashFingerprint("a"),
+                    status = IdempotencyStatus.COMPLETED,
+                    statusCode = HttpStatusCode.Created.value,
+                    responseBody = """{"call":1}""",
+                    responseHeaders = mapOf(HttpHeaders.ContentType to "not-a-valid-content-type"),
+                    createdAt = now,
+                    expiresAt = now.plus(24.hours.toJavaDuration()),
+                ),
+            )
+            application { installIdempotentTestRoute(store, invocations) }
+
+            val response =
+                client.post("/idempotent-test") {
+                    header(IDEMPOTENCY_KEY_HEADER, "key-1")
+                    header("X-Fingerprint", "a")
+                }
+
+            assertEquals(HttpStatusCode.Created, response.status)
+            assertEquals(ContentType.Application.Json.withCharset(Charsets.UTF_8), response.contentType())
+            assertEquals("""{"call":1}""", response.bodyAsText())
+            assertEquals("true", response.headers["X-Idempotency-Replayed"])
+            assertEquals(0, invocations.get())
+        }
+
+    @Test
+    fun `a legacy completed key without a fingerprint is not replayed`() =
+        testApplication {
+            val store = FakeIdempotencyStore()
+            val invocations = AtomicInteger(0)
+            val now = Instant.now()
+            store.seed(
+                IdempotencyRecord(
+                    scope = defaultTestScope,
+                    requestHash = "",
+                    status = IdempotencyStatus.COMPLETED,
+                    statusCode = HttpStatusCode.Created.value,
+                    responseBody = """{"call":0}""",
+                    createdAt = now,
+                    expiresAt = now.plus(24.hours.toJavaDuration()),
+                ),
+            )
+            application { installIdempotentTestRoute(store, invocations) }
+
+            val response =
+                client.post("/idempotent-test") {
+                    header(IDEMPOTENCY_KEY_HEADER, "key-1")
+                    header("X-Fingerprint", "a")
+                }
+
+            assertEquals(HttpStatusCode.UnprocessableEntity, response.status)
+            assertEquals(0, invocations.get())
+            assertEquals(HttpStatusCode.Created.value, store.find(defaultTestScope)?.statusCode)
+        }
+
+    @Test
+    fun `a key that is still locked and not stale is rejected as in-progress with Retry-After`() =
         testApplication {
             val store = FakeIdempotencyStore()
             val invocations = AtomicInteger(0)
@@ -148,6 +558,9 @@ class IdempotencyHandlerTest {
                 }
 
             assertEquals(HttpStatusCode.Conflict, response.status)
+            assertEquals(PROBLEM_JSON_CONTENT_TYPE, response.contentType())
+            assertEquals("1", response.headers[HttpHeaders.RetryAfter])
+            assertEquals("REQUEST_IN_PROGRESS", Json.decodeFromString<ProblemDetails>(response.bodyAsText()).code)
             assertEquals(0, invocations.get())
         }
 
@@ -170,16 +583,20 @@ class IdempotencyHandlerTest {
         }
 
     @Test
-    fun `losing the race to acquire the lock is rejected as in-progress, not run twice`() =
+    fun `losing the race to acquire the lock is rejected as in-progress with Retry-After, not run twice`() =
         testApplication {
             val invocations = AtomicInteger(0)
             val raceLosingStore =
                 object : IdempotencyStore by FakeIdempotencyStore() {
                     override suspend fun execute(
-                        key: String,
+                        scope: IdempotencyScope,
                         fingerprint: String,
                         handler: suspend () -> IdempotentResult,
-                    ) = IdempotencyExecution.Rejected(HttpStatusCode.Conflict.value, "REQUEST_IN_PROGRESS")
+                    ) = IdempotencyExecution.Rejected(
+                        statusCode = HttpStatusCode.Conflict.value,
+                        error = REQUEST_IN_PROGRESS,
+                        retryAfterSeconds = IN_PROGRESS_RETRY_AFTER_SECONDS,
+                    )
                 }
             application { installIdempotentTestRoute(raceLosingStore, invocations) }
 
@@ -190,6 +607,9 @@ class IdempotencyHandlerTest {
                 }
 
             assertEquals(HttpStatusCode.Conflict, response.status)
+            assertEquals(PROBLEM_JSON_CONTENT_TYPE, response.contentType())
+            assertEquals("1", response.headers[HttpHeaders.RetryAfter])
+            assertEquals("REQUEST_IN_PROGRESS", Json.decodeFromString<ProblemDetails>(response.bodyAsText()).code)
             assertEquals(0, invocations.get(), "the handler must not run if the lock could not be acquired")
         }
 
@@ -228,47 +648,55 @@ class IdempotencyHandlerTest {
         }
 
     @Test
-    fun `an empty request fingerprint skips the payload-match check entirely`() {
+    fun `an empty request fingerprint is rejected before the handler runs`() =
         testApplication {
             val store = FakeIdempotencyStore()
             val invocations = AtomicInteger(0)
             application { installIdempotentTestRoute(store, invocations, fingerprintFromHeader = false) }
 
-            client.post("/idempotent-test") { header(IDEMPOTENCY_KEY_HEADER, "key-1") }
-            val second = client.post("/idempotent-test") { header(IDEMPOTENCY_KEY_HEADER, "key-1") }
+            val response = client.post("/idempotent-test") { header(IDEMPOTENCY_KEY_HEADER, "key-1") }
 
-            assertEquals(HttpStatusCode.Created, second.status)
-            assertEquals(1, invocations.get())
+            assertEquals(HttpStatusCode.InternalServerError, response.status)
+            assertEquals(0, invocations.get())
+            assertNull(store.find(defaultTestScope))
         }
-    }
 
     private fun inProgressRecord(
         store: IdempotencyStore,
         fingerprint: String,
         createdAt: Instant,
     ) = IdempotencyRecord(
-        key = "key-1",
-        requestFingerprint = store.hashFingerprint(fingerprint),
-        statusCode = null,
+        scope = defaultTestScope,
+        requestHash = store.hashFingerprint(fingerprint),
+        status = IdempotencyStatus.PENDING,
+        statusCode = 0,
         responseBody = "",
         createdAt = createdAt,
+        expiresAt = createdAt.plusSeconds(IDEMPOTENCY_LOCK_TIMEOUT_SECONDS),
     )
 
     private fun Application.installIdempotentTestRoute(
         store: IdempotencyStore,
         invocations: AtomicInteger,
         fingerprintFromHeader: Boolean = true,
+        shouldRequireKey: Boolean = false,
+        responseHeaders: Map<String, String> = emptyMap(),
         afterCommitBestEffort: (suspend () -> Unit)? = null,
     ) {
         configureContentNegotiation()
         routing {
             post("/idempotent-test") {
                 val fingerprint = if (fingerprintFromHeader) call.request.headers["X-Fingerprint"] ?: "" else ""
-                idempotent(store, requestFingerprint = fingerprint) {
+                idempotent(
+                    store = store,
+                    requestFingerprint = fingerprint,
+                    shouldRequireKey = shouldRequireKey,
+                ) {
                     idempotentResult(
-                        HttpStatusCode.Created,
-                        mapOf("call" to invocations.incrementAndGet()),
-                        afterCommitBestEffort,
+                        statusCode = HttpStatusCode.Created,
+                        body = mapOf("call" to invocations.incrementAndGet()),
+                        afterCommitBestEffort = afterCommitBestEffort,
+                        responseHeaders = responseHeaders,
                     )
                 }
             }

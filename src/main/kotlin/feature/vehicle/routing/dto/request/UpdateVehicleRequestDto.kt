@@ -4,20 +4,50 @@
 
 package com.mozgobolt.feature.vehicle.routing.dto.request
 
+import com.mozgobolt.core.domain.patch.PatchField
 import com.mozgobolt.core.domain.validation.ValidatedRequest
+import com.mozgobolt.core.domain.validation.ValidationCodes
+import com.mozgobolt.core.domain.validation.ValidationIssue
+import com.mozgobolt.core.routing.patch.PatchFieldSerializer
+import com.mozgobolt.feature.vehicle.domain.model.VehicleUpdate
 import kotlinx.serialization.Serializable
 
 @Serializable
 data class UpdateVehicleRequestDto(
-    val licensePlate: String,
-    val pictureUrl: String? = null,
-    val clearPictureUrl: Boolean = false,
+    @Serializable(with = PatchFieldSerializer::class)
+    val licensePlate: PatchField<String> = PatchField.Omitted,
+    @Serializable(with = PatchFieldSerializer::class)
+    val pictureUrl: PatchField<String> = PatchField.Omitted,
 ) : ValidatedRequest {
-    override fun validate() =
+    override fun validateIssues() =
         buildList {
-            addAll(validateLicensePlate(licensePlate))
-            if (pictureUrl != null && clearPictureUrl) {
-                add("pictureUrl cannot be set when clearPictureUrl is true")
+            when (licensePlate) {
+                PatchField.Omitted -> {
+                    Unit
+                }
+
+                PatchField.Null -> {
+                    add(
+                        ValidationIssue(
+                            pointer = "/licensePlate",
+                            code = ValidationCodes.INVALID_VALUE,
+                            detail = "licensePlate cannot be null",
+                        ),
+                    )
+                }
+
+                is PatchField.Value -> {
+                    addAll(validateLicensePlateIssues(licensePlate.value))
+                }
+            }
+            if (pictureUrl is PatchField.Value) {
+                addAll(validatePictureUrlIssues(pictureUrl.value))
             }
         }
 }
+
+fun UpdateVehicleRequestDto.toDomain() =
+    VehicleUpdate(
+        licensePlate = licensePlate,
+        pictureUrl = pictureUrl,
+    )

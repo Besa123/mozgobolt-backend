@@ -6,7 +6,7 @@
 
 package com.mozgobolt.core.modules.plugin
 
-import com.mozgobolt.core.routing.dto.response.ErrorResponse
+import com.mozgobolt.core.routing.dto.response.respondProblem
 import io.ktor.http.HttpMethod
 import io.ktor.http.HttpStatusCode
 import io.ktor.server.application.Application
@@ -15,7 +15,6 @@ import io.ktor.server.application.ApplicationCallPipeline
 import io.ktor.server.application.call
 import io.ktor.server.plugins.bodylimit.RequestBodyLimit
 import io.ktor.server.request.contentLength
-import io.ktor.server.response.respond
 import io.ktor.server.routing.Route
 import io.ktor.server.routing.RoutingContext
 import io.ktor.server.routing.route
@@ -26,9 +25,10 @@ private const val PAYLOAD_TOO_LARGE_MESSAGE = "Request body exceeds the allowed 
 /** Responds with the standard error envelope for a body-limit violation. */
 @Suppress("SuspendFunWithCoroutineScopeReceiver")
 suspend fun ApplicationCall.respondPayloadTooLarge() {
-    respond(
-        HttpStatusCode.PayloadTooLarge,
-        ErrorResponse(error = PAYLOAD_TOO_LARGE, message = PAYLOAD_TOO_LARGE_MESSAGE),
+    respondProblem(
+        status = HttpStatusCode.PayloadTooLarge,
+        code = PAYLOAD_TOO_LARGE,
+        detail = PAYLOAD_TOO_LARGE_MESSAGE,
     )
 }
 

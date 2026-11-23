@@ -4,7 +4,11 @@
 
 package com.mozgobolt.core.data.security
 
+import com.password4j.Argon2Function
+import com.password4j.Password
+import com.password4j.types.Argon2
 import kotlinx.coroutines.runBlocking
+import java.util.UUID
 import kotlin.test.Test
 import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
@@ -131,5 +135,36 @@ class PasswordServiceImplTest {
             assertTrue(result.isSuccess, "verifyPassword threw for an empty hash instead of returning false: $result")
             assertFalse(result.getOrDefault(true))
         }
+    }
+
+    @Test
+    fun `new hashes use p=1 and legacy p=2 argon2id hashes still verify cleanly`() {
+        runBlocking {
+            val runtimePepper = UUID.randomUUID().toString()
+            val runtimePassword = "pass-${UUID.randomUUID()}"
+            val runtimeService = PasswordServiceImpl(pepper = runtimePepper)
+
+            val currentHash = runtimeService.hashPassword(runtimePassword)
+            assertTrue(currentHash.contains(",p=1$"), "Expected p=1 in hash: $currentHash")
+            assertTrue(runtimeService.verifyPassword(password = runtimePassword, hash = currentHash))
+
+            val legacyArgon2 = Argon2Function.getInstance(65_536, 3, 2, 64, Argon2.ID)
+            val legacyHash =
+                Password
+                    .hash(runtimePassword)
+                    .addRandomSalt()
+                    .addPepper(runtimePepper)
+                    .with(legacyArgon2)
+                    .result
+            assertTrue(legacyHash.contains(",p=2$"), "Expected p=2 in legacy hash: $legacyHash")
+            assertTrue(runtimeService.verifyPassword(password = runtimePassword, hash = legacyHash))
+            assertFalse(runtimeService.verifyPassword(password = "wrong-${UUID.randomUUID()}", hash = legacyHash))
+        }
+    }
+
+    @Test
+    fun `blank pepper fails closed`() {
+        assertFailsWith<IllegalArgumentException> { PasswordServiceImpl(pepper = "") }
+        assertFailsWith<IllegalArgumentException> { PasswordServiceImpl(pepper = "   ") }
     }
 }

@@ -44,6 +44,7 @@ class VehicleLocationAssignmentWindowRealDatabaseTest {
                     windowedLocation(vehicleId, endedAt, assignment.id),
                     windowedLocation(vehicleId, endedAt.plusSeconds(1), assignment.id),
                 )
+            harness.ensurePartitionFor(startedAt)
             val skipped =
                 harness.tx.transactional {
                     harness.locationRepository.insertAllForCurrentReferences(updates)
@@ -62,9 +63,9 @@ class VehicleLocationAssignmentWindowRealDatabaseTest {
     }
 
     private fun windowedLocation(
-        vehicleId: Int,
+        vehicleId: Long,
         recordedAt: Instant,
-        assignmentId: Int,
+        assignmentId: Long,
     ) = VehicleLocationUpdate(
         vehicleId = vehicleId,
         vendorUserId = 1,

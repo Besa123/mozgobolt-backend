@@ -24,7 +24,6 @@ import com.mozgobolt.feature.vehiclePing.domain.model.VehiclePingNotification
 import com.mozgobolt.feature.vehiclePing.domain.model.VehiclePingOutcome
 import com.mozgobolt.feature.vehicleTracking.domain.CellIndexer
 import io.github.oshai.kotlinlogging.KotlinLogging
-import java.time.Clock
 import kotlin.time.Duration.Companion.minutes
 import kotlin.time.toJavaDuration
 
@@ -54,11 +53,10 @@ class VehiclePingServiceI(
     private val deviceInstallationService: DeviceInstallationService,
     private val cellIndexer: CellIndexer,
     private val tx: TransactionalRunner,
-    private val clock: Clock = Clock.systemUTC(),
 ) : VehiclePingService {
     override suspend fun ping(
-        buyerUserId: Int,
-        vehicleId: Int,
+        buyerUserId: Long,
+        vehicleId: Long,
         latitude: Double,
         longitude: Double,
     ): AppResult<VehiclePingOutcome, PingError> {
@@ -87,7 +85,7 @@ class VehiclePingServiceI(
                 // Cooldown is scoped to the buyer and vehicle, not the current driver, so changing
                 // assignments cannot reset it. The vehicle lock serializes concurrent checks.
                 val lastSentAt = pingRepository.lastSentAt(vehicleId, buyerUserId)
-                val now = clock.instant()
+                val now = pingRepository.currentDatabaseTime()
                 if (lastSentAt != null && now.isBefore(lastSentAt.plus(PING_COOLDOWN.toJavaDuration()))) {
                     return@transactional AppResult.Error(PingError.COOLDOWN_ACTIVE)
                 }
@@ -139,7 +137,7 @@ class VehiclePingServiceI(
     }
 
     private suspend fun notifyVendorViaPush(
-        vendorUserId: Int,
+        vendorUserId: Long,
         notification: VehiclePingNotification,
     ) {
         val data =
@@ -156,8 +154,8 @@ class VehiclePingServiceI(
 
     private fun logPostCommitDeliveryFailure(
         channel: String,
-        vendorUserId: Int,
-        vehicleId: Int,
+        vendorUserId: Long,
+        vehicleId: Long,
         failure: Throwable,
     ) {
         logger.error {

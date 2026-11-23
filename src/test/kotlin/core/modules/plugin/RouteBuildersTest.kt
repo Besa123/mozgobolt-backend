@@ -5,6 +5,8 @@
 package com.mozgobolt.core.modules.plugin
 
 import com.mozgobolt.core.domain.validation.ValidatedRequest
+import com.mozgobolt.core.domain.validation.ValidationCodes
+import com.mozgobolt.core.domain.validation.ValidationIssue
 import io.ktor.client.request.delete
 import io.ktor.client.request.forms.MultiPartFormDataContent
 import io.ktor.client.request.forms.formData
@@ -34,19 +36,39 @@ import io.ktor.server.testing.testApplication
 import io.ktor.utils.io.ByteReadChannel
 import io.ktor.utils.io.ByteWriteChannel
 import io.ktor.utils.io.writeStringUtf8
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.serialization.Serializable
 import java.io.ByteArrayOutputStream
+import java.io.IOException
 import java.nio.charset.StandardCharsets
+import java.nio.file.FileSystems
+import java.nio.file.Files
+import java.nio.file.Path
+import java.nio.file.attribute.PosixFilePermissions
+import java.util.concurrent.ConcurrentHashMap
+import kotlin.coroutines.CoroutineContext
+import kotlin.coroutines.coroutineContext
 import kotlin.test.Test
+import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
+import kotlin.test.assertFalse
+import kotlin.test.assertNotNull
 import kotlin.test.assertTrue
 
 @Serializable
 private data class DummyRequest(
     val value: String = "ok",
 ) : ValidatedRequest {
-    override fun validate() = if (value.isBlank()) listOf("value is required") else emptyList()
+    override fun validateIssues() =
+        if (value.isBlank()) {
+            listOf(ValidationIssue(pointer = "/value", code = ValidationCodes.REQUIRED, detail = "value is required"))
+        } else {
+            emptyList()
+        }
 }
 
 class RouteBuildersTest {
@@ -431,6 +453,7 @@ class RouteBuildersTest {
     fun `a single-file upload rejects multiple file parts`() =
         testApplication {
             application { installValidatedRoute() }
+            val before = uploadTempFilesSnapshot()
             val content =
                 ChunkedMultipartContent(
                     files = listOf(byteArrayOf(1), byteArrayOf(2)),
@@ -443,7 +466,241 @@ class RouteBuildersTest {
 
             assertEquals(HttpStatusCode.BadRequest, response.status)
             assertTrue(response.bodyAsText().contains("MULTIPLE_FILES"))
+            assertEquals(emptySet(), uploadTempFilesSnapshot() - before)
         }
+
+    @Test
+    fun `limitedFileUploadPost creates an owner-only 0600 temp file and deletes it on success`() =
+        testApplication {
+            var capturedFile: Path? = null
+            var existedInHandler = false
+            var observedBytes: ByteArray? = null
+            val before = uploadTempFilesSnapshot()
+            application {
+                install(ContentNegotiation) { json() }
+                configureStatusPages()
+                routing {
+                    installGlobalRequestBodyLimit()
+                    limitedFileUploadPost("/perm-test", BodyLimit.TINY) { file ->
+                        capturedFile = file
+                        existedInHandler = Files.exists(file)
+                        observedBytes = Files.readAllBytes(file)
+                        assertOwnerOnlyPermissionsIfPosix(file)
+                        call.respond(HttpStatusCode.OK)
+                    }
+                }
+            }
+
+            val response =
+                client.submitFormWithBinaryData(
+                    url = "/perm-test",
+                    formData =
+                        formData {
+                            append(
+                                "file",
+                                byteArrayOf(7, 8, 9),
+                                Headers.build { append(HttpHeaders.ContentDisposition, "filename=test.jpg") },
+                            )
+                        },
+                )
+
+            assertEquals(HttpStatusCode.OK, response.status)
+            assertTrue(existedInHandler)
+            assertContentEquals(byteArrayOf(7, 8, 9), observedBytes)
+            assertFalse(Files.exists(assertNotNull(capturedFile)))
+            assertEquals(emptySet(), uploadTempFilesSnapshot() - before)
+        }
+
+    @Test
+    fun `multiple file parts create at most one temp file and delete it before MULTIPLE_FILES`() =
+        testApplication {
+            val before = uploadTempFilesSnapshot()
+            val observedTempFiles = ConcurrentHashMap.newKeySet<Path>()
+            application {
+                install(ContentNegotiation) { json() }
+                configureStatusPages()
+                routing {
+                    installGlobalRequestBodyLimit()
+                    limitedFileUploadPost(
+                        path = "/multi-file-tracking-test",
+                        limit = BodyLimit.TINY,
+                        ioDispatcher = trackingIoDispatcher(before, observedTempFiles),
+                    ) { file ->
+                        call.respondText(Files.size(file).toString())
+                    }
+                }
+            }
+            val content =
+                ChunkedMultipartContent(
+                    files = List(5) { index -> byteArrayOf((index + 1).toByte()) },
+                )
+
+            val response =
+                client.post("/multi-file-tracking-test") {
+                    setBody(content)
+                }
+
+            assertEquals(HttpStatusCode.BadRequest, response.status)
+            assertTrue(response.bodyAsText().contains("MULTIPLE_FILES"))
+            assertEquals(1, observedTempFiles.size)
+            assertEquals(emptySet(), uploadTempFilesSnapshot() - before)
+        }
+
+    @Test
+    fun `limitedFileUploadPost deletes temp file on RequestTimeout`() =
+        testApplication {
+            val before = uploadTempFilesSnapshot()
+            var capturedFile: Path? = null
+            application {
+                install(ContentNegotiation) { json() }
+                configureStatusPages()
+                routing {
+                    installGlobalRequestBodyLimit()
+                    limitedFileUploadPost(
+                        path = "/slow-file-test",
+                        limit = BodyLimit.TINY,
+                        timeout = RequestTimeout.FAST,
+                    ) { file ->
+                        capturedFile = file
+                        assertTrue(Files.exists(file))
+                        delay(RequestTimeout.FAST.duration.inWholeMilliseconds + 1_000)
+                        call.respondText(Files.size(file).toString())
+                    }
+                }
+            }
+
+            val response =
+                client.post("/slow-file-test") {
+                    setBody(ChunkedMultipartContent(files = listOf(byteArrayOf(1, 2, 3))))
+                }
+
+            assertEquals(HttpStatusCode.GatewayTimeout, response.status)
+            assertTrue(response.bodyAsText().contains("REQUEST_TIMEOUT"))
+            assertFalse(Files.exists(assertNotNull(capturedFile)))
+            assertEquals(emptySet(), uploadTempFilesSnapshot() - before)
+        }
+
+    @Test
+    fun `limitedFileUploadPost deletes temp files on TooLarge rejection across parts`() =
+        testApplication {
+            application { installValidatedRoute() }
+            val before = uploadTempFilesSnapshot()
+
+            val multiFileTooLarge =
+                client.post("/file-post-test") {
+                    setBody(
+                        ChunkedMultipartContent(
+                            files =
+                                listOf(
+                                    ByteArray(600) { 'a'.code.toByte() },
+                                    ByteArray(600) { 'b'.code.toByte() },
+                                ),
+                        ),
+                    )
+                }
+            val fileThenLargeField =
+                client.post("/file-post-test") {
+                    setBody(
+                        ChunkedMultipartContent(
+                            files = listOf(ByteArray(200) { 'a'.code.toByte() }),
+                            fields = listOf(ByteArray(BodyLimit.TINY.bytes.toInt()) { 'x'.code.toByte() }),
+                        ),
+                    )
+                }
+
+            assertEquals(HttpStatusCode.PayloadTooLarge, multiFileTooLarge.status)
+            assertEquals(HttpStatusCode.PayloadTooLarge, fileThenLargeField.status)
+            assertEquals(emptySet(), uploadTempFilesSnapshot() - before)
+        }
+
+    @Test
+    fun `limitedFileUploadPost deletes temp file when handler throws or is cancelled`() =
+        testApplication {
+            var thrownHandlerFile: Path? = null
+            var cancelledHandlerFile: Path? = null
+            val before = uploadTempFilesSnapshot()
+            application {
+                install(ContentNegotiation) { json() }
+                configureStatusPages()
+                routing {
+                    installGlobalRequestBodyLimit()
+                    limitedFileUploadPost("/throws-test", BodyLimit.TINY) { file ->
+                        thrownHandlerFile = file
+                        error("simulated handler failure")
+                    }
+                    limitedFileUploadPost("/cancel-test", BodyLimit.TINY) { file ->
+                        cancelledHandlerFile = file
+                        coroutineContext.cancel()
+                        throw CancellationException("simulated client disconnect")
+                    }
+                }
+            }
+
+            val thrownResponse =
+                client.submitFormWithBinaryData(
+                    url = "/throws-test",
+                    formData =
+                        formData {
+                            append(
+                                "file",
+                                byteArrayOf(1, 2, 3),
+                                Headers.build { append(HttpHeaders.ContentDisposition, "filename=test.jpg") },
+                            )
+                        },
+                )
+            try {
+                client.submitFormWithBinaryData(
+                    url = "/cancel-test",
+                    formData =
+                        formData {
+                            append(
+                                "file",
+                                byteArrayOf(4, 5, 6),
+                                Headers.build { append(HttpHeaders.ContentDisposition, "filename=test.jpg") },
+                            )
+                        },
+                )
+            } catch (_: CancellationException) {
+                // Expected when the upload handler cancels its coroutine.
+            } catch (_: IOException) {
+                // Expected if the test engine closes the channel on cancellation.
+            }
+
+            assertEquals(HttpStatusCode.InternalServerError, thrownResponse.status)
+            assertFalse(Files.exists(assertNotNull(thrownHandlerFile)))
+            assertFalse(Files.exists(assertNotNull(cancelledHandlerFile)))
+            assertEquals(emptySet(), uploadTempFilesSnapshot() - before)
+        }
+
+    private fun assertOwnerOnlyPermissionsIfPosix(file: Path) {
+        if (FileSystems.getDefault().supportedFileAttributeViews().contains("posix")) {
+            val permissions = Files.getPosixFilePermissions(file)
+            assertEquals("rw-------", PosixFilePermissions.toString(permissions))
+        }
+    }
+
+    private fun trackingIoDispatcher(
+        before: Set<Path>,
+        observedTempFiles: MutableSet<Path>,
+    ): CoroutineDispatcher =
+        object : CoroutineDispatcher() {
+            override fun dispatch(
+                context: CoroutineContext,
+                block: Runnable,
+            ) {
+                Dispatchers.IO.dispatch(context) {
+                    block.run()
+                    observedTempFiles.addAll(uploadTempFilesSnapshot() - before)
+                }
+            }
+        }
+
+    private fun uploadTempFilesSnapshot(): Set<Path> {
+        val tempDir = Path.of(System.getProperty("java.io.tmpdir"))
+        return Files.newDirectoryStream(tempDir, "mozgobolt-upload-*.tmp").use { stream ->
+            stream.toSet()
+        }
+    }
 
     private fun Application.installValidatedRoute() {
         install(ContentNegotiation) { json() }
@@ -488,11 +745,11 @@ class RouteBuildersTest {
             limitedDelete("/same-body-limit-path", BodyLimit.TINY) {
                 call.respond(HttpStatusCode.NoContent)
             }
-            limitedFileUploadPost("/file-post-test", BodyLimit.TINY) { bytes ->
-                call.respondText(bytes.size.toString())
+            limitedFileUploadPost("/file-post-test", BodyLimit.TINY) { file ->
+                call.respondText(Files.size(file).toString())
             }
-            limitedFileUploadPut("/file-put-test", BodyLimit.TINY) { bytes ->
-                call.respondText(bytes.size.toString())
+            limitedFileUploadPut("/file-put-test", BodyLimit.TINY) { file ->
+                call.respondText(Files.size(file).toString())
             }
             post("/content-length-check") {
                 call.respondText(call.request.contentLength()?.toString() ?: "none")
@@ -549,9 +806,9 @@ class RouteBuildersTest {
             ByteArrayOutputStream()
                 .apply {
                     fields.forEachIndexed { index, bytes ->
-                        writeCrlfLine("--$boundary")
-                        writeCrlfLine("""Content-Disposition: form-data; name="field-$index"""")
-                        writeCrlfLine("Content-Type: text/plain; charset=UTF-8")
+                        writeCrlfLine(this, "--$boundary")
+                        writeCrlfLine(this, """Content-Disposition: form-data; name="field-$index"""")
+                        writeCrlfLine(this, "Content-Type: text/plain; charset=UTF-8")
                         write('\r'.code)
                         write('\n'.code)
                         write(bytes)
@@ -559,16 +816,19 @@ class RouteBuildersTest {
                         write('\n'.code)
                     }
                     files.forEachIndexed { index, bytes ->
-                        writeCrlfLine("--$boundary")
-                        writeCrlfLine("""Content-Disposition: form-data; name="file"; filename="file-$index.jpg"""")
-                        writeCrlfLine("Content-Type: application/octet-stream")
+                        writeCrlfLine(this, "--$boundary")
+                        writeCrlfLine(
+                            this,
+                            """Content-Disposition: form-data; name="file"; filename="file-$index.jpg"""",
+                        )
+                        writeCrlfLine(this, "Content-Type: application/octet-stream")
                         write('\r'.code)
                         write('\n'.code)
                         write(bytes)
                         write('\r'.code)
                         write('\n'.code)
                     }
-                    writeCrlfLine("--$boundary--")
+                    writeCrlfLine(this, "--$boundary--")
                 }.toByteArray()
 
         override val contentType = ContentType.MultiPart.FormData.withParameter("boundary", boundary)
@@ -576,10 +836,13 @@ class RouteBuildersTest {
 
         override fun readFrom() = ByteReadChannel(body)
 
-        private fun ByteArrayOutputStream.writeCrlfLine(value: String) {
-            write(value.toByteArray(StandardCharsets.UTF_8))
-            write('\r'.code)
-            write('\n'.code)
+        private fun writeCrlfLine(
+            output: ByteArrayOutputStream,
+            value: String,
+        ) {
+            output.write(value.toByteArray(StandardCharsets.UTF_8))
+            output.write('\r'.code)
+            output.write('\n'.code)
         }
     }
 }

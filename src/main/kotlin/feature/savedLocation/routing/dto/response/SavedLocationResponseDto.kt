@@ -9,7 +9,7 @@ import kotlinx.serialization.Serializable
 
 @Serializable
 data class SavedLocationResponseDto(
-    val id: Int,
+    val id: Long,
     val label: String,
     val latitude: Double,
     val longitude: Double,

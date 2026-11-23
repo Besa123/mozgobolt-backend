@@ -6,6 +6,7 @@ package com.mozgobolt.feature.user
 
 import com.mozgobolt.core.data.idempotency.ExposedIdempotencyStore
 import com.mozgobolt.core.data.idempotency.IdempotencyExecution
+import com.mozgobolt.core.data.idempotency.IdempotencyScope
 import com.mozgobolt.core.data.idempotency.IdempotentResult
 import com.mozgobolt.core.data.security.JwtTokenManager
 import com.mozgobolt.core.data.security.PasswordServiceImpl
@@ -19,6 +20,8 @@ import com.mozgobolt.core.domain.security.PasswordBreachChecker
 import com.mozgobolt.core.domain.security.PasswordService
 import com.mozgobolt.core.domain.security.TokenManager
 import com.mozgobolt.core.modules.AppConfig
+import com.mozgobolt.feature.sync.data.repository.SyncRepositoryI
+import com.mozgobolt.feature.sync.service.SyncServiceI
 import com.mozgobolt.feature.user.data.repository.UserRepositoryI
 import com.mozgobolt.feature.user.domain.UserRepository
 import com.mozgobolt.feature.user.domain.model.RefreshError
@@ -49,6 +52,7 @@ open class RealUserServiceDatabaseTestSupport {
         val userRepository: UserRepository,
         val tx: TransactionalRunner,
         val tokenManager: TokenManager,
+        val syncService: SyncServiceI,
     )
 
     protected fun skipIfNoDocker() {
@@ -86,6 +90,7 @@ open class RealUserServiceDatabaseTestSupport {
                         audience = "mozgobolt-test",
                     )
                 val tx = ExposedTransactionalRunner(database)
+                val syncService = SyncServiceI(SyncRepositoryI(), tx)
                 val sessionTerminator = FakeVehicleAssignmentSessionTerminator()
                 val service =
                     UserServiceI(
@@ -99,6 +104,7 @@ open class RealUserServiceDatabaseTestSupport {
                         emailValidator = StandardEmailValidator(),
                         emailOutboxRepository = emailOutbox,
                         appConfig = testAppConfig(),
+                        syncService = syncService,
                         tx = tx,
                     )
                 val sessionService =
@@ -106,11 +112,24 @@ open class RealUserServiceDatabaseTestSupport {
                         userRepository = userRepository,
                         passwordService = passwordService,
                         vehicleAssignmentSessionTerminator = sessionTerminator,
+                        accountDeletionSyncChangePlanner = { emptyList() },
+                        syncService = syncService,
                         tx = tx,
                     )
 
                 runBlocking {
-                    block(Harness(service, sessionService, emailOutbox, userRepository, tx, tokenManager), database)
+                    block(
+                        Harness(
+                            service,
+                            sessionService,
+                            emailOutbox,
+                            userRepository,
+                            tx,
+                            tokenManager,
+                            syncService,
+                        ),
+                        database,
+                    )
                 }
             } finally {
                 (dataSource as HikariDataSource).close()
@@ -163,17 +182,24 @@ open class RealUserServiceDatabaseTestSupport {
 
         val fingerprint = store.hashFingerprint("fp")
         val body = """{"ok":true}"""
+        val scope =
+            IdempotencyScope(
+                principalScope = "user:1",
+                httpMethod = "POST",
+                routeTemplate = "/api/v1/integration-test",
+                key = "integration-test-key",
+            )
         assertIs<IdempotencyExecution.Completed>(
-            store.execute(key = "integration-test-key", fingerprint = fingerprint) {
+            store.execute(scope = scope, fingerprint = fingerprint) {
                 IdempotentResult(HttpStatusCode.Created, body)
             },
         )
 
-        val record = store.find("integration-test-key")
+        val record = store.find(scope)
         assertEquals(201, record?.statusCode)
         assertEquals("""{"ok":true}""", record?.responseBody)
-        assertEquals(fingerprint, record?.requestFingerprint)
-        assertNotEquals("fp", record?.requestFingerprint)
+        assertEquals(fingerprint, record?.requestHash)
+        assertNotEquals("fp", record?.requestHash)
     }
 
     private fun testAppConfig() =

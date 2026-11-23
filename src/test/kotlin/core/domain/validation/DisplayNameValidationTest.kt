@@ -4,8 +4,10 @@
 
 package com.mozgobolt.core.domain.validation
 
+import java.text.Normalizer
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertNotEquals
 import kotlin.test.assertTrue
 
 class DisplayNameValidationTest {
@@ -59,8 +61,29 @@ class DisplayNameValidationTest {
     fun `other C0 and C1 control characters are rejected`() {
         assertTrue(validateDisplayName("Jane\u0007Doe", maxLength = 100).isNotEmpty(), "BEL")
         assertTrue(validateDisplayName("Jane\u001BDoe", maxLength = 100).isNotEmpty(), "ESC")
+        assertTrue(validateDisplayName("Jane\u001FDoe", maxLength = 100).isNotEmpty(), "US")
         assertTrue(validateDisplayName("Jane\u007FDoe", maxLength = 100).isNotEmpty(), "DEL")
         assertTrue(validateDisplayName("Jane\u0085Doe", maxLength = 100).isNotEmpty(), "NEL (a C1 control)")
+    }
+
+    @Test
+    fun `bidi override and invisible format characters are rejected`() {
+        assertTrue(validateDisplayName("Jane\u202EDoe", maxLength = 100).isNotEmpty(), "RLO")
+        assertTrue(validateDisplayName("Jane\u2066Doe", maxLength = 100).isNotEmpty(), "LRI")
+        assertTrue(validateDisplayName("Jane\u2069Doe", maxLength = 100).isNotEmpty(), "PDI")
+        assertTrue(validateDisplayName("Jane\u200BDoe", maxLength = 100).isNotEmpty(), "ZWSP")
+        assertTrue(validateDisplayName("Jane\u200DDoe", maxLength = 100).isNotEmpty(), "ZWJ")
+        assertTrue(validateDisplayName("Jane\uFEFFDoe", maxLength = 100).isNotEmpty(), "BOM")
+    }
+
+    @Test
+    fun `legitimate unicode names in NFC and NFD forms are accepted`() {
+        val nfcName = "Kávézó Árvíztűrő"
+        val nfdName = Normalizer.normalize(nfcName, Normalizer.Form.NFD)
+
+        assertNotEquals(nfcName, nfdName)
+        assertTrue(validateDisplayName(nfcName, maxLength = 100).isEmpty())
+        assertTrue(validateDisplayName(nfdName, maxLength = 100).isEmpty())
     }
 
     @Test

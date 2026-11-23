@@ -15,8 +15,9 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.runInterruptible
 import xyz.capybara.clamav.ClamavClient
 import xyz.capybara.clamav.commands.scan.result.ScanResult
-import java.io.ByteArrayInputStream
 import java.io.IOException
+import java.nio.file.Files
+import java.nio.file.Path
 import java.time.Duration
 import java.util.concurrent.TimeoutException
 
@@ -30,9 +31,9 @@ class ClamAvVirusScanner(
     private val client = ClamavClient(config.host, config.port)
     private val scanResilience = resilience.withTimeLimiter("clamAvScan", Duration.ofMillis(config.timeoutMs))
 
-    override suspend fun scan(bytes: ByteArray): VirusScanResult =
+    override suspend fun scan(file: Path): VirusScanResult =
         runSuspendCatching {
-            scanResilience.execute { scanInterruptibly(bytes) }.toVirusScanResult()
+            scanResilience.execute { scanInterruptibly(file) }.toVirusScanResult()
         }.getOrElse { failure ->
             if (failure !is Exception) throw failure
             if (failure is TimeoutException) {
@@ -54,9 +55,13 @@ class ClamAvVirusScanner(
             }
         }
 
-    private suspend fun scanInterruptibly(bytes: ByteArray): ScanResult =
+    private suspend fun scanInterruptibly(file: Path): ScanResult =
         runSuspendCatching {
-            runInterruptible(ioDispatcher) { client.scan(ByteArrayInputStream(bytes)) }
+            runInterruptible(ioDispatcher) {
+                Files.newInputStream(file).buffered().use { inputStream ->
+                    client.scan(inputStream)
+                }
+            }
         }.getOrElse { failure ->
             if (failure.hasIOExceptionCause()) throw TransientClamAvException(failure)
             throw failure

@@ -6,6 +6,9 @@ package com.mozgobolt.feature.savedLocation.service
 
 import com.mozgobolt.core.database.TransactionalRunner
 import com.mozgobolt.core.domain.AppResult
+import com.mozgobolt.core.domain.pagination.IdKeysetCursor
+import com.mozgobolt.core.domain.pagination.MAX_ALLOWED_PAGE_SIZE
+import com.mozgobolt.core.domain.pagination.PageResult
 import com.mozgobolt.feature.savedLocation.domain.SavedLocationRepository
 import com.mozgobolt.feature.savedLocation.domain.SavedLocationService
 import com.mozgobolt.feature.savedLocation.domain.model.SavedLocationError
@@ -20,7 +23,7 @@ class SavedLocationServiceI(
     private val tx: TransactionalRunner,
 ) : SavedLocationService {
     override suspend fun createSavedLocation(
-        userId: Int,
+        userId: Long,
         label: String,
         latitude: Double,
         longitude: Double,
@@ -48,21 +51,23 @@ class SavedLocationServiceI(
         }
     }
 
-    override suspend fun listSavedLocations(userId: Int): List<UserSavedLocation> =
-        tx.transactional { savedLocationRepository.findAllForUser(userId) }
+    override suspend fun listSavedLocations(
+        userId: Long,
+        maxPageSize: Int,
+        cursor: IdKeysetCursor?,
+    ): PageResult<UserSavedLocation> {
+        val boundedLimit = maxPageSize.coerceIn(1, MAX_ALLOWED_PAGE_SIZE)
+        return tx.transactional { savedLocationRepository.findPageForUser(userId, boundedLimit, cursor) }
+    }
 
-    @Suppress("ReturnCount")
     override suspend fun deleteSavedLocation(
-        userId: Int,
-        savedLocationId: Int,
+        userId: Long,
+        savedLocationId: Long,
     ): AppResult<Unit, SavedLocationError> =
         tx.transactional {
-            val existing =
-                savedLocationRepository.findById(savedLocationId)
-                    ?: return@transactional AppResult.Error(SavedLocationError.NOT_FOUND)
-            // Not-found-shaped, not forbidden-shaped, for someone else's saved location — no
-            // reason to confirm to a caller that a given id belongs to another user at all.
-            if (existing.userId != userId) return@transactional AppResult.Error(SavedLocationError.NOT_FOUND)
+            val savedLocationOwnerId = savedLocationRepository.findById(savedLocationId)?.userId
+            // Missing and foreign-owned IDs share one response; don't expose whether another user owns the ID.
+            if (savedLocationOwnerId != userId) return@transactional AppResult.Error(SavedLocationError.NOT_FOUND)
 
             if (savedLocationRepository.delete(savedLocationId)) {
                 syncService.recordChange(

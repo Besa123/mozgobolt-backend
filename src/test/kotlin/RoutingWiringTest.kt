@@ -7,10 +7,18 @@ package com.mozgobolt
 import com.mozgobolt.core.configureTestEnvironment
 import com.mozgobolt.core.data.idempotency.FakeIdempotencyStore
 import com.mozgobolt.core.data.idempotency.IdempotencyStore
+import com.mozgobolt.core.database.TransactionOutcome
+import com.mozgobolt.core.database.TransactionalRunner
 import com.mozgobolt.core.domain.AppResult
+import com.mozgobolt.core.domain.pagination.IdKeysetCursor
+import com.mozgobolt.core.domain.pagination.JoinedAtIdKeysetCursor
+import com.mozgobolt.core.domain.pagination.PageResult
+import com.mozgobolt.core.domain.pagination.PaginationCursorCodec
 import com.mozgobolt.core.installTestModules
+import com.mozgobolt.core.testPaginationCursorCodec
 import com.mozgobolt.feature.company.domain.CompanyService
 import com.mozgobolt.feature.company.domain.model.Company
+import com.mozgobolt.feature.company.domain.model.CompanyDetail
 import com.mozgobolt.feature.company.domain.model.CompanyError
 import com.mozgobolt.feature.company.domain.model.CompanyMemberSummary
 import com.mozgobolt.feature.company.domain.model.CompanyMembershipSummary
@@ -25,9 +33,12 @@ import com.mozgobolt.feature.savedLocation.domain.SavedLocationService
 import com.mozgobolt.feature.savedLocation.domain.model.SavedLocationError
 import com.mozgobolt.feature.savedLocation.domain.model.UserSavedLocation
 import com.mozgobolt.feature.sync.domain.SyncEventHub
+import com.mozgobolt.feature.sync.data.DisabledPubNubSyncService
+import com.mozgobolt.feature.sync.domain.PubNubSyncService
 import com.mozgobolt.feature.sync.domain.SyncService
 import com.mozgobolt.feature.sync.domain.model.SyncHint
 import com.mozgobolt.feature.sync.routing.FakeSyncService
+import com.mozgobolt.feature.user.domain.PreparedAccountOperations
 import com.mozgobolt.feature.user.domain.UserService
 import com.mozgobolt.feature.user.domain.UserSessionService
 import com.mozgobolt.feature.user.routing.FakeUserService
@@ -35,6 +46,7 @@ import com.mozgobolt.feature.user.routing.FakeUserSessionService
 import com.mozgobolt.feature.vehicle.domain.VehicleService
 import com.mozgobolt.feature.vehicle.domain.model.Vehicle
 import com.mozgobolt.feature.vehicle.domain.model.VehicleError
+import com.mozgobolt.feature.vehicle.domain.model.VehicleUpdate
 import com.mozgobolt.feature.vehicleAssignment.domain.VehicleAssignmentService
 import com.mozgobolt.feature.vehicleAssignment.domain.model.ActiveVehicleAssignment
 import com.mozgobolt.feature.vehicleAssignment.domain.model.VehicleAssignment
@@ -66,12 +78,8 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.emptyFlow
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.jsonObject
-import java.io.PrintWriter
-import java.sql.Connection
-import java.sql.SQLFeatureNotSupportedException
+import java.nio.file.Path
 import java.time.Instant
-import java.util.logging.Logger
-import javax.sql.DataSource
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertNotEquals
@@ -84,10 +92,13 @@ class RoutingWiringTest {
             application {
                 installTestModules()
                 dependencies {
-                    provide<UserService> { FakeUserService() }
+                    val fakeUserService = FakeUserService()
+                    provide<UserService> { fakeUserService }
+                    provide<PreparedAccountOperations> { fakeUserService }
                     provide<UserSessionService> { FakeUserSessionService() }
                     provide<SyncService> { FakeSyncService() }
                     provide<SyncEventHub> { FakeSyncEventHub() }
+                    provide<PubNubSyncService> { DisabledPubNubSyncService() }
                     provide<CompanyService> { FakeCompanyService() }
                     provide<CompanyFavoriteService> { FakeCompanyFavoriteService() }
                     provide<SavedLocationService> { FakeSavedLocationService() }
@@ -99,7 +110,8 @@ class RoutingWiringTest {
                     provide<VehiclePingHub> { InMemoryVehiclePingHub() }
                     provide<DeviceInstallationService> { FakeDeviceInstallationService() }
                     provide<IdempotencyStore> { FakeIdempotencyStore() }
-                    provide<DataSource> { FakeDataSource() }
+                    provide<PaginationCursorCodec> { testPaginationCursorCodec() }
+                    provide<TransactionalRunner> { FakeTransactionalRunner() }
                 }
                 configureRouting()
             }
@@ -107,9 +119,10 @@ class RoutingWiringTest {
             val protectedGetPaths =
                 listOf(
                     "/api/v1/sync",
+                    "/api/v1/sync/pubnub-access",
                     "/api/v1/auth/me",
                     "/api/v1/companies",
-                    "/api/v1/companies",
+                    "/api/v1/companies/1",
                     "/api/v1/companies/1/vehicles",
                     "/api/v1/vehicles/1",
                     "/api/v1/vehicles/1/picture",
@@ -118,7 +131,7 @@ class RoutingWiringTest {
                     "/api/v1/saved-locations",
                 )
 
-            val protectedDeletePaths = listOf("/api/v1/device-installations/some-fid")
+            val protectedDeletePaths = listOf("/api/v1/device-installations/1")
 
             protectedGetPaths.forEach { path ->
                 val response = client.get(path)
@@ -143,6 +156,7 @@ class RoutingWiringTest {
                     "/api/v1/vehicle-tracking/telemetry",
                     "/api/v1/vehicles/1/ping",
                     "/api/v1/device-installations",
+                    "/api/v1/device-installations/unregister",
                 )
 
             protectedPostPaths.forEach { path ->
@@ -194,6 +208,9 @@ class RoutingWiringTest {
                 )
             }
 
+            val securityTxtResponse = client.get("/.well-known/security.txt")
+            assertEquals(HttpStatusCode.OK, securityTxtResponse.status)
+
             val unknownApiRoute = client.get("/api/v1/not-a-route")
             assertEquals(HttpStatusCode.NotFound, unknownApiRoute.status)
             assertEquals(true, unknownApiRoute.bodyAsText().contains("NOT_FOUND"))
@@ -215,17 +232,19 @@ private val IMPLEMENTED_API_OPERATIONS =
         "post /api/v1/auth/login",
         "get /api/v1/auth/me",
         "post /api/v1/auth/refresh",
-        "get /api/v1/auth/verify-email",
+        "post /api/v1/auth/verify-email",
         "post /api/v1/auth/password-reset/request",
         "post /api/v1/auth/password-reset/validate",
         "post /api/v1/auth/password-reset/confirm",
         "post /api/v1/auth/logout",
         "post /api/v1/auth/logout-all",
+        "post /api/v1/auth/delete-account",
         "post /api/v1/auth/resend-verification",
         "patch /api/v1/users/me/contact-info",
         "get /api/v1/companies",
         "post /api/v1/companies",
         "post /api/v1/companies/join",
+        "get /api/v1/companies/{id}",
         "patch /api/v1/companies/{id}",
         "delete /api/v1/companies/{id}",
         "get /api/v1/companies/{id}/invite-code",
@@ -254,112 +273,130 @@ private val IMPLEMENTED_API_OPERATIONS =
         "post /api/v1/vehicles/{id}/ping",
         "get /api/v1/vehicle-tracking/pings/live",
         "post /api/v1/device-installations",
-        "delete /api/v1/device-installations/{installationId}",
+        "post /api/v1/device-installations/unregister",
+        "delete /api/v1/device-installations/{id}",
         "post /api/v1/saved-locations",
         "get /api/v1/saved-locations",
         "delete /api/v1/saved-locations/{id}",
         "get /api/v1/sync",
+        "get /api/v1/sync/pubnub-access",
         "get /api/v1/sync/live",
     )
 
 private class FakeSyncEventHub : SyncEventHub {
     override fun publish(
-        userId: Int,
+        userId: Long,
         eventId: Long,
         originDeviceId: String?,
     ) = Unit
 
-    override fun subscribe(userId: Int): Flow<SyncHint> = emptyFlow()
+    override fun subscribe(userId: Long): Flow<SyncHint> = emptyFlow()
 }
 
 private class FakeCompanyService : CompanyService {
     override suspend fun createCompany(
-        creatorUserId: Int,
+        creatorUserId: Long,
         name: String,
     ): AppResult<Company, CompanyError> = AppResult.Error(CompanyError.NOT_A_MEMBER)
 
+    override suspend fun getCompany(
+        userId: Long,
+        companyId: Long,
+    ): AppResult<CompanyDetail, CompanyError> = AppResult.Error(CompanyError.NOT_A_MEMBER)
+
     override suspend fun joinCompany(
-        userId: Int,
+        userId: Long,
         inviteCode: String,
     ): AppResult<Company, CompanyError> = AppResult.Error(CompanyError.INVALID_INVITE_CODE)
 
     override suspend fun renameCompany(
-        adminUserId: Int,
-        companyId: Int,
+        adminUserId: Long,
+        companyId: Long,
         newName: String,
+        expectedVersion: Long,
     ): AppResult<Company, CompanyError> = AppResult.Error(CompanyError.NOT_ADMIN)
 
     override suspend fun deleteCompany(
-        adminUserId: Int,
-        companyId: Int,
+        adminUserId: Long,
+        companyId: Long,
     ): AppResult<Unit, CompanyError> = AppResult.Error(CompanyError.NOT_ADMIN)
 
     override suspend fun regenerateInviteCode(
-        adminUserId: Int,
-        companyId: Int,
+        adminUserId: Long,
+        companyId: Long,
     ): AppResult<Company, CompanyError> = AppResult.Error(CompanyError.NOT_ADMIN)
 
     override suspend fun getCurrentInviteCode(
-        adminUserId: Int,
-        companyId: Int,
+        adminUserId: Long,
+        companyId: Long,
     ): AppResult<String, CompanyError> = AppResult.Error(CompanyError.NOT_ADMIN)
 
     override suspend fun listMembers(
-        userId: Int,
-        companyId: Int,
-    ): AppResult<List<CompanyMemberSummary>, CompanyError> = AppResult.Error(CompanyError.NOT_A_MEMBER)
+        userId: Long,
+        companyId: Long,
+        maxPageSize: Int,
+        cursor: JoinedAtIdKeysetCursor?,
+    ): AppResult<PageResult<CompanyMemberSummary>, CompanyError> = AppResult.Error(CompanyError.NOT_A_MEMBER)
 
-    override suspend fun listCompaniesForUser(userId: Int): AppResult<List<CompanyMembershipSummary>, CompanyError> =
-        AppResult.Success(emptyList())
+    override suspend fun listCompaniesForUser(
+        userId: Long,
+        maxPageSize: Int,
+        cursor: JoinedAtIdKeysetCursor?,
+    ): AppResult<PageResult<CompanyMembershipSummary>, CompanyError> =
+        AppResult.Success(PageResult(emptyList(), hasMore = false))
 
     override suspend fun promoteMember(
-        adminUserId: Int,
-        companyId: Int,
-        targetUserId: Int,
+        adminUserId: Long,
+        companyId: Long,
+        targetUserId: Long,
     ): AppResult<Unit, CompanyError> = AppResult.Error(CompanyError.NOT_ADMIN)
 
     override suspend fun demoteMember(
-        adminUserId: Int,
-        companyId: Int,
-        targetUserId: Int,
+        adminUserId: Long,
+        companyId: Long,
+        targetUserId: Long,
     ): AppResult<Unit, CompanyError> = AppResult.Error(CompanyError.NOT_ADMIN)
 
     override suspend fun removeMember(
-        adminUserId: Int,
-        companyId: Int,
-        targetUserId: Int,
+        adminUserId: Long,
+        companyId: Long,
+        targetUserId: Long,
     ): AppResult<Unit, CompanyError> = AppResult.Error(CompanyError.NOT_ADMIN)
 
     override suspend fun leaveCompany(
-        userId: Int,
-        companyId: Int,
+        userId: Long,
+        companyId: Long,
     ): AppResult<Unit, CompanyError> = AppResult.Error(CompanyError.NOT_A_MEMBER)
 }
 
 private class FakeCompanyFavoriteService : CompanyFavoriteService {
     override suspend fun favoriteCompany(
-        userId: Int,
-        companyId: Int,
+        userId: Long,
+        companyId: Long,
     ): AppResult<Unit, CompanyFavoriteError> = AppResult.Error(CompanyFavoriteError.COMPANY_NOT_FOUND)
 
     override suspend fun unfavoriteCompany(
-        userId: Int,
-        companyId: Int,
+        userId: Long,
+        companyId: Long,
     ): AppResult<Unit, CompanyFavoriteError> = AppResult.Success(Unit)
 
-    override suspend fun listFavorites(userId: Int): List<CompanyFavorite> = emptyList()
+    override suspend fun listFavorites(
+        userId: Long,
+        maxPageSize: Int,
+        cursor: IdKeysetCursor?,
+    ): PageResult<CompanyFavorite> = PageResult(emptyList(), hasMore = false)
 }
 
 private class FakeSavedLocationService : SavedLocationService {
     override suspend fun createSavedLocation(
-        userId: Int,
+        userId: Long,
         label: String,
         latitude: Double,
         longitude: Double,
         radiusKm: Double,
     ): UserSavedLocation =
         UserSavedLocation(
-            id = 1,
+            id = 1L,
             userId = userId,
             label = label,
             latitude = latitude,
@@ -368,94 +405,106 @@ private class FakeSavedLocationService : SavedLocationService {
             createdAt = Instant.now(),
         )
 
-    override suspend fun listSavedLocations(userId: Int): List<UserSavedLocation> = emptyList()
+    override suspend fun listSavedLocations(
+        userId: Long,
+        maxPageSize: Int,
+        cursor: IdKeysetCursor?,
+    ): PageResult<UserSavedLocation> = PageResult(emptyList(), hasMore = false)
 
     override suspend fun deleteSavedLocation(
-        userId: Int,
-        savedLocationId: Int,
+        userId: Long,
+        savedLocationId: Long,
     ): AppResult<Unit, SavedLocationError> = AppResult.Error(SavedLocationError.NOT_FOUND)
 }
 
 private class FakeVehicleService : VehicleService {
     override suspend fun createVehicle(
-        adminUserId: Int,
-        companyId: Int,
+        adminUserId: Long,
+        companyId: Long,
         label: String,
         licensePlate: String,
         pictureUrl: String?,
     ): AppResult<Vehicle, VehicleError> = AppResult.Error(VehicleError.NOT_A_MEMBER)
 
     override suspend fun updateVehicle(
-        adminUserId: Int,
-        companyId: Int,
-        vehicleId: Int,
-        licensePlate: String,
-        pictureUrl: String?,
-        clearPictureUrl: Boolean,
+        adminUserId: Long,
+        companyId: Long,
+        vehicleId: Long,
+        update: VehicleUpdate,
+        expectedVersion: Long,
     ): AppResult<Vehicle, VehicleError> = AppResult.Error(VehicleError.NOT_A_MEMBER)
 
     override suspend fun listCompanyVehicles(
-        userId: Int,
-        companyId: Int,
-    ): AppResult<List<Vehicle>, VehicleError> = AppResult.Error(VehicleError.NOT_A_MEMBER)
+        userId: Long,
+        companyId: Long,
+        maxPageSize: Int,
+        cursor: IdKeysetCursor?,
+    ): AppResult<PageResult<Vehicle>, VehicleError> = AppResult.Error(VehicleError.NOT_A_MEMBER)
 
-    override suspend fun findVehicle(vehicleId: Int): AppResult<Vehicle, VehicleError> =
+    override suspend fun findVehicle(vehicleId: Long): AppResult<Vehicle, VehicleError> =
         AppResult.Error(VehicleError.VEHICLE_NOT_FOUND)
 
     override suspend fun archiveVehicle(
-        adminUserId: Int,
-        companyId: Int,
-        vehicleId: Int,
+        adminUserId: Long,
+        companyId: Long,
+        vehicleId: Long,
     ): AppResult<Unit, VehicleError> = AppResult.Error(VehicleError.NOT_A_MEMBER)
 
     override suspend fun uploadVehiclePicture(
-        adminUserId: Int,
-        companyId: Int,
-        vehicleId: Int,
-        rawBytes: ByteArray,
+        adminUserId: Long,
+        companyId: Long,
+        vehicleId: Long,
+        file: Path,
     ): AppResult<Vehicle, VehicleError> = AppResult.Error(VehicleError.NOT_A_MEMBER)
 
-    override suspend fun getVehiclePicture(vehicleId: Int): AppResult<ByteArray, VehicleError> =
+    override suspend fun getVehiclePicture(vehicleId: Long): AppResult<ByteArray, VehicleError> =
         AppResult.Error(VehicleError.VEHICLE_NOT_FOUND)
 }
 
 private class FakeVehicleAssignmentService : VehicleAssignmentService {
     override suspend fun link(
-        vendorUserId: Int,
-        vehicleId: Int,
+        vendorUserId: Long,
+        vehicleId: Long,
+        sessionFamilyId: String,
+        shareLocationWithCustomers: Boolean,
+        expectedCurrentAssignmentId: Long?,
     ): AppResult<VehicleAssignment, VehicleAssignmentError> = AppResult.Error(VehicleAssignmentError.VEHICLE_NOT_FOUND)
 
     override suspend fun unlink(
-        vendorUserId: Int,
-        vehicleId: Int,
+        vendorUserId: Long,
+        vehicleId: Long,
     ): AppResult<Unit, VehicleAssignmentError> = AppResult.Error(VehicleAssignmentError.NOT_LINKED)
 
     override suspend fun endActiveAssignment(
-        adminUserId: Int,
-        vehicleId: Int,
+        adminUserId: Long,
+        vehicleId: Long,
     ): AppResult<Unit, VehicleAssignmentError> = AppResult.Error(VehicleAssignmentError.NOT_ADMIN)
 
     override suspend fun endActiveAssignmentForVendorInCompany(
-        vendorUserId: Int,
-        companyId: Int,
+        vendorUserId: Long,
+        companyId: Long,
     ) = null
 
-    override suspend fun endAllActiveAssignmentsForCompany(companyId: Int) = emptyList<VehicleAssignment>()
+    override suspend fun endAllActiveAssignmentsForCompany(companyId: Long) = emptyList<VehicleAssignment>()
 
-    override suspend fun findAllForCompany(companyId: Int) = emptyList<VehicleAssignment>()
+    override suspend fun findAllForCompany(companyId: Long) = emptyList<VehicleAssignment>()
 
     override fun notifyEndedAssignments(assignments: List<VehicleAssignment>) = Unit
 
-    override suspend fun findActiveForVendor(vendorUserId: Int): VehicleAssignment? = null
+    override suspend fun findActiveForVendor(vendorUserId: Long): VehicleAssignment? = null
 
-    override suspend fun findActiveDetailsForVendor(vendorUserId: Int): ActiveVehicleAssignment? = null
+    override suspend fun findActiveDetailsForVendor(
+        vendorUserId: Long,
+        sessionFamilyId: String?,
+    ): ActiveVehicleAssignment? = null
 
-    override suspend fun findActiveForVehicle(vehicleId: Int): VehicleAssignment? = null
+    override suspend fun findActiveForVehicle(vehicleId: Long): VehicleAssignment? = null
 }
 
 private class FakeVehicleTrackingService : VehicleTrackingService {
     override suspend fun prepareTelemetry(
-        vendorUserId: Int,
+        vendorUserId: Long,
+        sessionFamilyId: String,
         points: List<TelemetryPoint>,
     ): AppResult<TelemetryDispatchPlan, TelemetryError> = AppResult.Error(TelemetryError.NOT_LINKED_TO_VEHICLE)
 
@@ -464,8 +513,8 @@ private class FakeVehicleTrackingService : VehicleTrackingService {
 
 private class FakeVehiclePingService : VehiclePingService {
     override suspend fun ping(
-        buyerUserId: Int,
-        vehicleId: Int,
+        buyerUserId: Long,
+        vehicleId: Long,
         latitude: Double,
         longitude: Double,
     ): AppResult<VehiclePingOutcome, PingError> = AppResult.Error(PingError.VEHICLE_NOT_FOUND)
@@ -475,41 +524,29 @@ private class FakeVehiclePingService : VehiclePingService {
 
 private class FakeDeviceInstallationService : DeviceInstallationService {
     override suspend fun registerInstallation(
-        userId: Int,
+        userId: Long,
         installationId: String,
         platform: DevicePlatform,
-    ): DeviceInstallation = DeviceInstallation(1, userId, installationId, platform, Instant.now(), Instant.now())
+    ): DeviceInstallation = DeviceInstallation(1L, userId, installationId, platform, Instant.now(), Instant.now())
 
     override suspend fun unregisterInstallation(
-        userId: Int,
+        userId: Long,
         installationId: String,
     ): AppResult<Unit, DeviceInstallationError> = AppResult.Success(Unit)
 
+    override suspend fun unregisterInstallationById(
+        userId: Long,
+        id: Long,
+    ): AppResult<Unit, DeviceInstallationError> = AppResult.Success(Unit)
+
     override suspend fun sendPush(
-        userId: Int,
+        userId: Long,
         data: Map<String, String>,
     ) = Unit
 }
 
-private class FakeDataSource : DataSource {
-    override fun getConnection(): Connection = throw UnsupportedOperationException()
+private class FakeTransactionalRunner : TransactionalRunner {
+    override suspend fun <T> transactional(block: suspend () -> T): T = block()
 
-    override fun getConnection(
-        username: String?,
-        password: String?,
-    ): Connection = throw UnsupportedOperationException()
-
-    override fun getLogWriter(): PrintWriter = throw UnsupportedOperationException()
-
-    override fun setLogWriter(out: PrintWriter?) = throw UnsupportedOperationException()
-
-    override fun setLoginTimeout(seconds: Int) = throw UnsupportedOperationException()
-
-    override fun getLoginTimeout(): Int = throw UnsupportedOperationException()
-
-    override fun getParentLogger(): Logger = throw SQLFeatureNotSupportedException()
-
-    override fun <T : Any?> unwrap(iface: Class<T>?): T = throw UnsupportedOperationException()
-
-    override fun isWrapperFor(iface: Class<*>?): Boolean = false
+    override suspend fun <T> transactionalWithOutcome(block: suspend () -> TransactionOutcome<T>): T = block().value
 }

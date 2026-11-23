@@ -7,7 +7,7 @@ package com.mozgobolt.feature.user.domain.model
 import java.time.Instant
 
 data class User(
-    val id: Int,
+    val id: Long,
     val email: String,
     val name: String,
     val passwordHash: String,
@@ -23,7 +23,8 @@ data class User(
     val failedLoginAttempts: Int = 0,
     val lockedUntil: Instant? = null,
     val isEmailVerified: Boolean = false,
+    val version: Long = 1L,
 ) {
-    val isLocked: Boolean
-        get() = lockedUntil != null && lockedUntil.isAfter(Instant.now())
+    /** A persisted lock remains active only while [lockedUntil] is after [now]. */
+    fun isLockedAt(now: Instant): Boolean = lockedUntil?.isAfter(now) == true
 }

@@ -15,7 +15,6 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
-import java.time.Clock
 import kotlin.time.Duration
 import kotlin.time.Duration.Companion.days
 import kotlin.time.Duration.Companion.hours
@@ -23,16 +22,21 @@ import kotlin.time.toJavaDuration
 
 private val logger = KotlinLogging.logger {}
 private val DEFAULT_PURGE_CHECK_INTERVAL = 1.hours
-internal val ONE_TIME_TOKEN_RETENTION_PERIOD = 30.days
+internal val ONE_TIME_TOKEN_RETENTION_PERIOD = 7.days
 
 class UserSecurityDataRetentionPurger(
     private val userRepository: UserRepository,
     private val emailOutboxRepository: UserEmailOutboxRepository,
     private val tx: TransactionalRunner,
     private val backgroundScope: ApplicationBackgroundScope,
-    private val clock: Clock = Clock.systemUTC(),
     private val checkInterval: Duration = DEFAULT_PURGE_CHECK_INTERVAL,
 ) {
+    init {
+        require(checkInterval.isFinite() && checkInterval > Duration.ZERO) {
+            "User security data purge interval must be finite and positive"
+        }
+    }
+
     private var job: Job? = null
 
     @Synchronized
@@ -59,12 +63,12 @@ class UserSecurityDataRetentionPurger(
         job = null
     }
 
-    suspend fun purge(): Int {
-        val now = clock.instant()
-        val oneTimeTokenRetentionCutoff = now.minus(ONE_TIME_TOKEN_RETENTION_PERIOD.toJavaDuration())
-        return tx.transactional {
-            userRepository.purgeExpiredAuthenticationTokens(now, oneTimeTokenRetentionCutoff) +
-                emailOutboxRepository.purgeExpired(now)
+    suspend fun purge(): Int =
+        tx.transactional {
+            val databaseNow = userRepository.currentDatabaseTime()
+            val oneTimeTokenRetentionCutoff =
+                databaseNow.minus(ONE_TIME_TOKEN_RETENTION_PERIOD.toJavaDuration())
+            userRepository.purgeExpiredAuthenticationTokens(databaseNow, oneTimeTokenRetentionCutoff) +
+                emailOutboxRepository.purgeExpired(databaseNow)
         }
-    }
 }

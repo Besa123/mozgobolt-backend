@@ -9,7 +9,9 @@ import com.mozgobolt.core.domain.security.PasswordBreachCheckError
 import com.mozgobolt.feature.user.domain.model.PasswordResetError
 import com.mozgobolt.feature.user.domain.model.TokenValidationResult
 import kotlinx.coroutines.runBlocking
+import java.time.Duration
 import java.time.Instant
+import java.util.UUID
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
@@ -38,7 +40,25 @@ class UserServicePasswordResetTest {
     }
 
     @Test
-    fun `requesting a reset for a locked account returns success without queueing an email`() {
+    fun `requestPasswordReset executes token hashing parity on unknown email without persistence`() {
+        runBlocking {
+            val harness = newHarness()
+            val knownInput = UUID.randomUUID().toString()
+            harness.repository.seedVerifiedUser(email = "known@example.com", password = knownInput)
+
+            harness.service.requestPasswordReset("nobody@example.com")
+            val callsForUnknown = harness.tokenManager.hashTokenForStorageCallCount
+            harness.service.requestPasswordReset("known@example.com")
+            val callsForKnown = harness.tokenManager.hashTokenForStorageCallCount - callsForUnknown
+
+            assertEquals(1, callsForUnknown)
+            assertEquals(callsForKnown, callsForUnknown)
+            assertEquals(1, harness.emailOutbox.passwordResetEmails.size)
+        }
+    }
+
+    @Test
+    fun `requesting a reset for a locked account still queues an email so lockout cannot DoS recovery`() {
         runBlocking {
             val harness = newHarness()
             val user = harness.repository.seedVerifiedUser(email = "user@example.com", password = "Str0ngPassphrase1")
@@ -46,7 +66,22 @@ class UserServicePasswordResetTest {
 
             harness.service.requestPasswordReset("user@example.com")
 
-            assertTrue(harness.emailOutbox.passwordResetEmails.isEmpty())
+            assertEquals(1, harness.emailOutbox.passwordResetEmails.size)
+        }
+    }
+
+    @Test
+    fun `reset request succeeds even when lockout is active by database time`() {
+        runBlocking {
+            val harness = newHarness()
+            val user = harness.repository.seedVerifiedUser(email = "user@example.com", password = "Str0ngPassphrase1")
+            val applicationNow = Instant.now()
+            harness.repository.databaseNow = applicationNow.minusSeconds(10)
+            harness.repository.recordFailedLogin(user.id, lockUntil = applicationNow.minusSeconds(5))
+
+            harness.service.requestPasswordReset(user.email)
+
+            assertEquals(1, harness.emailOutbox.passwordResetEmails.size)
         }
     }
 
@@ -62,6 +97,26 @@ class UserServicePasswordResetTest {
             assertEquals(user.id, queued.userId)
             assertEquals(queued.tokenHash, harness.tokenManager.hashTokenForStorage(queued.rawToken))
             assertTrue(harness.repository.hasPasswordResetToken(user.id))
+        }
+    }
+
+    @Test
+    fun `reset token expiry is based on database time`() {
+        runBlocking {
+            val harness = newHarness()
+            val user = harness.repository.seedVerifiedUser(email = "user@example.com", password = "Str0ngPassphrase1")
+            val databaseNow = Instant.parse("2026-03-01T00:00:00Z")
+            harness.repository.databaseNow = databaseNow
+
+            harness.service.requestPasswordReset("user@example.com")
+
+            val queued = harness.emailOutbox.passwordResetEmails.single()
+            val expectedExpiry =
+                databaseNow.plus(
+                    Duration.ofMinutes(harness.appConfig.email.resetTokenExpirationMinutes),
+                )
+            assertEquals(expectedExpiry, queued.expiresAt)
+            assertEquals(user.id, queued.userId)
         }
     }
 
@@ -146,6 +201,48 @@ class UserServicePasswordResetTest {
     }
 
     @Test
+    fun `validation uses database time when the application clock is behind`() {
+        runBlocking {
+            val harness = newHarness()
+            val user = harness.repository.seedVerifiedUser(email = "user@example.com", password = "Str0ngPassphrase1")
+            val expiresAt = Instant.now().plusSeconds(60)
+            harness.repository.databaseNow = expiresAt.plusMillis(1)
+            harness.repository.createPasswordResetToken(
+                user.id,
+                harness.tokenManager.hashTokenForStorage("database-expired-token"),
+                expiresAt,
+            )
+
+            val result = harness.service.validatePasswordResetToken("database-expired-token")
+
+            assertError(PasswordResetError.EXPIRED_TOKEN, result)
+        }
+    }
+
+    @Test
+    fun `validation accepts a token according to database time when the application clock is ahead`() {
+        runBlocking {
+            val harness = newHarness()
+            val user = harness.repository.seedVerifiedUser(email = "user@example.com", password = "Str0ngPassphrase1")
+            val applicationNow = Instant.now()
+            val expiresAt = applicationNow.minusSeconds(5)
+            harness.repository.databaseNow = applicationNow.minusSeconds(10)
+            harness.repository.createPasswordResetToken(
+                user.id,
+                harness.tokenManager.hashTokenForStorage("database-valid-token"),
+                expiresAt,
+            )
+
+            val result = harness.service.validatePasswordResetToken("database-valid-token")
+
+            assertEquals(
+                user.email,
+                result.fold(onSuccess = { it }, onError = { fail("database-valid token was rejected: $it") }),
+            )
+        }
+    }
+
+    @Test
     fun `validating a token that expired one second ago is rejected`() {
         runBlocking {
             val harness = newHarness()
@@ -187,7 +284,14 @@ class UserServicePasswordResetTest {
         runBlocking {
             val harness = newHarness()
             val user = harness.repository.seedVerifiedUser(email = "user@example.com", password = "OldPassphrase1x")
-            harness.repository.saveRefreshToken(user.id, "some-refresh-token", familyId = "family-1")
+            val refreshExpiry = harness.repository.currentDatabaseTime().plusSeconds(3600)
+            harness.repository.saveRefreshToken(
+                userId = user.id,
+                token = "some-refresh-token-2",
+                familyId = "family-1",
+                tokenExpiresAt = refreshExpiry,
+                familyExpiresAt = refreshExpiry,
+            )
             val token = harness.requestPasswordResetToken("user@example.com")
 
             val result = harness.service.confirmPasswordReset(token, "NewPassphrase1x")
@@ -195,7 +299,7 @@ class UserServicePasswordResetTest {
             result.fold(onSuccess = {}, onError = { fail("expected success but got $it") })
             val updatedUser = assertNotNull(harness.repository.findUserById(user.id))
             assertEquals("hashed:NewPassphrase1x", updatedUser.passwordHash)
-            val revoked = harness.repository.validateAndRevokeRefreshToken(user.id, "some-refresh-token")
+            val revoked = harness.repository.validateAndRevokeRefreshToken(user.id, "some-refresh-token-2")
             assertTrue(
                 revoked is TokenValidationResult.AlreadyRevoked,
                 "all sessions must be revoked after a password reset, but token state was $revoked",
@@ -246,6 +350,33 @@ class UserServicePasswordResetTest {
             val result = harness.service.confirmPasswordReset("expired-token", "NewPassphrase1x")
 
             assertError(PasswordResetError.EXPIRED_TOKEN, result)
+        }
+    }
+
+    @Test
+    fun `confirmation revalidates expiry using database time`() {
+        runBlocking {
+            val harness = newHarness()
+            val user = harness.repository.seedVerifiedUser(email = "user@example.com", password = "OldPassphrase1x")
+            val expiresAt = Instant.now().plusSeconds(60)
+            harness.repository.databaseNow = expiresAt.plusMillis(1)
+            harness.repository.createPasswordResetToken(
+                user.id,
+                harness.tokenManager.hashTokenForStorage("database-expired-token"),
+                expiresAt,
+            )
+
+            val result = harness.service.confirmPasswordReset("database-expired-token", "NewPassphrase1x")
+
+            assertError(PasswordResetError.EXPIRED_TOKEN, result)
+            assertEquals("hashed:OldPassphrase1x", harness.repository.findUserById(user.id)?.passwordHash)
+            val storedToken =
+                assertNotNull(
+                    harness.repository.findPasswordResetToken(
+                        harness.tokenManager.hashTokenForStorage("database-expired-token"),
+                    ),
+                )
+            assertFalse(storedToken.used)
         }
     }
 
@@ -321,7 +452,7 @@ class UserServicePasswordResetTest {
     }
 
     @Test
-    fun `confirming for a locked account is rejected`() {
+    fun `confirming for a locked account succeeds and clears lockout`() {
         runBlocking {
             val harness = newHarness()
             val user = harness.repository.seedVerifiedUser(email = "user@example.com", password = "OldPassphrase1x")
@@ -334,7 +465,34 @@ class UserServicePasswordResetTest {
 
             val result = harness.service.confirmPasswordReset("some-token", "NewPassphrase1x")
 
-            assertError(PasswordResetError.ACCOUNT_LOCKED, result)
+            assertTrue(result is AppResult.Success)
+            assertEquals("hashed:NewPassphrase1x", harness.repository.findUserById(user.id)?.passwordHash)
+            assertEquals(0, harness.repository.findUserById(user.id)?.failedLoginAttempts)
+        }
+    }
+
+    @Test
+    fun `reset confirmation succeeds even when lockout is active by database time`() {
+        runBlocking {
+            val harness = newHarness()
+            val user = harness.repository.seedVerifiedUser(email = "user@example.com", password = "OldPassphrase1x")
+            val applicationNow = Instant.now()
+            val databaseNow = applicationNow.minusSeconds(10)
+            val resetToken = "database-locked-token"
+            val hashedToken = harness.tokenManager.hashTokenForStorage(resetToken)
+            harness.repository.databaseNow = databaseNow
+            harness.repository.createPasswordResetToken(
+                user.id,
+                hashedToken,
+                applicationNow.plusSeconds(60),
+            )
+            harness.repository.recordFailedLogin(user.id, lockUntil = applicationNow.minusSeconds(5))
+
+            val result = harness.service.confirmPasswordReset(resetToken, "NewPassphrase1x")
+
+            assertTrue(result is AppResult.Success)
+            assertEquals("hashed:NewPassphrase1x", harness.repository.findUserById(user.id)?.passwordHash)
+            assertTrue(assertNotNull(harness.repository.findPasswordResetToken(hashedToken)).used)
         }
     }
 
@@ -461,6 +619,32 @@ class UserServicePasswordResetTest {
             assertError(
                 PasswordResetError.INVALID_TOKEN,
                 harness.service.validatePasswordResetToken("token-b"),
+            )
+        }
+    }
+
+    @Test
+    fun `confirming password reset rejects passwords containing brand, email, or user name context terms`() {
+        runBlocking {
+            val harness = newHarness()
+            val user =
+                harness.repository.seedVerifiedUser(
+                    email = "alice.smith@example.com",
+                    password = "OldPassphrase1x",
+                )
+            val token = harness.requestPasswordResetToken(user.email)
+
+            assertError(
+                PasswordResetError.WEAK_PASSWORD,
+                harness.service.confirmPasswordReset(token, "My-MozgoBolt-Passphrase-1"),
+            )
+            assertError(
+                PasswordResetError.WEAK_PASSWORD,
+                harness.service.confirmPasswordReset(token, "New-alice.smith-Passphrase"),
+            )
+            assertError(
+                PasswordResetError.WEAK_PASSWORD,
+                harness.service.confirmPasswordReset(token, "New-Seeded-Passphrase-123"),
             )
         }
     }

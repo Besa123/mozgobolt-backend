@@ -9,11 +9,11 @@ import com.mozgobolt.feature.deviceInstallation.domain.model.DevicePlatform
 import java.time.Instant
 
 class FakeDeviceInstallationRepository : DeviceInstallationRepository {
-    private val installationsById = mutableMapOf<Int, DeviceInstallation>()
-    private var nextId = 1
+    private val installationsById = mutableMapOf<Long, DeviceInstallation>()
+    private var nextId = 1L
 
     fun seed(
-        userId: Int,
+        userId: Long,
         installationId: String,
         platform: DevicePlatform = DevicePlatform.ANDROID,
     ): DeviceInstallation {
@@ -32,7 +32,7 @@ class FakeDeviceInstallationRepository : DeviceInstallationRepository {
     }
 
     override suspend fun register(
-        userId: Int,
+        userId: Long,
         installationId: String,
         platform: DevicePlatform,
         now: Instant,
@@ -57,19 +57,19 @@ class FakeDeviceInstallationRepository : DeviceInstallationRepository {
         return saved
     }
 
-    override suspend fun findAllForUser(userId: Int): List<DeviceInstallation> =
+    override suspend fun findAllForUser(userId: Long): List<DeviceInstallation> =
         installationsById.values.filter { it.userId == userId }
 
-    override suspend fun findLatestIdForUser(userId: Int): Int? =
+    override suspend fun findLatestIdForUser(userId: Long): Long? =
         installationsById.values
             .asSequence()
             .filter { it.userId == userId }
             .maxOfOrNull(DeviceInstallation::id)
 
     override suspend fun findPageForUser(
-        userId: Int,
-        afterId: Int?,
-        throughId: Int,
+        userId: Long,
+        afterId: Long?,
+        throughId: Long,
         limit: Int,
     ): List<DeviceInstallation> {
         require(limit > 0) { "Device installation page limit must be positive" }
@@ -82,13 +82,23 @@ class FakeDeviceInstallationRepository : DeviceInstallationRepository {
     }
 
     override suspend fun deleteForUser(
-        userId: Int,
+        userId: Long,
         installationId: String,
     ): Boolean {
         val match =
             installationsById.values.find { it.userId == userId && it.installationId == installationId }
                 ?: return false
         installationsById.remove(match.id)
+        return true
+    }
+
+    override suspend fun deleteByIdForUser(
+        userId: Long,
+        id: Long,
+    ): Boolean {
+        val current = installationsById[id] ?: return false
+        if (current.userId != userId) return false
+        installationsById.remove(id)
         return true
     }
 

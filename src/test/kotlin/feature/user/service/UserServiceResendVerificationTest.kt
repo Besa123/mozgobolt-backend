@@ -8,6 +8,8 @@ import com.mozgobolt.feature.user.domain.model.UserRole
 import com.mozgobolt.feature.user.domain.model.VerifyEmailError
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.runBlocking
+import java.time.Instant
+import java.time.temporal.ChronoUnit
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
@@ -60,10 +62,23 @@ class UserServiceResendVerificationTest {
                     .single()
                     .rawToken
             val user = assertNotNull(harness.repository.findUser("user@example.com"))
+            val databaseNow = Instant.parse("2026-03-01T00:00:00Z")
+            harness.repository.databaseNow = databaseNow
 
             harness.service
                 .resendVerificationEmail(user.id)
                 .fold(onSuccess = {}, onError = { fail("expected success but got $it") })
+            val verificationExpirationHours =
+                harness.appConfig
+                    .email
+                    .verificationTokenExpirationHours
+            val expectedExpiry =
+                databaseNow.plus(verificationExpirationHours, ChronoUnit.HOURS)
+            val queuedExpiry =
+                harness.emailOutbox.verificationEmails
+                    .last()
+                    .expiresAt
+            assertEquals(expectedExpiry, queuedExpiry)
             val newToken =
                 harness.emailOutbox.verificationEmails
                     .last()

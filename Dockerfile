@@ -14,10 +14,11 @@ RUN groupadd --system --gid 10001 mozgobolt \
     && chown -R mozgobolt:mozgobolt /app
 
 COPY --from=build --chown=10001:10001 /workspace/build/install/mozgobolt/ /app/
+COPY --chown=10001:10001 docker/java.security /app/java.security
 
 ENV HOST=0.0.0.0 \
     PORT=8080 \
-    JAVA_TOOL_OPTIONS=-Duser.timezone=UTC
+    JAVA_TOOL_OPTIONS="-Duser.timezone=UTC -Djava.security.properties=/app/java.security"
 
 EXPOSE 8080
 USER 10001:10001

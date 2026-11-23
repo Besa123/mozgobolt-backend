@@ -9,6 +9,8 @@ import io.ktor.server.application.install
 import io.ktor.server.plugins.defaultheaders.DefaultHeaders
 
 fun Application.configureDefaultHeaders() {
+    val env = environment.config.propertyOrNull("ktor.environment")?.getString() ?: "local"
+
     install(DefaultHeaders) {
         header("Server", "")
         header("X-Powered-By", "")
@@ -16,7 +18,9 @@ fun Application.configureDefaultHeaders() {
         header("X-Frame-Options", "DENY")
         header("X-XSS-Protection", "0")
         header("Referrer-Policy", "no-referrer")
-        header("Strict-Transport-Security", "max-age=63072000; includeSubDomains; preload")
+        if (env == "production") {
+            header("Strict-Transport-Security", "max-age=63072000; includeSubDomains; preload")
+        }
         header(
             "Content-Security-Policy",
             "default-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'",
@@ -27,7 +31,7 @@ fun Application.configureDefaultHeaders() {
         header("Cross-Origin-Resource-Policy", "same-origin")
         header("Permissions-Policy", "camera=(), microphone=(), geolocation=(), interest-cohort=(), payment=()")
 
-        header("Cache-Control", "no-store")
+        header("Cache-Control", "no-store, private")
         header("X-Permitted-Cross-Domain-Policies", "none")
         header("X-DNS-Prefetch-Control", "off")
     }

@@ -13,16 +13,16 @@ import com.mozgobolt.feature.sync.domain.model.SyncPage
 interface SyncRepository {
     /** Persists a single entity change and returns its generated event. */
     suspend fun record(
-        userId: Int,
+        userId: Long,
         entityType: SyncEntityType,
-        entityId: Int,
+        entityId: Long,
         operation: SyncOperation,
         originDeviceId: String? = null,
     ): SyncEvent
 
     /** Loads a page of events after [cursor], returning at most [limit] rows. */
     suspend fun findSince(
-        userId: Int,
+        userId: Long,
         cursor: Long,
         limit: Int,
     ): SyncPage

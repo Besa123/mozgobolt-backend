@@ -5,51 +5,94 @@
 package com.mozgobolt.core.utility.functions
 
 import com.mozgobolt.core.domain.security.AccessTokenSessionValidator
+import com.mozgobolt.feature.user.service.SessionRevocationBus
 import kotlinx.coroutines.CompletableDeferred
-import kotlinx.coroutines.ExperimentalCoroutinesApi
-import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.test.advanceTimeBy
-import kotlinx.coroutines.test.runCurrent
-import kotlinx.coroutines.test.runTest
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import java.time.Duration
+import java.time.Instant
 import kotlin.test.Test
-import kotlin.test.assertEquals
+import kotlin.test.assertTrue
+import kotlin.time.Duration.Companion.minutes
 
-@OptIn(ExperimentalCoroutinesApi::class)
 class AccessTokenSessionStreamGuardTest {
     @Test
-    fun revokedSessionStopsAnAlreadyOpenStreamAtTheNextCheck() =
-        runTest {
-            var active = true
-            val validator = AccessTokenSessionValidator { _, _ -> active }
-            val received = mutableListOf<Int>()
-            val started = CompletableDeferred<Unit>()
-            val stream =
+    fun `stream terminates immediately on SessionRevocationBus notification without waiting for 30s recheck`() =
+        runBlocking {
+            val bus = SessionRevocationBus()
+            val validator =
+                object : AccessTokenSessionValidator {
+                    override suspend fun remainingValidity(
+                        userId: Long,
+                        familyId: String,
+                        expiresAt: Instant,
+                    ) = 15.minutes
+
+                    override fun revocationEventsFor(
+                        userId: Long,
+                        familyId: String,
+                    ): Flow<Unit> = bus.eventsFor(userId, familyId)
+                }
+
+            val subscribed = CompletableDeferred<Unit>()
+            val infiniteStream =
                 flow {
-                    emit(1)
-                    started.complete(Unit)
-                    awaitCancellation()
+                    subscribed.complete(Unit)
+                    while (true) {
+                        emit(1)
+                        kotlinx.coroutines.delay(50)
+                    }
                 }
 
-            val collector =
+            val collectorJob =
                 launch {
-                    stream.collectWhileAccessSessionActive(
+                    infiniteStream.collectWhileAccessSessionActive(
                         userId = 7,
-                        familyId = "family-7",
+                        familyId = "fam-1",
+                        accessTokenExpiresAt = Instant.now().plusSeconds(900),
                         validator = validator,
-                        recheckInterval = Duration.ofSeconds(1),
-                    ) { received += it }
+                        recheckInterval = Duration.ofSeconds(30),
+                    ) {}
                 }
-            runCurrent()
-            started.await()
-            active = false
-            advanceTimeBy(1_000)
-            runCurrent()
 
-            collector.join()
+            withTimeout(2_000) {
+                subscribed.await()
+                bus.notifyFamilyRevoked(userId = 7, familyId = "fam-1")
+                collectorJob.join()
+            }
+            assertTrue(collectorJob.isCompleted)
+        }
 
-            assertEquals(listOf(1), received)
+    @Test
+    fun `watcher coroutine is cancelled cleanly when stream completes normally`() =
+        runBlocking {
+            val bus = SessionRevocationBus()
+            val validator =
+                object : AccessTokenSessionValidator {
+                    override suspend fun remainingValidity(
+                        userId: Long,
+                        familyId: String,
+                        expiresAt: Instant,
+                    ) = 15.minutes
+
+                    override fun revocationEventsFor(
+                        userId: Long,
+                        familyId: String,
+                    ): Flow<Unit> = bus.eventsFor(userId, familyId)
+                }
+
+            withTimeout(2_000) {
+                flowOf(1, 2, 3).collectWhileAccessSessionActive(
+                    userId = 7,
+                    familyId = "fam-1",
+                    accessTokenExpiresAt = Instant.now().plusSeconds(900),
+                    validator = validator,
+                    recheckInterval = Duration.ofSeconds(30),
+                ) {}
+            }
         }
 }

@@ -4,16 +4,26 @@
 
 package com.mozgobolt.feature.proximityNotification.data.repository
 
+import com.mozgobolt.core.database.PostgresDatabaseClock
 import com.mozgobolt.feature.proximityNotification.data.database.ProximityNotificationsTable
+import com.mozgobolt.feature.proximityNotification.domain.ProximityChunkSequenceFence
+import com.mozgobolt.feature.proximityNotification.domain.ProximityNotificationClaimResult
 import com.mozgobolt.feature.proximityNotification.domain.ProximityNotificationRepository
+import com.mozgobolt.feature.proximityNotification.domain.ProximityPointSequenceFence
+import com.mozgobolt.feature.proximityNotification.domain.ProximitySequenceFence
+import com.mozgobolt.feature.proximityNotification.domain.ProximitySequenceFenceUpdate
+import com.mozgobolt.feature.proximityNotification.domain.model.ProximityAlertBatch
+import com.mozgobolt.feature.proximityNotification.domain.model.ProximityAlertPoint
 import com.mozgobolt.feature.proximityNotification.domain.model.ProximityNotificationCandidate
 import com.mozgobolt.feature.proximityNotification.domain.model.ProximityNotificationRecord
 import com.mozgobolt.feature.vehicle.data.database.VehiclesTable
+import com.mozgobolt.feature.vehicleAssignment.data.database.VehicleAssignmentsTable
 import org.jetbrains.exposed.v1.core.ResultRow
 import org.jetbrains.exposed.v1.core.and
 import org.jetbrains.exposed.v1.core.eq
 import org.jetbrains.exposed.v1.core.inList
 import org.jetbrains.exposed.v1.core.inSubQuery
+import org.jetbrains.exposed.v1.core.isNull
 import org.jetbrains.exposed.v1.core.lessEq
 import org.jetbrains.exposed.v1.core.or
 import org.jetbrains.exposed.v1.jdbc.batchInsert
@@ -21,6 +31,7 @@ import org.jetbrains.exposed.v1.jdbc.deleteWhere
 import org.jetbrains.exposed.v1.jdbc.insertIgnore
 import org.jetbrains.exposed.v1.jdbc.select
 import org.jetbrains.exposed.v1.jdbc.selectAll
+import org.jetbrains.exposed.v1.jdbc.transactions.TransactionManager
 import org.jetbrains.exposed.v1.jdbc.update
 import org.jetbrains.exposed.v1.jdbc.updateReturning
 import java.time.Instant
@@ -28,21 +39,30 @@ import java.time.Instant
 private const val MAX_LOCATION_IDS_PER_CLAIM_UPDATE = 500
 
 /**
- * Notification delivery uses single or batched claims so eligibility and cooldown updates remain
- * atomic for each buyer/location/vehicle triple. Batch claims must stay inside the caller's transaction.
+ * Telemetry transitions use sequence-fenced batch claims and exits inside the caller's transaction.
  * [recordEntryAttempted] remains an unconditional state write for callers that already own that decision.
  */
 class ProximityNotificationRepositoryI : ProximityNotificationRepository {
+    private sealed interface SequenceFenceReservation {
+        data class Accepted(
+            val sequenceFence: ProximitySequenceFence,
+        ) : SequenceFenceReservation
+
+        data object Stale : SequenceFenceReservation
+    }
+
+    override suspend fun currentDatabaseTime(): Instant = PostgresDatabaseClock.now()
+
     override suspend fun find(
-        buyerUserId: Int,
-        savedLocationId: Int,
-        vehicleId: Int,
+        buyerUserId: Long,
+        savedLocationId: Long,
+        vehicleId: Long,
     ): ProximityNotificationRecord? = findRow(buyerUserId, savedLocationId, vehicleId)?.toProximityNotificationRecord()
 
     override suspend fun recordEntryAttempted(
-        buyerUserId: Int,
-        savedLocationId: Int,
-        vehicleId: Int,
+        buyerUserId: Long,
+        savedLocationId: Long,
+        vehicleId: Long,
         attemptedAt: Instant,
     ): ProximityNotificationRecord {
         val insertedCount =
@@ -77,38 +97,20 @@ class ProximityNotificationRepositoryI : ProximityNotificationRepository {
             )
     }
 
-    override suspend fun claimEntryNotification(
-        buyerUserId: Int,
-        savedLocationId: Int,
-        vehicleId: Int,
-        attemptedAt: Instant,
-        cooldownCutoff: Instant,
-    ): Boolean {
-        val insertedCount =
-            ProximityNotificationsTable
-                .insertIgnore {
-                    it[ProximityNotificationsTable.buyerUserId] = buyerUserId
-                    it[ProximityNotificationsTable.savedLocationId] = savedLocationId
-                    it[ProximityNotificationsTable.vehicleId] = vehicleId
-                    it[ProximityNotificationsTable.currentlyInside] = true
-                    it[ProximityNotificationsTable.lastAttemptedAt] = attemptedAt
-                }.insertedCount
-        if (insertedCount > 0) return true
-
-        val existing = findRow(buyerUserId, savedLocationId, vehicleId, forUpdate = true) ?: return false
-
-        return updateEntryIfEligible(existing, attemptedAt, cooldownCutoff)
-    }
-
     override suspend fun claimEntryNotifications(
-        vehicleId: Int,
+        batch: ProximityAlertBatch,
+        point: ProximityAlertPoint,
         candidates: List<ProximityNotificationCandidate>,
         attemptedAt: Instant,
         cooldownCutoff: Instant,
-    ): Set<Int> {
-        if (candidates.isEmpty()) return emptySet()
+        sequenceFence: ProximitySequenceFence?,
+    ): ProximityNotificationClaimResult {
+        if (candidates.isEmpty()) return ProximityNotificationClaimResult.NoCandidates
+        if (reserveSequenceFence(batch, point, sequenceFence) is SequenceFenceReservation.Stale) {
+            return ProximityNotificationClaimResult.Stale
+        }
 
-        val claimedLocationIds = HashSet<Int>()
+        val claimedLocationIds = HashSet<Long>()
         // Candidate query order is unspecified; use a stable lock order for overlapping batches.
         val orderedCandidates = candidates.sortedBy(ProximityNotificationCandidate::savedLocationId)
         orderedCandidates.chunked(MAX_LOCATION_IDS_PER_CLAIM_UPDATE).forEach { chunk ->
@@ -120,7 +122,7 @@ class ProximityNotificationRepositoryI : ProximityNotificationRepository {
                 ) { candidate ->
                     this[ProximityNotificationsTable.buyerUserId] = candidate.buyerUserId
                     this[ProximityNotificationsTable.savedLocationId] = candidate.savedLocationId
-                    this[ProximityNotificationsTable.vehicleId] = vehicleId
+                    this[ProximityNotificationsTable.vehicleId] = batch.vehicleId
                     this[ProximityNotificationsTable.currentlyInside] = true
                     this[ProximityNotificationsTable.lastAttemptedAt] = attemptedAt
                 }
@@ -138,7 +140,7 @@ class ProximityNotificationRepositoryI : ProximityNotificationRepository {
                         .updateReturning(
                             returning = listOf(ProximityNotificationsTable.savedLocationId),
                             where = {
-                                (ProximityNotificationsTable.vehicleId eq vehicleId) and
+                                (ProximityNotificationsTable.vehicleId eq batch.vehicleId) and
                                     (ProximityNotificationsTable.savedLocationId inList existingLocationIds) and
                                     (
                                         (ProximityNotificationsTable.currentlyInside eq false) or
@@ -152,48 +154,119 @@ class ProximityNotificationRepositoryI : ProximityNotificationRepository {
                 claimedLocationIds.addAll(updatedLocationIds)
             }
         }
-        return claimedLocationIds
+        return ProximityNotificationClaimResult.Processed(claimedLocationIds)
     }
 
-    private fun updateEntryIfEligible(
-        existing: ResultRow,
-        attemptedAt: Instant,
-        cooldownCutoff: Instant,
-    ): Boolean {
-        val cooldownElapsed = !existing[ProximityNotificationsTable.lastAttemptedAt].isAfter(cooldownCutoff)
-        if (existing[ProximityNotificationsTable.currentlyInside] && !cooldownElapsed) return false
+    override suspend fun createChunkSequenceFence(
+        batch: ProximityAlertBatch,
+        points: List<ProximityAlertPoint>,
+    ): ProximityChunkSequenceFence =
+        ProximityChunkSequenceFence(
+            batch = batch,
+            points = points,
+            transactionIdentity = TransactionManager.current(),
+        )
 
-        val updated =
-            ProximityNotificationsTable.update(
-                where = { ProximityNotificationsTable.id eq existing[ProximityNotificationsTable.id] },
-            ) {
-                it[ProximityNotificationsTable.currentlyInside] = true
-                it[ProximityNotificationsTable.lastAttemptedAt] = attemptedAt
-            }
-        check(updated == 1) { "Locked notification row was not updated" }
-        return true
+    override suspend fun persistChunkSequenceFence(
+        batch: ProximityAlertBatch,
+        sequenceFence: ProximityChunkSequenceFence,
+    ): Boolean {
+        val transactionIdentity = TransactionManager.current()
+        if (!sequenceFence.matches(batch, transactionIdentity)) return false
+
+        val update = sequenceFence.pendingSequenceUpdate() ?: return true
+        return persistSequenceFenceUpdate(batch, update)
     }
 
     override suspend fun markOutside(
-        vehicleId: Int,
-        savedLocationIds: Collection<Int>,
-    ) {
-        if (savedLocationIds.isEmpty()) return
+        batch: ProximityAlertBatch,
+        point: ProximityAlertPoint,
+        savedLocationIds: Collection<Long>,
+        sequenceFence: ProximitySequenceFence?,
+    ): ProximitySequenceFence? {
+        if (savedLocationIds.isEmpty()) return null
+        val acceptedFence =
+            when (val reservation = reserveSequenceFence(batch, point, sequenceFence)) {
+                is SequenceFenceReservation.Accepted -> reservation.sequenceFence
+                SequenceFenceReservation.Stale -> return null
+            }
 
         ProximityNotificationsTable.update(
             where = {
-                (ProximityNotificationsTable.vehicleId eq vehicleId) and
+                (ProximityNotificationsTable.vehicleId eq batch.vehicleId) and
                     (ProximityNotificationsTable.savedLocationId inList savedLocationIds) and
                     (ProximityNotificationsTable.currentlyInside eq true)
             },
         ) {
             it[ProximityNotificationsTable.currentlyInside] = false
         }
+        return acceptedFence
     }
 
+    private suspend fun reserveSequenceFence(
+        batch: ProximityAlertBatch,
+        point: ProximityAlertPoint,
+        sequenceFence: ProximitySequenceFence?,
+    ): SequenceFenceReservation {
+        val transactionIdentity = TransactionManager.current()
+        val chunkFence =
+            (sequenceFence as? ProximityChunkSequenceFence)
+                ?.takeIf { it.matches(batch, transactionIdentity) }
+        if (chunkFence != null) {
+            if (!chunkFence.canProcess(point)) return SequenceFenceReservation.Stale
+            if (chunkFence.requiresInitialSequenceFence) {
+                if (!advanceProximitySequenceIfCurrent(batch, point)) return SequenceFenceReservation.Stale
+            }
+            return SequenceFenceReservation.Accepted(chunkFence)
+        }
+
+        val pointFence =
+            (sequenceFence as? ProximityPointSequenceFence)
+                ?.takeIf { it.matches(batch, point, transactionIdentity) }
+        if (pointFence != null) return SequenceFenceReservation.Accepted(pointFence)
+        if (!advanceProximitySequenceIfCurrent(batch, point)) return SequenceFenceReservation.Stale
+
+        return SequenceFenceReservation.Accepted(
+            ProximityPointSequenceFence(batch, point, transactionIdentity),
+        )
+    }
+
+    private fun persistSequenceFenceUpdate(
+        batch: ProximityAlertBatch,
+        update: ProximitySequenceFenceUpdate,
+    ): Boolean =
+        VehicleAssignmentsTable.update(
+            where = {
+                (VehicleAssignmentsTable.id eq batch.assignmentId) and
+                    (VehicleAssignmentsTable.vehicleId eq batch.vehicleId) and
+                    VehicleAssignmentsTable.endedAt.isNull() and
+                    (VehicleAssignmentsTable.lastLocationSequence eq batch.latestReservedLocationSequence) and
+                    (VehicleAssignmentsTable.lastProximitySequence eq update.expectedSequence)
+            },
+        ) {
+            it[VehicleAssignmentsTable.lastProximitySequence] = update.highestSuccessfulSequence
+        } == 1
+
+    private fun advanceProximitySequenceIfCurrent(
+        batch: ProximityAlertBatch,
+        point: ProximityAlertPoint,
+    ): Boolean =
+        // The assignment row is the shared serialization point for all nodes processing this shift.
+        VehicleAssignmentsTable.update(
+            where = {
+                (VehicleAssignmentsTable.id eq batch.assignmentId) and
+                    (VehicleAssignmentsTable.vehicleId eq batch.vehicleId) and
+                    VehicleAssignmentsTable.endedAt.isNull() and
+                    (VehicleAssignmentsTable.lastLocationSequence eq batch.latestReservedLocationSequence) and
+                    (VehicleAssignmentsTable.lastProximitySequence lessEq point.locationSequence)
+            },
+        ) {
+            it[VehicleAssignmentsTable.lastProximitySequence] = point.locationSequence
+        } == 1
+
     override suspend fun deleteForUserAndCompany(
-        buyerUserId: Int,
-        companyId: Int,
+        buyerUserId: Long,
+        companyId: Long,
     ): Int {
         val companyVehicleIds =
             VehiclesTable
@@ -206,9 +279,9 @@ class ProximityNotificationRepositoryI : ProximityNotificationRepository {
     }
 
     private fun findRow(
-        buyerUserId: Int,
-        savedLocationId: Int,
-        vehicleId: Int,
+        buyerUserId: Long,
+        savedLocationId: Long,
+        vehicleId: Long,
         forUpdate: Boolean = false,
     ): ResultRow? =
         ProximityNotificationsTable

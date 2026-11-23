@@ -1,0 +1,6 @@
+# Security disclosure policy for MozgoBolt backend (RFC 9116)
+# Update Contact, Canonical, and Expires prior to production launch and rotate Expires annually.
+Contact: mailto:security@mozgobolt.com
+Expires: 2027-12-01T00:00:00Z
+Preferred-Languages: hu, en
+Canonical: https://api.mozgobolt.com/.well-known/security.txt

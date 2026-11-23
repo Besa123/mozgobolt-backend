@@ -7,11 +7,15 @@
 
 package com.mozgobolt.core.modules
 
+import com.mozgobolt.core.data.security.Ed25519KeyCodec
+import com.mozgobolt.core.data.validator.StandardEmailValidator
 import kotlinx.serialization.Serializable
 import java.net.URI
+import java.util.Locale
 
 private const val PRODUCTION_ENVIRONMENT = "production"
 private const val MIN_PRODUCTION_SECRET_BYTES = 32
+private const val DEFAULT_FROM_ADDRESS = "noreply@example.com"
 
 @Suppress("HardcodedCredentials") // This is a known placeholder checked to prevent accidental production use.
 private const val EXAMPLE_SECRET_PLACEHOLDER = "change-me-to-a-long-random-string"
@@ -29,6 +33,7 @@ data class AppConfig(
     val objectStorage: ObjectStorage = ObjectStorage(),
     val sentry: Sentry = Sentry(),
     val push: Push = Push(),
+    val pubNub: PubNub = PubNub(),
     val redis: Redis = Redis(),
     val runtimeCapacity: RuntimeCapacityConfig = RuntimeCapacityConfig(),
     val metrics: Metrics = Metrics(),
@@ -38,11 +43,22 @@ data class AppConfig(
         val url: String,
         val user: String,
         val password: String,
+        val directUrl: String = "",
+        val migrationUser: String = "",
+        val migrationPassword: String = "",
+        val statementTimeoutMs: Int = 15_000,
+        val lockTimeoutMs: Int = 3_000,
+        val idleInTransactionTimeoutMs: Int = 30_000,
+        val transactionTimeoutMs: Int = 60_000,
     )
 
     @Serializable
     data class Jwt(
-        val secret: String,
+        val keyId: String = "v1",
+        val privateKey: String = "",
+        val publicKey: String = "",
+        val verificationPublicKeys: String = "",
+        val secret: String = "",
         val issuer: String,
         val audience: String,
         val accessTokenExpiration: Long = 15,
@@ -53,6 +69,14 @@ data class AppConfig(
     data class Security(
         val passwordPepper: String,
         val shouldCheckPasswordBreach: Boolean = true,
+        val emailOutboxKeyId: String = "v1",
+        val emailOutboxKey: String = "",
+        val emailOutboxPreviousKeys: String = "",
+        val tokenHmacKey: String = "",
+        val rateLimitHmacKey: String = "",
+        val idempotencyHmacKey: String = "",
+        val paginationCursorKey: String = "",
+        val trustedProxies: String = "",
     )
 
     @Serializable
@@ -72,7 +96,7 @@ data class AppConfig(
     data class Media(
         val localStorageDirectory: String = "./data/vehicle-images",
         val maxImageDimensionPixels: Int = 2048,
-        val maxImagePixelCount: Long = 40_000_000,
+        val maxImagePixelCount: Long = 16_000_000L,
         val jpegQuality: Float = 0.85f,
     )
 
@@ -104,6 +128,7 @@ data class AppConfig(
     @Serializable
     data class Metrics(
         val enabled: Boolean = false,
+        val authToken: String = "",
     )
 
     /** [serviceAccountJson] is the raw JSON content of a Firebase service-account key, never a
@@ -114,6 +139,15 @@ data class AppConfig(
     data class Push(
         val enabled: Boolean = false,
         val serviceAccountJson: String = "",
+    )
+
+    @Serializable
+    data class PubNub(
+        val enabled: Boolean = false,
+        val publishKey: String = "",
+        val subscribeKey: String = "",
+        /** Server-only secret used for PubNub Access Manager and opaque user-channel derivation. */
+        val secretKey: String = "",
     )
 
     /** Blank [url] (the default) means single-instance mode: every real-time hub falls back to a
@@ -136,42 +170,303 @@ fun AppConfig.validateForEnvironment(environment: String) {
     require(runtimeCapacity.imageProcessingConcurrency > 0) {
         "IMAGE_PROCESSING_CONCURRENCY must be greater than zero"
     }
+    database.validateTimeoutsAndMigrationCredentials()
+
+    if (pubNub.enabled) {
+        require(pubNub.publishKey.isNotBlank()) { "PUBNUB_PUBLISH_KEY must be set when PubNub sync is enabled" }
+        require(pubNub.subscribeKey.isNotBlank()) { "PUBNUB_SUBSCRIBE_KEY must be set when PubNub sync is enabled" }
+        require(pubNub.secretKey.isNotBlank()) { "PUBNUB_SECRET_KEY must be set when PubNub sync is enabled" }
+    }
 
     if (environment != PRODUCTION_ENVIRONMENT) return
 
-    require(jwt.secret.isProductionSecret()) {
-        "JWT_SECRET must be a non-placeholder value of at least $MIN_PRODUCTION_SECRET_BYTES bytes in production"
-    }
-    require(security.passwordPepper.isProductionSecret()) {
-        "PASSWORD_PEPPER must be a non-placeholder value of at least $MIN_PRODUCTION_SECRET_BYTES bytes in production"
-    }
-    require(jwt.secret != security.passwordPepper) {
-        "JWT_SECRET and PASSWORD_PEPPER must be different values in production"
-    }
-    require(security.shouldCheckPasswordBreach) {
-        "PASSWORD_BREACH_CHECK_ENABLED must be true in production"
-    }
+    database.validateProductionSsl()
+    jwt.validateProductionKeys()
+    ProductionConfigValidator.validateSecurity(
+        security = security,
+        jwt = jwt,
+        metrics = metrics,
+        hasRedis = redis.url.isNotBlank(),
+    )
     require(clamAv.enabled) {
         "CLAMAV_ENABLED must be true in production for vehicle-picture uploads"
     }
-
-    val uri = URI.create(baseUrl)
-    require(
-        uri.scheme.equals("https", ignoreCase = true) &&
-            !uri.host.isNullOrBlank() &&
-            uri.userInfo == null &&
-            uri.query == null &&
-            uri.fragment == null,
-    ) {
+    ProductionConfigValidator.validateRedis(redis)
+    require(ProductionConfigValidator.isStrictHttpsUrl(baseUrl)) {
         "APP_BASE_URL must be an absolute HTTPS URL without credentials, query, or fragment in production"
+    }
+    val baseHost = requireNotNull(URI.create(baseUrl).host).lowercase(Locale.ROOT)
+    ProductionConfigValidator.validateObjectStorage(objectStorage)
+    ProductionConfigValidator.validateEmail(email = email, baseHost = baseHost)
+    val corsHosts = cors.hosts()
+    require(cors.allowedHosts.isNotBlank() && corsHosts.isNotEmpty()) {
+        "CORS_ALLOWED_HOSTS must not be blank in production"
+    }
+    require(corsHosts.all { host -> '*' !in host && "://" !in host }) {
+        "CORS_ALLOWED_HOSTS entries must be hostnames without '*' wildcards or '://' schemes in production"
     }
 }
 
+private object ProductionConfigValidator {
+    private val emailValidator = StandardEmailValidator()
+
+    fun validateSecurity(
+        security: AppConfig.Security,
+        jwt: AppConfig.Jwt,
+        metrics: AppConfig.Metrics,
+        hasRedis: Boolean,
+    ) {
+        requireProductionSecret("PASSWORD_PEPPER", security.passwordPepper)
+        validateEmailOutboxKeys(security)
+        requireProductionSecret("TOKEN_HMAC_KEY", security.tokenHmacKey)
+        requireProductionSecret("IDEMPOTENCY_HMAC_KEY", security.idempotencyHmacKey)
+        requireProductionSecret("PAGINATION_CURSOR_KEY", security.paginationCursorKey)
+        if (hasRedis) {
+            requireProductionSecret("RATE_LIMIT_HMAC_KEY", security.rateLimitHmacKey)
+        }
+        if (metrics.enabled) {
+            requireProductionSecret("METRICS_AUTH_TOKEN", metrics.authToken)
+            require(metrics.authToken.none(Char::isWhitespace)) {
+                "METRICS_AUTH_TOKEN must not contain whitespace in production"
+            }
+        }
+
+        val distinctSecrets =
+            buildList {
+                add("JWT_PRIVATE_KEY" to jwt.privateKey)
+                add("PASSWORD_PEPPER" to security.passwordPepper)
+                add("EMAIL_OUTBOX_KEY" to security.emailOutboxKey)
+                add("TOKEN_HMAC_KEY" to security.tokenHmacKey)
+                add("IDEMPOTENCY_HMAC_KEY" to security.idempotencyHmacKey)
+                add("PAGINATION_CURSOR_KEY" to security.paginationCursorKey)
+                if (hasRedis) add("RATE_LIMIT_HMAC_KEY" to security.rateLimitHmacKey)
+                if (metrics.enabled) add("METRICS_AUTH_TOKEN" to metrics.authToken)
+            }
+        val uniqueValues = distinctSecrets.map { it.second }.toSet()
+        require(uniqueValues.size == distinctSecrets.size) {
+            "Production cryptographic secrets (${distinctSecrets.joinToString { it.first }}) must all be distinct"
+        }
+        require(security.shouldCheckPasswordBreach) {
+            "PASSWORD_BREACH_CHECK_ENABLED must be true in production"
+        }
+    }
+
+    fun validateEmailOutboxKeys(security: AppConfig.Security) {
+        requireProductionSecret("EMAIL_OUTBOX_KEY", security.emailOutboxKey)
+        require(
+            security.emailOutboxKeyId.isNotBlank() &&
+                security.emailOutboxKeyId.trim() == security.emailOutboxKeyId &&
+                ':' !in security.emailOutboxKeyId,
+        ) {
+            "EMAIL_OUTBOX_KEY_ID must not be blank, contain ':', or have leading/trailing whitespace in production"
+        }
+        if (security.emailOutboxPreviousKeys.isNotBlank()) {
+            val previousKeys = security.parsedEmailOutboxPreviousKeys()
+            previousKeys.forEach { (kid, secret) ->
+                requireProductionSecret("EMAIL_OUTBOX_PREVIOUS_KEYS[$kid]", secret)
+            }
+            val existingForActiveKid = previousKeys[security.emailOutboxKeyId]
+            require(existingForActiveKid == null || existingForActiveKid == security.emailOutboxKey) {
+                "EMAIL_OUTBOX_PREVIOUS_KEYS entry for '${security.emailOutboxKeyId}' conflicts with EMAIL_OUTBOX_KEY"
+            }
+        }
+    }
+
+    fun validateRedis(redis: AppConfig.Redis) {
+        if (redis.url.isBlank()) return
+        val uri = parseUriOrNull(redis.url)
+        val isRedissHost =
+            uri != null &&
+                uri.scheme.equals("rediss", ignoreCase = true) &&
+                !uri.host.isNullOrBlank()
+        require(isRedissHost) {
+            "REDIS_URL must be a valid rediss:// URI with a non-blank host in production"
+        }
+        val hasDisabledPeerVerify =
+            requireNotNull(uri)
+                .rawQuery
+                .orEmpty()
+                .split('&')
+                .any { param ->
+                    val name = param.substringBefore('=')
+                    val value = param.substringAfter('=', missingDelimiterValue = "")
+                    val isDisabledValue =
+                        value.equals("false", ignoreCase = true) ||
+                            value.equals("none", ignoreCase = true)
+                    name.equals("verifyPeer", ignoreCase = true) && isDisabledValue
+                }
+        require(!hasDisabledPeerVerify) {
+            "REDIS_URL must not disable TLS peer verification (verifyPeer) in production"
+        }
+    }
+
+    fun validateObjectStorage(objectStorage: AppConfig.ObjectStorage) {
+        if (!objectStorage.enabled) return
+        require(isStrictHttpsUrl(objectStorage.endpoint)) {
+            "OBJECT_STORAGE_ENDPOINT must be an absolute HTTPS URL without credentials, query, or fragment " +
+                "in production"
+        }
+        require(objectStorage.bucket.isNotBlank()) {
+            "OBJECT_STORAGE_BUCKET must be configured when object storage is enabled in production"
+        }
+        require(objectStorage.accessKeyId.isNotBlank()) {
+            "OBJECT_STORAGE_ACCESS_KEY_ID must be configured when object storage is enabled in production"
+        }
+        require(objectStorage.secretAccessKey.isNotBlank()) {
+            "OBJECT_STORAGE_SECRET_ACCESS_KEY must be configured when object storage is enabled in production"
+        }
+    }
+
+    fun validateEmail(
+        email: AppConfig.Email,
+        baseHost: String,
+    ) {
+        val trimmed = email.fromAddress.trim()
+        require(trimmed.isNotEmpty()) { "EMAIL_FROM_ADDRESS must not be blank in production" }
+        val normalized = emailValidator.normalize(trimmed)
+        require(normalized != DEFAULT_FROM_ADDRESS) {
+            "EMAIL_FROM_ADDRESS must not use placeholder '$DEFAULT_FROM_ADDRESS' in production"
+        }
+        require(emailValidator.isValid(normalized)) {
+            "EMAIL_FROM_ADDRESS must be a valid email address in production"
+        }
+        val emailDomain = normalized.substringAfter('@')
+        val isFirstParty =
+            emailDomain == baseHost ||
+                emailDomain.endsWith(".$baseHost") ||
+                baseHost.endsWith(".$emailDomain")
+        require(isFirstParty) {
+            "EMAIL_FROM_ADDRESS domain '$emailDomain' must match APP_BASE_URL host '$baseHost' in production"
+        }
+    }
+
+    fun isStrictHttpsUrl(rawUrl: String): Boolean {
+        if (rawUrl.isBlank()) return false
+        val uri = parseUriOrNull(rawUrl) ?: return false
+        val isHttpsWithHost = uri.scheme.equals("https", ignoreCase = true) && !uri.host.isNullOrBlank()
+        val hasNoExtras = uri.userInfo == null && uri.query == null && uri.fragment == null
+        return isHttpsWithHost && hasNoExtras
+    }
+}
+
+private fun requireProductionSecret(
+    envName: String,
+    value: String,
+) {
+    require(value.isProductionSecret()) {
+        "$envName must be a non-placeholder value of at least $MIN_PRODUCTION_SECRET_BYTES bytes in production"
+    }
+}
+
+private fun parseUriOrNull(rawUrl: String): URI? =
+    try {
+        URI.create(rawUrl)
+    } catch (_: IllegalArgumentException) {
+        null
+    }
+
+private fun AppConfig.Jwt.validateProductionKeys() {
+    require(keyId.isNotBlank() && keyId.trim() == keyId) {
+        "JWT_KEY_ID must not be blank or have leading/trailing whitespace in production"
+    }
+    require(privateKey.isNotBlank()) { "JWT_PRIVATE_KEY must be configured in production" }
+    require(publicKey.isNotBlank()) { "JWT_PUBLIC_KEY must be configured in production" }
+    val decodedPrivateKey = Ed25519KeyCodec.decodePrivateKey(privateKey)
+    val decodedPublicKey = Ed25519KeyCodec.decodePublicKey(publicKey)
+    require(Ed25519KeyCodec.verifyKeyPairMatch(decodedPrivateKey, decodedPublicKey)) {
+        "JWT_PRIVATE_KEY and JWT_PUBLIC_KEY do not form a matching Ed25519 keypair"
+    }
+    if (verificationPublicKeys.isNotBlank()) {
+        val parsedKeys = Ed25519KeyCodec.parseVerificationPublicKeys(verificationPublicKeys)
+        val existingForActiveKid = parsedKeys[keyId]
+        require(
+            existingForActiveKid == null ||
+                existingForActiveKid.encoded.contentEquals(decodedPublicKey.encoded),
+        ) {
+            "JWT_VERIFICATION_PUBLIC_KEYS entry for '$keyId' conflicts with JWT_PUBLIC_KEY"
+        }
+    }
+}
+
+private fun AppConfig.Database.validateTimeoutsAndMigrationCredentials() {
+    require(statementTimeoutMs > 0) {
+        "DB_STATEMENT_TIMEOUT_MS must be greater than zero"
+    }
+    require(lockTimeoutMs > 0) {
+        "DB_LOCK_TIMEOUT_MS must be greater than zero"
+    }
+    require(idleInTransactionTimeoutMs > 0) {
+        "DB_IDLE_IN_TRANSACTION_TIMEOUT_MS must be greater than zero"
+    }
+    require(transactionTimeoutMs > 0) {
+        "DB_TRANSACTION_TIMEOUT_MS must be greater than zero"
+    }
+    require(migrationUser.isBlank() == migrationPassword.isBlank()) {
+        "DB_MIGRATION_USER and DB_MIGRATION_PASSWORD must either both be set or both be blank"
+    }
+}
+
+private fun AppConfig.Database.validateProductionSsl() {
+    require(url.hasSslVerifyFullParam()) {
+        "DB_URL must include query parameter sslmode=verify-full in production"
+    }
+    if (directUrl.isNotBlank()) {
+        require(directUrl.hasSslVerifyFullParam()) {
+            "DB_DIRECT_URL must include query parameter sslmode=verify-full when set in production"
+        }
+    }
+}
+
+private fun String.hasSslVerifyFullParam(): Boolean {
+    val query = substringAfter('?', missingDelimiterValue = "").substringBefore('#')
+    if (query.isBlank()) return false
+    val sslModes =
+        query
+            .split('&')
+            .mapNotNull { param ->
+                val separatorIndex = param.indexOf('=')
+                if (separatorIndex <= 0) {
+                    null
+                } else {
+                    val key = param.substring(0, separatorIndex)
+                    val value = param.substring(separatorIndex + 1)
+                    value.takeIf { key.equals("sslmode", ignoreCase = true) }
+                }
+            }
+    return sslModes.isNotEmpty() && sslModes.all { it.equals("verify-full", ignoreCase = true) }
+}
+
 private fun String.isProductionSecret(): Boolean =
-    this != EXAMPLE_SECRET_PLACEHOLDER && encodeToByteArray().size >= MIN_PRODUCTION_SECRET_BYTES
+    isNotBlank() &&
+        this != EXAMPLE_SECRET_PLACEHOLDER &&
+        trim().encodeToByteArray().size >= MIN_PRODUCTION_SECRET_BYTES
+
+fun AppConfig.Database.effectiveDirectUrl(): String = directUrl.ifBlank { url }
+
+fun AppConfig.Database.effectiveMigrationUser(): String = migrationUser.ifBlank { user }
+
+fun AppConfig.Database.effectiveMigrationPassword(): String = migrationPassword.ifBlank { password }
 
 fun AppConfig.Cors.hosts(): List<String> =
     allowedHosts
         .split(",")
         .map { it.trim() }
         .filter { it.isNotBlank() }
+
+fun AppConfig.Security.parsedEmailOutboxPreviousKeys(): Map<String, String> {
+    if (emailOutboxPreviousKeys.isBlank()) return emptyMap()
+    val keys = linkedMapOf<String, String>()
+    for (rawEntry in emailOutboxPreviousKeys.split(',')) {
+        val entry = rawEntry.trim()
+        require(entry.isNotBlank()) { "EMAIL_OUTBOX_PREVIOUS_KEYS entry must not be blank" }
+        val separatorIndex = entry.indexOf('=')
+        require(separatorIndex > 0) { "Invalid EMAIL_OUTBOX_PREVIOUS_KEYS entry; expected kid=secret" }
+        val kid = entry.substring(0, separatorIndex).trim()
+        val secret = entry.substring(separatorIndex + 1).trim()
+        require(kid.isNotBlank() && ':' !in kid) { "Invalid EMAIL_OUTBOX_PREVIOUS_KEYS key ID '$kid'" }
+        require(secret.isNotBlank()) { "EMAIL_OUTBOX_PREVIOUS_KEYS secret for '$kid' must not be blank" }
+        require(kid !in keys) { "Duplicate EMAIL_OUTBOX_PREVIOUS_KEYS key ID '$kid'" }
+        keys[kid] = secret
+    }
+    return keys.toMap()
+}

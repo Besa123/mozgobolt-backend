@@ -11,11 +11,11 @@ import kotlinx.coroutines.flow.Flow
 interface SyncEventHub {
     /** Publishes a hint that the user's change log has advanced. */
     fun publish(
-        userId: Int,
+        userId: Long,
         eventId: Long,
         originDeviceId: String? = null,
     )
 
     /** Subscribes to sync hints for one user. */
-    fun subscribe(userId: Int): Flow<SyncHint>
+    fun subscribe(userId: Long): Flow<SyncHint>
 }

@@ -4,109 +4,77 @@
 
 package com.mozgobolt.core.utility
 
-import kotlinx.coroutines.async
-import kotlinx.coroutines.channels.BufferOverflow
-import kotlinx.coroutines.flow.MutableSharedFlow
-import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
-import kotlinx.coroutines.yield
-import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicInteger
 import kotlin.test.Test
 import kotlin.test.assertEquals
-import kotlin.test.assertFalse
-import kotlin.test.assertTrue
+import kotlin.test.assertFailsWith
+import kotlin.time.Duration
+import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.Duration.Companion.seconds
 
 private val TEST_AWAIT_TIMEOUT = 2.seconds
 
-private fun newFlow() =
-    MutableSharedFlow<String>(replay = 0, extraBufferCapacity = 8, onBufferOverflow = BufferOverflow.DROP_OLDEST)
-
 class IdleSharedFlowSweeperTest {
     @Test
-    fun `a flow with an active subscriber survives a sweep`() =
-        runBlocking {
-            val flows = ConcurrentHashMap<String, MutableSharedFlow<String>>()
-            val flow = newFlow()
-            flows["key"] = flow
-            val sweeper = IdleSharedFlowSweeper(flows, ApplicationBackgroundScope())
-
-            val collected = async { withTimeout(TEST_AWAIT_TIMEOUT) { flow.first() } }
-            yield() // one collector, one flow — a single scheduler turn is enough to attach.
-
-            sweeper.sweepOnce()
-            assertTrue(flows.containsKey("key"))
-
-            // Prove the surviving entry is still the live thing, not just present-but-dead:
-            // a fresh emission must still reach the collector that attached before the sweep.
-            flow.tryEmit("still here")
-            assertEquals("still here", collected.await())
+    fun `nonpositive and infinite sweep intervals are rejected`() {
+        val scope = ApplicationBackgroundScope()
+        try {
+            assertFailsWith<IllegalArgumentException> {
+                IdleSharedFlowSweeper(scope, sweep = {}, sweepInterval = Duration.ZERO)
+            }
+            assertFailsWith<IllegalArgumentException> {
+                IdleSharedFlowSweeper(scope, sweep = {}, sweepInterval = Duration.INFINITE)
+            }
+        } finally {
+            scope.cancel()
         }
-
-    @Test
-    fun `a flow with zero subscribers is evicted by a sweep`() {
-        val flows = ConcurrentHashMap<String, MutableSharedFlow<String>>()
-        flows["key"] = newFlow()
-        val sweeper = IdleSharedFlowSweeper(flows, ApplicationBackgroundScope())
-
-        sweeper.sweepOnce()
-
-        assertFalse(flows.containsKey("key"))
     }
 
     @Test
-    fun `sweeping an empty map is a safe no-op`() {
-        val flows = ConcurrentHashMap<String, MutableSharedFlow<String>>()
-        val sweeper = IdleSharedFlowSweeper(flows, ApplicationBackgroundScope())
-
-        sweeper.sweepOnce()
-
-        assertTrue(flows.isEmpty())
-    }
-
-    @Test
-    fun `additional maintenance runs after every sweep`() {
-        var additionalSweepCount = 0
+    fun `sweep once invokes the registry cleanup`() {
+        val scope = ApplicationBackgroundScope()
+        val sweepCount = AtomicInteger()
         val sweeper =
             IdleSharedFlowSweeper(
-                flows = ConcurrentHashMap<String, MutableSharedFlow<String>>(),
-                backgroundScope = ApplicationBackgroundScope(),
-                additionalSweep = { additionalSweepCount++ },
+                backgroundScope = scope,
+                sweep = { sweepCount.incrementAndGet() },
             )
 
         repeat(2) { sweeper.sweepOnce() }
 
-        assertEquals(2, additionalSweepCount)
+        assertEquals(2, sweepCount.get())
+        scope.cancel()
     }
 
     @Test
-    fun `repeated sweeps never evict a flow that keeps a subscriber attached the whole time`() =
+    fun `periodic sweeping stops when the sweeper is stopped`() =
         runBlocking {
-            val flows = ConcurrentHashMap<String, MutableSharedFlow<String>>()
-            val flow = newFlow()
-            flows["key"] = flow
-            val sweeper = IdleSharedFlowSweeper(flows, ApplicationBackgroundScope())
+            val scope = ApplicationBackgroundScope()
+            val sweepCount = AtomicInteger()
+            val sweeper =
+                IdleSharedFlowSweeper(
+                    backgroundScope = scope,
+                    sweep = { sweepCount.incrementAndGet() },
+                    sweepInterval = 20.milliseconds,
+                )
 
-            val collected = async { withTimeout(TEST_AWAIT_TIMEOUT) { flow.first() } }
-            yield()
+            try {
+                sweeper.start()
+                withTimeout(TEST_AWAIT_TIMEOUT) {
+                    while (sweepCount.get() < 2) delay(5.milliseconds)
+                }
 
-            repeat(3) { sweeper.sweepOnce() }
-            assertTrue(flows.containsKey("key"))
+                sweeper.stop()
+                val countAtStop = sweepCount.get()
+                delay(100.milliseconds)
 
-            flow.tryEmit("value")
-            assertEquals("value", collected.await())
+                assertEquals(countAtStop, sweepCount.get())
+            } finally {
+                sweeper.stop()
+                scope.cancelAndJoin()
+            }
         }
-
-    @Test
-    fun `an idle flow is evicted while an unrelated key's idle flow is independently evicted too`() {
-        val flows = ConcurrentHashMap<String, MutableSharedFlow<String>>()
-        flows["a"] = newFlow()
-        flows["b"] = newFlow()
-        val sweeper = IdleSharedFlowSweeper(flows, ApplicationBackgroundScope())
-
-        sweeper.sweepOnce()
-
-        assertTrue(flows.isEmpty())
-    }
 }

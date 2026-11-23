@@ -36,32 +36,31 @@ class VehicleAssignmentRoutesTest {
     private class FakeVehicleAssignmentService : VehicleAssignmentService {
         var linkResult: AppResult<VehicleAssignment, VehicleAssignmentError> =
             AppResult.Success(
-                VehicleAssignment(id = 1, vehicleId = 10, vendorUserId = 42, startedAt = Instant.EPOCH),
+                VehicleAssignment(id = 1L, vehicleId = 10L, vendorUserId = 42L, startedAt = Instant.EPOCH),
             )
         var unlinkResult: AppResult<Unit, VehicleAssignmentError> = AppResult.Success(Unit)
         var endActiveAssignmentResult: AppResult<Unit, VehicleAssignmentError> = AppResult.Success(Unit)
-        val linkCalls = mutableListOf<Pair<Int, Int>>()
+        val linkCalls = mutableListOf<Pair<Long, Long>>()
+        val linkSessionFamilyIds = mutableListOf<String>()
         val locationSharingChoices = mutableListOf<Boolean>()
-        val unlinkCalls = mutableListOf<Pair<Int, Int>>()
-        val endActiveAssignmentCalls = mutableListOf<Pair<Int, Int>>()
+        val expectedCurrentAssignmentIds = mutableListOf<Long?>()
+        val unlinkCalls = mutableListOf<Pair<Long, Long>>()
+        val endActiveAssignmentCalls = mutableListOf<Pair<Long, Long>>()
         var activeAssignment: ActiveVehicleAssignment? = null
-        val activeAssignmentLookups = mutableListOf<Int>()
+        var activeSessionFamilyId = "test-family"
+        val activeAssignmentLookups = mutableListOf<Long>()
 
         override suspend fun link(
-            vendorUserId: Int,
-            vehicleId: Int,
-        ): AppResult<VehicleAssignment, VehicleAssignmentError> {
-            linkCalls += vendorUserId to vehicleId
-            return linkResult
-        }
-
-        override suspend fun link(
-            vendorUserId: Int,
-            vehicleId: Int,
+            vendorUserId: Long,
+            vehicleId: Long,
+            sessionFamilyId: String,
             shareLocationWithCustomers: Boolean,
+            expectedCurrentAssignmentId: Long?,
         ): AppResult<VehicleAssignment, VehicleAssignmentError> {
             locationSharingChoices += shareLocationWithCustomers
+            expectedCurrentAssignmentIds += expectedCurrentAssignmentId
             linkCalls += vendorUserId to vehicleId
+            linkSessionFamilyIds += sessionFamilyId
             return when (val result = linkResult) {
                 is AppResult.Success -> {
                     AppResult.Success(
@@ -78,41 +77,46 @@ class VehicleAssignmentRoutesTest {
         }
 
         override suspend fun unlink(
-            vendorUserId: Int,
-            vehicleId: Int,
+            vendorUserId: Long,
+            vehicleId: Long,
         ): AppResult<Unit, VehicleAssignmentError> {
             unlinkCalls += vendorUserId to vehicleId
             return unlinkResult
         }
 
         override suspend fun endActiveAssignment(
-            adminUserId: Int,
-            vehicleId: Int,
+            adminUserId: Long,
+            vehicleId: Long,
         ): AppResult<Unit, VehicleAssignmentError> {
             endActiveAssignmentCalls += adminUserId to vehicleId
             return endActiveAssignmentResult
         }
 
         override suspend fun endActiveAssignmentForVendorInCompany(
-            vendorUserId: Int,
-            companyId: Int,
+            vendorUserId: Long,
+            companyId: Long,
         ) = error("not exercised by this test")
 
-        override suspend fun endAllActiveAssignmentsForCompany(companyId: Int) = error("not exercised by this test")
+        override suspend fun endAllActiveAssignmentsForCompany(companyId: Long) = error("not exercised by this test")
 
-        override suspend fun findAllForCompany(companyId: Int) = error("not exercised by this test")
+        override suspend fun findAllForCompany(companyId: Long) = error("not exercised by this test")
 
         override fun notifyEndedAssignments(assignments: List<VehicleAssignment>) = Unit
 
-        override suspend fun findActiveForVendor(vendorUserId: Int): VehicleAssignment? =
+        override suspend fun findActiveForVendor(vendorUserId: Long): VehicleAssignment? =
             error("not exercised by this test")
 
-        override suspend fun findActiveDetailsForVendor(vendorUserId: Int): ActiveVehicleAssignment? {
+        override suspend fun findActiveDetailsForVendor(
+            vendorUserId: Long,
+            sessionFamilyId: String?,
+        ): ActiveVehicleAssignment? {
             activeAssignmentLookups += vendorUserId
-            return activeAssignment
+            return activeAssignment?.copy(
+                canSubmitTelemetry = sessionFamilyId != null && sessionFamilyId == activeSessionFamilyId,
+            )
         }
 
-        override suspend fun findActiveForVehicle(vehicleId: Int): VehicleAssignment? =
+        override suspend fun findActiveForVehicle(vehicleId: Long): VehicleAssignment? =
             error("not exercised by this test")
     }
 
@@ -128,6 +132,7 @@ class VehicleAssignmentRoutesTest {
                     companyId = 56,
                     vehicleLabel = "Bakery Van",
                     licensePlate = "ABC-123",
+                    canSubmitTelemetry = true,
                 )
             application {
                 installTestModules()
@@ -149,11 +154,42 @@ class VehicleAssignmentRoutesTest {
                             companyId = 56,
                             vehicleLabel = "Bakery Van",
                             licensePlate = "ABC-123",
+                            canSubmitTelemetry = true,
                         ),
                 ),
                 Json.decodeFromString<CurrentVendorAssignmentResponseDto>(response.bodyAsText()),
             )
-            assertEquals(listOf(42), service.activeAssignmentLookups)
+            assertEquals(listOf(42L), service.activeAssignmentLookups)
+        }
+
+    @Test
+    fun `current assignment response identifies a shift started by another login session`() =
+        testApplication {
+            configureTestEnvironment()
+            val service = FakeVehicleAssignmentService()
+            service.activeAssignment =
+                ActiveVehicleAssignment(
+                    id = 12,
+                    vehicleId = 34,
+                    companyId = 56,
+                    vehicleLabel = "Bakery Van",
+                    licensePlate = "ABC-123",
+                )
+            service.activeSessionFamilyId = "starter-session"
+            application {
+                installTestModules()
+                routing { apiV1 { vehicleAssignmentRoutes(service) } }
+            }
+
+            val response =
+                client.get("/api/v1/vehicles/assignments/me") {
+                    bearerAuth(testAccessTokenFor(userId = 42, role = "VENDOR", familyId = "other-session"))
+                }
+
+            assertEquals(HttpStatusCode.OK, response.status)
+            val assignment =
+                Json.decodeFromString<CurrentVendorAssignmentResponseDto>(response.bodyAsText()).activeAssignment
+            assertEquals(false, assignment?.canSubmitTelemetry)
         }
 
     @Test
@@ -206,13 +242,14 @@ class VehicleAssignmentRoutesTest {
                 installTestModules()
                 routing { apiV1 { vehicleAssignmentRoutes(service) } }
             }
-            val token = testAccessTokenFor(userId = 42, role = "VENDOR")
+            val sessionFamilyId = "starter-session"
+            val token = testAccessTokenFor(userId = 42, role = "VENDOR", familyId = sessionFamilyId)
 
             val linked =
                 client.post("/api/v1/vehicles/10/link") {
                     bearerAuth(token)
                     header(HttpHeaders.ContentType, ContentType.Application.Json.toString())
-                    setBody("""{"shareLocationWithCustomers":true}""")
+                    setBody("""{"shareLocationWithCustomers":true,"expectedCurrentAssignmentId":null}""")
                 }
             val unlinked =
                 client.post("/api/v1/vehicles/11/unlink") {
@@ -233,12 +270,58 @@ class VehicleAssignmentRoutesTest {
                 ),
                 Json.decodeFromString(linked.bodyAsText()),
             )
-            assertEquals(HttpStatusCode.OK, unlinked.status)
-            assertEquals(HttpStatusCode.OK, ended.status)
-            assertEquals(listOf(42 to 10), service.linkCalls)
+            assertEquals(HttpStatusCode.NoContent, unlinked.status)
+            assertEquals("", unlinked.bodyAsText())
+            assertEquals(HttpStatusCode.NoContent, ended.status)
+            assertEquals("", ended.bodyAsText())
+            assertEquals(listOf(42L to 10L), service.linkCalls)
+            assertEquals(listOf(sessionFamilyId), service.linkSessionFamilyIds)
             assertEquals(listOf(true), service.locationSharingChoices)
-            assertEquals(listOf(42 to 11), service.unlinkCalls)
-            assertEquals(listOf(42 to 12), service.endActiveAssignmentCalls)
+            assertEquals(listOf<Long?>(null), service.expectedCurrentAssignmentIds)
+            assertEquals(listOf(42L to 11L), service.unlinkCalls)
+            assertEquals(listOf(42L to 12L), service.endActiveAssignmentCalls)
+        }
+
+    @Test
+    fun `link requires an explicit expected current assignment id including null`() =
+        testApplication {
+            configureTestEnvironment()
+            val service = FakeVehicleAssignmentService()
+            application {
+                installTestModules()
+                routing { apiV1 { vehicleAssignmentRoutes(service) } }
+            }
+
+            val response =
+                client.post("/api/v1/vehicles/10/link") {
+                    bearerAuth(testAccessTokenFor(userId = 42, role = "VENDOR"))
+                    header(HttpHeaders.ContentType, ContentType.Application.Json.toString())
+                    setBody("""{"shareLocationWithCustomers":true}""")
+                }
+
+            assertEquals(HttpStatusCode.BadRequest, response.status)
+            assertEquals(emptyList(), service.linkCalls)
+        }
+
+    @Test
+    fun `link rejects a non-positive expected assignment id`() =
+        testApplication {
+            configureTestEnvironment()
+            val service = FakeVehicleAssignmentService()
+            application {
+                installTestModules()
+                routing { apiV1 { vehicleAssignmentRoutes(service) } }
+            }
+
+            val response =
+                client.post("/api/v1/vehicles/10/link") {
+                    bearerAuth(testAccessTokenFor(userId = 42, role = "VENDOR"))
+                    header(HttpHeaders.ContentType, ContentType.Application.Json.toString())
+                    setBody("""{"shareLocationWithCustomers":true,"expectedCurrentAssignmentId":0}""")
+                }
+
+            assertEquals(HttpStatusCode.BadRequest, response.status)
+            assertEquals(emptyList(), service.linkCalls)
         }
 
     @Test
@@ -257,6 +340,7 @@ class VehicleAssignmentRoutesTest {
                     VehicleAssignmentError.FORBIDDEN to HttpStatusCode.Forbidden,
                     VehicleAssignmentError.VEHICLE_ALREADY_ASSIGNED to HttpStatusCode.Conflict,
                     VehicleAssignmentError.VEHICLE_ARCHIVED to HttpStatusCode.Conflict,
+                    VehicleAssignmentError.STALE_ASSIGNMENT to HttpStatusCode.Conflict,
                     VehicleAssignmentError.NOT_LINKED to HttpStatusCode.Conflict,
                     VehicleAssignmentError.NOT_ADMIN to HttpStatusCode.Forbidden,
                     VehicleAssignmentError.NO_ACTIVE_ASSIGNMENT to HttpStatusCode.Conflict,
@@ -269,7 +353,7 @@ class VehicleAssignmentRoutesTest {
                     client.post("/api/v1/vehicles/10/link") {
                         bearerAuth(token)
                         header(HttpHeaders.ContentType, ContentType.Application.Json.toString())
-                        setBody("""{"shareLocationWithCustomers":false}""")
+                        setBody("""{"shareLocationWithCustomers":false,"expectedCurrentAssignmentId":null}""")
                     }
 
                 assertEquals(expectedStatus, response.status, "wrong status for $error")
@@ -293,7 +377,7 @@ class VehicleAssignmentRoutesTest {
                     client.post("/api/v1/vehicles/not-a-number/link") {
                         bearerAuth(token)
                         header(HttpHeaders.ContentType, ContentType.Application.Json.toString())
-                        setBody("""{"shareLocationWithCustomers":false}""")
+                        setBody("""{"shareLocationWithCustomers":false,"expectedCurrentAssignmentId":null}""")
                     },
                     client.post("/api/v1/vehicles/not-a-number/unlink") { bearerAuth(token) },
                     client.post("/api/v1/vehicles/not-a-number/assignments/end-active") { bearerAuth(token) },
@@ -321,7 +405,7 @@ class VehicleAssignmentRoutesTest {
                     client.post("/api/v1/vehicles/10/link") {
                         bearerAuth(token)
                         header(HttpHeaders.ContentType, ContentType.Application.Json.toString())
-                        setBody("""{"shareLocationWithCustomers":false}""")
+                        setBody("""{"shareLocationWithCustomers":false,"expectedCurrentAssignmentId":null}""")
                     },
                     client.post("/api/v1/vehicles/10/unlink") { bearerAuth(token) },
                     client.post("/api/v1/vehicles/10/assignments/end-active") { bearerAuth(token) },

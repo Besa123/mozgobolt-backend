@@ -19,20 +19,26 @@ interface UserRepository {
     suspend fun findUser(email: String): User?
 
     /** Finds an account by its identifier. */
-    suspend fun findUserById(userId: Int): User?
+    suspend fun findUserById(userId: Long): User?
 
-    /**
-     * Reads the current account state while locking its database row. Call only inside the
-     * transaction that will make the related credential or token-state change.
-     */
-    suspend fun findUserByIdForUpdate(userId: Int): User?
+    /** Reads and locks the account row by email for a related mutation in the same transaction. */
+    suspend fun findUserByEmailForUpdate(email: String): User?
+
+    /** Reads and locks the current account row for a related mutation in the same transaction. */
+    suspend fun findUserByIdForUpdate(userId: Long): User?
+
+    /** Returns the authoritative database time; call within the transaction that evaluates time-sensitive state. */
+    suspend fun currentDatabaseTime(): Instant
 
     /** Deletes the account and returns whether a row was removed. */
-    suspend fun deleteUser(userId: Int): Boolean
+    suspend fun deleteUser(userId: Long): Boolean
 
-    /** Removes expired authentication tokens and returns the number of rows removed. */
+    /**
+     * Removes expired refresh tokens and sufficiently old one-time tokens using [databaseNow];
+     * returns rows removed.
+     */
     suspend fun purgeExpiredAuthenticationTokens(
-        now: Instant,
+        databaseNow: Instant,
         oneTimeTokenRetentionCutoff: Instant,
     ): Int
 
@@ -51,51 +57,69 @@ interface UserRepository {
         messengerUsername: String? = null,
     ): User?
 
-    /** Stores a refresh token and returns its effective expiration time. */
+    /**
+     * Stores a refresh token using its JWT expiry and the fixed expiry of its token family.
+     * Every token in the same family must retain the same [familyExpiresAt], and
+     * [tokenExpiresAt] must not be after it.
+     */
     suspend fun saveRefreshToken(
-        userId: Int,
+        userId: Long,
         token: String,
         familyId: String,
-        familyExpiresAt: Instant? = null,
-    ): Instant
+        tokenExpiresAt: Instant,
+        familyExpiresAt: Instant,
+    )
 
-    /** Validates a refresh token and atomically revokes it when accepted. */
+    /** Validates a refresh token using PostgreSQL time and atomically revokes it when accepted. */
     suspend fun validateAndRevokeRefreshToken(
-        userId: Int,
+        userId: Long,
         token: String,
     ): TokenValidationResult
 
-    /** Reports whether a refresh-token family remains active at [now]. */
-    suspend fun isTokenFamilyActive(
-        userId: Int,
+    /**
+     * Returns the fixed expiry of [familyId] when it has an active refresh token at [databaseNow],
+     * or `null` otherwise. [databaseNow] must come from [currentDatabaseTime] within this transaction.
+     */
+    suspend fun activeTokenFamilyExpiresAt(
+        userId: Long,
         familyId: String,
-        now: Instant,
-    ): Boolean
+        databaseNow: Instant,
+    ): Instant?
 
-    /** Records a failed login and applies [lockUntil] when a lockout is warranted. */
+    /**
+     * Records a failed login and applies [lockUntil] when a lockout is warranted.
+     * Derive [lockUntil] from [currentDatabaseTime] within the same transaction.
+     */
     suspend fun recordFailedLogin(
-        userId: Int,
+        userId: Long,
         lockUntil: Instant?,
     )
 
+    /** Persists explicit failed-login attempt count and lockout expiry for [userId]. */
+    suspend fun updateLoginFailureState(
+        userId: Long,
+        failedAttempts: Int,
+        lockedUntil: Instant?,
+    )
+
     /** Clears the failed-login counter and any active lockout for the account. */
-    suspend fun resetFailedLogins(userId: Int)
+    suspend fun resetFailedLogins(userId: Long)
 
     /** Revokes every refresh token belonging to [familyId]. */
     suspend fun revokeTokenFamily(familyId: String)
 
     /** Revokes all refresh tokens belonging to [userId]. */
-    suspend fun revokeAllTokensForUser(userId: Int)
+    suspend fun revokeAllTokensForUser(userId: Long)
 
     /** Revokes one refresh token without affecting its other family members. */
     suspend fun revokeSpecificRefreshToken(
-        userId: Int,
+        userId: Long,
         token: String,
     )
 
     /** Creates an email-verification token that expires at [expiresAt]. */
     suspend fun createVerificationToken(
-        userId: Int,
+        userId: Long,
         token: String,
         expiresAt: Instant,
     )
@@ -104,17 +128,17 @@ interface UserRepository {
     suspend fun findVerificationToken(token: String): VerificationTokenRecord?
 
     /** Marks a verification token as used and reports whether it was updated. */
-    suspend fun markTokenUsed(tokenId: Int): Boolean
+    suspend fun markTokenUsed(tokenId: Long): Boolean
 
     /** Marks the account's email address as verified. */
-    suspend fun markEmailVerified(userId: Int)
+    suspend fun markEmailVerified(userId: Long)
 
     /** Invalidates all outstanding email-verification tokens for the account. */
-    suspend fun invalidateVerificationTokens(userId: Int)
+    suspend fun invalidateVerificationTokens(userId: Long)
 
     /** Creates a password-reset token that expires at [expiresAt]. */
     suspend fun createPasswordResetToken(
-        userId: Int,
+        userId: Long,
         token: String,
         expiresAt: Instant,
     )
@@ -124,22 +148,23 @@ interface UserRepository {
 
     /** Marks a password-reset token as used at [usedAt]. */
     suspend fun markPasswordResetTokenUsed(
-        tokenId: Int,
+        tokenId: Long,
         usedAt: Instant,
     ): Boolean
 
     /** Invalidates all outstanding password-reset tokens for the account. */
-    suspend fun invalidatePasswordResetTokens(userId: Int)
+    suspend fun invalidatePasswordResetTokens(userId: Long)
 
     /** Replaces the account's stored password hash. */
     suspend fun updatePassword(
-        userId: Int,
+        userId: Long,
         newPasswordHash: String,
     )
 
-    /** Replaces the account's contact details and reports whether the account exists. */
+    /** Replaces the account's contact details when its version matches [expectedVersion]. */
     suspend fun updateContactInfo(
-        userId: Int,
+        userId: Long,
         contactInfo: UserContactInfo,
+        expectedVersion: Long,
     ): Boolean
 }

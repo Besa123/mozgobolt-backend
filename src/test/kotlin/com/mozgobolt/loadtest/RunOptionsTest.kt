@@ -91,6 +91,33 @@ class RunOptionsTest {
     }
 
     @Test
+    fun `peak write burst accepts 300 trucks and 200 points per interval within safety bounds`() {
+        val args =
+            listOf(
+                "--profile",
+                "peak-write-burst",
+                "--node-b-url",
+                "http://127.0.0.1:18081",
+                "--duration-seconds",
+                "30",
+                "--points-per-batch",
+                "100",
+                "--login-burst",
+                "false",
+            )
+        val options = RunOptions.parse(args, spec)
+
+        assertEquals(300, options.trucks)
+        assertEquals(8, options.viewers)
+        assertEquals(100, options.pointsPerBatch)
+        assertEquals(2, options.profile.batchesPerInterval)
+        assertEquals(WorkloadSpec.Placement.SINGLE_CELL, options.profile.placement)
+        assertEquals(true, options.synchronizeTrucks)
+        assertEquals(10, RunOptions.parse(args + listOf("--viewers", "10"), spec).viewers)
+        assertFailsWith<IllegalArgumentException> { RunOptions.parse(args + listOf("--viewers", "11"), spec) }
+    }
+
+    @Test
     fun `bad input is rejected with an error rather than silently ignored`() {
         listOf(
             listOf("--profile"),
@@ -99,6 +126,7 @@ class RunOptionsTest {
             listOf("--duration-seconds", "5"),
             listOf("--duration-seconds", "100000"),
             listOf("--points-per-batch", "0"),
+            listOf("--points-per-batch", "${spec.maxPointsPerBatch + 1}"),
             listOf("--trucks", "0"),
             listOf("--trucks", "${spec.trucks + 1}"),
             listOf("--viewers", "0"),

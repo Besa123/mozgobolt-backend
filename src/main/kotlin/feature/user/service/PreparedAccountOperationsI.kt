@@ -1,0 +1,272 @@
+/*
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+package com.mozgobolt.feature.user.service
+
+import com.mozgobolt.core.database.TransactionalRunner
+import com.mozgobolt.core.domain.AppResult
+import com.mozgobolt.core.domain.security.PasswordPolicy
+import com.mozgobolt.core.domain.security.PasswordService
+import com.mozgobolt.core.domain.security.SecureTokenGenerator
+import com.mozgobolt.core.domain.security.TokenManager
+import com.mozgobolt.core.domain.validation.DISPLAY_NAME_MAX_LENGTH
+import com.mozgobolt.core.domain.validation.EmailValidator
+import com.mozgobolt.core.domain.validation.PasswordValidationError
+import com.mozgobolt.core.domain.validation.PasswordValidator
+import com.mozgobolt.core.domain.validation.normalizeInternationalPhoneNumber
+import com.mozgobolt.core.domain.validation.normalizePhoneNumber
+import com.mozgobolt.core.domain.validation.validateDisplayName
+import com.mozgobolt.core.domain.validation.validateMessengerUsername
+import com.mozgobolt.core.modules.AppConfig
+import com.mozgobolt.feature.user.domain.PreparedAccountOperations
+import com.mozgobolt.feature.user.domain.UserEmailOutboxRepository
+import com.mozgobolt.feature.user.domain.UserRepository
+import com.mozgobolt.feature.user.domain.model.PasswordResetError
+import com.mozgobolt.feature.user.domain.model.PasswordResetToken
+import com.mozgobolt.feature.user.domain.model.PreparedPasswordReset
+import com.mozgobolt.feature.user.domain.model.PreparedRegistrationContactInfo
+import com.mozgobolt.feature.user.domain.model.PreparedUserRegistration
+import com.mozgobolt.feature.user.domain.model.RegisterError
+import com.mozgobolt.feature.user.domain.model.User
+import com.mozgobolt.feature.user.domain.model.UserEmailType
+import com.mozgobolt.feature.user.domain.model.UserRegistrationInput
+import io.github.oshai.kotlinlogging.KotlinLogging
+import java.time.Instant
+import java.time.temporal.ChronoUnit
+
+private val logger = KotlinLogging.logger {}
+
+private fun PasswordValidationError.toRegisterError(): RegisterError =
+    when (this) {
+        PasswordValidationError.INVALID -> RegisterError.WEAK_PASSWORD
+        PasswordValidationError.BREACH_CHECK_UNAVAILABLE -> RegisterError.PASSWORD_CHECK_UNAVAILABLE
+    }
+
+private fun PasswordValidationError.toPasswordResetError(): PasswordResetError =
+    when (this) {
+        PasswordValidationError.INVALID -> PasswordResetError.WEAK_PASSWORD
+        PasswordValidationError.BREACH_CHECK_UNAVAILABLE -> PasswordResetError.PASSWORD_CHECK_UNAVAILABLE
+    }
+
+internal fun PasswordResetToken.validationErrorAt(now: Instant): PasswordResetError? =
+    when {
+        used -> PasswordResetError.INVALID_TOKEN
+        expiresAt.isBefore(now) -> PasswordResetError.EXPIRED_TOKEN
+        else -> null
+    }
+
+@Suppress("LongParameterList") // These collaborators form the credential preparation and commit boundary.
+internal class PreparedAccountOperationsI(
+    private val userRepository: UserRepository,
+    private val passwordService: PasswordService,
+    private val tokenManager: TokenManager,
+    private val passwordValidator: PasswordValidator,
+    private val emailValidator: EmailValidator,
+    private val emailOutboxRepository: UserEmailOutboxRepository,
+    private val appConfig: AppConfig,
+    private val tx: TransactionalRunner,
+    private val revocationBus: SessionRevocationBus? = null,
+) : PreparedAccountOperations {
+    @Suppress("ReturnCount")
+    override suspend fun prepareUserRegistration(
+        input: UserRegistrationInput,
+    ): AppResult<PreparedUserRegistration, RegisterError> {
+        val normalizedEmail = emailValidator.normalize(input.email)
+        if (!emailValidator.isValid(normalizedEmail)) return AppResult.Error(RegisterError.INVALID_EMAIL)
+        if (validateDisplayName(input.name, DISPLAY_NAME_MAX_LENGTH).isNotEmpty()) {
+            return AppResult.Error(RegisterError.INVALID_NAME)
+        }
+
+        val normalizedPhoneNumber =
+            input.contactInfo.phoneNumber?.let {
+                normalizePhoneNumber(it) ?: return AppResult.Error(RegisterError.INVALID_PHONE_NUMBER)
+            }
+        val normalizedWhatsappNumber =
+            input.contactInfo.whatsappNumber?.let {
+                normalizeInternationalPhoneNumber(it) ?: return AppResult.Error(RegisterError.INVALID_PHONE_NUMBER)
+            }
+        val normalizedViberNumber =
+            input.contactInfo.viberNumber?.let {
+                normalizeInternationalPhoneNumber(it) ?: return AppResult.Error(RegisterError.INVALID_PHONE_NUMBER)
+            }
+        if (validateMessengerUsername(input.contactInfo.messengerUsername).isNotEmpty()) {
+            return AppResult.Error(RegisterError.INVALID_MESSENGER_USERNAME)
+        }
+        if (PasswordPolicy.containsContextTerm(input.password, normalizedEmail, input.name)) {
+            return AppResult.Error(RegisterError.WEAK_PASSWORD)
+        }
+
+        passwordValidator.validate(input.password).fold(
+            onSuccess = {},
+            onError = { error -> return AppResult.Error(error.toRegisterError()) },
+        )
+
+        return AppResult.Success(
+            PreparedUserRegistration(
+                email = normalizedEmail,
+                passwordHash = passwordService.hashPassword(input.password),
+                name = input.name,
+                role = input.role,
+                contactInfo =
+                    PreparedRegistrationContactInfo(
+                        phoneNumber = normalizedPhoneNumber,
+                        whatsappNumber = normalizedWhatsappNumber,
+                        viberNumber = normalizedViberNumber,
+                        messengerUsername = input.contactInfo.messengerUsername,
+                    ),
+            ),
+        )
+    }
+
+    override suspend fun completeUserRegistration(prepared: PreparedUserRegistration): AppResult<Unit, RegisterError> {
+        val wasRegistered =
+            tx.transactional {
+                val newUser =
+                    userRepository.createUser(
+                        email = prepared.email,
+                        password = prepared.passwordHash,
+                        name = prepared.name,
+                        role = prepared.role,
+                        phoneNumber = prepared.contactInfo.phoneNumber,
+                        whatsappNumber = prepared.contactInfo.whatsappNumber,
+                        viberNumber = prepared.contactInfo.viberNumber,
+                        messengerUsername = prepared.contactInfo.messengerUsername,
+                    ) ?: return@transactional false
+
+                val verificationToken = SecureTokenGenerator.generate()
+                val expiresAt =
+                    userRepository
+                        .currentDatabaseTime()
+                        .plus(appConfig.email.verificationTokenExpirationHours, ChronoUnit.HOURS)
+                val tokenHash = tokenManager.hashTokenForStorage(verificationToken)
+                userRepository.createVerificationToken(newUser.id, tokenHash, expiresAt)
+                emailOutboxRepository.enqueue(
+                    userId = newUser.id,
+                    type = UserEmailType.VERIFICATION,
+                    tokenHash = tokenHash,
+                    rawToken = verificationToken,
+                    expiresAt = expiresAt,
+                )
+                true
+            }
+        return if (wasRegistered) {
+            AppResult.Success(Unit)
+        } else {
+            AppResult.Error(RegisterError.ALREADY_EXISTS)
+        }
+    }
+
+    @Suppress("ReturnCount")
+    override suspend fun preparePasswordReset(
+        token: String,
+        newPassword: String,
+    ): AppResult<PreparedPasswordReset, PasswordResetError> {
+        val hashedToken = tokenManager.hashTokenForStorage(token)
+        val recordAndNow =
+            tx.transactional {
+                val record =
+                    userRepository.findPasswordResetToken(hashedToken)
+                        ?: return@transactional null
+                record to userRepository.currentDatabaseTime()
+            } ?: return AppResult.Error(PasswordResetError.INVALID_TOKEN)
+        val (record, now) = recordAndNow
+
+        record.validationErrorAt(now)?.let { return AppResult.Error(it) }
+        passwordValidator.validate(newPassword).fold(
+            onSuccess = {},
+            onError = { error -> return AppResult.Error(error.toPasswordResetError()) },
+        )
+
+        val userForPasswordCheck =
+            findCurrentPasswordResetUser(hashedToken, record.userId).fold(
+                onSuccess = { it },
+                onError = { error -> return AppResult.Error(error) },
+            )
+        if (
+            PasswordPolicy.containsContextTerm(
+                password = newPassword,
+                email = userForPasswordCheck.email,
+                displayName = userForPasswordCheck.name,
+            )
+        ) {
+            return AppResult.Error(PasswordResetError.WEAK_PASSWORD)
+        }
+        val isSameAsOld =
+            passwordService.verifyPassword(password = newPassword, hash = userForPasswordCheck.passwordHash)
+        val newHashedPassword = if (isSameAsOld) null else passwordService.hashPassword(newPassword)
+
+        return AppResult.Success(
+            PreparedPasswordReset(
+                userId = record.userId,
+                hashedToken = hashedToken,
+                expectedPasswordHash = userForPasswordCheck.passwordHash,
+                isSameAsOld = isSameAsOld,
+                newPasswordHash = newHashedPassword,
+            ),
+        )
+    }
+
+    override suspend fun completePasswordReset(prepared: PreparedPasswordReset): AppResult<Unit, PasswordResetError> {
+        val result =
+            tx.transactional {
+                val user =
+                    userRepository.findUserByIdForUpdate(prepared.userId)
+                        ?: return@transactional AppResult.Error(PasswordResetError.USER_NOT_FOUND)
+
+                val currentRecord =
+                    userRepository.findPasswordResetToken(prepared.hashedToken)
+                        ?: return@transactional AppResult.Error(PasswordResetError.INVALID_TOKEN)
+                val databaseNow = userRepository.currentDatabaseTime()
+                currentRecord.validationErrorAt(databaseNow)?.let {
+                    return@transactional AppResult.Error(it)
+                }
+
+                if (user.passwordHash != prepared.expectedPasswordHash) {
+                    return@transactional AppResult.Error(PasswordResetError.INVALID_TOKEN)
+                }
+                if (prepared.isSameAsOld) {
+                    return@transactional AppResult.Error(PasswordResetError.SAME_AS_OLD)
+                }
+
+                val usedAt = userRepository.currentDatabaseTime()
+                currentRecord.validationErrorAt(usedAt)?.let { return@transactional AppResult.Error(it) }
+                if (!userRepository.markPasswordResetTokenUsed(currentRecord.id, usedAt)) {
+                    return@transactional AppResult.Error(PasswordResetError.INVALID_TOKEN)
+                }
+
+                userRepository.updatePassword(user.id, checkNotNull(prepared.newPasswordHash))
+                userRepository.resetFailedLogins(user.id)
+                userRepository.invalidatePasswordResetTokens(user.id)
+                emailOutboxRepository.cancelPending(user.id, UserEmailType.PASSWORD_RESET)
+                userRepository.revokeAllTokensForUser(user.id)
+                logger.info { "Password reset completed for user ${user.id}" }
+                AppResult.Success(Unit)
+            }
+        if (result is AppResult.Success) {
+            revocationBus?.notifyUserRevoked(prepared.userId)
+        }
+        return result
+    }
+
+    private suspend fun findCurrentPasswordResetUser(
+        hashedToken: String,
+        userId: Long,
+    ): AppResult<User, PasswordResetError> =
+        tx.transactional {
+            val currentRecord =
+                userRepository.findPasswordResetToken(hashedToken)
+                    ?: return@transactional AppResult.Error(PasswordResetError.INVALID_TOKEN)
+            if (currentRecord.userId != userId) {
+                return@transactional AppResult.Error(PasswordResetError.INVALID_TOKEN)
+            }
+            currentRecord.validationErrorAt(userRepository.currentDatabaseTime())?.let {
+                return@transactional AppResult.Error(it)
+            }
+
+            val user =
+                userRepository.findUserById(userId)
+                    ?: return@transactional AppResult.Error(PasswordResetError.USER_NOT_FOUND)
+            AppResult.Success(user)
+        }
+}

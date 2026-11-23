@@ -8,24 +8,44 @@ import com.mozgobolt.core.data.push.FakePushNotificationSender
 import com.mozgobolt.core.data.push.InvalidPushTargetException
 import com.mozgobolt.core.data.push.PermanentPushDeliveryException
 import com.mozgobolt.core.database.TransactionOutcome
+import com.mozgobolt.core.database.TransactionSavepointFailure
 import com.mozgobolt.core.database.TransactionalRunner
+import com.mozgobolt.core.domain.pagination.IdKeysetCursor
+import com.mozgobolt.core.domain.push.PUSH_DATA_KEY_COMPANY_ID
+import com.mozgobolt.core.domain.push.PUSH_DATA_KEY_SAVED_LOCATION_ID
+import com.mozgobolt.core.domain.push.PUSH_DATA_KEY_TYPE
+import com.mozgobolt.core.domain.push.PUSH_DATA_KEY_VEHICLE_ID
+import com.mozgobolt.core.domain.push.PushEventType
 import com.mozgobolt.feature.companyFavorite.domain.CompanyFavoriteRepository
 import com.mozgobolt.feature.deviceInstallation.domain.FakeDeviceInstallationRepository
 import com.mozgobolt.feature.deviceInstallation.service.DeviceInstallationServiceI
 import com.mozgobolt.feature.proximityNotification.domain.ProximityAlertCandidateRepository
+import com.mozgobolt.feature.proximityNotification.domain.ProximityChunkSequenceFence
+import com.mozgobolt.feature.proximityNotification.domain.ProximityNotificationClaimResult
 import com.mozgobolt.feature.proximityNotification.domain.ProximityNotificationRepository
+import com.mozgobolt.feature.proximityNotification.domain.ProximityPointSequenceFence
+import com.mozgobolt.feature.proximityNotification.domain.ProximitySequenceFence
+import com.mozgobolt.feature.proximityNotification.domain.model.ProximityAlertBatch
+import com.mozgobolt.feature.proximityNotification.domain.model.ProximityAlertPoint
 import com.mozgobolt.feature.proximityNotification.domain.model.ProximityNotificationCandidate
 import com.mozgobolt.feature.proximityNotification.domain.model.ProximityNotificationRecord
 import com.mozgobolt.feature.savedLocation.domain.SavedLocationRepository
 import com.mozgobolt.feature.savedLocation.domain.model.UserSavedLocation
 import com.mozgobolt.feature.user.service.NoopTransactionalRunner
+import com.mozgobolt.feature.vehicleTracking.domain.NoOpVehicleTrackingMetrics
+import com.mozgobolt.feature.vehicleTracking.domain.VehicleTrackingMetrics
 import com.mozgobolt.feature.vehicleTracking.domain.haversineKm
 import com.mozgobolt.feature.vehicleTracking.domain.model.GeoPoint
+import com.mozgobolt.feature.vehicleTracking.service.MicrometerVehicleTrackingMetrics
+import io.micrometer.core.instrument.simple.SimpleMeterRegistry
 import kotlinx.coroutines.runBlocking
 import java.time.Instant
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
+import kotlin.test.assertFalse
 import kotlin.test.assertNotNull
+import kotlin.test.assertNull
 import kotlin.test.assertTrue
 import kotlin.time.toJavaDuration
 
@@ -40,45 +60,54 @@ class ProximityAlertServiceITest {
     private val outsidePoint = 47.6000 to 19.4000
 
     private class FakeCompanyFavoriteRepository : CompanyFavoriteRepository {
-        private val favoritingUserIdsByCompany = mutableMapOf<Int, MutableSet<Int>>()
+        private val favoritingUserIdsByCompany = mutableMapOf<Long, MutableSet<Long>>()
 
         var findUserIdsFavoritingCompanyCallCount = 0
             private set
 
         fun seedFavorite(
-            companyId: Int,
-            userId: Int,
+            companyId: Long,
+            userId: Long,
         ) {
             favoritingUserIdsByCompany.getOrPut(companyId) { mutableSetOf() }.add(userId)
         }
 
+        fun currentFavoritingUserIds(companyId: Long): Set<Long> =
+            favoritingUserIdsByCompany[companyId]?.toSet() ?: emptySet()
+
         override suspend fun addIfAbsent(
-            userId: Int,
-            companyId: Int,
+            userId: Long,
+            companyId: Long,
         ) = error("not exercised by this test")
 
         override suspend fun remove(
-            userId: Int,
-            companyId: Int,
+            userId: Long,
+            companyId: Long,
+        ): Boolean = favoritingUserIdsByCompany[companyId]?.remove(userId) == true
+
+        override suspend fun findAllForUser(userId: Long) = error("not exercised by this test")
+
+        override suspend fun findPageForUser(
+            userId: Long,
+            limit: Int,
+            cursor: IdKeysetCursor?,
         ) = error("not exercised by this test")
 
-        override suspend fun findAllForUser(userId: Int) = error("not exercised by this test")
-
-        override suspend fun findUserIdsFavoritingCompany(companyId: Int): List<Int> {
+        override suspend fun findUserIdsFavoritingCompany(companyId: Long): List<Long> {
             findUserIdsFavoritingCompanyCallCount++
             return favoritingUserIdsByCompany[companyId]?.toList() ?: emptyList()
         }
     }
 
     private class FakeSavedLocationRepository : SavedLocationRepository {
-        private val locationsById = mutableMapOf<Int, UserSavedLocation>()
-        private var nextId = 1
+        private val locationsById = mutableMapOf<Long, UserSavedLocation>()
+        private var nextId = 1L
 
         var findAllForUsersCallCount = 0
             private set
 
         fun seed(
-            userId: Int,
+            userId: Long,
             label: String,
             latitude: Double,
             longitude: Double,
@@ -99,20 +128,26 @@ class ProximityAlertServiceITest {
         }
 
         override suspend fun create(
-            userId: Int,
+            userId: Long,
             label: String,
             latitude: Double,
             longitude: Double,
             radiusKm: Double,
         ) = error("not exercised by this test")
 
-        override suspend fun findById(id: Int) = error("not exercised by this test")
+        override suspend fun findById(id: Long) = error("not exercised by this test")
 
-        override suspend fun findAllForUser(userId: Int) = error("not exercised by this test")
+        override suspend fun findAllForUser(userId: Long) = error("not exercised by this test")
 
-        override suspend fun delete(id: Int) = error("not exercised by this test")
+        override suspend fun findPageForUser(
+            userId: Long,
+            limit: Int,
+            cursor: IdKeysetCursor?,
+        ) = error("not exercised by this test")
 
-        override suspend fun findAllForUsers(userIds: Collection<Int>): List<UserSavedLocation> {
+        override suspend fun delete(id: Long) = error("not exercised by this test")
+
+        override suspend fun findAllForUsers(userIds: Collection<Long>): List<UserSavedLocation> {
             findAllForUsersCallCount++
             if (userIds.isEmpty()) return emptyList()
             return locationsById.values.filter { it.userId in userIds }
@@ -125,19 +160,48 @@ class ProximityAlertServiceITest {
     ) : ProximityAlertCandidateRepository {
         var findSavedLocationsForCompanyCallCount = 0
             private set
+        var lockCurrentSavedLocationIdsForCompanyCallCount = 0
+            private set
+        var failNextFindSavedLocationsForCompany = false
+        var removeFavoriteAfterNextLookup = false
+        private val candidateUserIdByLocationId = mutableMapOf<Long, Long>()
 
-        override suspend fun findSavedLocationsForCompany(companyId: Int): List<UserSavedLocation> {
+        override suspend fun findSavedLocationsForCompany(companyId: Long): List<UserSavedLocation> {
             findSavedLocationsForCompanyCallCount++
+            if (failNextFindSavedLocationsForCompany) {
+                failNextFindSavedLocationsForCompany = false
+                error("simulated candidate lookup failure")
+            }
             val favoritingUserIds = favoriteRepository.findUserIdsFavoritingCompany(companyId)
             if (favoritingUserIds.isEmpty()) return emptyList()
-            return savedLocationRepository.findAllForUsers(favoritingUserIds)
+            val candidates = savedLocationRepository.findAllForUsers(favoritingUserIds)
+            candidates.forEach { candidate -> candidateUserIdByLocationId[candidate.id] = candidate.userId }
+            if (removeFavoriteAfterNextLookup) {
+                removeFavoriteAfterNextLookup = false
+                favoriteRepository.remove(userId = favoritingUserIds.first(), companyId = companyId)
+            }
+            return candidates
+        }
+
+        override suspend fun lockCurrentSavedLocationIdsForCompany(
+            companyId: Long,
+            candidateIds: Set<Long>,
+        ): Set<Long> {
+            lockCurrentSavedLocationIdsForCompanyCallCount++
+            val currentFavoriteUserIds = favoriteRepository.currentFavoritingUserIds(companyId)
+            return candidateIds.filterTo(HashSet()) { candidateId ->
+                candidateUserIdByLocationId[candidateId]?.let(currentFavoriteUserIds::contains) == true
+            }
         }
     }
 
     /** In-memory equivalent of the repository's atomic notification claim. */
     private class FakeProximityNotificationRepository : ProximityNotificationRepository {
-        private val records = mutableMapOf<Triple<Int, Int, Int>, ProximityNotificationRecord>()
-        private var nextId = 1
+        private val records = mutableMapOf<Triple<Long, Long, Long>, ProximityNotificationRecord>()
+        private val latestReservedSequenceByAssignment = mutableMapOf<Long, Long>()
+        private val lastProcessedSequenceByAssignment = mutableMapOf<Long, Long>()
+        private var nextId = 1L
+        private var activeTransactionIdentity: Any? = null
 
         var recordWriteCount = 0
             private set
@@ -147,20 +211,27 @@ class ProximityAlertServiceITest {
 
         var claimEntryNotificationsCallCount = 0
             private set
+        var sequenceFenceAcquisitionCount = 0
+            private set
+        var sequenceFencePersistenceCount = 0
+            private set
 
         var failNextClaimEntryNotifications = false
         var failNextMarkOutside = false
+        var failNextChunkFencePersistence = false
+
+        override suspend fun currentDatabaseTime(): Instant = Instant.now()
 
         override suspend fun find(
-            buyerUserId: Int,
-            savedLocationId: Int,
-            vehicleId: Int,
+            buyerUserId: Long,
+            savedLocationId: Long,
+            vehicleId: Long,
         ): ProximityNotificationRecord? = records[Triple(buyerUserId, savedLocationId, vehicleId)]
 
         override suspend fun recordEntryAttempted(
-            buyerUserId: Int,
-            savedLocationId: Int,
-            vehicleId: Int,
+            buyerUserId: Long,
+            savedLocationId: Long,
+            vehicleId: Long,
             attemptedAt: Instant,
         ): ProximityNotificationRecord {
             recordWriteCount++
@@ -179,10 +250,10 @@ class ProximityAlertServiceITest {
             return record
         }
 
-        override suspend fun claimEntryNotification(
-            buyerUserId: Int,
-            savedLocationId: Int,
-            vehicleId: Int,
+        private suspend fun claimEntryNotification(
+            buyerUserId: Long,
+            savedLocationId: Long,
+            vehicleId: Long,
             attemptedAt: Instant,
             cooldownCutoff: Instant,
         ): Boolean {
@@ -198,56 +269,166 @@ class ProximityAlertServiceITest {
         }
 
         override suspend fun claimEntryNotifications(
-            vehicleId: Int,
+            batch: ProximityAlertBatch,
+            point: ProximityAlertPoint,
             candidates: List<ProximityNotificationCandidate>,
             attemptedAt: Instant,
             cooldownCutoff: Instant,
-        ): Set<Int> {
+            sequenceFence: ProximitySequenceFence?,
+        ): ProximityNotificationClaimResult {
+            if (candidates.isEmpty()) return ProximityNotificationClaimResult.NoCandidates
             claimEntryNotificationsCallCount++
             if (failNextClaimEntryNotifications) {
                 failNextClaimEntryNotifications = false
                 error("simulated claim failure")
             }
+            if (reserveSequenceFence(batch, point, sequenceFence) is SequenceFenceReservation.Stale) {
+                return ProximityNotificationClaimResult.Stale
+            }
+
             val claimedLocationIds =
                 candidates.mapNotNull { candidate ->
                     candidate.savedLocationId.takeIf {
                         claimEntryNotification(
                             candidate.buyerUserId,
                             candidate.savedLocationId,
-                            vehicleId,
+                            batch.vehicleId,
                             attemptedAt,
                             cooldownCutoff,
                         )
                     }
                 }
-            return claimedLocationIds.toSet()
+            return ProximityNotificationClaimResult.Processed(claimedLocationIds.toSet())
+        }
+
+        override suspend fun createChunkSequenceFence(
+            batch: ProximityAlertBatch,
+            points: List<ProximityAlertPoint>,
+        ): ProximityChunkSequenceFence {
+            val transactionIdentity = Any()
+            activeTransactionIdentity = transactionIdentity
+            return ProximityChunkSequenceFence(batch, points, transactionIdentity)
+        }
+
+        override suspend fun persistChunkSequenceFence(
+            batch: ProximityAlertBatch,
+            sequenceFence: ProximityChunkSequenceFence,
+        ): Boolean {
+            sequenceFencePersistenceCount++
+            if (failNextChunkFencePersistence) {
+                failNextChunkFencePersistence = false
+                return false
+            }
+
+            val transactionIdentity = activeTransactionIdentity ?: return false
+            if (!sequenceFence.matches(batch, transactionIdentity)) return false
+
+            val latestReservedSequence =
+                latestReservedSequenceByAssignment[batch.assignmentId] ?: batch.latestReservedLocationSequence
+            if (latestReservedSequence != batch.latestReservedLocationSequence) return false
+
+            val update = sequenceFence.pendingSequenceUpdate() ?: return true
+            val lastProcessedSequence = lastProcessedSequenceByAssignment[batch.assignmentId] ?: 0L
+            if (lastProcessedSequence != update.expectedSequence) return false
+            lastProcessedSequenceByAssignment[batch.assignmentId] = update.highestSuccessfulSequence
+            return true
         }
 
         override suspend fun markOutside(
-            vehicleId: Int,
-            savedLocationIds: Collection<Int>,
-        ) {
+            batch: ProximityAlertBatch,
+            point: ProximityAlertPoint,
+            savedLocationIds: Collection<Long>,
+            sequenceFence: ProximitySequenceFence?,
+        ): ProximitySequenceFence? {
+            if (savedLocationIds.isEmpty()) return null
             markOutsideCallCount++
             if (failNextMarkOutside) {
                 failNextMarkOutside = false
                 error("simulated outside-write failure")
             }
+            val acceptedFence =
+                when (val reservation = reserveSequenceFence(batch, point, sequenceFence)) {
+                    is SequenceFenceReservation.Accepted -> reservation.sequenceFence
+                    SequenceFenceReservation.Stale -> return null
+                }
+
             records.entries
                 .filter { (key, record) ->
-                    key.third == vehicleId && key.second in savedLocationIds &&
+                    key.third == batch.vehicleId && key.second in savedLocationIds &&
                         record.currentlyInside
                 }.forEach { (key, record) -> records[key] = record.copy(currentlyInside = false) }
+            return acceptedFence
+        }
+
+        private sealed interface SequenceFenceReservation {
+            data class Accepted(
+                val sequenceFence: ProximitySequenceFence,
+            ) : SequenceFenceReservation
+
+            data object Stale : SequenceFenceReservation
+        }
+
+        private fun reserveSequenceFence(
+            batch: ProximityAlertBatch,
+            point: ProximityAlertPoint,
+            sequenceFence: ProximitySequenceFence?,
+        ): SequenceFenceReservation {
+            val transactionIdentity = activeTransactionIdentity ?: return SequenceFenceReservation.Stale
+            val chunkFence =
+                (sequenceFence as? ProximityChunkSequenceFence)
+                    ?.takeIf { it.matches(batch, transactionIdentity) }
+            if (chunkFence != null) {
+                if (!chunkFence.canProcess(point)) return SequenceFenceReservation.Stale
+                if (chunkFence.requiresInitialSequenceFence && !advanceSequenceIfCurrent(batch, point)) {
+                    return SequenceFenceReservation.Stale
+                }
+                return SequenceFenceReservation.Accepted(chunkFence)
+            }
+
+            val pointFence =
+                (sequenceFence as? ProximityPointSequenceFence)
+                    ?.takeIf { it.matches(batch, point, transactionIdentity) }
+            if (pointFence != null) return SequenceFenceReservation.Accepted(pointFence)
+            if (!advanceSequenceIfCurrent(batch, point)) return SequenceFenceReservation.Stale
+
+            return SequenceFenceReservation.Accepted(ProximityPointSequenceFence(batch, point, transactionIdentity))
+        }
+
+        private fun advanceSequenceIfCurrent(
+            batch: ProximityAlertBatch,
+            point: ProximityAlertPoint,
+        ): Boolean {
+            sequenceFenceAcquisitionCount++
+            val latestReservedSequence =
+                maxOf(
+                    latestReservedSequenceByAssignment[batch.assignmentId] ?: 0L,
+                    batch.latestReservedLocationSequence,
+                )
+            latestReservedSequenceByAssignment[batch.assignmentId] = latestReservedSequence
+            if (batch.latestReservedLocationSequence != latestReservedSequence) return false
+
+            val lastProcessedSequence = lastProcessedSequenceByAssignment[batch.assignmentId] ?: 0L
+            if (point.locationSequence < lastProcessedSequence) return false
+            lastProcessedSequenceByAssignment[batch.assignmentId] =
+                maxOf(lastProcessedSequence, point.locationSequence)
+            return true
         }
 
         override suspend fun deleteForUserAndCompany(
-            buyerUserId: Int,
-            companyId: Int,
+            buyerUserId: Long,
+            companyId: Long,
         ): Int = error("not exercised by this test")
     }
 
-    private class CountingTransactionalRunner : TransactionalRunner {
+    private class CountingTransactionalRunner(
+        private val savepointFailure: Throwable? = null,
+    ) : TransactionalRunner {
         private val delegate = NoopTransactionalRunner()
         var transactionCount = 0
+            private set
+        var savepointCount = 0
+            private set
+        var rollbackCount = 0
             private set
 
         override suspend fun <T> transactional(block: suspend () -> T): T {
@@ -255,15 +436,55 @@ class ProximityAlertServiceITest {
             return delegate.transactional(block)
         }
 
+        override suspend fun <T> savepoint(block: suspend () -> T): T {
+            savepointCount++
+            savepointFailure?.let { throw it }
+            return delegate.savepoint(block)
+        }
+
         override suspend fun <T> transactionalWithOutcome(block: suspend () -> TransactionOutcome<T>): T {
             transactionCount++
-            return delegate.transactionalWithOutcome(block)
+            return when (val outcome = block()) {
+                is TransactionOutcome.Commit -> {
+                    outcome.value
+                }
+
+                is TransactionOutcome.Rollback -> {
+                    rollbackCount++
+                    outcome.value
+                }
+            }
+        }
+    }
+
+    private class FailingBatchCommitTransactionalRunner : TransactionalRunner {
+        private val delegate = NoopTransactionalRunner()
+        var transactionCount = 0
+            private set
+
+        override suspend fun <T> transactional(block: suspend () -> T): T {
+            transactionCount++
+            val result = delegate.transactional(block)
+            if (transactionCount == 2) error("simulated state batch commit failure")
+            return result
+        }
+
+        override suspend fun <T> transactionalWithOutcome(block: suspend () -> TransactionOutcome<T>): T {
+            transactionCount++
+            val result = delegate.transactionalWithOutcome(block)
+            if (transactionCount == 2) error("simulated state batch commit failure")
+            return result
         }
     }
 
     private class Fixture(
         transactionRunner: TransactionalRunner = NoopTransactionalRunner(),
+        metrics: VehicleTrackingMetrics = NoOpVehicleTrackingMetrics,
     ) {
+        private val vehicleId = 100L
+        private val assignmentId = 200L
+        private var nextLocationSequence = 1L
+
         val favoriteRepository = FakeCompanyFavoriteRepository()
         val savedLocationRepository = FakeSavedLocationRepository()
         val candidateRepository =
@@ -279,7 +500,76 @@ class ProximityAlertServiceITest {
                 proximityNotificationRepository = proximityNotificationRepository,
                 deviceInstallationService = deviceInstallationService,
                 tx = transactionRunner,
+                metrics = metrics,
             )
+
+        suspend fun evaluate(
+            latitude: Double,
+            longitude: Double,
+        ) {
+            evaluateBatch(listOf(GeoPoint(latitude, longitude)))
+        }
+
+        suspend fun evaluateBatch(points: List<GeoPoint>) {
+            if (points.isEmpty()) return
+
+            val sequencedPoints =
+                points.map { point ->
+                    ProximityAlertPoint(
+                        locationSequence = nextLocationSequence++,
+                        geoPoint = point,
+                    )
+                }
+            service.evaluateBatch(
+                ProximityAlertBatch(
+                    vehicleId = vehicleId,
+                    assignmentId = assignmentId,
+                    companyId = 1,
+                    latestReservedLocationSequence = sequencedPoints.last().locationSequence,
+                    points = sequencedPoints,
+                ),
+            )
+        }
+    }
+
+    @Test
+    fun `proximity alert points and batches enforce their sequence contract without exposing coordinates`() {
+        val location = GeoPoint(insidePoint.first, insidePoint.second)
+        val point = ProximityAlertPoint(locationSequence = 1, geoPoint = location)
+        val batch =
+            ProximityAlertBatch(
+                vehicleId = 100,
+                assignmentId = 200,
+                companyId = 1,
+                latestReservedLocationSequence = 1,
+                points = listOf(point),
+            )
+
+        assertEquals(1, batch.points.single().locationSequence)
+        assertFalse(point.toString().contains(insidePoint.first.toString()))
+        assertFailsWith<IllegalArgumentException> { ProximityAlertPoint(locationSequence = 0, geoPoint = location) }
+        assertFailsWith<IllegalArgumentException> {
+            ProximityAlertBatch(
+                vehicleId = 100,
+                assignmentId = 200,
+                companyId = 1,
+                latestReservedLocationSequence = 1,
+                points = listOf(ProximityAlertPoint(locationSequence = 2, geoPoint = location)),
+            )
+        }
+        assertFailsWith<IllegalArgumentException> {
+            ProximityAlertBatch(
+                vehicleId = 100,
+                assignmentId = 200,
+                companyId = 1,
+                latestReservedLocationSequence = 2,
+                points =
+                    listOf(
+                        ProximityAlertPoint(locationSequence = 2, geoPoint = location),
+                        ProximityAlertPoint(locationSequence = 1, geoPoint = location),
+                    ),
+            )
+        }
     }
 
     @Test
@@ -288,25 +578,84 @@ class ProximityAlertServiceITest {
             val fx = Fixture()
             fx.favoriteRepository.seedFavorite(companyId = 1, userId = 10)
             val (savedLat, savedLon) = savedPoint
-            fx.savedLocationRepository.seed(
-                userId = 10,
-                label = "Home",
-                latitude = savedLat,
-                longitude = savedLon,
-                radiusKm = 1.0,
-            )
+            val savedLocation =
+                fx.savedLocationRepository.seed(
+                    userId = 10,
+                    label = "Home",
+                    latitude = savedLat,
+                    longitude = savedLon,
+                    radiusKm = 1.0,
+                )
             fx.deviceInstallationRepository.seed(userId = 10, installationId = "buyer-device")
             val (insideLat, insideLon) = insidePoint
 
-            fx.service.evaluate(vehicleId = 100, companyId = 1, latitude = insideLat, longitude = insideLon)
+            fx.evaluate(latitude = insideLat, longitude = insideLon)
 
             assertEquals(1, fx.pushSender.sent.size)
+            val sentPush = fx.pushSender.sent.single()
+            assertEquals("buyer-device", sentPush.installationId)
             assertEquals(
-                "buyer-device",
-                fx.pushSender.sent
-                    .single()
-                    .installationId,
+                mapOf(
+                    PUSH_DATA_KEY_TYPE to PushEventType.PROXIMITY_ALERT.name,
+                    PUSH_DATA_KEY_COMPANY_ID to "1",
+                    PUSH_DATA_KEY_VEHICLE_ID to "100",
+                    PUSH_DATA_KEY_SAVED_LOCATION_ID to savedLocation.id.toString(),
+                ),
+                sentPush.data,
             )
+            assertFalse("savedLocationLabel" in sentPush.data)
+            assertFalse("Home" in sentPush.data.values)
+        }
+    }
+
+    @Test
+    fun `a delayed older outside point cannot reset a later inside state`() {
+        runBlocking {
+            val fx = Fixture()
+            fx.favoriteRepository.seedFavorite(companyId = 1, userId = 10)
+            val (savedLat, savedLon) = savedPoint
+            val savedLocation =
+                fx.savedLocationRepository.seed(
+                    userId = 10,
+                    label = "Home",
+                    latitude = savedLat,
+                    longitude = savedLon,
+                    radiusKm = 1.0,
+                )
+            fx.deviceInstallationRepository.seed(userId = 10, installationId = "buyer-device")
+            val latestInsidePoint =
+                ProximityAlertPoint(
+                    locationSequence = 2,
+                    geoPoint = GeoPoint(insidePoint.first, insidePoint.second),
+                )
+            val latestBatch =
+                ProximityAlertBatch(
+                    vehicleId = 100,
+                    assignmentId = 200,
+                    companyId = 1,
+                    latestReservedLocationSequence = 2,
+                    points = listOf(latestInsidePoint),
+                )
+            val olderOutsidePoint =
+                ProximityAlertPoint(
+                    locationSequence = 1,
+                    geoPoint = GeoPoint(outsidePoint.first, outsidePoint.second),
+                )
+            val olderBatch =
+                ProximityAlertBatch(
+                    vehicleId = 100,
+                    assignmentId = 200,
+                    companyId = 1,
+                    latestReservedLocationSequence = 1,
+                    points = listOf(olderOutsidePoint),
+                )
+
+            fx.service.evaluateBatch(latestBatch)
+            fx.service.evaluateBatch(olderBatch)
+
+            assertEquals(1, fx.pushSender.sent.size)
+            val record = assertNotNull(fx.proximityNotificationRepository.find(10, savedLocation.id, 100))
+            assertTrue(record.currentlyInside)
         }
     }
 
@@ -317,11 +666,7 @@ class ProximityAlertServiceITest {
             val fx = Fixture(tx)
             fx.favoriteRepository.seedFavorite(companyId = 1, userId = 10)
 
-            fx.service.evaluateBatch(
-                vehicleId = 100,
-                companyId = 1,
-                points = listOf(GeoPoint(savedPoint.first, savedPoint.second)),
-            )
+            fx.evaluateBatch(listOf(GeoPoint(savedPoint.first, savedPoint.second)))
 
             assertEquals(1, fx.candidateRepository.findSavedLocationsForCompanyCallCount)
             assertEquals(1, tx.transactionCount)
@@ -331,12 +676,97 @@ class ProximityAlertServiceITest {
     }
 
     @Test
-    fun `inside candidates share one atomic claim transaction per point`() {
+    fun `candidate lookup failure prevents state operations`() {
+        runBlocking {
+            val tx = CountingTransactionalRunner()
+            val fx = Fixture(tx)
+            fx.favoriteRepository.seedFavorite(companyId = 1, userId = 10)
+            fx.savedLocationRepository.seed(
+                userId = 10,
+                label = "Home",
+                latitude = savedPoint.first,
+                longitude = savedPoint.second,
+                radiusKm = 1.0,
+            )
+            fx.candidateRepository.failNextFindSavedLocationsForCompany = true
+
+            fx.evaluate(insidePoint.first, insidePoint.second)
+
+            assertEquals(1, fx.candidateRepository.findSavedLocationsForCompanyCallCount)
+            assertEquals(1, tx.transactionCount)
+            assertEquals(0, fx.proximityNotificationRepository.markOutsideCallCount)
+            assertEquals(0, fx.proximityNotificationRepository.claimEntryNotificationsCallCount)
+            assertTrue(fx.pushSender.sent.isEmpty())
+        }
+    }
+
+    @Test
+    fun `a favorite removed after candidate lookup cannot recreate proximity state`() {
+        runBlocking {
+            val fx = Fixture()
+            fx.favoriteRepository.seedFavorite(companyId = 1, userId = 10)
+            val savedLocation =
+                fx.savedLocationRepository.seed(
+                    userId = 10,
+                    label = "Home",
+                    latitude = savedPoint.first,
+                    longitude = savedPoint.second,
+                    radiusKm = 1.0,
+                )
+            fx.candidateRepository.removeFavoriteAfterNextLookup = true
+
+            fx.evaluate(insidePoint.first, insidePoint.second)
+
+            assertEquals(1, fx.candidateRepository.findSavedLocationsForCompanyCallCount)
+            assertEquals(1, fx.candidateRepository.lockCurrentSavedLocationIdsForCompanyCallCount)
+            assertEquals(0, fx.proximityNotificationRepository.claimEntryNotificationsCallCount)
+            assertNull(fx.proximityNotificationRepository.find(10, savedLocation.id, 100))
+            assertTrue(fx.pushSender.sent.isEmpty())
+        }
+    }
+
+    @Test
+    fun `proximity metrics separate lookup partition state and notification work`() {
+        runBlocking {
+            val registry = SimpleMeterRegistry()
+            val fx = Fixture(metrics = MicrometerVehicleTrackingMetrics(registry))
+            fx.favoriteRepository.seedFavorite(companyId = 1, userId = 10)
+            fx.savedLocationRepository.seed(
+                userId = 10,
+                label = "Home",
+                latitude = savedPoint.first,
+                longitude = savedPoint.second,
+                radiusKm = 1.0,
+            )
+
+            fx.evaluate(savedPoint.first, savedPoint.second)
+
+            listOf(
+                "candidate_lookup",
+                "candidate_partition",
+                "state_chunk",
+                "notification_dispatch",
+            ).forEach { phase ->
+                assertEquals(
+                    if (phase == "candidate_lookup") 2 else 1,
+                    registry
+                        .get("mozgobolt.vehicle_tracking.telemetry.proximity_alert.$phase")
+                        .timer()
+                        .count(),
+                    "$phase should be measured once",
+                )
+            }
+        }
+    }
+
+    @Test
+    fun `inside candidates share one savepoint-isolated claim per point`() {
         runBlocking {
             val tx = CountingTransactionalRunner()
             val fx = Fixture(tx)
             val candidateCount = 25
-            repeat(candidateCount) { userId ->
+            repeat(candidateCount) { index ->
+                val userId = index.toLong()
                 fx.favoriteRepository.seedFavorite(companyId = 1, userId = userId)
                 fx.savedLocationRepository.seed(
                     userId = userId,
@@ -347,16 +777,79 @@ class ProximityAlertServiceITest {
                 )
             }
 
-            fx.service.evaluateBatch(
-                vehicleId = 100,
-                companyId = 1,
-                points = listOf(GeoPoint(insidePoint.first, insidePoint.second)),
-            )
+            fx.evaluateBatch(listOf(GeoPoint(insidePoint.first, insidePoint.second)))
 
             assertEquals(1, fx.candidateRepository.findSavedLocationsForCompanyCallCount)
             assertEquals(1, fx.proximityNotificationRepository.claimEntryNotificationsCallCount)
             assertEquals(2, tx.transactionCount)
+            assertEquals(1, tx.savepointCount)
             assertEquals(candidateCount, fx.proximityNotificationRepository.recordWriteCount)
+        }
+    }
+
+    @Test
+    fun `inside and outside writes reuse one sequence fence for the same point`() {
+        runBlocking {
+            val tx = CountingTransactionalRunner()
+            val fx = Fixture(tx)
+            fx.favoriteRepository.seedFavorite(companyId = 1, userId = 10)
+            fx.savedLocationRepository.seed(
+                userId = 10,
+                label = "Home",
+                latitude = savedPoint.first,
+                longitude = savedPoint.second,
+                radiusKm = 1.0,
+            )
+            fx.savedLocationRepository.seed(
+                userId = 10,
+                label = "Work",
+                latitude = outsidePoint.first,
+                longitude = outsidePoint.second,
+                radiusKm = 1.0,
+            )
+
+            fx.evaluate(insidePoint.first, insidePoint.second)
+
+            assertEquals(1, fx.proximityNotificationRepository.markOutsideCallCount)
+            assertEquals(1, fx.proximityNotificationRepository.claimEntryNotificationsCallCount)
+            assertEquals(1, fx.proximityNotificationRepository.sequenceFenceAcquisitionCount)
+            assertEquals(2, tx.savepointCount)
+        }
+    }
+
+    @Test
+    fun `state transactions stop at the point chunk boundary`() {
+        runBlocking {
+            listOf(
+                PROXIMITY_POINTS_PER_TRANSACTION to 2,
+                PROXIMITY_POINTS_PER_TRANSACTION + 1 to 3,
+            ).forEach { (pointCount, expectedTransactionCount) ->
+                val tx = CountingTransactionalRunner()
+                val fx = Fixture(tx)
+                fx.favoriteRepository.seedFavorite(companyId = 1, userId = 10)
+                fx.savedLocationRepository.seed(
+                    userId = 10,
+                    label = "Home",
+                    latitude = savedPoint.first,
+                    longitude = savedPoint.second,
+                    radiusKm = 1.0,
+                )
+
+                fx.evaluateBatch(List(pointCount) { GeoPoint(insidePoint.first, insidePoint.second) })
+
+                assertEquals(1, fx.candidateRepository.findSavedLocationsForCompanyCallCount)
+                assertEquals(pointCount, fx.proximityNotificationRepository.claimEntryNotificationsCallCount)
+                assertEquals(pointCount, tx.savepointCount)
+                assertEquals(expectedTransactionCount, tx.transactionCount)
+                assertEquals(
+                    expectedTransactionCount - 1,
+                    fx.proximityNotificationRepository.sequenceFenceAcquisitionCount,
+                )
+                assertEquals(
+                    expectedTransactionCount - 1,
+                    fx.proximityNotificationRepository.sequenceFencePersistenceCount,
+                )
+            }
         }
     }
 
@@ -383,16 +876,13 @@ class ProximityAlertServiceITest {
             fx.deviceInstallationRepository.seed(userId = 10, installationId = "buyer-device")
             fx.proximityNotificationRepository.failNextMarkOutside = true
 
-            fx.service.evaluateBatch(
-                vehicleId = 100,
-                companyId = 1,
-                points = listOf(GeoPoint(insidePoint.first, insidePoint.second)),
-            )
+            fx.evaluateBatch(listOf(GeoPoint(insidePoint.first, insidePoint.second)))
 
             assertEquals(1, fx.proximityNotificationRepository.markOutsideCallCount)
             assertEquals(1, fx.proximityNotificationRepository.claimEntryNotificationsCallCount)
             assertEquals(1, fx.pushSender.sent.size)
-            assertEquals(3, tx.transactionCount)
+            assertEquals(2, tx.transactionCount)
+            assertEquals(2, tx.savepointCount)
         }
     }
 
@@ -413,16 +903,92 @@ class ProximityAlertServiceITest {
             fx.proximityNotificationRepository.failNextClaimEntryNotifications = true
             val point = GeoPoint(insidePoint.first, insidePoint.second)
 
-            fx.service.evaluateBatch(
-                vehicleId = 100,
-                companyId = 1,
-                points = listOf(point, point),
-            )
+            fx.evaluateBatch(listOf(point, point))
 
             assertEquals(1, fx.candidateRepository.findSavedLocationsForCompanyCallCount)
             assertEquals(2, fx.proximityNotificationRepository.claimEntryNotificationsCallCount)
             assertEquals(1, fx.pushSender.sent.size)
-            assertEquals(3, tx.transactionCount)
+            assertEquals(2, tx.transactionCount)
+            assertEquals(2, tx.savepointCount)
+        }
+    }
+
+    @Test
+    fun `failed outer state transaction never sends claimed pushes`() {
+        runBlocking {
+            val tx = FailingBatchCommitTransactionalRunner()
+            val fx = Fixture(tx)
+            fx.favoriteRepository.seedFavorite(companyId = 1, userId = 10)
+            fx.savedLocationRepository.seed(
+                userId = 10,
+                label = "Home",
+                latitude = savedPoint.first,
+                longitude = savedPoint.second,
+                radiusKm = 1.0,
+            )
+            fx.deviceInstallationRepository.seed(userId = 10, installationId = "buyer-device")
+
+            fx.evaluate(insidePoint.first, insidePoint.second)
+
+            assertEquals(2, tx.transactionCount)
+            assertTrue(fx.pushSender.sent.isEmpty())
+        }
+    }
+
+    @Test
+    fun `rejected chunk fence rolls back and never sends claimed pushes`() {
+        runBlocking {
+            val tx = CountingTransactionalRunner()
+            val fx = Fixture(tx)
+            fx.favoriteRepository.seedFavorite(companyId = 1, userId = 10)
+            fx.savedLocationRepository.seed(
+                userId = 10,
+                label = "Home",
+                latitude = savedPoint.first,
+                longitude = savedPoint.second,
+                radiusKm = 1.0,
+            )
+            fx.deviceInstallationRepository.seed(userId = 10, installationId = "buyer-device")
+            fx.proximityNotificationRepository.failNextChunkFencePersistence = true
+
+            fx.evaluate(insidePoint.first, insidePoint.second)
+
+            assertEquals(1, fx.proximityNotificationRepository.sequenceFencePersistenceCount)
+            assertEquals(1, tx.rollbackCount)
+            assertTrue(fx.pushSender.sent.isEmpty())
+        }
+    }
+
+    @Test
+    fun `savepoint setup failure stops later points and sends no pushes`() {
+        runBlocking {
+            val tx =
+                CountingTransactionalRunner(
+                    savepointFailure =
+                        TransactionSavepointFailure(IllegalStateException("simulated savepoint setup failure")),
+                )
+            val fx = Fixture(tx)
+            fx.favoriteRepository.seedFavorite(companyId = 1, userId = 10)
+            fx.savedLocationRepository.seed(
+                userId = 10,
+                label = "Home",
+                latitude = savedPoint.first,
+                longitude = savedPoint.second,
+                radiusKm = 1.0,
+            )
+            fx.deviceInstallationRepository.seed(userId = 10, installationId = "buyer-device")
+
+            fx.evaluateBatch(
+                List(PROXIMITY_POINTS_PER_TRANSACTION + 1) {
+                    GeoPoint(insidePoint.first, insidePoint.second)
+                },
+            )
+
+            assertEquals(1, fx.candidateRepository.findSavedLocationsForCompanyCallCount)
+            assertEquals(1, tx.savepointCount)
+            assertEquals(2, tx.transactionCount)
+            assertEquals(0, fx.proximityNotificationRepository.claimEntryNotificationsCallCount)
+            assertTrue(fx.pushSender.sent.isEmpty())
         }
     }
 
@@ -441,7 +1007,7 @@ class ProximityAlertServiceITest {
             fx.deviceInstallationRepository.seed(userId = 10, installationId = "buyer-device")
             val (insideLat, insideLon) = insidePoint
 
-            fx.service.evaluate(vehicleId = 100, companyId = 1, latitude = insideLat, longitude = insideLon)
+            fx.evaluate(latitude = insideLat, longitude = insideLon)
 
             assertTrue(fx.pushSender.sent.isEmpty())
             assertEquals(
@@ -460,7 +1026,7 @@ class ProximityAlertServiceITest {
             // No saved location seeded for user 10.
             val (insideLat, insideLon) = insidePoint
 
-            fx.service.evaluate(vehicleId = 100, companyId = 1, latitude = insideLat, longitude = insideLon)
+            fx.evaluate(latitude = insideLat, longitude = insideLon)
 
             assertTrue(fx.pushSender.sent.isEmpty())
         }
@@ -482,7 +1048,7 @@ class ProximityAlertServiceITest {
             fx.deviceInstallationRepository.seed(userId = 10, installationId = "buyer-device")
             val (outsideLat, outsideLon) = outsidePoint
 
-            fx.service.evaluate(vehicleId = 100, companyId = 1, latitude = outsideLat, longitude = outsideLon)
+            fx.evaluate(latitude = outsideLat, longitude = outsideLon)
 
             assertTrue(fx.pushSender.sent.isEmpty())
         }
@@ -508,7 +1074,7 @@ class ProximityAlertServiceITest {
             )
             fx.deviceInstallationRepository.seed(userId = 10, installationId = "buyer-device")
 
-            fx.service.evaluate(vehicleId = 100, companyId = 1, latitude = pointLat, longitude = pointLon)
+            fx.evaluate(latitude = pointLat, longitude = pointLon)
 
             assertEquals(1, fx.pushSender.sent.size, "a point exactly at the radius boundary must count as inside")
         }
@@ -531,7 +1097,7 @@ class ProximityAlertServiceITest {
             )
             fx.deviceInstallationRepository.seed(userId = 10, installationId = "buyer-device")
 
-            fx.service.evaluate(vehicleId = 100, companyId = 1, latitude = pointLat, longitude = savedLon)
+            fx.evaluate(latitude = pointLat, longitude = savedLon)
 
             assertEquals(1, fx.pushSender.sent.size, "an exact meridian boundary must pass the conservative filter")
         }
@@ -552,10 +1118,10 @@ class ProximityAlertServiceITest {
             )
             fx.deviceInstallationRepository.seed(userId = 10, installationId = "buyer-device")
             val (insideLat, insideLon) = insidePoint
-            fx.service.evaluate(vehicleId = 100, companyId = 1, latitude = insideLat, longitude = insideLon)
+            fx.evaluate(latitude = insideLat, longitude = insideLon)
 
-            fx.service.evaluate(vehicleId = 100, companyId = 1, latitude = insideLat, longitude = insideLon)
-            fx.service.evaluate(vehicleId = 100, companyId = 1, latitude = insideLat, longitude = insideLon)
+            fx.evaluate(latitude = insideLat, longitude = insideLon)
+            fx.evaluate(latitude = insideLat, longitude = insideLon)
 
             assertEquals(1, fx.pushSender.sent.size, "still inside, well within the cooldown — must not refire")
         }
@@ -577,10 +1143,10 @@ class ProximityAlertServiceITest {
             fx.deviceInstallationRepository.seed(userId = 10, installationId = "buyer-device")
             val (insideLat, insideLon) = insidePoint
             val (outsideLat, outsideLon) = outsidePoint
-            fx.service.evaluate(vehicleId = 100, companyId = 1, latitude = insideLat, longitude = insideLon)
+            fx.evaluate(latitude = insideLat, longitude = insideLon)
 
-            fx.service.evaluate(vehicleId = 100, companyId = 1, latitude = outsideLat, longitude = outsideLon)
-            fx.service.evaluate(vehicleId = 100, companyId = 1, latitude = insideLat, longitude = insideLon)
+            fx.evaluate(latitude = outsideLat, longitude = outsideLon)
+            fx.evaluate(latitude = insideLat, longitude = insideLon)
 
             assertEquals(
                 2,
@@ -611,7 +1177,7 @@ class ProximityAlertServiceITest {
             fx.proximityNotificationRepository.recordEntryAttempted(10, savedLocation.id, 100, longAgo)
             val (insideLat, insideLon) = insidePoint
 
-            fx.service.evaluate(vehicleId = 100, companyId = 1, latitude = insideLat, longitude = insideLon)
+            fx.evaluate(latitude = insideLat, longitude = insideLon)
 
             assertEquals(1, fx.pushSender.sent.size, "cooldown elapsed while continuously inside — should renotify")
         }
@@ -641,7 +1207,7 @@ class ProximityAlertServiceITest {
             fx.proximityNotificationRepository.recordEntryAttempted(10, savedLocation.id, 100, justUnderCooldownAgo)
             val (insideLat, insideLon) = insidePoint
 
-            fx.service.evaluate(vehicleId = 100, companyId = 1, latitude = insideLat, longitude = insideLon)
+            fx.evaluate(latitude = insideLat, longitude = insideLon)
 
             assertTrue(fx.pushSender.sent.isEmpty(), "cooldown hasn't elapsed yet — must not renotify")
         }
@@ -671,7 +1237,7 @@ class ProximityAlertServiceITest {
             )
             fx.deviceInstallationRepository.seed(userId = 10, installationId = "buyer-device")
 
-            fx.service.evaluate(vehicleId = 100, companyId = 1, latitude = insideLat, longitude = insideLon)
+            fx.evaluate(latitude = insideLat, longitude = insideLon)
 
             // Only "Home" should have fired — one push, not two, and not zero.
             assertEquals(1, fx.pushSender.sent.size)
@@ -686,9 +1252,10 @@ class ProximityAlertServiceITest {
             val (savedLat, savedLon) = savedPoint
             val watchingBuyers = 25
             repeat(watchingBuyers) { index ->
-                fx.favoriteRepository.seedFavorite(companyId = 1, userId = index)
+                val userId = index.toLong()
+                fx.favoriteRepository.seedFavorite(companyId = 1, userId = userId)
                 fx.savedLocationRepository.seed(
-                    userId = index,
+                    userId = userId,
                     label = "Home",
                     latitude = savedLat,
                     longitude = savedLon,
@@ -697,18 +1264,15 @@ class ProximityAlertServiceITest {
             }
             val (outsideLat, outsideLon) = outsidePoint
 
-            fx.service.evaluateBatch(
-                vehicleId = 100,
-                companyId = 1,
-                points = List(3) { GeoPoint(outsideLat, outsideLon) },
-            )
+            fx.evaluateBatch(List(3) { GeoPoint(outsideLat, outsideLon) })
 
             assertEquals(
                 3,
                 fx.proximityNotificationRepository.markOutsideCallCount,
                 "$watchingBuyers outside candidates over 3 points must cost 3 writes, not ${watchingBuyers * 3}",
             )
-            assertEquals(4, tx.transactionCount)
+            assertEquals(2, tx.transactionCount)
+            assertEquals(3, tx.savepointCount)
         }
     }
 
@@ -729,15 +1293,12 @@ class ProximityAlertServiceITest {
             val (insideLat, insideLon) = insidePoint
             val (outsideLat, outsideLon) = outsidePoint
 
-            fx.service.evaluateBatch(
-                vehicleId = 100,
-                companyId = 1,
-                points =
-                    listOf(
-                        GeoPoint(insideLat, insideLon),
-                        GeoPoint(outsideLat, outsideLon),
-                        GeoPoint(insideLat, insideLon),
-                    ),
+            fx.evaluateBatch(
+                listOf(
+                    GeoPoint(insideLat, insideLon),
+                    GeoPoint(outsideLat, outsideLon),
+                    GeoPoint(insideLat, insideLon),
+                ),
             )
 
             assertEquals(
@@ -782,14 +1343,14 @@ class ProximityAlertServiceITest {
 
             // Must not throw — a real bug here would have crashed the telemetry-ingestion request
             // that calls this.
-            fx.service.evaluate(vehicleId = 100, companyId = 1, latitude = insideLat, longitude = insideLon)
+            fx.evaluate(latitude = insideLat, longitude = insideLon)
             val afterFailedDelivery =
                 assertNotNull(
                     fx.proximityNotificationRepository.find(10, savedLocation.id, 100),
                     "the best-effort attempt must persist its cooldown even when push delivery fails",
                 )
 
-            fx.service.evaluate(vehicleId = 100, companyId = 1, latitude = insideLat, longitude = insideLon)
+            fx.evaluate(latitude = insideLat, longitude = insideLon)
 
             assertEquals(1, fx.proximityNotificationRepository.recordWriteCount)
             assertEquals(
@@ -817,7 +1378,7 @@ class ProximityAlertServiceITest {
             fx.pushSender.failNextSendTo("stale-device", InvalidPushTargetException("token gone"))
             val (insideLat, insideLon) = insidePoint
 
-            fx.service.evaluate(vehicleId = 100, companyId = 1, latitude = insideLat, longitude = insideLon)
+            fx.evaluate(latitude = insideLat, longitude = insideLon)
 
             assertTrue(fx.deviceInstallationRepository.findAllForUser(10).isEmpty(), "stale token should self-heal out")
         }

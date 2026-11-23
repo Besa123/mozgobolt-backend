@@ -10,7 +10,7 @@ import kotlin.time.Duration
 
 /** One vehicle position as a buyer's live map receives it. */
 internal data class VehicleFix(
-    val vehicleId: Int,
+    val vehicleId: Long,
     val position: GeoPoint,
     val recordedAt: Instant,
 )
@@ -22,12 +22,15 @@ internal sealed interface LiveFeedEvent {
         val latency: Duration,
     ) : LiveFeedEvent
 
+    /** The server replaced the full map with the locations in this snapshot frame. */
+    data object Snapshot : LiveFeedEvent
+
     data class Location(
         val fix: VehicleFix,
     ) : LiveFeedEvent
 
     data class Offline(
-        val vehicleId: Int,
+        val vehicleId: Long,
     ) : LiveFeedEvent
 
     /** The server asked the client to reconnect with a fresh token. */
@@ -59,15 +62,18 @@ internal sealed interface LiveFeedEvent {
  * applies them (a location upserts the pin, an offline event removes it).
  */
 internal data class LiveMapState(
-    val vehicles: Map<Int, VehicleFix> = emptyMap(),
+    val vehicles: Map<Long, VehicleFix> = emptyMap(),
 ) {
     fun apply(event: LiveFeedEvent): LiveMapState =
         when (event) {
+            LiveFeedEvent.Snapshot -> EMPTY
+
             is LiveFeedEvent.Location -> copy(vehicles = vehicles + (event.fix.vehicleId to event.fix))
 
             is LiveFeedEvent.Offline -> copy(vehicles = vehicles - event.vehicleId)
 
             is LiveFeedEvent.Connected,
+            LiveFeedEvent.Snapshot,
             LiveFeedEvent.Reconnect,
             is LiveFeedEvent.ServerError,
             is LiveFeedEvent.Rejected,

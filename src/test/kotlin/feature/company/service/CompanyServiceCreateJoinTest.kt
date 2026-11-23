@@ -75,12 +75,26 @@ class CompanyServiceCreateJoinTest {
         runBlocking {
             val fx = CompanyServiceFixture()
             val created = fx.service.createCompany(1, "FamilyFrost").fold(onSuccess = { it }, onError = { fail("$it") })
+            fx.syncService.recorded.clear()
 
             val result = fx.service.joinCompany(userId = 2, inviteCode = created.inviteCode)
 
             val joined = result.fold(onSuccess = { it }, onError = { fail("expected success but got $it") })
             assertEquals(created.id, joined.id)
             assertEquals(CompanyRole.MEMBER, fx.membershipRepository.find(created.id, 2)?.role)
+            assertEquals(
+                setOf(1L, 2L),
+                fx.syncService.recorded
+                    .filter { it.entityType == SyncEntityType.COMPANY_MEMBERSHIP }
+                    .map { it.userId }
+                    .toSet(),
+            )
+            assertEquals(
+                listOf(2L),
+                fx.syncService.recorded
+                    .filter { it.entityType == SyncEntityType.COMPANY }
+                    .map { it.userId },
+            )
         }
     }
 
@@ -109,7 +123,7 @@ class CompanyServiceCreateJoinTest {
             result.fold(onSuccess = { fail("expected ALREADY_MEMBER but got success") }, onError = {
                 assertEquals(CompanyError.ALREADY_MEMBER, it)
             })
-            assertEquals(1, fx.membershipRepository.findAllForCompany(created.id).count { it.userId == 2 })
+            assertEquals(1, fx.membershipRepository.findAllForCompany(created.id).count { it.userId == 2L })
         }
     }
 

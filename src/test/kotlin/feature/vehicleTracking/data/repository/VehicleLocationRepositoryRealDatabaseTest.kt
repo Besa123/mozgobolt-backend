@@ -57,6 +57,7 @@ class VehicleLocationRepositoryRealDatabaseTest {
                     ),
                 )
 
+            harness.ensurePartitionFor(Instant.parse("2026-01-01T00:00:00Z"))
             harness.tx.transactional { harness.locationRepository.insertAll(updates) }
 
             val persistedCoordinates =
@@ -114,6 +115,7 @@ class VehicleLocationRepositoryRealDatabaseTest {
                     ),
                 )
 
+            harness.ensurePartitionFor(valid.receivedAt)
             invalidCoordinates.forEach { invalid ->
                 val failure =
                     assertFails {
@@ -138,21 +140,22 @@ class VehicleLocationRepositoryRealDatabaseTest {
             val orphans =
                 listOf(
                     locationUpdate(
-                        vehicleId = Int.MAX_VALUE,
+                        vehicleId = Long.MAX_VALUE,
                         recordedAt = Instant.parse("2026-01-01T00:00:01Z"),
                     ),
                     locationUpdate(
                         vehicleId = vehicleId,
-                        assignmentId = Int.MAX_VALUE,
+                        assignmentId = Long.MAX_VALUE,
                         recordedAt = Instant.parse("2026-01-01T00:00:02Z"),
                     ),
                     locationUpdate(
                         vehicleId = vehicleId,
-                        vendorUserId = Int.MAX_VALUE,
+                        vendorUserId = Long.MAX_VALUE,
                         recordedAt = Instant.parse("2026-01-01T00:00:03Z"),
                     ),
                 )
 
+            harness.ensurePartitionFor(valid.receivedAt)
             orphans.forEach { orphan ->
                 val failure =
                     assertFails {
@@ -207,6 +210,7 @@ class VehicleLocationRepositoryRealDatabaseTest {
                     ),
                 )
 
+            harness.ensurePartitionFor(Instant.parse("2026-01-01T00:00:00Z"))
             inconsistentUpdates.forEach { inconsistent ->
                 val failure =
                     assertFails {
@@ -243,6 +247,7 @@ class VehicleLocationRepositoryRealDatabaseTest {
                     },
                 ).id
 
+            harness.ensurePartitionFor(Instant.parse("2026-01-01T00:00:01Z"))
             val failure =
                 assertFails {
                     harness.tx.transactional {
@@ -253,6 +258,7 @@ class VehicleLocationRepositoryRealDatabaseTest {
                             it[VehicleLocationsTable.latitude] = BigDecimal("47.497900")
                             it[VehicleLocationsTable.longitude] = BigDecimal("19.040200")
                             it[VehicleLocationsTable.recordedAt] = Instant.parse("2026-01-01T00:00:01Z")
+                            it[VehicleLocationsTable.receivedAt] = Instant.parse("2026-01-01T00:00:01Z")
                             it[VehicleLocationsTable.cellId] = "test-cell"
                             it[VehicleLocationsTable.idempotencyKey] = UUID.randomUUID().toString()
                         }
@@ -280,6 +286,7 @@ class VehicleLocationRepositoryRealDatabaseTest {
                         )
                     },
                 ).id
+            harness.ensurePartitionFor(Instant.parse("2026-01-01T00:00:01Z"))
             harness.tx.transactional {
                 harness.locationRepository.insertAll(
                     listOf(
@@ -328,6 +335,7 @@ class VehicleLocationRepositoryRealDatabaseTest {
             val allowDeletionToCommit = CompletableDeferred<Unit>()
             val insertionStarted = CompletableDeferred<Unit>()
 
+            harness.ensurePartitionFor(Instant.parse("2026-01-01T00:00:01Z"))
             coroutineScope {
                 val deletion =
                     async(Dispatchers.IO) {
@@ -382,12 +390,12 @@ class VehicleLocationRepositoryRealDatabaseTest {
     }
 
     private fun locationUpdate(
-        vehicleId: Int,
-        vendorUserId: Int = 1,
+        vehicleId: Long,
+        vendorUserId: Long = 1,
         latitude: Double = 47.4979,
         longitude: Double = 19.0402,
         recordedAt: Instant,
-        assignmentId: Int? = null,
+        assignmentId: Long? = null,
     ) = VehicleLocationUpdate(
         vehicleId = vehicleId,
         vendorUserId = vendorUserId,

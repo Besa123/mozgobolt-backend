@@ -1,0 +1,4 @@
+schema_version: "1.1"
+name: compose-streaming-hub-and-pubsub-relay
+expected_outcome: |
+  Identifies (1) composition hazard where upstream Redis Pub/Sub DROP_OLDEST evicts terminal AuctionClosed events before they reach the conflating hub, (2) fire-and-forget async publishers reordering BidUpdated vs AuctionClosed on the wire (requiring epoch/fencing or serialized publish), (3) snapshot-before-subscribe gap missing events between snapshot and subscription (must subscribe first, then snapshot, then deduplicate), (4) transient Pub/Sub loss requiring durable snapshot/anti-entropy reconciliation, (5) uncancelled 14-minute sibling reconnect timer violating liveness/termination by keeping closed connections open, and (6) capability/JWT revocation gap on a 15-minute long-lived SSE stream requiring active server-side session checks.

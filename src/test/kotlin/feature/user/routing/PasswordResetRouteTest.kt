@@ -6,6 +6,7 @@ package com.mozgobolt.feature.user.routing
 
 import com.mozgobolt.core.configureTestEnvironment
 import com.mozgobolt.core.data.idempotency.FakeIdempotencyStore
+import com.mozgobolt.core.data.idempotency.IdempotencyScope
 import com.mozgobolt.core.domain.AppResult
 import com.mozgobolt.feature.user.domain.model.PasswordResetError
 import com.mozgobolt.feature.user.routing.dto.response.MessageResponseDto
@@ -46,7 +47,7 @@ class PasswordResetRouteTest {
             val response = postJson(AuthPaths.PASSWORD_RESET_REQUEST, """{"email":""}""")
 
             assertEquals(HttpStatusCode.BadRequest, response.status)
-            assertEquals("VALIDATION_FAILED", response.errorBody().error)
+            assertEquals("VALIDATION_FAILED", response.errorBody().code)
             assertEquals(emptyList(), userService.requestPasswordResetCalls)
         }
 
@@ -96,7 +97,7 @@ class PasswordResetRouteTest {
     // --- /password-reset/validate -------------------------------------------------------
 
     @Test
-    fun `a valid token returns 200 with the associated email`() =
+    fun `a valid token returns 200 without disclosing email`() =
         testApplication {
             configureTestEnvironment()
             val userService =
@@ -110,7 +111,7 @@ class PasswordResetRouteTest {
             assertEquals(HttpStatusCode.OK, response.status)
             assertEquals(listOf("some-token"), userService.validatePasswordResetTokenCalls)
             val body = Json.decodeFromString<PasswordResetValidateResponseDto>(response.bodyAsText())
-            assertEquals(PasswordResetValidateResponseDto(valid = true, email = "user@example.com"), body)
+            assertEquals(PasswordResetValidateResponseDto(valid = true), body)
         }
 
     @Test
@@ -126,7 +127,7 @@ class PasswordResetRouteTest {
             val response = postJson(AuthPaths.PASSWORD_RESET_VALIDATE, """{"token":"bad-token"}""")
 
             assertEquals(HttpStatusCode.BadRequest, response.status)
-            assertEquals("INVALID_TOKEN", response.errorBody().error)
+            assertEquals("INVALID_TOKEN", response.errorBody().code)
         }
 
     @Test
@@ -142,7 +143,7 @@ class PasswordResetRouteTest {
             val response = postJson(AuthPaths.PASSWORD_RESET_VALIDATE, """{"token":"expired-token"}""")
 
             assertEquals(HttpStatusCode.Gone, response.status)
-            assertEquals("EXPIRED_TOKEN", response.errorBody().error)
+            assertEquals("EXPIRED_TOKEN", response.errorBody().code)
         }
 
     @Test
@@ -158,7 +159,7 @@ class PasswordResetRouteTest {
             val response = postJson(AuthPaths.PASSWORD_RESET_VALIDATE, """{"token":"orphaned-token"}""")
 
             assertEquals(HttpStatusCode.BadRequest, response.status)
-            assertEquals("USER_NOT_FOUND", response.errorBody().error)
+            assertEquals("USER_NOT_FOUND", response.errorBody().code)
         }
 
     @Test
@@ -171,7 +172,7 @@ class PasswordResetRouteTest {
             val response = postJson(AuthPaths.PASSWORD_RESET_VALIDATE, """{"token":""}""")
 
             assertEquals(HttpStatusCode.BadRequest, response.status)
-            assertEquals("VALIDATION_FAILED", response.errorBody().error)
+            assertEquals("VALIDATION_FAILED", response.errorBody().code)
             assertEquals(emptyList(), userService.validatePasswordResetTokenCalls)
         }
 
@@ -268,8 +269,18 @@ class PasswordResetRouteTest {
                     header("Idempotency-Key", "password-check-retry")
                 }
             assertEquals(HttpStatusCode.ServiceUnavailable, first.status)
-            assertEquals("PASSWORD_CHECK_UNAVAILABLE", first.errorBody().error)
-            assertEquals(null, idempotencyStore.find("password-check-retry"))
+            assertEquals("PASSWORD_CHECK_UNAVAILABLE", first.errorBody().code)
+            assertEquals(
+                null,
+                idempotencyStore.find(
+                    IdempotencyScope(
+                        principalScope = "anon",
+                        httpMethod = "POST",
+                        routeTemplate = AuthPaths.PASSWORD_RESET_CONFIRM,
+                        key = "password-check-retry",
+                    ),
+                ),
+            )
 
             userService.confirmPasswordResetResult = AppResult.Success(Unit)
             val retry =
@@ -298,7 +309,7 @@ class PasswordResetRouteTest {
                 )
 
             assertEquals(HttpStatusCode.Gone, response.status)
-            assertEquals("EXPIRED_TOKEN", response.errorBody().error)
+            assertEquals("EXPIRED_TOKEN", response.errorBody().code)
         }
 
     @Test
@@ -318,7 +329,7 @@ class PasswordResetRouteTest {
                 )
 
             assertEquals(HttpStatusCode.TooManyRequests, response.status)
-            assertEquals("ACCOUNT_LOCKED", response.errorBody().error)
+            assertEquals("ACCOUNT_LOCKED", response.errorBody().code)
         }
 
     @Test
@@ -338,7 +349,7 @@ class PasswordResetRouteTest {
                 )
 
             assertEquals(HttpStatusCode.BadRequest, response.status)
-            assertEquals("VALIDATION_FAILED", response.errorBody().error)
+            assertEquals("VALIDATION_FAILED", response.errorBody().code)
             assertEquals(0, userService.confirmPasswordResetCallCount)
         }
 
@@ -359,7 +370,7 @@ class PasswordResetRouteTest {
                 )
 
             assertEquals(HttpStatusCode.BadRequest, response.status)
-            assertEquals("SAME_AS_OLD", response.errorBody().error)
+            assertEquals("SAME_AS_OLD", response.errorBody().code)
         }
 
     @Test
@@ -379,7 +390,7 @@ class PasswordResetRouteTest {
                 )
 
             assertEquals(HttpStatusCode.BadRequest, response.status)
-            assertEquals("USER_NOT_FOUND", response.errorBody().error)
+            assertEquals("USER_NOT_FOUND", response.errorBody().code)
         }
 
     @Test
@@ -392,7 +403,7 @@ class PasswordResetRouteTest {
             val response = postJson(AuthPaths.PASSWORD_RESET_CONFIRM, """{"token":"","newPassword":""}""")
 
             assertEquals(HttpStatusCode.BadRequest, response.status)
-            assertEquals("VALIDATION_FAILED", response.errorBody().error)
+            assertEquals("VALIDATION_FAILED", response.errorBody().code)
             assertEquals(null, userService.lastConfirmPasswordResetCall)
         }
 }

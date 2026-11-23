@@ -14,7 +14,6 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
-import java.time.Clock
 import kotlin.time.Duration
 import kotlin.time.Duration.Companion.minutes
 import kotlin.time.toJavaDuration
@@ -26,10 +25,18 @@ class VehiclePingRetentionPurger(
     private val repository: VehiclePingRepository,
     private val tx: TransactionalRunner,
     private val backgroundScope: ApplicationBackgroundScope,
-    private val clock: Clock = Clock.systemUTC(),
     private val checkInterval: Duration = DEFAULT_PURGE_CHECK_INTERVAL,
     private val retentionPeriod: Duration = PING_COOLDOWN,
 ) {
+    init {
+        require(checkInterval.isFinite() && checkInterval > Duration.ZERO) {
+            "Vehicle-ping purge interval must be finite and positive"
+        }
+        require(retentionPeriod.isFinite() && retentionPeriod > Duration.ZERO) {
+            "Vehicle-ping retention period must be finite and positive"
+        }
+    }
+
     private var job: Job? = null
 
     @Synchronized
@@ -54,8 +61,9 @@ class VehiclePingRetentionPurger(
         job = null
     }
 
-    suspend fun purge(): Int {
-        val cutoff = clock.instant().minus(retentionPeriod.toJavaDuration())
-        return tx.transactional { repository.purgeOlderThan(cutoff) }
-    }
+    suspend fun purge(): Int =
+        tx.transactional {
+            val cutoff = repository.currentDatabaseTime().minus(retentionPeriod.toJavaDuration())
+            repository.purgeOlderThan(cutoff)
+        }
 }

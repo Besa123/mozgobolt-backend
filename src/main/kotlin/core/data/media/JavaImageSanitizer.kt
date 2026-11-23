@@ -17,12 +17,17 @@ import kotlinx.coroutines.withContext
 import net.coobird.thumbnailator.Thumbnails
 import java.awt.Color
 import java.awt.image.BufferedImage
-import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
+import java.nio.file.Files
+import java.nio.file.Path
 import javax.imageio.IIOImage
 import javax.imageio.ImageIO
 import javax.imageio.ImageReader
 import javax.imageio.ImageWriteParam
+import javax.imageio.stream.FileImageInputStream
+import javax.imageio.stream.ImageInputStream
+import javax.imageio.stream.MemoryCacheImageInputStream
+import javax.imageio.stream.MemoryCacheImageOutputStream
 import kotlin.math.roundToInt
 
 private val logger = KotlinLogging.logger {}
@@ -34,25 +39,38 @@ class JavaImageSanitizer(
     private val config: AppConfig.Media,
     private val processingDispatcher: CoroutineDispatcher = Dispatchers.Default,
 ) : ImageSanitizer {
-    override suspend fun sanitize(rawBytes: ByteArray): AppResult<SanitizedImage, ImageSanitizationError> =
+    override suspend fun sanitize(file: Path): AppResult<SanitizedImage, ImageSanitizationError> =
         withContext(processingDispatcher) {
-            val inputStream =
-                ImageIO.createImageInputStream(ByteArrayInputStream(rawBytes))
-                    ?: return@withContext AppResult.Error(ImageSanitizationError.UNSUPPORTED_FORMAT)
-
-            inputStream.use {
-                val reader =
-                    ImageIO.getImageReaders(inputStream).asSequence().firstOrNull()
-                        ?: return@withContext AppResult.Error(ImageSanitizationError.UNSUPPORTED_FORMAT)
-
+            if (!Files.isRegularFile(file)) {
+                return@withContext AppResult.Error(ImageSanitizationError.CORRUPT)
+            }
+            val ioFile =
                 try {
-                    reader.input = inputStream
-                    sanitizeWithReader(reader)
-                } finally {
-                    reader.dispose()
+                    file.toFile()
+                } catch (_: UnsupportedOperationException) {
+                    null
+                }
+            if (ioFile != null) {
+                FileImageInputStream(ioFile).use { stream -> sanitizeImageInputStream(stream) }
+            } else {
+                Files.newInputStream(file).buffered().use { input ->
+                    MemoryCacheImageInputStream(input).use { stream -> sanitizeImageInputStream(stream) }
                 }
             }
         }
+
+    private fun sanitizeImageInputStream(stream: ImageInputStream): AppResult<SanitizedImage, ImageSanitizationError> {
+        val reader =
+            ImageIO.getImageReaders(stream).asSequence().firstOrNull()
+                ?: return AppResult.Error(ImageSanitizationError.UNSUPPORTED_FORMAT)
+
+        return try {
+            reader.input = stream
+            sanitizeWithReader(reader)
+        } finally {
+            reader.dispose()
+        }
+    }
 
     private fun sanitizeWithReader(reader: ImageReader): AppResult<SanitizedImage, ImageSanitizationError> {
         if (reader.formatName.uppercase() !in ALLOWED_FORMATS) {
@@ -66,7 +84,7 @@ class JavaImageSanitizer(
     }
 
     private fun decodeWithinBudget(reader: ImageReader): AppResult<BufferedImage, ImageSanitizationError> {
-        val dimensions =
+        val (width, height) =
             try {
                 reader.getWidth(0) to reader.getHeight(0)
             } catch (e: CancellationException) {
@@ -76,12 +94,20 @@ class JavaImageSanitizer(
                 return AppResult.Error(ImageSanitizationError.CORRUPT)
             }
 
-        val (width, height) = dimensions
-        if (width.toLong() * height.toLong() > config.maxImagePixelCount) {
-            return AppResult.Error(ImageSanitizationError.DIMENSIONS_TOO_LARGE)
+        return when {
+            width <= 0 || height <= 0 -> AppResult.Error(ImageSanitizationError.CORRUPT)
+            width.toLong() * height.toLong() > config.maxImagePixelCount ->
+                AppResult.Error(ImageSanitizationError.DIMENSIONS_TOO_LARGE)
+            else -> readSubsampled(reader, width, height)
         }
+    }
 
-        return try {
+    private fun readSubsampled(
+        reader: ImageReader,
+        width: Int,
+        height: Int,
+    ): AppResult<BufferedImage, ImageSanitizationError> =
+        try {
             val maxDecodeDimension = config.maxImageDimensionPixels.coerceAtLeast(1).toLong() * 2
             val longestEdge = maxOf(width, height).toLong()
             val sourceSubsampling =
@@ -100,7 +126,6 @@ class JavaImageSanitizer(
             logger.debug(e) { "Failed to decode image — treating as corrupt" }
             AppResult.Error(ImageSanitizationError.CORRUPT)
         }
-    }
 
     private fun reencode(decoded: BufferedImage): SanitizedImage {
         val longestEdge = maxOf(decoded.width, decoded.height)
@@ -140,7 +165,7 @@ class JavaImageSanitizer(
 
         val output = ByteArrayOutputStream()
         try {
-            ImageIO.createImageOutputStream(output).use { imageOutputStream ->
+            MemoryCacheImageOutputStream(output).use { imageOutputStream ->
                 writer.output = imageOutputStream
                 writer.write(null, IIOImage(image, null, null), writeParam)
             }

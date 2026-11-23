@@ -20,6 +20,7 @@ import com.mozgobolt.feature.vehicle.data.repository.VehicleRepositoryI
 import com.mozgobolt.feature.vehicle.domain.VehicleRepository
 import com.mozgobolt.feature.vehicleAssignment.data.repository.VehicleAssignmentRepositoryI
 import com.mozgobolt.feature.vehicleAssignment.service.VehicleAssignmentServiceI
+import com.mozgobolt.feature.vehicleAssignment.link
 import com.mozgobolt.feature.vehiclePing.data.repository.VehiclePingRepositoryI
 import com.mozgobolt.feature.vehiclePing.domain.model.PingError
 import com.mozgobolt.feature.vehiclePing.domain.model.VehiclePing
@@ -28,7 +29,7 @@ import com.mozgobolt.feature.vehiclePing.service.PING_LOCATION_RESOLUTION
 import com.mozgobolt.feature.vehiclePing.service.VehiclePingServiceI
 import com.mozgobolt.feature.vehicleTracking.NoOpVehicleLocationHub
 import com.mozgobolt.feature.vehicleTracking.service.H3CellIndexer
-import java.time.Clock
+import java.util.UUID
 
 data class VehiclePingTestHarness(
     val service: VehiclePingServiceI,
@@ -38,8 +39,8 @@ data class VehiclePingTestHarness(
     val tx: TransactionalRunner,
 ) {
     suspend fun ping(
-        buyerUserId: Int,
-        vehicleId: Int,
+        buyerUserId: Long,
+        vehicleId: Long,
         latitude: Double,
         longitude: Double,
     ): AppResult<VehiclePing, PingError> =
@@ -56,7 +57,7 @@ data class VehiclePingTestHarness(
     /** Puts both of [withRealDatabase]'s seeded users into a shared company (user 2 as the
      * vendor, actively driving the returned vehicle) and returns that vehicle's id — the shared
      * starting point every test in this harness needs so a buyer (user 1) can ping it. */
-    suspend fun seedActiveVehicleDrivenByUserTwo(): Int =
+    suspend fun seedActiveVehicleDrivenByUserTwo(): Long =
         tx.transactional {
             val companyRepository = CompanyRepositoryI()
             val membershipRepository = CompanyMembershipRepositoryI()
@@ -88,7 +89,6 @@ data class VehiclePingTestHarness(
 }
 
 fun withRealVehiclePingDatabase(
-    clock: Clock = Clock.systemUTC(),
     vehicleRepositoryDecorator: (VehicleRepository) -> VehicleRepository = { it },
     block: suspend (VehiclePingTestHarness) -> Unit,
 ) {
@@ -96,7 +96,8 @@ fun withRealVehiclePingDatabase(
         val companyRepository = CompanyRepositoryI()
         val pingRepository = VehiclePingRepositoryI()
         val hub = InMemoryVehiclePingHub()
-        val deviceInstallationRepository = DeviceInstallationRepositoryI()
+        val deviceInstallationRepository =
+            DeviceInstallationRepositoryI(installationHashKey = UUID.randomUUID().toString())
         val pushSender = FakePushNotificationSender()
         val deviceInstallationService = DeviceInstallationServiceI(deviceInstallationRepository, tx, pushSender)
         val vehicleRepository = VehicleRepositoryI()
@@ -122,7 +123,6 @@ fun withRealVehiclePingDatabase(
                 deviceInstallationService = deviceInstallationService,
                 cellIndexer = H3CellIndexer(resolution = PING_LOCATION_RESOLUTION),
                 tx = tx,
-                clock = clock,
             )
         block(VehiclePingTestHarness(service, pingRepository, hub, pushSender, tx))
     }

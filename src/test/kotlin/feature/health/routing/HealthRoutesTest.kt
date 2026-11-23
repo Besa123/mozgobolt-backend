@@ -9,17 +9,18 @@ import com.mozgobolt.core.di.MESSAGE_RELAY_ATTRIBUTE
 import com.mozgobolt.core.domain.messaging.MessageRelay
 import io.ktor.client.request.get
 import io.ktor.client.statement.bodyAsText
+import io.ktor.http.ContentType
 import io.ktor.http.HttpStatusCode
+import io.ktor.http.contentType
+import io.ktor.http.withCharset
 import io.ktor.serialization.kotlinx.json.json
 import io.ktor.server.application.install
 import io.ktor.server.plugins.contentnegotiation.ContentNegotiation
 import io.ktor.server.routing.routing
 import io.ktor.server.testing.testApplication
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.withTimeout
-import java.lang.reflect.Proxy
-import java.sql.Connection
 import java.sql.SQLException
-import javax.sql.DataSource
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertTrue
@@ -31,7 +32,7 @@ class HealthRoutesTest {
         testApplication {
             application {
                 install(ContentNegotiation) { json() }
-                routing { infrastructureRoutes(fakeDataSource(connection = null)) }
+                routing { infrastructureRoutes(checkDatabaseReady = { error("health must not probe database") }) }
             }
 
             val response = client.get("/health")
@@ -40,11 +41,11 @@ class HealthRoutesTest {
         }
 
     @Test
-    fun `ready reports ready when the connection is valid`() =
+    fun `ready reports ready when the database probe succeeds`() =
         testApplication {
             application {
                 install(ContentNegotiation) { json() }
-                routing { infrastructureRoutes(fakeDataSource(fakeConnection(isValid = true))) }
+                routing { infrastructureRoutes(checkDatabaseReady = { true }) }
             }
 
             val response = client.get("/ready")
@@ -53,29 +54,31 @@ class HealthRoutesTest {
         }
 
     @Test
-    fun `ready reports unavailable when the connection cannot be established`() =
+    fun `ready reports unavailable when the database probe throws`() =
         testApplication {
             application {
                 install(ContentNegotiation) { json() }
-                routing { infrastructureRoutes(fakeDataSource(connection = null)) }
+                routing { infrastructureRoutes(checkDatabaseReady = { throw SQLException("could not connect") }) }
             }
 
             val response = client.get("/ready")
 
             assertEquals(HttpStatusCode.ServiceUnavailable, response.status)
+            assertTrue(response.bodyAsText().contains("DATABASE_UNAVAILABLE"))
         }
 
     @Test
-    fun `ready reports unavailable when the connection reports itself as invalid`() =
+    fun `ready reports unavailable when the database probe returns false`() =
         testApplication {
             application {
                 install(ContentNegotiation) { json() }
-                routing { infrastructureRoutes(fakeDataSource(fakeConnection(isValid = false))) }
+                routing { infrastructureRoutes(checkDatabaseReady = { false }) }
             }
 
             val response = client.get("/ready")
 
             assertEquals(HttpStatusCode.ServiceUnavailable, response.status)
+            assertTrue(response.bodyAsText().contains("DATABASE_UNAVAILABLE"))
         }
 
     @Test
@@ -89,7 +92,7 @@ class HealthRoutesTest {
                         override val isReady = false
                     },
                 )
-                routing { infrastructureRoutes(fakeDataSource(fakeConnection(isValid = true))) }
+                routing { infrastructureRoutes(checkDatabaseReady = { true }) }
             }
 
             val response = client.get("/ready")
@@ -99,11 +102,18 @@ class HealthRoutesTest {
         }
 
     @Test
-    fun `ready returns unavailable when acquiring a database connection stalls`() =
+    fun `ready returns unavailable when probing the database stalls`() =
         testApplication {
             application {
                 install(ContentNegotiation) { json() }
-                routing { infrastructureRoutes(slowDataSource()) }
+                routing {
+                    infrastructureRoutes(
+                        checkDatabaseReady = {
+                            delay(10.seconds)
+                            true
+                        },
+                    )
+                }
             }
 
             val response = withTimeout(5.seconds) { client.get("/ready") }
@@ -111,31 +121,22 @@ class HealthRoutesTest {
             assertEquals(HttpStatusCode.ServiceUnavailable, response.status)
         }
 
-    private fun slowDataSource(): DataSource =
-        Proxy.newProxyInstance(DataSource::class.java.classLoader, arrayOf(DataSource::class.java)) { _, method, _ ->
-            if (method.name == "getConnection") {
-                Thread.sleep(10_000)
-                fakeConnection(isValid = true)
-            } else {
-                throw UnsupportedOperationException("unexpected call to DataSource.${method.name}")
+    @Test
+    fun `security txt is served as utf8 plain text with rfc 9116 fields`() =
+        testApplication {
+            application {
+                install(ContentNegotiation) { json() }
+                routing { infrastructureRoutes(checkDatabaseReady = { true }) }
             }
-        } as DataSource
 
-    private fun fakeConnection(isValid: Boolean): Connection =
-        Proxy.newProxyInstance(Connection::class.java.classLoader, arrayOf(Connection::class.java)) { _, method, args ->
-            when (method.name) {
-                "isValid" -> isValid
-                "close" -> null
-                else -> throw UnsupportedOperationException("unexpected call to Connection.${method.name}")
-            }
-        } as Connection
+            val response = client.get("/.well-known/security.txt")
+            val body = response.bodyAsText()
 
-    private fun fakeDataSource(connection: Connection?): DataSource =
-        Proxy.newProxyInstance(DataSource::class.java.classLoader, arrayOf(DataSource::class.java)) { _, method, _ ->
-            if (method.name == "getConnection") {
-                connection ?: throw SQLException("could not connect")
-            } else {
-                throw UnsupportedOperationException("unexpected call to DataSource.${method.name}")
-            }
-        } as DataSource
+            assertEquals(HttpStatusCode.OK, response.status)
+            assertEquals(ContentType.Text.Plain.withCharset(Charsets.UTF_8), response.contentType())
+            assertTrue(body.contains("Contact:"))
+            assertTrue(body.contains("Expires:"))
+            assertTrue(body.contains("Preferred-Languages:"))
+            assertTrue(body.contains("Canonical:"))
+        }
 }

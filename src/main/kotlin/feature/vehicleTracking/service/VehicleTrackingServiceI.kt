@@ -6,14 +6,19 @@ package com.mozgobolt.feature.vehicleTracking.service
 
 import com.mozgobolt.core.database.TransactionalRunner
 import com.mozgobolt.core.domain.AppResult
+import com.mozgobolt.core.utility.functions.runSuspendCatching
 import com.mozgobolt.feature.proximityNotification.domain.ProximityAlertService
+import com.mozgobolt.feature.proximityNotification.domain.model.ProximityAlertBatch
+import com.mozgobolt.feature.proximityNotification.domain.model.ProximityAlertPoint
 import com.mozgobolt.feature.vehicle.domain.VehicleRepository
 import com.mozgobolt.feature.vehicleAssignment.domain.VehicleAssignmentService
+import com.mozgobolt.feature.vehicleAssignment.domain.model.VehicleAssignment
 import com.mozgobolt.feature.vehicleTracking.domain.CellIndexer
 import com.mozgobolt.feature.vehicleTracking.domain.GpsPlausibility
 import com.mozgobolt.feature.vehicleTracking.domain.NoOpVehicleTrackingMetrics
-import com.mozgobolt.feature.vehicleTracking.domain.VehicleLocationBuffer
+import com.mozgobolt.feature.vehicleTracking.domain.VehicleLocationHistoryOutboxRepository
 import com.mozgobolt.feature.vehicleTracking.domain.VehicleLocationHub
+import com.mozgobolt.feature.vehicleTracking.domain.VehicleLocationRepository
 import com.mozgobolt.feature.vehicleTracking.domain.VehicleTrackingMetrics
 import com.mozgobolt.feature.vehicleTracking.domain.VehicleTrackingService
 import com.mozgobolt.feature.vehicleTracking.domain.model.GeoPoint
@@ -22,7 +27,10 @@ import com.mozgobolt.feature.vehicleTracking.domain.model.TelemetryError
 import com.mozgobolt.feature.vehicleTracking.domain.model.TelemetryPoint
 import com.mozgobolt.feature.vehicleTracking.domain.model.VehicleLocationUpdate
 import io.github.oshai.kotlinlogging.KotlinLogging
+import java.time.Duration
 import java.time.Instant
+import java.util.UUID
+import kotlin.time.TimeSource
 
 private val logger = KotlinLogging.logger {}
 
@@ -31,107 +39,360 @@ class VehicleTrackingServiceI(
     private val vehicleRepository: VehicleRepository,
     private val cellIndexer: CellIndexer,
     private val hub: VehicleLocationHub,
-    private val buffer: VehicleLocationBuffer,
+    private val outbox: VehicleLocationHistoryOutboxRepository,
     private val proximityAlertService: ProximityAlertService,
     private val tx: TransactionalRunner,
     private val metrics: VehicleTrackingMetrics = NoOpVehicleTrackingMetrics,
+    private val wakeHistoryOutbox: () -> Unit = {},
+    private val locationRepository: VehicleLocationRepository? = null,
 ) : VehicleTrackingService {
-    override suspend fun prepareTelemetry(
-        vendorUserId: Int,
-        points: List<TelemetryPoint>,
-    ): AppResult<TelemetryDispatchPlan, TelemetryError> {
-        val assignmentAndCompany =
-            tx.transactional {
-                // Resolve once per batch; all points share this vehicle/company.
-                // The assignment service's nested transaction joins this boundary.
-                vehicleAssignmentService.findActiveForVendor(vendorUserId)?.let { assignment ->
-                    assignment to vehicleRepository.findById(assignment.vehicleId)?.companyId
+    private data class TelemetryContext(
+        val assignment: VehicleAssignment,
+        val companyId: Long?,
+    )
+
+    private data class PlausibleUpdates(
+        val allUpdates: List<VehicleLocationUpdate>,
+        val liveUpdates: List<VehicleLocationUpdate>,
+    )
+
+    private data class PlausibilityContext(
+        val assignment: VehicleAssignment,
+        val vendorUserId: Long,
+        val requestReceivedAt: Instant,
+        val futureTimestampShift: Duration,
+    )
+
+    private data class PlausibilityState(
+        val previousPoint: VehicleLocationUpdate?,
+        val acceptedPoint: VehicleLocationUpdate? = null,
+    ) {
+        fun consider(
+            assignment: VehicleAssignment,
+            vendorUserId: Long,
+            point: TelemetryPoint,
+            requestReceivedAt: Instant,
+            futureTimestampShift: Duration,
+            cellIndexer: CellIndexer,
+        ): PlausibilityState {
+            if (point.recordedAt.isBefore(assignment.startedAt)) {
+                logger.warn {
+                    "Dropping telemetry recorded before assignment start for vehicle ${assignment.vehicleId}"
                 }
-            }
-                ?: return AppResult.Error(TelemetryError.NOT_LINKED_TO_VEHICLE)
-        val (activeAssignment, companyId) = assignmentAndCompany
-
-        val acceptedUpdates =
-            buildList {
-                var previous = hub.lastKnownLocation(activeAssignment.vehicleId)
-
-                points.forEach { point ->
-                    if (point.recordedAt.isBefore(activeAssignment.startedAt)) {
-                        logger.warn {
-                            "Dropping telemetry recorded before assignment start " +
-                                "for vehicle ${activeAssignment.vehicleId}"
-                        }
-                        return@forEach
-                    }
-
-                    val isPlausible =
-                        GpsPlausibility.isPlausibleMovement(
-                            previous = previous,
-                            candidateLatitude = point.latitude,
-                            candidateLongitude = point.longitude,
-                            candidateRecordedAt = point.recordedAt,
-                        )
-
-                    if (!isPlausible) {
-                        logger.warn { "Dropping an implausible GPS jump for vehicle ${activeAssignment.vehicleId}" }
-                        return@forEach
-                    }
-
-                    val update =
-                        VehicleLocationUpdate(
-                            vehicleId = activeAssignment.vehicleId,
-                            vendorUserId = vendorUserId,
-                            latitude = point.latitude,
-                            longitude = point.longitude,
-                            recordedAt = point.recordedAt,
-                            cellId = cellIndexer.cellFor(point.latitude, point.longitude),
-                            assignmentId = activeAssignment.id,
-                            sharesLocationWithCustomers = activeAssignment.sharesLocationWithCustomers,
-                        )
-                    add(update)
-                    previous = update
-                }
+                return copy(acceptedPoint = null)
             }
 
-        if (acceptedUpdates.isNotEmpty() &&
-            !vehicleAssignmentService.recordTelemetryReceived(
-                assignmentId = activeAssignment.id,
-                vendorUserId = vendorUserId,
-                receivedAt = Instant.now(),
+            val effectiveRecordedAt =
+                if (point.recordedAt.isAfter(requestReceivedAt)) requestReceivedAt else point.recordedAt
+            val movementRecordedAt = point.recordedAt.plus(futureTimestampShift)
+            if (!GpsPlausibility.isPlausibleMovement(
+                    previous = previousPoint,
+                    candidateLatitude = point.latitude,
+                    candidateLongitude = point.longitude,
+                    candidateRecordedAt = movementRecordedAt,
+                    candidateReceivedAt = requestReceivedAt,
+                )
+            ) {
+                logger.warn { "Dropping an implausible GPS jump for vehicle ${assignment.vehicleId}" }
+                return copy(acceptedPoint = null)
+            }
+
+            val acceptedPoint =
+                VehicleLocationUpdate(
+                    vehicleId = assignment.vehicleId,
+                    vendorUserId = vendorUserId,
+                    latitude = point.latitude,
+                    longitude = point.longitude,
+                    recordedAt = effectiveRecordedAt,
+                    receivedAt = requestReceivedAt,
+                    cellId = cellIndexer.cellFor(point.latitude, point.longitude),
+                    assignmentId = assignment.id,
+                    sharesLocationWithCustomers = assignment.sharesLocationWithCustomers,
+                    idempotencyKey = point.clientEventId ?: UUID.randomUUID(),
+                )
+            return PlausibilityState(
+                previousPoint = acceptedPoint.copy(recordedAt = movementRecordedAt),
+                acceptedPoint = acceptedPoint,
             )
-        ) {
-            return AppResult.Error(TelemetryError.NOT_LINKED_TO_VEHICLE)
+        }
+    }
+
+    override suspend fun prepareTelemetry(
+        vendorUserId: Long,
+        sessionFamilyId: String,
+        points: List<TelemetryPoint>,
+    ): AppResult<TelemetryDispatchPlan, TelemetryError> =
+        measureTelemetryStage(metrics::recordTelemetryPreparation) {
+            tx.transactional {
+                prepareTelemetryInTransaction(vendorUserId, sessionFamilyId, points)
+            }
         }
 
+    private suspend fun prepareTelemetryInTransaction(
+        vendorUserId: Long,
+        sessionFamilyId: String,
+        points: List<TelemetryPoint>,
+    ): AppResult<TelemetryDispatchPlan, TelemetryError> {
+        val context =
+            resolveTelemetryContext(vendorUserId, sessionFamilyId).fold(
+                onSuccess = { it },
+                onError = { return AppResult.Error(it) },
+            )
+        val requestReceivedAt = outbox.currentDatabaseTime()
+        val newPoints = filterExistingClientEventIds(points)
+        val plausible =
+            buildPlausibleUpdates(
+                assignment = context.assignment,
+                vendorUserId = vendorUserId,
+                points = newPoints,
+                requestReceivedAt = requestReceivedAt,
+            )
+        val dispatchUpdates =
+            reserveSequenceRange(
+                assignment = context.assignment,
+                vendorUserId = vendorUserId,
+                sessionFamilyId = sessionFamilyId,
+                updates = plausible.allUpdates,
+            ).fold(
+                onSuccess = { it },
+                onError = { return AppResult.Error(it) },
+            )
+        val dispatchLiveUpdates = dispatchUpdates.takeLast(plausible.liveUpdates.size)
+
+        outbox.enqueue(dispatchUpdates)
         return AppResult.Success(
             TelemetryDispatchPlan(
-                vehicleId = activeAssignment.vehicleId,
-                companyId = companyId,
-                sharesLocationWithCustomers = activeAssignment.sharesLocationWithCustomers,
-                updates = acceptedUpdates,
+                vehicleId = context.assignment.vehicleId,
+                assignmentId = context.assignment.id,
+                companyId = context.companyId,
+                sharesLocationWithCustomers = context.assignment.sharesLocationWithCustomers,
+                updates = dispatchUpdates,
+                liveUpdates = dispatchLiveUpdates,
             ),
         )
     }
 
-    override suspend fun publishTelemetry(plan: TelemetryDispatchPlan) {
-        var droppedHistoryPoints = 0
-        val publishedPoints = mutableListOf<GeoPoint>()
-        val publishedUpdates = hub.publishBatchIfCurrent(plan.updates)
-        for (update in publishedUpdates) {
-            if (!buffer.enqueue(update)) droppedHistoryPoints++
-            publishedPoints += GeoPoint(update.latitude, update.longitude)
+    private suspend fun filterExistingClientEventIds(points: List<TelemetryPoint>): List<TelemetryPoint> {
+        val candidateKeys = points.mapNotNullTo(HashSet()) { it.clientEventId }
+        if (candidateKeys.isEmpty()) return points
+        val existingKeys =
+            outbox.findExistingIdempotencyKeys(candidateKeys) +
+                locationRepository?.findExistingIdempotencyKeys(candidateKeys).orEmpty()
+        return if (existingKeys.isEmpty()) {
+            points
+        } else {
+            points.filter { it.clientEventId !in existingKeys }
         }
+    }
 
-        if (droppedHistoryPoints > 0) {
-            metrics.recordHistoryBufferOverflow(droppedHistoryPoints)
-            logger.warn {
-                "Dropped $droppedHistoryPoints telemetry history point(s) because the in-memory buffer is full"
+    private suspend fun resolveTelemetryContext(
+        vendorUserId: Long,
+        sessionFamilyId: String,
+    ): AppResult<TelemetryContext, TelemetryError> {
+        val assignmentAndCompany =
+            tx.transactional {
+                vehicleAssignmentService.findActiveForVendor(vendorUserId)?.let { assignment ->
+                    assignment to vehicleRepository.findById(assignment.vehicleId)?.companyId
+                }
+            } ?: return AppResult.Error(TelemetryError.NOT_LINKED_TO_VEHICLE)
+        val (assignment, companyId) = assignmentAndCompany
+        if (assignment.sessionFamilyId != null && assignment.sessionFamilyId != sessionFamilyId) {
+            return AppResult.Error(TelemetryError.SHIFT_OWNED_BY_ANOTHER_SESSION)
+        }
+        return AppResult.Success(TelemetryContext(assignment, companyId))
+    }
+
+    private fun buildPlausibleUpdates(
+        assignment: VehicleAssignment,
+        vendorUserId: Long,
+        points: List<TelemetryPoint>,
+        requestReceivedAt: Instant,
+    ): PlausibleUpdates {
+        val orderedPoints =
+            deduplicateByClientEventId(points)
+                .sortedWith(compareBy<TelemetryPoint> { it.recordedAt }.thenBy { it.clientSequence ?: Long.MAX_VALUE })
+        val latestRecordedAt = orderedPoints.maxOfOrNull(TelemetryPoint::recordedAt)
+        val futureTimestampShift =
+            latestRecordedAt?.run {
+                if (isAfter(requestReceivedAt)) Duration.between(this, requestReceivedAt) else Duration.ZERO
+            } ?: Duration.ZERO
+
+        val lastKnown = hub.lastKnownLocation(assignment.vehicleId)?.normalizeFutureEventTime()
+        val (historicalPoints, forwardPoints) =
+            if (lastKnown == null) {
+                emptyList<TelemetryPoint>() to orderedPoints
+            } else {
+                orderedPoints.partition { it.recordedAt.plus(futureTimestampShift).isBefore(lastKnown.recordedAt) }
+            }
+
+        val plausibilityContext =
+            PlausibilityContext(
+                assignment = assignment,
+                vendorUserId = vendorUserId,
+                requestReceivedAt = requestReceivedAt,
+                futureTimestampShift = futureTimestampShift,
+            )
+        val historicalUpdates =
+            evaluatePlausibility(
+                context = plausibilityContext,
+                points = historicalPoints,
+                initialPreviousPoint = null,
+            )
+        val boundedHistoricalUpdates =
+            if (lastKnown == null) {
+                historicalUpdates
+            } else {
+                historicalUpdates.dropLastWhile { candidate ->
+                    !GpsPlausibility.isPlausibleMovement(
+                        previous = candidate,
+                        candidateLatitude = lastKnown.latitude,
+                        candidateLongitude = lastKnown.longitude,
+                        candidateRecordedAt = lastKnown.recordedAt,
+                        candidateReceivedAt = lastKnown.receivedAt,
+                    )
+                }
+            }
+        val forwardUpdates =
+            evaluatePlausibility(
+                context = plausibilityContext,
+                points = forwardPoints,
+                initialPreviousPoint = lastKnown,
+            )
+        return PlausibleUpdates(
+            allUpdates = boundedHistoricalUpdates + forwardUpdates,
+            liveUpdates = forwardUpdates,
+        )
+    }
+
+    private fun deduplicateByClientEventId(points: List<TelemetryPoint>): List<TelemetryPoint> {
+        val seenEventIds = HashSet<UUID>()
+        return points.filter { point ->
+            val eventId = point.clientEventId
+            eventId == null || seenEventIds.add(eventId)
+        }
+    }
+
+    private fun evaluatePlausibility(
+        context: PlausibilityContext,
+        points: List<TelemetryPoint>,
+        initialPreviousPoint: VehicleLocationUpdate?,
+    ): List<VehicleLocationUpdate> {
+        if (points.isEmpty()) return emptyList()
+        return points
+            .asSequence()
+            .runningFold(PlausibilityState(previousPoint = initialPreviousPoint)) { state, point ->
+                state.consider(
+                    assignment = context.assignment,
+                    vendorUserId = context.vendorUserId,
+                    point = point,
+                    requestReceivedAt = context.requestReceivedAt,
+                    futureTimestampShift = context.futureTimestampShift,
+                    cellIndexer = cellIndexer,
+                )
+            }.drop(1)
+            .mapNotNull(PlausibilityState::acceptedPoint)
+            .toList()
+    }
+
+    private suspend fun reserveSequenceRange(
+        assignment: VehicleAssignment,
+        vendorUserId: Long,
+        sessionFamilyId: String,
+        updates: List<VehicleLocationUpdate>,
+    ): AppResult<List<VehicleLocationUpdate>, TelemetryError> {
+        if (updates.isEmpty()) return AppResult.Success(emptyList())
+
+        val reservation =
+            vehicleAssignmentService.reserveTelemetrySequences(
+                assignmentId = assignment.id,
+                vendorUserId = vendorUserId,
+                sessionFamilyId = sessionFamilyId,
+                pointCount = updates.size,
+            ) ?: run {
+                val currentAssignment = vehicleAssignmentService.findActiveForVendor(vendorUserId)
+                return AppResult.Error(
+                    if (isOwnedByAnotherSession(currentAssignment, assignment.id, sessionFamilyId)) {
+                        TelemetryError.SHIFT_OWNED_BY_ANOTHER_SESSION
+                    } else {
+                        TelemetryError.NOT_LINKED_TO_VEHICLE
+                    },
+                )
+            }
+
+        return AppResult.Success(
+            updates.mapIndexed { index, update ->
+                update.copy(
+                    locationSequence = reservation.firstSequence + index,
+                    receivedAt = reservation.receivedAt,
+                )
+            },
+        )
+    }
+
+    private fun VehicleLocationUpdate.normalizeFutureEventTime(): VehicleLocationUpdate =
+        if (recordedAt.isAfter(receivedAt)) copy(recordedAt = receivedAt) else this
+
+    override suspend fun publishTelemetry(plan: TelemetryDispatchPlan) =
+        measureTelemetryStage(metrics::recordTelemetryPostCommit) {
+            val publishedUpdates =
+                if (plan.liveUpdates.isNotEmpty()) {
+                    hub.publishBatchIfCurrent(plan.liveUpdates)
+                } else {
+                    emptyList()
+                }
+            if (plan.updates.isNotEmpty()) {
+                metrics.recordHistoryPointsStaged(plan.updates.size)
+                wakeHistoryOutbox()
+            }
+
+            val proximityAlertCompanyId =
+                plan.companyId?.takeIf {
+                    plan.sharesLocationWithCustomers && publishedUpdates.isNotEmpty()
+                }
+            if (proximityAlertCompanyId != null) {
+                val latestReservedLocationSequence = plan.liveUpdates.last().locationSequence
+                measureTelemetryStage(metrics::recordProximityAlertEvaluation) {
+                    proximityAlertService.evaluateBatch(
+                        ProximityAlertBatch(
+                            vehicleId = plan.vehicleId,
+                            assignmentId = plan.assignmentId,
+                            companyId = proximityAlertCompanyId,
+                            latestReservedLocationSequence = latestReservedLocationSequence,
+                            points =
+                                publishedUpdates.map { update ->
+                                    ProximityAlertPoint(
+                                        locationSequence = update.locationSequence,
+                                        geoPoint = GeoPoint(update.latitude, update.longitude),
+                                    )
+                                },
+                        ),
+                    )
+                }
             }
         }
 
-        val shouldEvaluateProximityAlerts = plan.sharesLocationWithCustomers && publishedPoints.isNotEmpty()
-        if (plan.companyId != null && shouldEvaluateProximityAlerts) {
-            proximityAlertService.evaluateBatch(plan.vehicleId, plan.companyId, publishedPoints)
-        }
-    }
+    private fun isOwnedByAnotherSession(
+        currentAssignment: VehicleAssignment?,
+        expectedAssignmentId: Long,
+        sessionFamilyId: String,
+    ): Boolean =
+        currentAssignment?.let { current ->
+            current.id == expectedAssignmentId &&
+                current.sessionFamilyId != null &&
+                current.sessionFamilyId != sessionFamilyId
+        } == true
+}
+
+private suspend fun <T> measureTelemetryStage(
+    recordDuration: (Long) -> Unit,
+    block: suspend () -> T,
+): T {
+    val startedAt = TimeSource.Monotonic.markNow()
+    return runSuspendCatching(
+        onFinally = { recordDuration(startedAt.elapsedNow().inWholeNanoseconds) },
+        block = block,
+    ).fold(
+        onSuccess = { it },
+        onError = { throw it },
+    )
 }

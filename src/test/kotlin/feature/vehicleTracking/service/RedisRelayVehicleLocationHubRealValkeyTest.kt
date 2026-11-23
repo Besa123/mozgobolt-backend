@@ -22,6 +22,7 @@ import java.util.UUID
 import kotlin.test.BeforeTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertIs
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
 import kotlin.time.Duration.Companion.seconds
@@ -62,7 +63,7 @@ class RedisRelayVehicleLocationHubRealValkeyTest {
                 )
             val feed = hubB.openNearby(TEST_LATITUDE, TEST_LONGITUDE, radiusKm = 1.0)
             val receivedEvents = Channel<VehicleLiveEvent>(Channel.UNLIMITED)
-            val collector = launch { feed.events.collect(receivedEvents::send) }
+            val collector = launch { feed.individualEvents().collect(receivedEvents::send) }
 
             try {
                 relayA.start()
@@ -71,12 +72,14 @@ class RedisRelayVehicleLocationHubRealValkeyTest {
                 hubB.awaitSubscriptionReady()
                 awaitSubscriberCount(valkey, expectedCount = 1)
 
-                val firstUpdate = locationUpdate(cellIndexer)
+                val firstUpdate = locationUpdate(cellIndexer).copy(locationSequence = 1)
                 assertTrue(hubA.publishIfCurrent(firstUpdate))
-                assertEquals(
-                    VehicleLiveEvent.Position(firstUpdate),
-                    withTimeout(RELAY_TIMEOUT) { receivedEvents.receive() },
-                )
+                val firstPosition =
+                    assertIs<VehicleLiveEvent.Position>(
+                        withTimeout(RELAY_TIMEOUT) { receivedEvents.receive() },
+                    )
+                assertRelayedLocation(firstUpdate, firstPosition.update)
+                awaitLatestLocation(hubB, firstUpdate)
 
                 val killedConnections =
                     valkey
@@ -91,12 +94,16 @@ class RedisRelayVehicleLocationHubRealValkeyTest {
                     firstUpdate.copy(
                         recordedAt = firstUpdate.recordedAt.plusSeconds(1),
                         idempotencyKey = UUID.randomUUID(),
+                        locationSequence = 2,
+                        receivedAt = firstUpdate.receivedAt.plusSeconds(1),
                     )
                 assertTrue(hubA.publishIfCurrent(updateAfterReconnect))
-                assertEquals(
-                    VehicleLiveEvent.Position(updateAfterReconnect),
-                    withTimeout(RELAY_TIMEOUT) { receivedEvents.receive() },
-                )
+                val positionAfterReconnect =
+                    assertIs<VehicleLiveEvent.Position>(
+                        withTimeout(RELAY_TIMEOUT) { receivedEvents.receive() },
+                    )
+                assertRelayedLocation(updateAfterReconnect, positionAfterReconnect.update)
+                awaitLatestLocation(hubB, updateAfterReconnect)
 
                 assertTrue(hubA.markOffline(firstUpdate.vehicleId, checkNotNull(firstUpdate.assignmentId)))
                 assertEquals(
@@ -121,25 +128,52 @@ class RedisRelayVehicleLocationHubRealValkeyTest {
         valkey: GenericContainer<*>,
         expectedCount: Int,
     ) {
+        val channels = listOf(VEHICLE_LOCATION_CHANNEL, VEHICLE_LOCATION_CHANNEL_V2)
         withTimeout(RELAY_TIMEOUT) {
             while (true) {
-                val response =
-                    valkey.execInContainer(
-                        "valkey-cli",
-                        "PUBSUB",
-                        "NUMSUB",
-                        VEHICLE_LOCATION_CHANNEL,
-                    )
-                val subscriberCount =
-                    response
-                        .stdout
-                        .trim()
-                        .lineSequence()
-                        .last()
-                        .toIntOrNull() ?: 0
-                if (subscriberCount == expectedCount) return@withTimeout
+                val allChannelsReady =
+                    channels.all { channel ->
+                        val response =
+                            valkey.execInContainer(
+                                "valkey-cli",
+                                "PUBSUB",
+                                "NUMSUB",
+                                channel,
+                            )
+                        val subscriberCount =
+                            response.stdout
+                                .trim()
+                                .lineSequence()
+                                .last()
+                                .toIntOrNull() ?: 0
+                        subscriberCount == expectedCount
+                    }
+                if (allChannelsReady) return@withTimeout
                 delay(50)
             }
+        }
+    }
+
+    private suspend fun awaitLatestLocation(
+        hub: RedisRelayVehicleLocationHub,
+        expected: VehicleLocationUpdate,
+    ) {
+        withTimeout(RELAY_TIMEOUT) {
+            while (hub.lastKnownLocation(expected.vehicleId) != expected) delay(10)
+        }
+    }
+
+    private fun assertRelayedLocation(
+        expected: VehicleLocationUpdate,
+        actual: VehicleLocationUpdate,
+    ) {
+        if (actual.locationSequence == 0L) {
+            assertEquals(
+                expected.copy(locationSequence = 0, receivedAt = actual.receivedAt),
+                actual,
+            )
+        } else {
+            assertEquals(expected, actual)
         }
     }
 

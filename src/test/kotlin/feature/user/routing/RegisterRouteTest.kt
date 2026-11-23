@@ -6,6 +6,7 @@ package com.mozgobolt.feature.user.routing
 
 import com.mozgobolt.core.configureTestEnvironment
 import com.mozgobolt.core.data.idempotency.FakeIdempotencyStore
+import com.mozgobolt.core.data.idempotency.IdempotencyScope
 import com.mozgobolt.core.domain.AppResult
 import com.mozgobolt.feature.user.domain.model.RegisterError
 import io.ktor.client.request.header
@@ -13,6 +14,7 @@ import io.ktor.client.request.post
 import io.ktor.client.request.setBody
 import io.ktor.client.statement.bodyAsText
 import io.ktor.http.ContentType
+import io.ktor.http.HttpHeaders
 import io.ktor.http.HttpStatusCode
 import io.ktor.http.contentType
 import io.ktor.server.testing.testApplication
@@ -30,6 +32,7 @@ class RegisterRouteTest {
             val response = postJson(AuthPaths.REGISTER, VALID_BODY)
 
             assertEquals(HttpStatusCode.Created, response.status)
+            assertEquals("/api/v1/auth/me", response.headers[HttpHeaders.Location])
             assertEquals("", response.bodyAsText())
             assertEquals("user@example.com", userService.lastCreateUserCall?.email)
         }
@@ -50,7 +53,7 @@ class RegisterRouteTest {
             val response = postJson(AuthPaths.REGISTER, VALID_BODY)
 
             assertEquals(HttpStatusCode.Conflict, response.status)
-            assertEquals("ALREADY_EXISTS", response.errorBody().error)
+            assertEquals("ALREADY_EXISTS", response.errorBody().code)
         }
 
     @Test
@@ -73,7 +76,7 @@ class RegisterRouteTest {
                 )
 
             assertEquals(HttpStatusCode.BadRequest, response.status)
-            assertEquals("VALIDATION_FAILED", response.errorBody().error)
+            assertEquals("VALIDATION_FAILED", response.errorBody().code)
             assertEquals(null, userService.lastCreateUserCall)
         }
 
@@ -93,8 +96,18 @@ class RegisterRouteTest {
                     header("Idempotency-Key", "password-check-retry")
                 }
             assertEquals(HttpStatusCode.ServiceUnavailable, first.status)
-            assertEquals("PASSWORD_CHECK_UNAVAILABLE", first.errorBody().error)
-            assertEquals(null, idempotencyStore.find("password-check-retry"))
+            assertEquals("PASSWORD_CHECK_UNAVAILABLE", first.errorBody().code)
+            assertEquals(
+                null,
+                idempotencyStore.find(
+                    IdempotencyScope(
+                        principalScope = "anon",
+                        httpMethod = "POST",
+                        routeTemplate = AuthPaths.REGISTER,
+                        key = "password-check-retry",
+                    ),
+                ),
+            )
 
             userService.createUserResult = AppResult.Success(Unit)
             val retry =
@@ -126,7 +139,7 @@ class RegisterRouteTest {
                 )
 
             assertEquals(HttpStatusCode.BadRequest, response.status)
-            assertEquals("INVALID_EMAIL", response.errorBody().error)
+            assertEquals("INVALID_EMAIL", response.errorBody().code)
         }
 
     @Test
@@ -142,7 +155,7 @@ class RegisterRouteTest {
             val response = postJson(AuthPaths.REGISTER, VALID_BODY)
 
             assertEquals(HttpStatusCode.BadRequest, response.status)
-            assertEquals("INVALID_NAME", response.errorBody().error)
+            assertEquals("INVALID_NAME", response.errorBody().code)
         }
 
     @Test
@@ -159,7 +172,7 @@ class RegisterRouteTest {
                 )
 
             assertEquals(HttpStatusCode.BadRequest, response.status)
-            assertEquals("VALIDATION_FAILED", response.errorBody().error)
+            assertEquals("VALIDATION_FAILED", response.errorBody().code)
             assertEquals(null, userService.lastCreateUserCall, "the service must not be called for an invalid request")
         }
 
@@ -178,7 +191,7 @@ class RegisterRouteTest {
                 )
 
             assertEquals(HttpStatusCode.BadRequest, response.status)
-            assertEquals("VALIDATION_FAILED", response.errorBody().error)
+            assertEquals("VALIDATION_FAILED", response.errorBody().code)
         }
 
     @Test
@@ -190,7 +203,7 @@ class RegisterRouteTest {
             val response = postJson(AuthPaths.REGISTER, """{"password": this is not valid json""")
 
             assertEquals(HttpStatusCode.BadRequest, response.status)
-            assertEquals("MALFORMED_REQUEST", response.errorBody().error)
+            assertEquals("MALFORMED_REQUEST", response.errorBody().code)
         }
 
     @Test
@@ -206,7 +219,7 @@ class RegisterRouteTest {
                 }
 
             assertEquals(HttpStatusCode.BadRequest, response.status)
-            assertEquals("INVALID_BODY", response.errorBody().error)
+            assertEquals("INVALID_BODY", response.errorBody().code)
         }
 
     @Test
@@ -218,7 +231,7 @@ class RegisterRouteTest {
             val response = client.post(AuthPaths.REGISTER) { contentType(ContentType.Application.Json) }
 
             assertEquals(HttpStatusCode.BadRequest, response.status)
-            assertEquals("MALFORMED_REQUEST", response.errorBody().error)
+            assertEquals("MALFORMED_REQUEST", response.errorBody().code)
         }
 
     @Test
@@ -248,7 +261,9 @@ class RegisterRouteTest {
             val second = postJson(AuthPaths.REGISTER, VALID_BODY) { header("Idempotency-Key", "reg-key-1") }
 
             assertEquals(HttpStatusCode.Created, first.status)
+            assertEquals("/api/v1/auth/me", first.headers[HttpHeaders.Location])
             assertEquals(HttpStatusCode.Created, second.status)
+            assertEquals("/api/v1/auth/me", second.headers[HttpHeaders.Location])
             assertEquals("true", second.headers["X-Idempotency-Replayed"])
             assertEquals(1, userService.createUserCallCount, "the handler must not run a second time on replay")
         }

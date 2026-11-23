@@ -4,8 +4,10 @@
 
 package com.mozgobolt.feature.user
 
+import com.auth0.jwt.JWT
 import com.mozgobolt.core.data.security.PasswordServiceImpl
 import com.mozgobolt.core.domain.AppResult
+import com.mozgobolt.core.domain.security.AuthConstants
 import com.mozgobolt.core.domain.security.PasswordService
 import com.mozgobolt.feature.user.data.repository.UserRepositoryI
 import com.mozgobolt.feature.user.domain.UserRepository
@@ -17,6 +19,7 @@ import com.mozgobolt.feature.user.domain.model.TokenValidationResult
 import com.mozgobolt.feature.user.domain.model.User
 import com.mozgobolt.feature.user.domain.model.UserRole
 import com.mozgobolt.feature.user.domain.model.VerifyEmailError
+import com.mozgobolt.feature.user.service.AccessTokenSessionValidatorI
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
@@ -24,6 +27,8 @@ import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
+import java.time.Instant
+import java.util.UUID
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
@@ -32,9 +37,12 @@ import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
+import kotlin.test.assertIs
 import kotlin.test.assertNotNull
+import kotlin.test.assertNull
 import kotlin.test.assertTrue
 import kotlin.test.fail
+import kotlin.time.Duration
 
 class AuthFlowIntegrationTest : RealUserServiceDatabaseTestSupport() {
     @Test
@@ -44,6 +52,50 @@ class AuthFlowIntegrationTest : RealUserServiceDatabaseTestSupport() {
         withRealDatabase { harness, database ->
             exerciseAuthFlow(harness.service, harness.emailOutbox)
             exerciseIdempotencyKeysTable(database)
+        }
+    }
+
+    @Test
+    fun `access-token validity is measured against PostgreSQL and revoked with its session family`() {
+        skipIfNoDocker()
+
+        withRealDatabase { harness, _ ->
+            harness.service
+                .createUser(
+                    password = "Str0ngPassphrase1",
+                    email = "access-clock@example.com",
+                    name = "Access Clock",
+                    role = UserRole.BUYER,
+                ).fold(onSuccess = {}, onError = { fail("registration failed: $it") })
+            val verificationToken =
+                harness.emailOutbox.history
+                    .single()
+                    .rawToken
+            harness.service
+                .verifyEmail(verificationToken)
+                .fold(onSuccess = {}, onError = { fail("verification failed: $it") })
+            val auth =
+                harness.service
+                    .signInUser("Str0ngPassphrase1", "access-clock@example.com")
+                    .fold(onSuccess = { it }, onError = { fail("sign-in failed: $it") })
+            val jwt = JWT.decode(auth.accessToken)
+            val userId = jwt.getClaim(AuthConstants.CLAIM_USER_ID).asLong() ?: fail("token has no user id")
+            val familyId =
+                jwt.getClaim(AuthConstants.CLAIM_TOKEN_FAMILY_ID).asString() ?: fail("token has no family id")
+            val expiresAt = jwt.expiresAt.toInstant()
+            val validator = AccessTokenSessionValidatorI(harness.userRepository, harness.tx)
+
+            val remainingValidity = validator.remainingValidity(userId, familyId, expiresAt)
+            assertNotNull(remainingValidity)
+            assertTrue(remainingValidity > Duration.ZERO)
+            assertTrue(validator.isActive(userId, familyId, expiresAt))
+            val databaseNow = harness.tx.transactional { harness.userRepository.currentDatabaseTime() }
+            val expiredAtDatabaseTime = databaseNow.minusSeconds(1)
+            assertNull(validator.remainingValidity(userId, familyId, expiredAtDatabaseTime))
+
+            harness.tx.transactional { harness.userRepository.revokeTokenFamily(familyId) }
+
+            assertNull(validator.remainingValidity(userId, familyId, expiresAt))
         }
     }
 
@@ -185,6 +237,49 @@ class UserAuthenticationConcurrencyRealDatabaseTest : RealUserServiceDatabaseTes
     }
 
     @Test
+    fun `refresh claim commits when the family expires before token issuance`() {
+        skipIfNoDocker()
+
+        val delegate = UserRepositoryI()
+        val repository = FamilyExpiryAdvancingUserRepository(delegate)
+        withRealDatabase(userRepository = repository) { harness, _ ->
+            harness.service
+                .createUser(
+                    password = "Str0ngPassphrase1",
+                    email = "refresh-expiry-race@example.com",
+                    name = "Refresh Expiry Race",
+                    role = UserRole.BUYER,
+                ).fold(onSuccess = {}, onError = { fail("registration failed: $it") })
+            val signedIn =
+                harness.service
+                    .signInUser("Str0ngPassphrase1", "refresh-expiry-race@example.com")
+                    .fold(onSuccess = { it }, onError = { fail("initial sign-in failed: $it") })
+            val userId =
+                assertNotNull(
+                    harness.tx.transactional {
+                        delegate.findUser("refresh-expiry-race@example.com")
+                    },
+                ).id
+
+            assertEquals(
+                RefreshError.INVALID_CREDENTIALS,
+                harness.service.refreshToken(signedIn.refreshToken).fold(
+                    onSuccess = { fail("a family expired during rotation must not issue another token") },
+                    onError = { it },
+                ),
+            )
+            assertIs<TokenValidationResult.AlreadyRevoked>(
+                harness.tx.transactional {
+                    delegate.validateAndRevokeRefreshToken(
+                        userId,
+                        harness.tokenManager.hashTokenForStorage(signedIn.refreshToken),
+                    )
+                },
+            )
+        }
+    }
+
+    @Test
     fun `concurrent wrong passwords at the lockout threshold serialize against the persisted account state`() {
         skipIfNoDocker()
 
@@ -223,7 +318,75 @@ class UserAuthenticationConcurrencyRealDatabaseTest : RealUserServiceDatabaseTes
                     try {
                         assertTrue(
                             withContext(Dispatchers.IO) { passwordGate.bothChecksStarted.await(10, TimeUnit.SECONDS) },
-                            "both requests must verify the stale pre-lockout state before either records a failure",
+                            "both requests must run password verification concurrently outside DB and JVM locks",
+                        )
+                    } finally {
+                        passwordGate.releaseChecks.countDown()
+                    }
+                    listOf(first.await(), second.await())
+                }
+
+            assertEquals(
+                2,
+                results.count { it is AppResult.Error && it.errorType == LoginError.ACCOUNT_LOCKED },
+                "both the threshold attempt and the serialized follower must report ACCOUNT_LOCKED",
+            )
+            val lockedUser = assertNotNull(harness.tx.transactional { harness.userRepository.findUserById(userId) })
+            assertEquals(
+                5,
+                lockedUser.failedLoginAttempts,
+                "atomic increment-before-verify must never allow attempts beyond the lockout cap",
+            )
+            val databaseNow = harness.tx.transactional { harness.userRepository.currentDatabaseTime() }
+            assertTrue(
+                assertNotNull(lockedUser.lockedUntil).isAfter(databaseNow.plusSeconds(30)),
+                "the fifth failed attempt must persist the one-minute lockout",
+            )
+        }
+    }
+
+    @Test
+    fun `concurrent wrong passwords one below threshold serialize cleanly in PostgreSQL up to the cap`() {
+        skipIfNoDocker()
+
+        val wrongInput = UUID.randomUUID().toString()
+        val validInput = UUID.randomUUID().toString()
+        val passwordGate =
+            ConcurrentPasswordCheckGate(
+                delegate = PasswordServiceImpl(pepper = UUID.randomUUID().toString()),
+                gatedPassword = wrongInput,
+                parties = 2,
+            )
+        withRealDatabase(passwordService = passwordGate) { harness, _ ->
+            val userId =
+                harness.tx.transactional {
+                    val user =
+                        checkNotNull(
+                            harness.userRepository.createUser(
+                                email = "lockout-race-below@example.com",
+                                password = passwordGate.hashPassword(validInput),
+                                name = "Lockout Race Below",
+                                role = UserRole.BUYER,
+                            ),
+                        )
+                    repeat(3) { harness.userRepository.recordFailedLogin(user.id, lockUntil = null) }
+                    user.id
+                }
+
+            val results =
+                coroutineScope {
+                    val first =
+                        async(Dispatchers.IO) {
+                            harness.service.signInUser(wrongInput, "lockout-race-below@example.com")
+                        }
+                    val second =
+                        async(Dispatchers.IO) {
+                            harness.service.signInUser(wrongInput, "lockout-race-below@example.com")
+                        }
+                    try {
+                        assertTrue(
+                            withContext(Dispatchers.IO) { passwordGate.bothChecksStarted.await(10, TimeUnit.SECONDS) },
+                            "both requests must run password verification concurrently outside DB and JVM locks",
                         )
                     } finally {
                         passwordGate.releaseChecks.countDown()
@@ -238,18 +401,113 @@ class UserAuthenticationConcurrencyRealDatabaseTest : RealUserServiceDatabaseTes
             assertEquals(
                 1,
                 results.count { it is AppResult.Error && it.errorType == LoginError.ACCOUNT_LOCKED },
-                "the request serialized after the threshold is reached must observe the lock",
             )
             val lockedUser = assertNotNull(harness.tx.transactional { harness.userRepository.findUserById(userId) })
             assertEquals(5, lockedUser.failedLoginAttempts)
-            assertTrue(
-                assertNotNull(lockedUser.lockedUntil).isAfter(
-                    java.time.Instant
-                        .now()
-                        .plusSeconds(30),
-                ),
-                "the fifth failed attempt must persist the one-minute lockout",
+            val databaseNow = harness.tx.transactional { harness.userRepository.currentDatabaseTime() }
+            assertTrue(assertNotNull(lockedUser.lockedUntil).isAfter(databaseNow.plusSeconds(30)))
+        }
+    }
+
+    @Test
+    fun `valid credentials on the fifth threshold attempt succeed and clear lock state in PostgreSQL`() {
+        skipIfNoDocker()
+
+        val validInput = UUID.randomUUID().toString()
+        val passwordService = PasswordServiceImpl(pepper = UUID.randomUUID().toString())
+        withRealDatabase(passwordService = passwordService) { harness, _ ->
+            val userId =
+                harness.tx.transactional {
+                    val user =
+                        checkNotNull(
+                            harness.userRepository.createUser(
+                                email = "threshold-success@example.com",
+                                password = passwordService.hashPassword(validInput),
+                                name = "Threshold Success",
+                                role = UserRole.BUYER,
+                            ),
+                        )
+                    repeat(4) { harness.userRepository.recordFailedLogin(user.id, lockUntil = null) }
+                    user.id
+                }
+
+            val auth =
+                harness.service
+                    .signInUser(validInput, "threshold-success@example.com")
+                    .fold(onSuccess = { it }, onError = { fail("expected threshold login to succeed: $it") })
+
+            assertTrue(auth.accessToken.isNotBlank())
+            assertTrue(auth.refreshToken.isNotBlank())
+            val unlocked = assertNotNull(harness.tx.transactional { harness.userRepository.findUserById(userId) })
+            assertEquals(0, unlocked.failedLoginAttempts)
+            assertNull(unlocked.lockedUntil)
+        }
+    }
+
+    @Test
+    fun `valid sign-in racing against concurrent lockout during verification is rejected without clearing lock`() {
+        skipIfNoDocker()
+
+        val validInput = UUID.randomUUID().toString()
+        val wrongInput = UUID.randomUUID().toString()
+        val passwordGate =
+            ConcurrentPasswordCheckGate(
+                delegate = PasswordServiceImpl(pepper = UUID.randomUUID().toString()),
+                gatedPassword = validInput,
+                parties = 1,
             )
+        withRealDatabase(passwordService = passwordGate) { harness, _ ->
+            val userId =
+                harness.tx.transactional {
+                    val user =
+                        checkNotNull(
+                            harness.userRepository.createUser(
+                                email = "concurrent-lock-race@example.com",
+                                password = passwordGate.hashPassword(validInput),
+                                name = "Concurrent Lock Race",
+                                role = UserRole.BUYER,
+                            ),
+                        )
+                    repeat(3) { harness.userRepository.recordFailedLogin(user.id, lockUntil = null) }
+                    user.id
+                }
+
+            val (validResult, wrongResult) =
+                coroutineScope {
+                    val validAttempt =
+                        async(Dispatchers.IO) {
+                            harness.service.signInUser(validInput, "concurrent-lock-race@example.com")
+                        }
+                    val wrongAttempt =
+                        try {
+                            assertTrue(
+                                withContext(Dispatchers.IO) {
+                                    passwordGate.bothChecksStarted.await(10, TimeUnit.SECONDS)
+                                },
+                                "valid-password attempt must reach verification gate first",
+                            )
+                            harness.service.signInUser(wrongInput, "concurrent-lock-race@example.com")
+                        } finally {
+                            passwordGate.releaseChecks.countDown()
+                        }
+                    validAttempt.await() to wrongAttempt
+                }
+
+            assertEquals(
+                LoginError.ACCOUNT_LOCKED,
+                wrongResult.fold(onSuccess = { fail("5th attempt must trigger lockout") }, onError = { it }),
+            )
+            assertEquals(
+                LoginError.ACCOUNT_LOCKED,
+                validResult.fold(
+                    onSuccess = { fail("concurrent lockout must block sign-in completion") },
+                    onError = { it },
+                ),
+            )
+            val lockedUser = assertNotNull(harness.tx.transactional { harness.userRepository.findUserById(userId) })
+            assertEquals(5, lockedUser.failedLoginAttempts)
+            val databaseNow = harness.tx.transactional { harness.userRepository.currentDatabaseTime() }
+            assertTrue(assertNotNull(lockedUser.lockedUntil).isAfter(databaseNow.plusSeconds(30)))
         }
     }
 }
@@ -305,6 +563,40 @@ class UserPasswordResetRealDatabaseTest : RealUserServiceDatabaseTestSupport() {
             harness.service
                 .signInUser("NewPassphrase2x", "reset-flow@example.com")
                 .fold(onSuccess = {}, onError = { fail("the new password must authenticate: $it") })
+        }
+    }
+
+    @Test
+    fun `reset-token expiry is evaluated using PostgreSQL time`() {
+        skipIfNoDocker()
+
+        withRealDatabase { harness, _ ->
+            val user =
+                harness.tx.transactional {
+                    harness.userRepository.createUser(
+                        email = "reset-expiry@example.com",
+                        password = "already-hashed",
+                        name = "Reset Expiry",
+                        role = UserRole.BUYER,
+                    ) ?: fail("user creation failed")
+                }
+            val token = "expired-reset-token"
+            val tokenHash = harness.tokenManager.hashTokenForStorage(token)
+            val expiresAt =
+                harness.tx.transactional {
+                    harness.userRepository.currentDatabaseTime().minusSeconds(1)
+                }
+            harness.tx.transactional {
+                harness.userRepository.createPasswordResetToken(user.id, tokenHash, expiresAt)
+            }
+
+            assertEquals(
+                PasswordResetError.EXPIRED_TOKEN,
+                harness.service.validatePasswordResetToken(token).fold(
+                    onSuccess = { fail("an expired token must not validate") },
+                    onError = { it },
+                ),
+            )
         }
     }
 
@@ -601,6 +893,25 @@ class UserSessionRealDatabaseTest : RealUserServiceDatabaseTestSupport() {
     }
 }
 
+private class FamilyExpiryAdvancingUserRepository(
+    private val delegate: UserRepository,
+) : UserRepository by delegate {
+    private var databaseNowAfterRefreshClaim: Instant? = null
+
+    override suspend fun currentDatabaseTime(): Instant = databaseNowAfterRefreshClaim ?: delegate.currentDatabaseTime()
+
+    override suspend fun validateAndRevokeRefreshToken(
+        userId: Long,
+        token: String,
+    ): TokenValidationResult {
+        val result = delegate.validateAndRevokeRefreshToken(userId, token)
+        if (result is TokenValidationResult.Valid) {
+            databaseNowAfterRefreshClaim = result.familyExpiresAt
+        }
+        return result
+    }
+}
+
 private class ConcurrentPasswordCheckGate(
     private val delegate: PasswordService,
     private val gatedPassword: String,
@@ -646,7 +957,7 @@ private class FailingPasswordUpdateRepository(
     delegate: UserRepository,
 ) : UserRepository by delegate {
     override suspend fun updatePassword(
-        userId: Int,
+        userId: Long,
         newPasswordHash: String,
     ) = error("simulated password update failure")
 }
@@ -694,7 +1005,7 @@ private class PausingFirstUserLockRepository(
         armed.set(true)
     }
 
-    override suspend fun findUserByIdForUpdate(userId: Int): User? {
+    override suspend fun findUserByIdForUpdate(userId: Long): User? {
         if (!armed.get()) return delegate.findUserByIdForUpdate(userId)
 
         val call = lockCalls.incrementAndGet()

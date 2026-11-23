@@ -23,3 +23,10 @@ only loopback-published ports are exposed and Prometheus scrapes the app over th
 must apply deployment-owned network access control before enabling it. Histograms are aggregatable across instances;
 raw request paths, user IDs, and vehicle IDs are not metric labels. This adds metrics, not distributed tracing or an
 SLO.
+
+## Amendment
+
+`METRICS_AUTH_TOKEN` Bearer authentication (`Authorization: Bearer <token>`) is now enforced on `/metrics` whenever
+configured and is mandatory in production when `METRICS_ENABLED=true` (failing closed at boot validation and returning
+`401 UNAUTHORIZED` at runtime if unset), in addition to deployment-level network restriction. It remains optional in
+local development.

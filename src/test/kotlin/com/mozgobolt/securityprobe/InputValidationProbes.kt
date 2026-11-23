@@ -9,6 +9,7 @@ import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import java.time.Instant
+import java.util.UUID
 import kotlin.random.Random
 
 private const val HTTP_BAD_REQUEST = 400
@@ -18,16 +19,19 @@ private const val MAX_TELEMETRY_BATCH_SIZE = 100
 private const val DISPLAY_NAME_MAX_LENGTH = 100
 private const val TINY_BODY_LIMIT_BYTES = 1024
 
-// Classic SQL/script metacharacters this app's own display-name validator already blocks
-// (`validateDisplayName`'s INVALID_CHARACTERS regex). Submitting them is the regression guard that
-// matters regardless of where a field's validation happens to live: the request must come back as
-// a clean 400 ErrorResponse, never a 500, and never with a database error or stack trace in the body.
+// Classic SQL/script metacharacters, NUL bytes, and Unicode BiDi/zero-width spoofing characters
+// this app's own display-name validator blocks (`validateDisplayName`'s INVALID_CHARACTERS regex).
+// Submitting them is the regression guard that matters regardless of where a field's validation
+// happens to live: the request must come back as a clean 400 ProblemDetails, never a 500, and never
+// with a database error or stack trace in the body.
 private val INJECTION_LOOKING_STRINGS =
     listOf(
         "' OR '1'='1",
         "Robert'); DROP TABLE users;--",
         "<script>alert(1)</script>",
         "\u0000\u0000null-bytes\u0000",
+        "\u202Egpj.evil",
+        "zero\u200Bwidth",
     )
 
 private val LEAK_MARKERS =
@@ -37,7 +41,7 @@ private val LEAK_MARKERS =
  * Checks that every input the server accepts over HTTP is a clean validation pass/fail and never a
  * crash or an internal leak (OWASP API8:2023, Security Misconfiguration, plus the classic injection
  * and resource-consumption categories it folds in). CLAUDE.md already commits to "Errors: always
- * ErrorResponse, never leak internals" and to documented batch/length limits; these probes check
+ * ProblemDetails, never leak internals" and to documented batch/length limits; these probes check
  * that commitment against the real wire response, not against the implementation that happens to
  * provide it.
  */
@@ -61,6 +65,7 @@ internal suspend fun inputValidationProbes(
                     "/api/v1/saved-locations",
                     savedLocationBody(label = oversizedLabel),
                     buyer.accessToken,
+                    headers = mapOf("Idempotency-Key" to UUID.randomUUID().toString()),
                 )
             expectStatus(response, HTTP_BAD_REQUEST)
         },
@@ -130,7 +135,7 @@ private suspend fun injectionMetacharacterProbe(
         ProbeCategory.INJECTION,
         "injection-metacharacter strings in a free-text field are cleanly rejected, never a 500",
         "each of ${INJECTION_LOOKING_STRINGS.size} SQL/script-metacharacter-bearing labels sent to " +
-            "POST /saved-locations -> 400 ErrorResponse every time, never a leaked internal detail",
+            "POST /saved-locations -> 400 ProblemDetails every time, never a leaked internal detail",
     ) {
         val failures =
             INJECTION_LOOKING_STRINGS.mapNotNull { payload ->
@@ -139,6 +144,7 @@ private suspend fun injectionMetacharacterProbe(
                         "/api/v1/saved-locations",
                         savedLocationBody(label = payload),
                         buyer.accessToken,
+                        headers = mapOf("Idempotency-Key" to UUID.randomUUID().toString()),
                     )
                 payload.describeFailureOrNull(response)
             }

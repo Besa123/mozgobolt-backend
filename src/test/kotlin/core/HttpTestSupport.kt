@@ -5,7 +5,9 @@
 package com.mozgobolt.core
 
 import com.auth0.jwt.JWTVerifier
+import com.mozgobolt.core.data.security.AesGcmPaginationCursorCodec
 import com.mozgobolt.core.data.security.JwtTokenManager
+import com.mozgobolt.core.domain.pagination.PaginationCursorCodec
 import com.mozgobolt.core.domain.security.AccessTokenSessionValidator
 import com.mozgobolt.core.domain.security.TokenManager
 import com.mozgobolt.core.modules.metrics.PrometheusMetrics
@@ -14,6 +16,7 @@ import com.mozgobolt.core.modules.plugin.configureCallLogging
 import com.mozgobolt.core.modules.plugin.configureContentNegotiation
 import com.mozgobolt.core.modules.plugin.configureCors
 import com.mozgobolt.core.modules.plugin.configureDefaultHeaders
+import com.mozgobolt.core.modules.plugin.configureEarlyDataGuard
 import com.mozgobolt.core.modules.plugin.configureForwardedHeaders
 import com.mozgobolt.core.modules.plugin.configureGlobalBodyLimit
 import com.mozgobolt.core.modules.plugin.configureHttpRequestLifecycle
@@ -30,23 +33,40 @@ import io.ktor.server.plugins.autohead.AutoHeadResponse
 import io.ktor.server.plugins.di.dependencies
 import io.ktor.server.resources.Resources
 import io.ktor.server.testing.ApplicationTestBuilder
+import java.time.Clock
+import java.time.Duration
+import java.time.Instant
+import java.util.UUID
+import kotlin.time.toKotlinDuration
 
 const val TEST_JWT_SECRET = "http-test-secret"
 const val TEST_JWT_ISSUER = "http-test-issuer"
 const val TEST_JWT_AUDIENCE = "http-test-audience"
 
-private fun testJwtTokenManager(): JwtTokenManager =
-    JwtTokenManager(secret = TEST_JWT_SECRET, audience = TEST_JWT_AUDIENCE, issuer = TEST_JWT_ISSUER)
+private fun testJwtTokenManager(clock: Clock = Clock.systemUTC()): JwtTokenManager =
+    JwtTokenManager(
+        secret = TEST_JWT_SECRET,
+        audience = TEST_JWT_AUDIENCE,
+        issuer = TEST_JWT_ISSUER,
+        clock = clock,
+    )
 
 fun testTokenManager(): TokenManager = testJwtTokenManager()
 
-fun testAccessTokenSessionValidator(): AccessTokenSessionValidator = AccessTokenSessionValidator { _, _ -> true }
+fun testPaginationCursorCodec(): PaginationCursorCodec =
+    AesGcmPaginationCursorCodec(masterSecret = "${UUID.randomUUID()}-${UUID.randomUUID()}")
+
+fun testAccessTokenSessionValidator(databaseTime: () -> Instant = Instant::now): AccessTokenSessionValidator =
+    AccessTokenSessionValidator { _, _, expiresAt ->
+        val now = databaseTime()
+        if (expiresAt.isAfter(now)) Duration.between(now, expiresAt).toKotlinDuration() else null
+    }
 
 fun testAccessTokenFor(
-    userId: Int,
+    userId: Long,
     role: String = "BUYER",
     familyId: String = "test-family",
-): String = testJwtTokenManager().generateAccessToken(userId, role, familyId)
+): String = testJwtTokenManager().generateAccessToken(userId, role, familyId, Instant.now())
 
 fun ApplicationTestBuilder.configureTestEnvironment(
     corsAllowedHosts: String = "",
@@ -61,7 +81,11 @@ fun ApplicationTestBuilder.configureTestEnvironment(
     }
 }
 
-fun Application.installTestModules(prometheusMetrics: PrometheusMetrics = PrometheusMetrics(enabled = false)) {
+fun Application.installTestModules(
+    prometheusMetrics: PrometheusMetrics = PrometheusMetrics(enabled = false),
+    accessTokenSessionValidator: AccessTokenSessionValidator = testAccessTokenSessionValidator(),
+    tokenManager: JwtTokenManager = testJwtTokenManager(),
+) {
     install(Resources)
     install(AutoHeadResponse)
     configureDefaultHeaders()
@@ -70,10 +94,9 @@ fun Application.installTestModules(prometheusMetrics: PrometheusMetrics = Promet
     configureSse()
     configureRequestTimeout()
     dependencies {
-        val tokenManager = testJwtTokenManager()
         provide<TokenManager> { tokenManager }
         provide<JWTVerifier> { tokenManager.accessTokenVerifier }
-        provide<AccessTokenSessionValidator> { testAccessTokenSessionValidator() }
+        provide<AccessTokenSessionValidator> { accessTokenSessionValidator }
         provide<PrometheusMetrics> { prometheusMetrics }
     }
     configureSecurity()
@@ -81,6 +104,7 @@ fun Application.installTestModules(prometheusMetrics: PrometheusMetrics = Promet
     configureContentNegotiation()
     configureRateLimit()
     configureCallId()
+    configureEarlyDataGuard()
     configureCallLogging()
     configureRequestValidation()
     configureStatusPages()

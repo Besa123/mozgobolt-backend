@@ -13,11 +13,13 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
 import java.sql.SQLException
 import java.time.Instant
+import java.util.UUID
 import java.util.concurrent.CyclicBarrier
 import java.util.concurrent.TimeUnit
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFails
+import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 
@@ -26,12 +28,21 @@ import kotlin.test.assertTrue
  * PostgreSQL constraints and delete predicates behind push delivery.
  */
 class DeviceInstallationRepositoryRealDatabaseTest {
+    private fun newRepository(): DeviceInstallationRepositoryI =
+        DeviceInstallationRepositoryI(installationHashKey = UUID.randomUUID().toString())
+
+    @Test
+    fun `blank installation hash key fails closed`() {
+        assertFailsWith<IllegalArgumentException> { DeviceInstallationRepositoryI("") }
+        assertFailsWith<IllegalArgumentException> { DeviceInstallationRepositoryI("   ") }
+    }
+
     @Test
     fun `two concurrent registrations of the same installation id for the same user only ever leave one row`() {
         skipIfNoDocker()
 
         withRealDatabase { _, tx ->
-            val repository = DeviceInstallationRepositoryI()
+            val repository = newRepository()
             val now = Instant.now()
 
             coroutineScope {
@@ -53,7 +64,7 @@ class DeviceInstallationRepositoryRealDatabaseTest {
         skipIfNoDocker()
 
         withRealDatabase { _, tx ->
-            val repository = DeviceInstallationRepositoryI()
+            val repository = newRepository()
             val createdAt = Instant.parse("2026-01-01T10:00:00Z")
             val updatedAt = createdAt.plusSeconds(60)
 
@@ -79,7 +90,7 @@ class DeviceInstallationRepositoryRealDatabaseTest {
         skipIfNoDocker()
 
         withRealDatabase { _, tx ->
-            val repository = DeviceInstallationRepositoryI()
+            val repository = newRepository()
             val now = Instant.parse("2026-01-01T10:00:00Z")
             val expected =
                 tx.transactional {
@@ -125,7 +136,7 @@ class DeviceInstallationRepositoryRealDatabaseTest {
         skipIfNoDocker()
 
         withRealDatabase { _, tx ->
-            val repository = DeviceInstallationRepositoryI()
+            val repository = newRepository()
             val createdAt = Instant.parse("2026-01-01T10:00:00Z")
             val transferredAt = createdAt.plusSeconds(60)
 
@@ -153,7 +164,7 @@ class DeviceInstallationRepositoryRealDatabaseTest {
         skipIfNoDocker()
 
         withRealDatabase { _, tx ->
-            val repository = DeviceInstallationRepositoryI()
+            val repository = newRepository()
             val now = Instant.now()
             val start = CyclicBarrier(2)
 
@@ -172,13 +183,13 @@ class DeviceInstallationRepositoryRealDatabaseTest {
                     listOf(first.await(), second.await())
                 }
 
-            assertEquals(setOf(1, 2), results.map { it.userId }.toSet())
+            assertEquals(setOf(1L, 2L), results.map { it.userId }.toSet())
             val persisted =
                 tx.transactional {
                     repository.findAllForUser(1) + repository.findAllForUser(2)
                 }
             assertEquals(1, persisted.size)
-            assertTrue(persisted.single().userId in setOf(1, 2))
+            assertTrue(persisted.single().userId in setOf(1L, 2L))
             assertEquals(2L, persisted.single().registrationVersion)
         }
     }
@@ -188,7 +199,7 @@ class DeviceInstallationRepositoryRealDatabaseTest {
         skipIfNoDocker()
 
         withRealDatabase { _, tx ->
-            val repository = DeviceInstallationRepositoryI()
+            val repository = newRepository()
             val now = Instant.now()
             tx.transactional {
                 repository.register(1, "shared-id", DevicePlatform.ANDROID, now)
@@ -207,11 +218,38 @@ class DeviceInstallationRepositoryRealDatabaseTest {
     }
 
     @Test
+    fun `id-based unregister only deletes when the installation belongs to the caller`() {
+        skipIfNoDocker()
+
+        withRealDatabase { _, tx ->
+            val repository = newRepository()
+            val now = Instant.now()
+            val ownedInstallationId = UUID.randomUUID().toString()
+            val keptInstallationId = UUID.randomUUID().toString()
+            val (owned, kept) =
+                tx.transactional {
+                    repository.register(1, ownedInstallationId, DevicePlatform.ANDROID, now) to
+                        repository.register(1, keptInstallationId, DevicePlatform.IOS, now)
+                }
+
+            assertFalse(tx.transactional { repository.deleteByIdForUser(userId = 1, id = Long.MAX_VALUE) })
+            assertFalse(tx.transactional { repository.deleteByIdForUser(userId = 2, id = owned.id) })
+            assertEquals(
+                setOf(owned.id, kept.id),
+                tx.transactional { repository.findAllForUser(1) }.map { it.id }.toSet(),
+            )
+            assertTrue(tx.transactional { repository.deleteByIdForUser(userId = 1, id = owned.id) })
+            assertFalse(tx.transactional { repository.deleteByIdForUser(userId = 1, id = owned.id) })
+            assertEquals(listOf(kept), tx.transactional { repository.findAllForUser(1) })
+        }
+    }
+
+    @Test
     fun `stale cleanup cannot delete a transferred registration and current cleanup is conditional`() {
         skipIfNoDocker()
 
         withRealDatabase { _, tx ->
-            val repository = DeviceInstallationRepositoryI()
+            val repository = newRepository()
             val now = Instant.parse("2026-01-01T10:00:00Z")
             val original =
                 tx.transactional {
@@ -241,7 +279,7 @@ class DeviceInstallationRepositoryRealDatabaseTest {
         skipIfNoDocker()
 
         withRealDatabase { _, tx ->
-            val repository = DeviceInstallationRepositoryI()
+            val repository = newRepository()
             val installationId = "a".repeat(DeviceInstallationConstraints.INSTALLATION_ID_MAX_LENGTH)
 
             val registered =
@@ -259,12 +297,12 @@ class DeviceInstallationRepositoryRealDatabaseTest {
         skipIfNoDocker()
 
         withRealDatabase { _, tx ->
-            val repository = DeviceInstallationRepositoryI()
+            val repository = newRepository()
             val failure =
                 assertFails {
                     tx.transactional {
                         repository.register(
-                            userId = Int.MAX_VALUE,
+                            userId = Long.MAX_VALUE,
                             installationId = "orphan-installation",
                             platform = DevicePlatform.ANDROID,
                             now = Instant.now(),

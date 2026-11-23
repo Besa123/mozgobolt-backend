@@ -9,7 +9,7 @@ import kotlinx.serialization.Serializable
 
 @Serializable
 data class CompanyResponseDto(
-    val id: Int,
+    val id: Long,
     val name: String,
     val inviteCode: String? = null,
 )

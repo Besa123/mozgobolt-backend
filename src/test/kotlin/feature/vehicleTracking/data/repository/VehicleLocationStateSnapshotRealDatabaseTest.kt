@@ -5,13 +5,15 @@
 package com.mozgobolt.feature.vehicleTracking.data.repository
 
 import com.mozgobolt.core.skipIfNoDocker
-import com.mozgobolt.feature.user.data.database.UserEntity
+import com.mozgobolt.feature.user.data.database.UsersTable
 import com.mozgobolt.feature.user.domain.model.UserRole
 import com.mozgobolt.feature.vehicleAssignment.data.database.VehicleAssignmentsTable
+import com.mozgobolt.feature.vehicleTracking.VehicleTrackingTestHarness
 import com.mozgobolt.feature.vehicleTracking.domain.model.CellId
 import com.mozgobolt.feature.vehicleTracking.domain.model.VehicleLocationUpdate
 import com.mozgobolt.feature.vehicleTracking.withRealVehicleTrackingDatabase
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.coroutineScope
@@ -19,8 +21,13 @@ import kotlinx.coroutines.withTimeout
 import org.jetbrains.exposed.v1.core.and
 import org.jetbrains.exposed.v1.core.eq
 import org.jetbrains.exposed.v1.core.isNull
+import org.jetbrains.exposed.v1.core.statements.StatementType
+import org.jetbrains.exposed.v1.jdbc.insertAndGetId
 import org.jetbrains.exposed.v1.jdbc.select
+import org.jetbrains.exposed.v1.jdbc.transactions.TransactionManager
+import java.time.Duration
 import java.time.Instant
+import java.util.concurrent.atomic.AtomicInteger
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
@@ -33,21 +40,22 @@ class VehicleLocationStateSnapshotRealDatabaseTest {
         skipIfNoDocker()
 
         withRealVehicleTrackingDatabase { harness ->
-            val asOf = Instant.parse("2026-06-01T12:05:00Z")
-            val cutoff = asOf.minusSeconds(5 * 60)
+            val asOf = harness.databaseNow()
+            val staleAfter = Duration.ofMinutes(5)
+            val cutoff = asOf.minus(staleAfter)
             val startedAt = asOf.minusSeconds(60 * 60)
             val publicVehicleId = harness.seedVehicle()
             val privateVehicleId = harness.seedVehicle()
             val endedVehicleId = harness.seedVehicle()
             val thirdVendorId =
                 harness.tx.transactional {
-                    UserEntity
-                        .new {
-                            email = "snapshot-vendor@example.com"
-                            name = "Snapshot Vendor"
-                            passwordHash = "unused"
-                            role = UserRole.VENDOR
-                        }.id.value
+                    UsersTable
+                        .insertAndGetId { row ->
+                            row[UsersTable.email] = "snapshot-vendor@example.com"
+                            row[UsersTable.name] = "Snapshot Vendor"
+                            row[UsersTable.passwordHash] = "unused"
+                            row[UsersTable.role] = UserRole.VENDOR
+                        }.value
                 }
             val publicAssignment =
                 requireNotNull(
@@ -70,14 +78,32 @@ class VehicleLocationStateSnapshotRealDatabaseTest {
                         )
                     },
                 )
-            val endedAssignment =
+            val previouslyEndedAssignment =
                 requireNotNull(
                     harness.tx.transactional {
                         harness.assignmentRepository.startAssignment(
                             vehicleId = endedVehicleId,
                             vendorUserId = thirdVendorId,
                             startedAt = startedAt,
-                            locationSharingConsentedAt = startedAt,
+                        )
+                    },
+                )
+            assertTrue(
+                harness.tx.transactional {
+                    harness.assignmentRepository.endAssignment(
+                        previouslyEndedAssignment.id,
+                        asOf.minusSeconds(30),
+                    )
+                },
+            )
+            val endedAssignment =
+                requireNotNull(
+                    harness.tx.transactional {
+                        harness.assignmentRepository.startAssignment(
+                            vehicleId = endedVehicleId,
+                            vendorUserId = thirdVendorId,
+                            startedAt = asOf.minusSeconds(20),
+                            locationSharingConsentedAt = asOf.minusSeconds(20),
                         )
                     },
                 )
@@ -108,7 +134,7 @@ class VehicleLocationStateSnapshotRealDatabaseTest {
                             publicVehicleId,
                             vendorUserId = 1,
                             assignmentId = publicAssignment.id,
-                            recordedAt = asOf.plusSeconds(1),
+                            recordedAt = asOf.plusSeconds(60 * 60),
                         ),
                         locationUpdate(
                             privateVehicleId,
@@ -128,12 +154,20 @@ class VehicleLocationStateSnapshotRealDatabaseTest {
 
             val snapshot =
                 harness.tx.transactionalReadOnlySnapshot {
-                    harness.locationRepository.findLiveStateSnapshot(cutoff, asOf)
+                    harness.locationRepository.findLiveStateSnapshot(staleAfter)
                 }
 
             assertEquals(
                 setOf(publicVehicleId, privateVehicleId),
                 snapshot.activeAssignments.map { it.vehicleId }.toSet(),
+            )
+            assertEquals(
+                mapOf(
+                    publicVehicleId to publicAssignment.id,
+                    privateVehicleId to privateAssignment.id,
+                    endedVehicleId to endedAssignment.id,
+                ),
+                snapshot.latestAssignmentIdsByVehicle,
             )
             assertTrue(
                 snapshot.activeAssignments.single { it.vehicleId == publicVehicleId }.sharesLocationWithCustomers,
@@ -146,12 +180,129 @@ class VehicleLocationStateSnapshotRealDatabaseTest {
     }
 
     @Test
+    fun `live-state snapshot uses server sequence and receipt time instead of device timestamp ordering`() {
+        skipIfNoDocker()
+
+        withRealVehicleTrackingDatabase { harness ->
+            val vehicleId = harness.seedVehicle()
+            val startedAt = harness.databaseNow().minusSeconds(60)
+            val assignment =
+                requireNotNull(
+                    harness.tx.transactional {
+                        harness.assignmentRepository.startAssignment(
+                            vehicleId = vehicleId,
+                            vendorUserId = 1,
+                            startedAt = startedAt,
+                            locationSharingConsentedAt = startedAt,
+                        )
+                    },
+                )
+            val reservation =
+                checkNotNull(
+                    harness.tx.transactional {
+                        harness.assignmentRepository.reserveTelemetrySequences(
+                            assignmentId = assignment.id,
+                            vendorUserId = 1,
+                            sessionFamilyId = "snapshot-sequence-family",
+                            pointCount = 2,
+                        )
+                    },
+                )
+            val deviceRecordedAt = reservation.receivedAt.plusSeconds(65)
+            val first =
+                locationUpdate(
+                    vehicleId = vehicleId,
+                    vendorUserId = 1,
+                    assignmentId = assignment.id,
+                    recordedAt = deviceRecordedAt,
+                ).copy(
+                    locationSequence = reservation.firstSequence,
+                    receivedAt = reservation.receivedAt,
+                )
+            val second =
+                locationUpdate(
+                    vehicleId = vehicleId,
+                    vendorUserId = 1,
+                    assignmentId = assignment.id,
+                    recordedAt = deviceRecordedAt,
+                ).copy(
+                    latitude = first.latitude + 0.001,
+                    locationSequence = reservation.firstSequence + 1,
+                    receivedAt = reservation.receivedAt,
+                )
+            harness.tx.transactional {
+                harness.locationRepository.insertAllForCurrentReferences(listOf(first, second))
+            }
+
+            val snapshot =
+                harness.tx.transactionalReadOnlySnapshot {
+                    harness.locationRepository.findLiveStateSnapshot(
+                        staleAfter = Duration.ofMinutes(5),
+                    )
+                }
+
+            assertEquals(listOf(second), snapshot.latestLocations)
+        }
+    }
+
+    @Test
+    fun `concurrent telemetry batches reserve disjoint location sequence ranges`() {
+        skipIfNoDocker()
+
+        withRealVehicleTrackingDatabase { harness ->
+            val vehicleId = harness.seedVehicle()
+            val assignment =
+                requireNotNull(
+                    harness.tx.transactional {
+                        harness.assignmentRepository.startAssignment(
+                            vehicleId = vehicleId,
+                            vendorUserId = 1,
+                            startedAt = Instant.now().minusSeconds(60),
+                        )
+                    },
+                )
+            val readyCount = AtomicInteger()
+            val bothReady = CompletableDeferred<Unit>()
+
+            val reservations =
+                coroutineScope {
+                    (1..2)
+                        .map {
+                            async(Dispatchers.IO) {
+                                if (readyCount.incrementAndGet() == 2) bothReady.complete(Unit)
+                                withTimeout(5.seconds) { bothReady.await() }
+                                harness.tx.transactional {
+                                    harness.assignmentRepository.reserveTelemetrySequences(
+                                        assignmentId = assignment.id,
+                                        vendorUserId = 1,
+                                        sessionFamilyId = "concurrent-sequence-family",
+                                        pointCount = 2,
+                                    )
+                                }
+                            }
+                        }.map { deferred -> checkNotNull(deferred.await()) }
+                }
+
+            val sortedStarts = reservations.map { it.firstSequence }.sorted()
+            assertEquals(listOf(1L, 3L), sortedStarts)
+            assertEquals(
+                4L,
+                harness.tx.transactional {
+                    VehicleAssignmentsTable
+                        .select(VehicleAssignmentsTable.lastLocationSequence)
+                        .where { VehicleAssignmentsTable.id eq assignment.id }
+                        .single()[VehicleAssignmentsTable.lastLocationSequence]
+                },
+            )
+        }
+    }
+
+    @Test
     fun `live-state snapshot keeps assignment and location reads in one PostgreSQL snapshot`() {
         skipIfNoDocker()
 
         withRealVehicleTrackingDatabase { harness ->
-            val asOf = Instant.parse("2026-06-01T12:05:00Z")
-            val cutoff = asOf.minusSeconds(5 * 60)
+            val asOf = harness.databaseNow()
             val startedAt = asOf.minusSeconds(60 * 60)
             val vehicleId = harness.seedVehicle()
             val assignment =
@@ -190,7 +341,7 @@ class VehicleLocationStateSnapshotRealDatabaseTest {
                                 }.single()
                             firstReadCompleted.complete(Unit)
                             resumeSnapshot.await()
-                            harness.locationRepository.findLiveStateSnapshot(cutoff, asOf)
+                            harness.locationRepository.findLiveStateSnapshot(Duration.ofMinutes(5))
                         }
                     }
 
@@ -212,7 +363,7 @@ class VehicleLocationStateSnapshotRealDatabaseTest {
 
                     val currentSnapshot =
                         harness.tx.transactionalReadOnlySnapshot {
-                            harness.locationRepository.findLiveStateSnapshot(cutoff, asOf)
+                            harness.locationRepository.findLiveStateSnapshot(Duration.ofMinutes(5))
                         }
                     assertTrue(currentSnapshot.activeAssignments.isEmpty())
                     assertTrue(currentSnapshot.latestLocations.isEmpty())
@@ -225,9 +376,9 @@ class VehicleLocationStateSnapshotRealDatabaseTest {
     }
 
     private fun locationUpdate(
-        vehicleId: Int,
-        vendorUserId: Int,
-        assignmentId: Int,
+        vehicleId: Long,
+        vendorUserId: Long,
+        assignmentId: Long,
         recordedAt: Instant,
     ) = VehicleLocationUpdate(
         vehicleId = vehicleId,
@@ -239,4 +390,17 @@ class VehicleLocationStateSnapshotRealDatabaseTest {
         sharesLocationWithCustomers = true,
         assignmentId = assignmentId,
     )
+
+    @Suppress("SqlInjection", "CommandInjection") // Fixed query with no interpolated values.
+    private suspend fun VehicleTrackingTestHarness.databaseNow(): Instant =
+        tx.transactional {
+            checkNotNull(
+                TransactionManager.current().exec(
+                    stmt = """SELECT to_char(clock_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"')""",
+                    explicitStatementType = StatementType.SELECT,
+                ) { resultSet ->
+                    if (resultSet.next()) Instant.parse(resultSet.getString(1)) else null
+                },
+            ) { "PostgreSQL did not return its current time" }
+        }
 }

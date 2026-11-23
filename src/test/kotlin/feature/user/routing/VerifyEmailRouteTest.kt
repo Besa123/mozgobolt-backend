@@ -8,8 +8,7 @@ import com.mozgobolt.core.configureTestEnvironment
 import com.mozgobolt.core.domain.AppResult
 import com.mozgobolt.feature.user.domain.model.VerifyEmailError
 import io.ktor.client.request.get
-import io.ktor.client.request.header
-import io.ktor.http.HttpHeaders
+import io.ktor.client.statement.bodyAsText
 import io.ktor.http.HttpStatusCode
 import io.ktor.server.testing.testApplication
 import kotlin.test.Test
@@ -17,7 +16,21 @@ import kotlin.test.assertEquals
 
 class VerifyEmailRouteTest {
     @Test
-    fun `a valid token returns 200`() =
+    fun `a valid token in JSON body returns 204 with an empty body`() =
+        testApplication {
+            configureTestEnvironment()
+            val userService = FakeUserService()
+            application { installAuthRoutesTestApp(userService) }
+
+            val response = postJson(AuthPaths.VERIFY_EMAIL, """{"token":"some-token"}""")
+
+            assertEquals(HttpStatusCode.NoContent, response.status)
+            assertEquals("", response.bodyAsText())
+            assertEquals("some-token", userService.lastVerifyEmailToken)
+        }
+
+    @Test
+    fun `GET verify-email no longer mutates state`() =
         testApplication {
             configureTestEnvironment()
             val userService = FakeUserService()
@@ -25,39 +38,21 @@ class VerifyEmailRouteTest {
 
             val response = client.get("${AuthPaths.VERIFY_EMAIL}?token=some-token")
 
-            assertEquals(HttpStatusCode.OK, response.status)
-            assertEquals("some-token", userService.lastVerifyEmailToken)
+            assertEquals(HttpStatusCode.MethodNotAllowed, response.status)
+            assertEquals(null, userService.lastVerifyEmailToken)
         }
 
     @Test
-    fun `a browser verification link redirects without retaining its token in the URL`() =
-        testApplication {
-            configureTestEnvironment()
-            val userService = FakeUserService()
-            application { installAuthRoutesTestApp(userService) }
-            val noRedirectClient = createClient { followRedirects = false }
-
-            val response =
-                noRedirectClient.get("${AuthPaths.VERIFY_EMAIL}?token=some-token") {
-                    header(HttpHeaders.Accept, "text/html")
-                }
-
-            assertEquals(HttpStatusCode.Found, response.status)
-            assertEquals("/", response.headers[HttpHeaders.Location])
-            assertEquals("some-token", userService.lastVerifyEmailToken)
-        }
-
-    @Test
-    fun `a missing token query parameter returns 400 without calling the service`() =
+    fun `a blank token returns 400 without calling the service`() =
         testApplication {
             configureTestEnvironment()
             val userService = FakeUserService()
             application { installAuthRoutesTestApp(userService) }
 
-            val response = client.get(AuthPaths.VERIFY_EMAIL)
+            val response = postJson(AuthPaths.VERIFY_EMAIL, """{"token":"   "}""")
 
             assertEquals(HttpStatusCode.BadRequest, response.status)
-            assertEquals("MISSING_TOKEN", response.errorBody().error)
+            assertEquals("VALIDATION_FAILED", response.errorBody().code)
             assertEquals(null, userService.lastVerifyEmailToken)
         }
 
@@ -69,9 +64,6 @@ class VerifyEmailRouteTest {
                 VerifyEmailError.EXPIRED_TOKEN to HttpStatusCode.Gone,
                 VerifyEmailError.ALREADY_VERIFIED to HttpStatusCode.Conflict,
             )
-        // A `when` over VerifyEmailError in AuthService is exhaustive at compile time, but this
-        // also guards against a future error variant being added there without a corresponding
-        // case being added *here* too.
         assertEquals(VerifyEmailError.entries.toSet(), expectedStatusByError.keys)
 
         for ((error, expectedStatus) in expectedStatusByError) {
@@ -80,10 +72,10 @@ class VerifyEmailRouteTest {
                 val userService = FakeUserService().apply { verifyEmailResult = AppResult.Error(error) }
                 application { installAuthRoutesTestApp(userService) }
 
-                val response = client.get("${AuthPaths.VERIFY_EMAIL}?token=some-token")
+                val response = postJson(AuthPaths.VERIFY_EMAIL, """{"token":"some-token"}""")
 
                 assertEquals(expectedStatus, response.status, "expected $error to map to $expectedStatus")
-                assertEquals(error.name, response.errorBody().error)
+                assertEquals(error.name, response.errorBody().code)
             }
         }
     }

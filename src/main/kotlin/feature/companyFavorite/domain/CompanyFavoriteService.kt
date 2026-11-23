@@ -5,6 +5,9 @@
 package com.mozgobolt.feature.companyFavorite.domain
 
 import com.mozgobolt.core.domain.AppResult
+import com.mozgobolt.core.domain.pagination.DEFAULT_MAX_PAGE_SIZE
+import com.mozgobolt.core.domain.pagination.IdKeysetCursor
+import com.mozgobolt.core.domain.pagination.PageResult
 import com.mozgobolt.feature.companyFavorite.domain.model.CompanyFavorite
 import com.mozgobolt.feature.companyFavorite.domain.model.CompanyFavoriteError
 
@@ -12,16 +15,20 @@ import com.mozgobolt.feature.companyFavorite.domain.model.CompanyFavoriteError
 interface CompanyFavoriteService {
     /** Adds a company to the user's favorites. */
     suspend fun favoriteCompany(
-        userId: Int,
-        companyId: Int,
+        userId: Long,
+        companyId: Long,
     ): AppResult<Unit, CompanyFavoriteError>
 
     /** Removes a company from the user's favorites. */
     suspend fun unfavoriteCompany(
-        userId: Int,
-        companyId: Int,
+        userId: Long,
+        companyId: Long,
     ): AppResult<Unit, CompanyFavoriteError>
 
-    /** Lists the companies favorited by the user. */
-    suspend fun listFavorites(userId: Int): List<CompanyFavorite>
+    /** Lists a keyset-paginated slice of companies favorited by the user. */
+    suspend fun listFavorites(
+        userId: Long,
+        maxPageSize: Int = DEFAULT_MAX_PAGE_SIZE,
+        cursor: IdKeysetCursor? = null,
+    ): PageResult<CompanyFavorite>
 }

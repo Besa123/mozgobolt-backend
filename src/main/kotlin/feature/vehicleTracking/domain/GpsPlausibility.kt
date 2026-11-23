@@ -37,6 +37,7 @@ object GpsPlausibility {
         candidateLatitude: Double,
         candidateLongitude: Double,
         candidateRecordedAt: Instant,
+        candidateReceivedAt: Instant = candidateRecordedAt,
     ): Boolean {
         if (previous == null) return true // nothing to compare a vehicle's first-ever ping against
 
@@ -47,7 +48,13 @@ object GpsPlausibility {
                 lat2 = candidateLatitude,
                 lon2 = candidateLongitude,
             )
-        val elapsed = Duration.between(previous.recordedAt, candidateRecordedAt)
+        val eventTimeElapsed = Duration.between(previous.recordedAt, candidateRecordedAt)
+        val elapsed =
+            if (eventTimeElapsed > Duration.ZERO && !candidateRecordedAt.isAfter(candidateReceivedAt)) {
+                eventTimeElapsed
+            } else {
+                Duration.between(previous.receivedAt, candidateReceivedAt)
+            }
 
         // A non-positive elapsed time means there's no meaningful speed to compute, but a large
         // implied jump is still physically impossible regardless of ordering ambiguity — a vehicle

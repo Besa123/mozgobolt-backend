@@ -4,7 +4,10 @@
 
 package com.mozgobolt.securityprobe
 
+import com.mozgobolt.core.utility.functions.runSyncCatching
 import com.mozgobolt.loadtest.forwardedFor
+import io.ktor.http.ContentType
+import io.ktor.http.charset
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlin.random.Random
@@ -35,6 +38,7 @@ internal suspend fun botPatternProbes(
     listOf(
         credentialStuffingLockoutProbe(api, accounts),
         scannerPathSweepProbe(api),
+        securityTxtEndpointProbe(api),
         idempotencyKeyReplayWithTamperedPayloadProbe(api, accounts),
     )
 
@@ -51,8 +55,8 @@ private suspend fun credentialStuffingLockoutProbe(
         "a credential-stuffing run against one account is stopped by account lockout, not just the per-IP limit",
         "$ATTEMPTS_BEFORE_LOCK wrong passwords from $ATTEMPTS_BEFORE_LOCK distinct source addresses -> " +
             "401 each time; a further attempt from yet another address, with the CORRECT password, is then " +
-            "still rejected (429 ACCOUNT_LOCKED) -- the account-level lockout holds even once the bot finds " +
-            "the right password and keeps rotating its source address",
+            "still rejected (uniform 401 INVALID_CREDENTIALS) -- the account-level lockout holds even once the " +
+            "bot finds the right password and keeps rotating its source address",
     ) {
         val account = accounts.register("BUYER")
         val wrongAttempts =
@@ -74,7 +78,7 @@ private suspend fun credentialStuffingLockoutProbe(
                 json = credentialsBody(account.email, account.password),
                 headers = stuffingHeaders(ATTEMPTS_BEFORE_LOCK + 1),
             )
-        if (correctPasswordAfterLockout.status == HTTP_TOO_MANY_REQUESTS) {
+        if (correctPasswordAfterLockout.status == HTTP_UNAUTHORIZED) {
             pass()
         } else {
             fail(
@@ -103,7 +107,6 @@ private val SCANNER_TARGET_PATHS =
         "/wp-login.php",
         "/wp-admin/",
         "/phpmyadmin/",
-        "/.well-known/security.txt",
         "/actuator/health",
         "/actuator/env",
         "/server-status",
@@ -143,6 +146,40 @@ private suspend fun scannerPathSweepProbe(api: ProbeApi): ProbeOutcome =
             }
         if (exposed.isEmpty()) pass() else fail(exposed.joinToString("; "))
     }
+
+// RFC 9116 security disclosure policy is intentionally served at /.well-known/security.txt with
+// UTF-8 plain text, required Contact/Expires fields, and hardened response headers.
+private suspend fun securityTxtEndpointProbe(api: ProbeApi): ProbeOutcome =
+    probe(
+        ProbeCategory.SECURITY_MISCONFIGURATION,
+        "/.well-known/security.txt serves an RFC 9116 disclosure policy with hardened headers",
+        "GET /.well-known/security.txt -> 200 OK, text/plain; charset=UTF-8, Contact: and Expires: fields, " +
+            "and X-Content-Type-Options: nosniff",
+    ) {
+        val response = api.get("/.well-known/security.txt")
+        val rawContentType = response.headerIgnoreCase("Content-Type")
+        val parsedContentType =
+            rawContentType?.let { header ->
+                runSyncCatching { ContentType.parse(header) }.fold(onSuccess = { it }, onError = { null })
+            }
+        val isUtf8PlainText =
+            parsedContentType?.withoutParameters() == ContentType.Text.Plain &&
+                parsedContentType.charset() == Charsets.UTF_8
+        val nosniffHeader = response.headerIgnoreCase("X-Content-Type-Options")
+        val hasRequiredFields = "Contact:" in response.body && "Expires:" in response.body
+
+        val statusFailure = "expected 200 OK, got HTTP ${response.status}: ${response.body.take(100)}"
+        when {
+            response.status != HTTP_OK -> fail(statusFailure)
+            !isUtf8PlainText -> fail("expected text/plain; charset=UTF-8 Content-Type, got '$rawContentType'")
+            !hasRequiredFields -> fail("missing required RFC 9116 Contact:/Expires: fields in body")
+            nosniffHeader != "nosniff" -> fail("expected X-Content-Type-Options: nosniff, got '$nosniffHeader'")
+            else -> pass()
+        }
+    }
+
+private fun ProbeResponse.headerIgnoreCase(name: String): String? =
+    headers.entries.firstOrNull { (key, _) -> key.equals(name, ignoreCase = true) }?.value
 
 // Simulates a replay/tampering tool: capture a legitimate request's Idempotency-Key and resend it
 // with a different body, hoping either the new body is silently executed under the old

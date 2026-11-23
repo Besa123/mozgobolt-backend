@@ -4,16 +4,22 @@
 
 package com.mozgobolt.feature.companyFavorite.data.repository
 
-import com.mozgobolt.feature.companyFavorite.data.database.CompanyFavoriteEntity
+import com.mozgobolt.core.domain.pagination.IdKeysetCursor
+import com.mozgobolt.core.domain.pagination.PageResult
+import com.mozgobolt.core.domain.pagination.pageResultFromOversized
 import com.mozgobolt.feature.companyFavorite.data.database.CompanyFavoritesTable
 import com.mozgobolt.feature.companyFavorite.data.mapper.toCompanyFavorite
 import com.mozgobolt.feature.companyFavorite.domain.CompanyFavoriteRepository
 import com.mozgobolt.feature.companyFavorite.domain.model.CompanyFavorite
+import org.jetbrains.exposed.v1.core.SortOrder
 import org.jetbrains.exposed.v1.core.and
 import org.jetbrains.exposed.v1.core.eq
+import org.jetbrains.exposed.v1.core.greater
+import org.jetbrains.exposed.v1.jdbc.andWhere
 import org.jetbrains.exposed.v1.jdbc.deleteWhere
 import org.jetbrains.exposed.v1.jdbc.insertIgnore
 import org.jetbrains.exposed.v1.jdbc.select
+import org.jetbrains.exposed.v1.jdbc.selectAll
 import java.time.Instant
 
 class CompanyFavoriteRepositoryI : CompanyFavoriteRepository {
@@ -21,8 +27,8 @@ class CompanyFavoriteRepositoryI : CompanyFavoriteRepository {
     // a violation aborts the *entire* Postgres transaction, so this must never raise the error in
     // the first place — same proven pattern as CompanyMembershipRepositoryI.addIfAbsent.
     override suspend fun addIfAbsent(
-        userId: Int,
-        companyId: Int,
+        userId: Long,
+        companyId: Long,
     ): CompanyFavorite? {
         val insertedCount =
             CompanyFavoritesTable
@@ -36,30 +42,53 @@ class CompanyFavoriteRepositoryI : CompanyFavoriteRepository {
     }
 
     override suspend fun remove(
-        userId: Int,
-        companyId: Int,
+        userId: Long,
+        companyId: Long,
     ): Boolean =
         CompanyFavoritesTable.deleteWhere {
             (CompanyFavoritesTable.userId eq userId) and (CompanyFavoritesTable.companyId eq companyId)
         } > 0
 
-    override suspend fun findAllForUser(userId: Int): List<CompanyFavorite> =
-        CompanyFavoriteEntity
-            .find { CompanyFavoritesTable.userId eq userId }
+    override suspend fun findAllForUser(userId: Long): List<CompanyFavorite> =
+        CompanyFavoritesTable
+            .selectAll()
+            .where { CompanyFavoritesTable.userId eq userId }
+            .orderBy(CompanyFavoritesTable.companyId to SortOrder.ASC)
             .map { it.toCompanyFavorite() }
 
-    override suspend fun findUserIdsFavoritingCompany(companyId: Int): List<Int> =
+    override suspend fun findPageForUser(
+        userId: Long,
+        limit: Int,
+        cursor: IdKeysetCursor?,
+    ): PageResult<CompanyFavorite> {
+        val query =
+            CompanyFavoritesTable
+                .selectAll()
+                .where { CompanyFavoritesTable.userId eq userId }
+        cursor?.let { seek ->
+            query.andWhere { CompanyFavoritesTable.companyId greater seek.id }
+        }
+        val rows =
+            query
+                .orderBy(CompanyFavoritesTable.companyId to SortOrder.ASC)
+                .limit(limit + 1)
+                .map { it.toCompanyFavorite() }
+        return pageResultFromOversized(rows, limit)
+    }
+
+    override suspend fun findUserIdsFavoritingCompany(companyId: Long): List<Long> =
         CompanyFavoritesTable
             .select(CompanyFavoritesTable.userId)
             .where { CompanyFavoritesTable.companyId eq companyId }
             .map { it[CompanyFavoritesTable.userId] }
 
     private fun find(
-        userId: Int,
-        companyId: Int,
+        userId: Long,
+        companyId: Long,
     ): CompanyFavorite? =
-        CompanyFavoriteEntity
-            .find { (CompanyFavoritesTable.userId eq userId) and (CompanyFavoritesTable.companyId eq companyId) }
-            .firstOrNull()
+        CompanyFavoritesTable
+            .selectAll()
+            .where { (CompanyFavoritesTable.userId eq userId) and (CompanyFavoritesTable.companyId eq companyId) }
+            .singleOrNull()
             ?.toCompanyFavorite()
 }

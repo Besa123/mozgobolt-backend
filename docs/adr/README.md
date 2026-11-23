@@ -21,4 +21,5 @@ not claim to reproduce the original decision history.
 - [0007 — Vehicle image validation and storage](0007-vehicle-image-storage-and-sanitization.md)
 - [0008 — Opt-in Prometheus metrics](0008-opt-in-prometheus-metrics.md)
 - [0009 — Container image and local Compose stack](0009-containerized-runtime-and-local-compose.md)
-- [0010 — UTC policy for timezone-less timestamp storage](0010-utc-policy-for-timestamp-storage.md)
+- [0010 — UTC policy for timezone-less timestamp storage](0010-utc-policy-for-timestamp-storage.md) (superseded by [0011](0011-timestamptz-for-instant-storage.md))
+- [0011 — TIMESTAMPTZ and InstantTimestamptzColumnType for instant storage](0011-timestamptz-for-instant-storage.md)

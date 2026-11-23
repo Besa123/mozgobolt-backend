@@ -8,135 +8,106 @@ import io.ktor.http.HttpStatusCode
 import java.time.Instant
 import kotlin.time.toJavaDuration
 
-private const val REQUEST_IN_PROGRESS = "REQUEST_IN_PROGRESS"
-private const val IDEMPOTENCY_KEY_PAYLOAD_MISMATCH = "IDEMPOTENCY_KEY_REUSED_WITH_DIFFERENT_PAYLOAD"
-
 class FakeIdempotencyStore : IdempotencyStore {
-    private val records = mutableMapOf<String, IdempotencyRecord>()
+    private val records = mutableMapOf<IdempotencyScope, IdempotencyRecord>()
 
     override fun hashFingerprint(requestFingerprint: String): String =
         keyedFingerprintHash("test-idempotency-fingerprint-secret", requestFingerprint)
 
-    override suspend fun find(key: String): IdempotencyRecord? = records[key]
+    override suspend fun find(scope: IdempotencyScope): IdempotencyRecord? = records[scope]
 
-    override suspend fun purgeExpiredRecords(now: Instant): Int {
-        val responseCutoff = now.minus(IDEMPOTENCY_RESPONSE_RETENTION.toJavaDuration())
-        val staleLockCutoff = now.minusSeconds(IDEMPOTENCY_LOCK_TIMEOUT_SECONDS)
-        val expiredKeys =
+    override suspend fun purgeExpiredRecords(): Int {
+        val now = Instant.now()
+        val expiredScopes =
             records.values
-                .filter { record ->
-                    (record.statusCode != null && record.createdAt.isBefore(responseCutoff)) ||
-                        (record.statusCode == null && record.createdAt.isBefore(staleLockCutoff))
-                }.map(IdempotencyRecord::key)
+                .filter { record -> !record.expiresAt.isAfter(now) }
+                .map(IdempotencyRecord::scope)
 
-        expiredKeys.forEach(records::remove)
-        return expiredKeys.size
+        expiredScopes.forEach(records::remove)
+        return expiredScopes.size
     }
 
     override suspend fun execute(
-        key: String,
+        scope: IdempotencyScope,
         fingerprint: String,
         handler: suspend () -> IdempotentResult,
     ): IdempotencyExecution {
-        val existing = records[key]
+        val existing = records[scope]
         val existingOutcome = existingOutcome(existing, fingerprint)
         if (existingOutcome != null) return existingOutcome
-        if (existing != null) records.remove(key)
+        if (existing != null) records.remove(scope)
 
-        return if (acquireFakeLock(key, fingerprint)) {
-            runNewHandler(key, handler)
+        return if (acquireFakeLock(scope, fingerprint)) {
+            runNewHandler(scope, handler)
         } else {
-            IdempotencyExecution.Rejected(HttpStatusCode.Conflict.value, REQUEST_IN_PROGRESS)
+            IdempotencyExecution.Rejected(
+                statusCode = HttpStatusCode.Conflict.value,
+                error = REQUEST_IN_PROGRESS,
+                retryAfterSeconds = IN_PROGRESS_RETRY_AFTER_SECONDS,
+            )
         }
     }
 
     fun seed(record: IdempotencyRecord) {
-        records[record.key] = record
+        records[record.scope] = record
     }
 
     private fun existingOutcome(
         record: IdempotencyRecord?,
         fingerprint: String,
-    ): IdempotencyExecution? {
-        val responseCutoff = Instant.now().minus(IDEMPOTENCY_RESPONSE_RETENTION.toJavaDuration())
-        val staleLockCutoff = Instant.now().minusSeconds(IDEMPOTENCY_LOCK_TIMEOUT_SECONDS)
-        return when {
-            record == null -> {
-                null
-            }
-
-            record.statusCode != null && record.createdAt.isBefore(responseCutoff) -> {
-                null
-            }
-
-            record.requestFingerprint.isNotEmpty() && record.requestFingerprint != fingerprint -> {
-                IdempotencyExecution.Rejected(
-                    HttpStatusCode.UnprocessableEntity.value,
-                    IDEMPOTENCY_KEY_PAYLOAD_MISMATCH,
-                )
-            }
-
-            record.statusCode != null -> {
-                IdempotencyExecution.Completed(
-                    IdempotentResult(
-                        HttpStatusCode.fromValue(record.statusCode),
-                        record.responseBody,
-                    ),
-                    wasReplayed = true,
-                )
-            }
-
-            !record.createdAt.isBefore(staleLockCutoff) -> {
-                IdempotencyExecution.Rejected(HttpStatusCode.Conflict.value, REQUEST_IN_PROGRESS)
-            }
-
-            else -> {
-                null
-            }
-        }
-    }
+    ): IdempotencyExecution? = record?.toExecutionIfCurrent(fingerprint, Instant.now())
 
     private suspend fun runNewHandler(
-        key: String,
+        scope: IdempotencyScope,
         handler: suspend () -> IdempotentResult,
     ): IdempotencyExecution.Completed {
         var completed = false
         try {
             val result = handler()
             if (result.shouldCacheResponse) {
-                completeRecord(key, result.statusCode.value, result.body)
+                completeRecord(scope, result)
             } else {
-                records.remove(key)
+                records.remove(scope)
             }
             completed = true
             return IdempotencyExecution.Completed(result, wasReplayed = false)
         } finally {
-            if (!completed) records.remove(key)
+            if (!completed) records.remove(scope)
         }
     }
 
     private fun acquireFakeLock(
-        key: String,
+        scope: IdempotencyScope,
         fingerprint: String,
     ): Boolean {
-        if (records.containsKey(key)) return false
-        records[key] =
+        if (records.containsKey(scope)) return false
+        val now = Instant.now()
+        records[scope] =
             IdempotencyRecord(
-                key = key,
-                requestFingerprint = fingerprint,
-                statusCode = null,
+                scope = scope,
+                requestHash = fingerprint,
+                status = IdempotencyStatus.PENDING,
+                statusCode = 0,
                 responseBody = "",
-                createdAt = Instant.now(),
+                responseHeaders = emptyMap(),
+                createdAt = now,
+                expiresAt = now.plusSeconds(IDEMPOTENCY_LOCK_TIMEOUT_SECONDS),
             )
         return true
     }
 
     private fun completeRecord(
-        key: String,
-        statusCode: Int,
-        body: String,
+        scope: IdempotencyScope,
+        result: IdempotentResult,
     ) {
-        val existing = records[key] ?: return
-        records[key] = existing.copy(statusCode = statusCode, responseBody = body)
+        val existing = records[scope] ?: return
+        records[scope] =
+            existing.copy(
+                status = IdempotencyStatus.COMPLETED,
+                statusCode = result.statusCode.value,
+                responseBody = result.body,
+                responseHeaders = result.responseHeaders,
+                expiresAt = Instant.now().plus(IDEMPOTENCY_RESPONSE_RETENTION.toJavaDuration()),
+            )
     }
 }

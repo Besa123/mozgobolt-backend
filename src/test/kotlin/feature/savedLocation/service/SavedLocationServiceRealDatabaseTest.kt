@@ -52,7 +52,7 @@ class SavedLocationServiceRealDatabaseTest {
             val bothReadsCompleted = CompletableDeferred<Unit>()
             val coordinatedRepository =
                 object : SavedLocationRepository by repository {
-                    override suspend fun findById(id: Int): UserSavedLocation? {
+                    override suspend fun findById(id: Long): UserSavedLocation? {
                         val existing = repository.findById(id)
                         if (id == savedLocation.id && existing != null) {
                             if (reads.incrementAndGet() == 2) bothReadsCompleted.complete(Unit)
@@ -227,9 +227,9 @@ class SavedLocationServiceRealDatabaseTest {
 
     private object FailingSyncService : SyncService {
         override suspend fun recordChange(
-            userId: Int,
+            userId: Long,
             entityType: SyncEntityType,
-            entityId: Int,
+            entityId: Long,
             operation: SyncOperation,
             originDeviceId: String?,
         ) {
@@ -241,7 +241,7 @@ class SavedLocationServiceRealDatabaseTest {
         }
 
         override suspend fun changesSince(
-            userId: Int,
+            userId: Long,
             cursor: Long,
             limit: Int?,
         ): SyncPage = error("not exercised")

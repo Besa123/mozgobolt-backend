@@ -24,13 +24,16 @@ class InMemorySyncEventHub : SyncEventHub {
     }
 
     private val channelsLock = Any()
-    private val channels = mutableMapOf<Int, UserChannel>()
+    private val channels = mutableMapOf<Long, UserChannel>()
 
     internal val activeUserChannelCount: Int
         get() = synchronized(channelsLock) { channels.size }
 
+    internal fun activeSubscriberCountForUser(userId: Long): Int =
+        synchronized(channelsLock) { channels[userId]?.subscriberCount ?: 0 }
+
     override fun publish(
-        userId: Int,
+        userId: Long,
         eventId: Long,
         originDeviceId: String?,
     ) {
@@ -38,7 +41,7 @@ class InMemorySyncEventHub : SyncEventHub {
         channel.flow.tryEmit(SyncHint(eventId, originDeviceId))
     }
 
-    override fun subscribe(userId: Int): Flow<SyncHint> =
+    override fun subscribe(userId: Long): Flow<SyncHint> =
         flow {
             val channel =
                 synchronized(channelsLock) {

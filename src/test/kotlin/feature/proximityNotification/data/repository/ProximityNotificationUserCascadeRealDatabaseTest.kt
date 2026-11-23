@@ -63,7 +63,7 @@ class ProximityNotificationUserCascadeRealDatabaseTest {
                     Triple(firstLocation, secondLocation, vehicle.id)
                 }
 
-            assertEquals(1, tx.transactional { UsersTable.deleteWhere { UsersTable.id eq 1 } })
+            assertEquals(1, tx.transactional { UsersTable.deleteWhere { UsersTable.id eq 1L } })
 
             assertNull(tx.transactional { savedLocationRepository.findById(deletedLocation.id) })
             assertNotNull(tx.transactional { savedLocationRepository.findById(retainedLocation.id) })

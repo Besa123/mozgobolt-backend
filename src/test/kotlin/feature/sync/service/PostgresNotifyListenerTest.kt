@@ -10,17 +10,22 @@ import com.mozgobolt.core.database.TransactionalRunner
 import com.mozgobolt.core.skipIfNoDocker
 import com.mozgobolt.core.utility.ApplicationBackgroundScope
 import com.mozgobolt.feature.sync.data.repository.SYNC_NOTIFY_CHANNEL
+import com.mozgobolt.feature.sync.data.repository.SyncHintOutboxRepositoryI
 import com.mozgobolt.feature.sync.data.repository.SyncRepositoryI
 import com.mozgobolt.feature.sync.domain.SyncEventHub
+import com.mozgobolt.feature.sync.domain.SyncHintTransport
 import com.mozgobolt.feature.sync.domain.model.SyncEntityType
 import com.mozgobolt.feature.sync.domain.model.SyncHint
+import com.mozgobolt.feature.sync.domain.model.SyncHintDeliveryTarget
 import com.mozgobolt.feature.sync.domain.model.SyncOperation
-import com.mozgobolt.feature.user.data.database.UserEntity
+import com.mozgobolt.feature.user.data.database.UsersTable
 import com.mozgobolt.feature.user.domain.model.UserRole
 import io.github.resilience4j.core.IntervalFunction
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
@@ -30,6 +35,7 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import org.jetbrains.exposed.v1.jdbc.Database
+import org.jetbrains.exposed.v1.jdbc.insert
 import org.jetbrains.exposed.v1.jdbc.transactions.TransactionManager
 import org.testcontainers.postgresql.PostgreSQLContainer
 import org.testcontainers.utility.DockerImageName
@@ -45,6 +51,8 @@ import kotlin.test.assertTrue
 import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.Duration.Companion.seconds
 
+private const val LISTENER_READY_EVENT_ID = Long.MAX_VALUE
+
 /**
  * Exercises the actual production wiring end to end: a raw SQL `NOTIFY` on the sync channel,
  * received by a real [PostgresNotifyListener] holding a real `LISTEN` connection, forwarded into
@@ -53,6 +61,244 @@ import kotlin.time.Duration.Companion.seconds
  * that needs a live-Postgres test, not a fake.
  */
 class PostgresNotifyListenerTest {
+    private data class PublishedHint(
+        val userId: Long,
+        val eventId: Long,
+    )
+
+    private class RecordingSyncHintTransport : SyncHintTransport {
+        override val target: SyncHintDeliveryTarget = SyncHintDeliveryTarget.PUBNUB
+        val published = Channel<PublishedHint>(Channel.UNLIMITED)
+
+        override suspend fun publish(
+            userId: Long,
+            hint: SyncHint,
+        ) {
+            published.send(PublishedHint(userId, hint.eventId))
+        }
+    }
+
+    private class ReadinessSignalSyncEventHub : SyncEventHub {
+        private val delegate = InMemorySyncEventHub()
+        val listenerReady = CompletableDeferred<Unit>()
+
+        fun activeSubscriberCountForUser(userId: Long): Int = delegate.activeSubscriberCountForUser(userId)
+
+        override fun publish(
+            userId: Long,
+            eventId: Long,
+            originDeviceId: String?,
+        ) {
+            if (eventId == LISTENER_READY_EVENT_ID) {
+                listenerReady.complete(Unit)
+                return
+            }
+            delegate.publish(userId, eventId, originDeviceId)
+        }
+
+        override fun subscribe(userId: Long): Flow<SyncHint> = delegate.subscribe(userId)
+    }
+
+    @Test
+    fun `Postgres notification wakes the external outbox worker promptly`() {
+        skipIfNoDocker()
+
+        withSyncRepositoryDatabase { postgres, tx ->
+            val hub = InMemorySyncEventHub()
+            val backgroundScope = ApplicationBackgroundScope()
+            val outbox = SyncHintOutboxRepositoryI()
+            val transport = RecordingSyncHintTransport()
+            val syncService =
+                SyncServiceI(
+                    syncRepository = SyncRepositoryI(),
+                    tx = tx,
+                    syncHintOutboxRepository = outbox,
+                    syncHintDeliveryTargets = setOf(SyncHintDeliveryTarget.PUBNUB),
+                )
+            val worker =
+                SyncHintOutboxWorker(
+                    repository = outbox,
+                    tx = tx,
+                    transports = listOf(transport),
+                    backgroundScope = backgroundScope,
+                    pollInterval = 30.seconds,
+                )
+            val listener =
+                PostgresNotifyListener(
+                    dbUrl = postgres.jdbcUrl,
+                    dbUser = postgres.username,
+                    dbPassword = postgres.password,
+                    syncEventHub = hub,
+                    backgroundScope = backgroundScope,
+                    wakeOutbox = worker::wake,
+                )
+            worker.start()
+            listener.start()
+
+            try {
+                runBlocking {
+                    withTimeout(5.seconds) {
+                        coroutineScope {
+                            val ready = async { hub.subscribe(1).first() }
+                            while (ready.isActive) {
+                                fireNotify(postgres, "1:999:listener-ready")
+                                if (ready.isActive) delay(20.milliseconds)
+                            }
+                            ready.await()
+                        }
+                    }
+                }
+
+                runBlocking {
+                    syncService.recordChange(
+                        userId = 1,
+                        entityType = SyncEntityType.COMPANY,
+                        entityId = 42,
+                        operation = SyncOperation.UPSERT,
+                    )
+                }
+
+                val published =
+                    runBlocking {
+                        withTimeout(5.seconds) { transport.published.receive() }
+                    }
+                val durableEvent =
+                    runBlocking {
+                        syncService.changesSince(userId = 1, cursor = 0, limit = null).events.single()
+                    }
+                assertEquals(1L, published.userId)
+                assertEquals(durableEvent.id, published.eventId)
+            } finally {
+                listener.stop()
+                worker.stop()
+                runBlocking { backgroundScope.cancelAndJoin() }
+            }
+        }
+    }
+
+    @Test
+    fun `one committed event wakes every active device subscribed to the same user`() {
+        skipIfNoDocker()
+
+        withSyncRepositoryDatabase { postgres, tx ->
+            val hub = InMemorySyncEventHub()
+            val backgroundScope = ApplicationBackgroundScope()
+            val listener =
+                PostgresNotifyListener(
+                    dbUrl = postgres.jdbcUrl,
+                    dbUser = postgres.username,
+                    dbPassword = postgres.password,
+                    syncEventHub = hub,
+                    backgroundScope = backgroundScope,
+                )
+            listener.start()
+
+            try {
+                val hints =
+                    runBlocking {
+                        withTimeout(15.seconds) {
+                            coroutineScope {
+                                val devices = List(16) { async { hub.subscribe(1).first() } }
+                                while (hub.activeSubscriberCountForUser(1) != devices.size) {
+                                    delay(10.milliseconds)
+                                }
+                                val event =
+                                    tx.transactional {
+                                        SyncRepositoryI().record(
+                                            userId = 1,
+                                            entityType = SyncEntityType.COMPANY,
+                                            entityId = 42,
+                                            operation = SyncOperation.UPSERT,
+                                            originDeviceId = "another-device",
+                                        )
+                                    }
+                                while (devices.any { it.isActive }) {
+                                    fireNotify(postgres, "1:${event.id}:another-device")
+                                    if (devices.any { it.isActive }) delay(50.milliseconds)
+                                }
+                                devices.awaitAll()
+                            }
+                        }
+                    }
+
+                assertEquals(16, hints.size)
+                assertTrue(hints.all { it.eventId == hints.first().eventId })
+                assertTrue(hints.all { it.originDeviceId == "another-device" })
+                val page =
+                    runBlocking {
+                        SyncServiceI(SyncRepositoryI(), tx).changesSince(userId = 1, cursor = 0, limit = null)
+                    }
+                assertTrue(hints.all { hint -> page.events.any { it.id == hint.eventId } })
+            } finally {
+                listener.stop()
+                runBlocking { backgroundScope.cancelAndJoin() }
+            }
+        }
+    }
+
+    @Test
+    fun `separate Ktor instances forward the same committed event to their local devices`() {
+        skipIfNoDocker()
+
+        withSyncRepositoryDatabase { postgres, tx ->
+            val backgroundScope = ApplicationBackgroundScope()
+            val nodeAHub = ReadinessSignalSyncEventHub()
+            val nodeBHub = ReadinessSignalSyncEventHub()
+            val listeners =
+                listOf(nodeAHub, nodeBHub).map { hub ->
+                    PostgresNotifyListener(
+                        dbUrl = postgres.jdbcUrl,
+                        dbUser = postgres.username,
+                        dbPassword = postgres.password,
+                        syncEventHub = hub,
+                        backgroundScope = backgroundScope,
+                    )
+                }
+            listeners.forEach(PostgresNotifyListener::start)
+
+            try {
+                runBlocking {
+                    withTimeout(10.seconds) {
+                        while (!nodeAHub.listenerReady.isCompleted || !nodeBHub.listenerReady.isCompleted) {
+                            fireNotify(postgres, "1:$LISTENER_READY_EVENT_ID:listener-ready")
+                            if (!nodeAHub.listenerReady.isCompleted || !nodeBHub.listenerReady.isCompleted) {
+                                delay(20.milliseconds)
+                            }
+                        }
+                    }
+
+                    val nodeADevice = async { nodeAHub.subscribe(1).first() }
+                    val nodeBDevice = async { nodeBHub.subscribe(1).first() }
+                    withTimeout(5.seconds) {
+                        while (nodeAHub.activeSubscriberCountForUser(1) != 1 ||
+                            nodeBHub.activeSubscriberCountForUser(1) != 1
+                        ) {
+                            delay(10.milliseconds)
+                        }
+                    }
+
+                    val event =
+                        tx.transactional {
+                            SyncRepositoryI().record(
+                                userId = 1,
+                                entityType = SyncEntityType.COMPANY,
+                                entityId = 42,
+                                operation = SyncOperation.UPSERT,
+                                originDeviceId = "publisher-device",
+                            )
+                        }
+                    val nodeHints = withTimeout(5.seconds) { awaitAll(nodeADevice, nodeBDevice) }
+
+                    assertEquals(listOf(event.id, event.id), nodeHints.map(SyncHint::eventId))
+                    assertTrue(nodeHints.all { it.originDeviceId == "publisher-device" })
+                }
+            } finally {
+                listeners.forEach(PostgresNotifyListener::stop)
+                runBlocking { backgroundScope.cancelAndJoin() }
+            }
+        }
+    }
+
     @Test
     fun `a committed repository event reaches the live hub with its origin device`() {
         skipIfNoDocker()
@@ -128,11 +374,11 @@ class PostgresNotifyListenerTest {
     private fun seedSyncTestUser(tx: TransactionalRunner) {
         runBlocking {
             tx.transactional {
-                UserEntity.new {
-                    email = "sync-listener@example.test"
-                    name = "Sync listener"
-                    passwordHash = "unused"
-                    role = UserRole.BUYER
+                UsersTable.insert { row ->
+                    row[UsersTable.email] = "sync-listener@example.test"
+                    row[UsersTable.name] = "Sync listener"
+                    row[UsersTable.passwordHash] = "unused"
+                    row[UsersTable.role] = UserRole.BUYER
                 }
             }
         }
@@ -429,7 +675,7 @@ private class FailingOnceSyncEventHub : SyncEventHub {
     private val publishedHint = CompletableDeferred<SyncHint>()
 
     override fun publish(
-        userId: Int,
+        userId: Long,
         eventId: Long,
         originDeviceId: String?,
     ) {
@@ -438,7 +684,7 @@ private class FailingOnceSyncEventHub : SyncEventHub {
         publishedHint.complete(SyncHint(eventId, originDeviceId))
     }
 
-    override fun subscribe(userId: Int): Flow<SyncHint> =
+    override fun subscribe(userId: Long): Flow<SyncHint> =
         flow {
             emit(publishedHint.await())
         }

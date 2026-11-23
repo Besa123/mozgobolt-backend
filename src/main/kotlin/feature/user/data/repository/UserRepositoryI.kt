@@ -4,6 +4,7 @@
 
 package com.mozgobolt.feature.user.data.repository
 
+import com.mozgobolt.core.database.PostgresDatabaseClock
 import com.mozgobolt.feature.user.data.database.EmailVerificationTokenEntity
 import com.mozgobolt.feature.user.data.database.EmailVerificationTokensTable
 import com.mozgobolt.feature.user.data.database.PasswordResetTokenEntity
@@ -21,30 +22,47 @@ import com.mozgobolt.feature.user.domain.model.UserContactInfo
 import com.mozgobolt.feature.user.domain.model.UserRole
 import com.mozgobolt.feature.user.domain.model.VerificationTokenRecord
 import org.jetbrains.exposed.v1.core.and
+import org.jetbrains.exposed.v1.core.booleanLiteral
 import org.jetbrains.exposed.v1.core.eq
 import org.jetbrains.exposed.v1.core.greater
 import org.jetbrains.exposed.v1.core.less
+import org.jetbrains.exposed.v1.core.lessEq
+import org.jetbrains.exposed.v1.core.lowerCase
 import org.jetbrains.exposed.v1.core.plus
+import org.jetbrains.exposed.v1.core.vendors.ForUpdateOption
 import org.jetbrains.exposed.v1.jdbc.deleteWhere
 import org.jetbrains.exposed.v1.jdbc.insertIgnore
 import org.jetbrains.exposed.v1.jdbc.select
 import org.jetbrains.exposed.v1.jdbc.selectAll
 import org.jetbrains.exposed.v1.jdbc.update
 import java.time.Instant
-import kotlin.time.Duration
-import kotlin.time.Duration.Companion.days
-import kotlin.time.toJavaDuration
+import java.util.Locale
 
 @Suppress("TooManyFunctions")
-class UserRepositoryI(
-    private val refreshTokenExpiration: Duration = DEFAULT_REFRESH_TOKEN_EXPIRATION,
-) : UserRepository {
+class UserRepositoryI : UserRepository {
     override suspend fun findUser(email: String): User? =
-        UserEntity.find { UsersTable.email eq email }.firstOrNull()?.toUser()
+        UsersTable
+            .selectAll()
+            .where { UsersTable.email eq email }
+            .singleOrNull()
+            ?.toUser()
 
-    override suspend fun findUserById(userId: Int): User? = UserEntity.findById(userId)?.toUser()
+    override suspend fun findUserById(userId: Long): User? =
+        UsersTable
+            .selectAll()
+            .where { UsersTable.id eq userId }
+            .singleOrNull()
+            ?.toUser()
 
-    override suspend fun findUserByIdForUpdate(userId: Int): User? =
+    override suspend fun findUserByEmailForUpdate(email: String): User? =
+        UsersTable
+            .selectAll()
+            .where { UsersTable.email.lowerCase() eq email.lowercase(Locale.ROOT) }
+            .forUpdate(ForUpdateOption.PostgreSQL.ForNoKeyUpdate())
+            .singleOrNull()
+            ?.toUser()
+
+    override suspend fun findUserByIdForUpdate(userId: Long): User? =
         UsersTable
             .selectAll()
             .where { UsersTable.id eq userId }
@@ -52,14 +70,16 @@ class UserRepositoryI(
             .singleOrNull()
             ?.toUser()
 
-    override suspend fun deleteUser(userId: Int): Boolean = UsersTable.deleteWhere { UsersTable.id eq userId } == 1
+    override suspend fun currentDatabaseTime(): Instant = PostgresDatabaseClock.now()
+
+    override suspend fun deleteUser(userId: Long): Boolean = UsersTable.deleteWhere { UsersTable.id eq userId } == 1
 
     @Suppress("SqlInjection")
     override suspend fun purgeExpiredAuthenticationTokens(
-        now: Instant,
+        databaseNow: Instant,
         oneTimeTokenRetentionCutoff: Instant,
     ): Int =
-        RefreshTokensTable.deleteWhere { RefreshTokensTable.familyExpiresAt less now } +
+        RefreshTokensTable.deleteWhere { RefreshTokensTable.familyExpiresAt lessEq databaseNow } +
             EmailVerificationTokensTable.deleteWhere {
                 EmailVerificationTokensTable.expiresAt less oneTimeTokenRetentionCutoff
             } +
@@ -91,43 +111,50 @@ class UserRepositoryI(
                 }.insertedCount
 
         return inserted.takeIf { it > 0 }?.let {
-            UserEntity.find { UsersTable.email eq email }.single().toUser()
+            UsersTable
+                .selectAll()
+                .where { UsersTable.email eq email }
+                .single()
+                .toUser()
         }
     }
 
     override suspend fun saveRefreshToken(
-        userId: Int,
+        userId: Long,
         token: String,
         familyId: String,
-        familyExpiresAt: Instant?,
-    ): Instant {
-        val now = Instant.now()
-        val tokenExpiresAt = now.plus(refreshTokenExpiration.toJavaDuration())
-        val absoluteFamilyExpiration = familyExpiresAt ?: tokenExpiresAt
+        tokenExpiresAt: Instant,
+        familyExpiresAt: Instant,
+    ) {
+        require(tokenExpiresAt <= familyExpiresAt) {
+            "Refresh-token expiry must not exceed its family expiry"
+        }
+
         RefreshTokenEntity.new {
             this.user = UserEntity[userId]
             this.token = token
             this.familyId = familyId
-            this.createdAt = now
-            this.expiresAt = minOf(tokenExpiresAt, absoluteFamilyExpiration)
-            this.familyExpiresAt = absoluteFamilyExpiration
+            this.createdAt = PostgresDatabaseClock.now()
+            this.expiresAt = tokenExpiresAt
+            this.familyExpiresAt = familyExpiresAt
         }
-        return absoluteFamilyExpiration
     }
 
     @Suppress("ReturnCount")
     override suspend fun validateAndRevokeRefreshToken(
-        userId: Int,
+        userId: Long,
         token: String,
     ): TokenValidationResult {
-        val now = Instant.now()
+        val now = PostgresDatabaseClock.now()
         val tokenRow =
             RefreshTokenEntity
                 .find { (RefreshTokensTable.userId eq userId) and (RefreshTokensTable.token eq token) }
                 .singleOrNull()
                 ?: return TokenValidationResult.NotFound
 
-        if (tokenRow.expiresAt.isBefore(now) || tokenRow.familyExpiresAt.isBefore(now)) {
+        val tokenAndFamilyAreUnexpired =
+            tokenRow.expiresAt.isAfter(now) && tokenRow.familyExpiresAt.isAfter(now)
+        if (!tokenAndFamilyAreUnexpired) {
             return TokenValidationResult.NotFound
         }
 
@@ -155,24 +182,25 @@ class UserRepositoryI(
         )
     }
 
-    override suspend fun isTokenFamilyActive(
-        userId: Int,
+    override suspend fun activeTokenFamilyExpiresAt(
+        userId: Long,
         familyId: String,
-        now: Instant,
-    ): Boolean =
+        databaseNow: Instant,
+    ): Instant? =
         RefreshTokensTable
-            .select(RefreshTokensTable.expiresAt, RefreshTokensTable.familyExpiresAt)
+            .select(RefreshTokensTable.familyExpiresAt)
             .where {
                 (RefreshTokensTable.userId eq userId) and
                     (RefreshTokensTable.familyId eq familyId) and
-                    (RefreshTokensTable.isRevoked eq false) and
-                    (RefreshTokensTable.expiresAt greater now) and
-                    (RefreshTokensTable.familyExpiresAt greater now)
+                    (RefreshTokensTable.isRevoked eq booleanLiteral(false)) and
+                    (RefreshTokensTable.expiresAt greater databaseNow) and
+                    (RefreshTokensTable.familyExpiresAt greater databaseNow)
             }.limit(1)
-            .any()
+            .singleOrNull()
+            ?.get(RefreshTokensTable.familyExpiresAt)
 
     override suspend fun recordFailedLogin(
-        userId: Int,
+        userId: Long,
         lockUntil: Instant?,
     ) {
         UsersTable.update(where = { UsersTable.id eq userId }) {
@@ -181,7 +209,18 @@ class UserRepositoryI(
         }
     }
 
-    override suspend fun resetFailedLogins(userId: Int) {
+    override suspend fun updateLoginFailureState(
+        userId: Long,
+        failedAttempts: Int,
+        lockedUntil: Instant?,
+    ) {
+        UsersTable.update(where = { UsersTable.id eq userId }) {
+            it[failedLoginAttempts] = failedAttempts
+            it[UsersTable.lockedUntil] = lockedUntil
+        }
+    }
+
+    override suspend fun resetFailedLogins(userId: Long) {
         UsersTable.update(where = { UsersTable.id eq userId }) {
             it[failedLoginAttempts] = 0
             it[lockedUntil] = null
@@ -196,7 +235,7 @@ class UserRepositoryI(
         }
     }
 
-    override suspend fun revokeAllTokensForUser(userId: Int) {
+    override suspend fun revokeAllTokensForUser(userId: Long) {
         RefreshTokensTable.update(
             where = { RefreshTokensTable.userId eq userId },
         ) {
@@ -205,7 +244,7 @@ class UserRepositoryI(
     }
 
     override suspend fun revokeSpecificRefreshToken(
-        userId: Int,
+        userId: Long,
         token: String,
     ) {
         RefreshTokensTable.update(
@@ -216,7 +255,7 @@ class UserRepositoryI(
     }
 
     override suspend fun createVerificationToken(
-        userId: Int,
+        userId: Long,
         token: String,
         expiresAt: Instant,
     ) {
@@ -224,7 +263,7 @@ class UserRepositoryI(
             this.user = UserEntity[userId]
             this.token = token
             this.expiresAt = expiresAt
-            this.createdAt = Instant.now()
+            this.createdAt = PostgresDatabaseClock.now()
         }
     }
 
@@ -243,7 +282,7 @@ class UserRepositoryI(
                 )
             }
 
-    override suspend fun markTokenUsed(tokenId: Int): Boolean {
+    override suspend fun markTokenUsed(tokenId: Long): Boolean {
         val updated =
             EmailVerificationTokensTable.update(
                 where = {
@@ -256,13 +295,14 @@ class UserRepositoryI(
         return updated > 0
     }
 
-    override suspend fun markEmailVerified(userId: Int) {
+    override suspend fun markEmailVerified(userId: Long) {
         UsersTable.update(where = { UsersTable.id eq userId }) {
             it[isEmailVerified] = true
+            it[version] = UsersTable.version + 1L
         }
     }
 
-    override suspend fun invalidateVerificationTokens(userId: Int) {
+    override suspend fun invalidateVerificationTokens(userId: Long) {
         EmailVerificationTokensTable.update(
             where = { EmailVerificationTokensTable.userId eq userId },
         ) {
@@ -271,7 +311,7 @@ class UserRepositoryI(
     }
 
     override suspend fun createPasswordResetToken(
-        userId: Int,
+        userId: Long,
         token: String,
         expiresAt: Instant,
     ) {
@@ -279,7 +319,7 @@ class UserRepositoryI(
             this.user = UserEntity[userId]
             this.token = token
             this.expiresAt = expiresAt
-            this.createdAt = Instant.now()
+            this.createdAt = PostgresDatabaseClock.now()
         }
     }
 
@@ -301,7 +341,7 @@ class UserRepositoryI(
             }
 
     override suspend fun markPasswordResetTokenUsed(
-        tokenId: Int,
+        tokenId: Long,
         usedAt: Instant,
     ): Boolean {
         val updated =
@@ -317,7 +357,7 @@ class UserRepositoryI(
         return updated > 0
     }
 
-    override suspend fun invalidatePasswordResetTokens(userId: Int) {
+    override suspend fun invalidatePasswordResetTokens(userId: Long) {
         PasswordResetTokensTable.update(
             where = { PasswordResetTokensTable.userId eq userId },
         ) {
@@ -326,7 +366,7 @@ class UserRepositoryI(
     }
 
     override suspend fun updatePassword(
-        userId: Int,
+        userId: Long,
         newPasswordHash: String,
     ) {
         UsersTable.update(where = { UsersTable.id eq userId }) {
@@ -335,11 +375,14 @@ class UserRepositoryI(
     }
 
     override suspend fun updateContactInfo(
-        userId: Int,
+        userId: Long,
         contactInfo: UserContactInfo,
+        expectedVersion: Long,
     ): Boolean {
         val updated =
-            UsersTable.update(where = { UsersTable.id eq userId }) {
+            UsersTable.update(
+                where = { (UsersTable.id eq userId) and (UsersTable.version eq expectedVersion) },
+            ) {
                 it[phoneNumber] = contactInfo.phoneNumber
                 it[phoneNumberVisible] = contactInfo.phoneNumberVisible
                 it[whatsappNumber] = contactInfo.whatsappNumber
@@ -348,11 +391,8 @@ class UserRepositoryI(
                 it[viberVisible] = contactInfo.viberVisible
                 it[messengerUsername] = contactInfo.messengerUsername
                 it[messengerVisible] = contactInfo.messengerVisible
+                it[version] = expectedVersion + 1L
             }
         return updated > 0
-    }
-
-    companion object {
-        private val DEFAULT_REFRESH_TOKEN_EXPIRATION = 30.days
     }
 }

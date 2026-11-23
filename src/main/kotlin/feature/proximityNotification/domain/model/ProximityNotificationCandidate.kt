@@ -5,6 +5,6 @@
 package com.mozgobolt.feature.proximityNotification.domain.model
 
 data class ProximityNotificationCandidate(
-    val buyerUserId: Int,
-    val savedLocationId: Int,
+    val buyerUserId: Long,
+    val savedLocationId: Long,
 )

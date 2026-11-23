@@ -19,6 +19,7 @@ fun VehicleEntity.toVehicle() =
         createdAt = createdAt,
         archivedAt = archivedAt,
         pictureStorageKey = pictureStorageKey,
+        version = version,
     )
 
 fun ResultRow.toVehicle() =
@@ -31,4 +32,5 @@ fun ResultRow.toVehicle() =
         createdAt = this[VehiclesTable.createdAt],
         archivedAt = this[VehiclesTable.archivedAt],
         pictureStorageKey = this[VehiclesTable.pictureStorageKey],
+        version = this[VehiclesTable.version],
     )

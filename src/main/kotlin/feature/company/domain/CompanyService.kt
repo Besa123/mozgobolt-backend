@@ -5,7 +5,11 @@
 package com.mozgobolt.feature.company.domain
 
 import com.mozgobolt.core.domain.AppResult
+import com.mozgobolt.core.domain.pagination.DEFAULT_MAX_PAGE_SIZE
+import com.mozgobolt.core.domain.pagination.JoinedAtIdKeysetCursor
+import com.mozgobolt.core.domain.pagination.PageResult
 import com.mozgobolt.feature.company.domain.model.Company
+import com.mozgobolt.feature.company.domain.model.CompanyDetail
 import com.mozgobolt.feature.company.domain.model.CompanyError
 import com.mozgobolt.feature.company.domain.model.CompanyMemberSummary
 import com.mozgobolt.feature.company.domain.model.CompanyMembershipSummary
@@ -14,76 +18,89 @@ import com.mozgobolt.feature.company.domain.model.CompanyMembershipSummary
 interface CompanyService {
     /** Creates a company and grants its creator administrative membership. */
     suspend fun createCompany(
-        creatorUserId: Int,
+        creatorUserId: Long,
         name: String,
     ): AppResult<Company, CompanyError>
 
+    /** Reads a company's details and caller role when the caller is a member. */
+    suspend fun getCompany(
+        userId: Long,
+        companyId: Long,
+    ): AppResult<CompanyDetail, CompanyError>
+
     /** Adds a user to the company identified by an invite code. */
     suspend fun joinCompany(
-        userId: Int,
+        userId: Long,
         inviteCode: String,
     ): AppResult<Company, CompanyError>
 
-    /** Renames a company when the caller has sufficient administrative access. */
+    /** Renames a company when the caller is an admin and [expectedVersion] matches. */
     suspend fun renameCompany(
-        adminUserId: Int,
-        companyId: Int,
+        adminUserId: Long,
+        companyId: Long,
         newName: String,
+        expectedVersion: Long,
     ): AppResult<Company, CompanyError>
 
     /** Deletes a company when the caller has sufficient administrative access. */
     suspend fun deleteCompany(
-        adminUserId: Int,
-        companyId: Int,
+        adminUserId: Long,
+        companyId: Long,
     ): AppResult<Unit, CompanyError>
 
     /** Replaces the company's invite code with a freshly generated one — the old code stops
      * working immediately, since [joinCompany] resolves a company strictly by exact invite-code
      * match. Use when a code has leaked beyond its intended audience. */
     suspend fun regenerateInviteCode(
-        adminUserId: Int,
-        companyId: Int,
+        adminUserId: Long,
+        companyId: Long,
     ): AppResult<Company, CompanyError>
 
     /** Reads the current invite code when the caller is an admin of the company. */
     suspend fun getCurrentInviteCode(
-        adminUserId: Int,
-        companyId: Int,
+        adminUserId: Long,
+        companyId: Long,
     ): AppResult<String, CompanyError>
 
-    /** Lists a company's members for a user permitted to view them. */
+    /** Lists a keyset-paginated slice of a company's members for a permitted caller. */
     suspend fun listMembers(
-        userId: Int,
-        companyId: Int,
-    ): AppResult<List<CompanyMemberSummary>, CompanyError>
+        userId: Long,
+        companyId: Long,
+        maxPageSize: Int = DEFAULT_MAX_PAGE_SIZE,
+        cursor: JoinedAtIdKeysetCursor? = null,
+    ): AppResult<PageResult<CompanyMemberSummary>, CompanyError>
 
-    /** Lists the companies and membership roles associated with a user. */
-    suspend fun listCompaniesForUser(userId: Int): AppResult<List<CompanyMembershipSummary>, CompanyError>
+    /** Lists a keyset-paginated slice of companies and membership roles associated with a user. */
+    suspend fun listCompaniesForUser(
+        userId: Long,
+        maxPageSize: Int = DEFAULT_MAX_PAGE_SIZE,
+        cursor: JoinedAtIdKeysetCursor? = null,
+    ): AppResult<PageResult<CompanyMembershipSummary>, CompanyError>
 
     /** Promotes a company member when the caller is authorized to manage membership. */
     suspend fun promoteMember(
-        adminUserId: Int,
-        companyId: Int,
-        targetUserId: Int,
+        adminUserId: Long,
+        companyId: Long,
+        targetUserId: Long,
     ): AppResult<Unit, CompanyError>
 
     /** Demotes a company member when the caller is authorized to manage membership. */
     suspend fun demoteMember(
-        adminUserId: Int,
-        companyId: Int,
-        targetUserId: Int,
+        adminUserId: Long,
+        companyId: Long,
+        targetUserId: Long,
     ): AppResult<Unit, CompanyError>
 
     /** Removes a member when the caller is authorized to manage membership. */
     suspend fun removeMember(
-        adminUserId: Int,
-        companyId: Int,
-        targetUserId: Int,
+        adminUserId: Long,
+        companyId: Long,
+        targetUserId: Long,
     ): AppResult<Unit, CompanyError>
 
     /** Removes the caller from the specified company. */
     suspend fun leaveCompany(
-        userId: Int,
-        companyId: Int,
+        userId: Long,
+        companyId: Long,
     ): AppResult<Unit, CompanyError>
 }

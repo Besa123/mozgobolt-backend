@@ -20,10 +20,10 @@ import kotlinx.coroutines.flow.Flow
 interface VehiclePingHub {
     /** Publishes a transient ping notification to the vendor's active subscribers. */
     fun publish(
-        vendorUserId: Int,
+        vendorUserId: Long,
         notification: VehiclePingNotification,
     )
 
     /** Subscribes to transient ping notifications for one vendor. */
-    fun subscribe(vendorUserId: Int): Flow<VehiclePingNotification>
+    fun subscribe(vendorUserId: Long): Flow<VehiclePingNotification>
 }

@@ -16,10 +16,12 @@ enum class RegisterError {
 
 enum class ContactInfoError {
     USER_NOT_FOUND,
+    INVALID_CONTACT_INFO,
     INVALID_PHONE_NUMBER,
     INVALID_WHATSAPP_NUMBER,
     INVALID_VIBER_NUMBER,
     INVALID_MESSENGER_USERNAME,
+    PRECONDITION_FAILED,
 }
 
 enum class LoginError {

@@ -14,6 +14,7 @@ import com.mozgobolt.feature.user.domain.model.PasswordResetError
 import com.mozgobolt.feature.user.domain.model.RefreshError
 import com.mozgobolt.feature.user.domain.model.RegisterError
 import com.mozgobolt.feature.user.domain.model.UserContactInfo
+import com.mozgobolt.feature.user.domain.model.UserContactInfoPatch
 import com.mozgobolt.feature.user.domain.model.UserRole
 import com.mozgobolt.feature.user.domain.model.VerifyEmailError
 
@@ -32,15 +33,16 @@ interface UserService {
     ): AppResult<Unit, RegisterError>
 
     /** Returns the driver's contact details used by vehicle-facing features. */
-    suspend fun findContactInfo(userId: Int): DriverContactInfo?
+    suspend fun findContactInfo(userId: Long): DriverContactInfo?
 
     /** Returns the profile visible to the authenticated account owner. */
-    suspend fun findCurrentUser(userId: Int): CurrentUserProfile?
+    suspend fun findCurrentUser(userId: Long): CurrentUserProfile?
 
-    /** Full-replace: the caller always sends every field's current desired state (see [UserContactInfo]). */
+    /** Partially updates contact details matching [expectedVersion], preserving omitted fields. */
     suspend fun updateContactInfo(
-        userId: Int,
-        contactInfo: UserContactInfo,
+        userId: Long,
+        patch: UserContactInfoPatch,
+        expectedVersion: Long,
     ): AppResult<UserContactInfo, ContactInfoError>
 
     /** Authenticates credentials and returns a new access/refresh-token pair. */
@@ -56,7 +58,7 @@ interface UserService {
     suspend fun verifyEmail(token: String): AppResult<Unit, VerifyEmailError>
 
     /** Queues another verification email for an account that can be verified. */
-    suspend fun resendVerificationEmail(userId: Int): AppResult<Unit, VerifyEmailError>
+    suspend fun resendVerificationEmail(userId: Long): AppResult<Unit, VerifyEmailError>
 
     /** Queues a password-reset message when the supplied email is eligible. */
     suspend fun requestPasswordReset(email: String)

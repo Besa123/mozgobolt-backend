@@ -4,6 +4,9 @@
 
 package com.mozgobolt.feature.savedLocation.service
 
+import com.mozgobolt.core.domain.pagination.IdKeysetCursor
+import com.mozgobolt.core.domain.pagination.PageResult
+import com.mozgobolt.core.domain.pagination.pageResultFromOversized
 import com.mozgobolt.feature.savedLocation.domain.SavedLocationRepository
 import com.mozgobolt.feature.savedLocation.domain.model.SavedLocationError
 import com.mozgobolt.feature.savedLocation.domain.model.UserSavedLocation
@@ -20,11 +23,11 @@ import kotlin.test.fail
 
 class SavedLocationServiceITest {
     private class FakeSavedLocationRepository : SavedLocationRepository {
-        private val locationsById = mutableMapOf<Int, UserSavedLocation>()
-        private var nextId = 1
+        private val locationsById = mutableMapOf<Long, UserSavedLocation>()
+        private var nextId = 1L
 
         override suspend fun create(
-            userId: Int,
+            userId: Long,
             label: String,
             latitude: Double,
             longitude: Double,
@@ -44,14 +47,27 @@ class SavedLocationServiceITest {
             return location
         }
 
-        override suspend fun findById(id: Int): UserSavedLocation? = locationsById[id]
+        override suspend fun findById(id: Long): UserSavedLocation? = locationsById[id]
 
-        override suspend fun findAllForUser(userId: Int): List<UserSavedLocation> =
+        override suspend fun findAllForUser(userId: Long): List<UserSavedLocation> =
             locationsById.values.filter { it.userId == userId }
 
-        override suspend fun delete(id: Int): Boolean = locationsById.remove(id) != null
+        override suspend fun findPageForUser(
+            userId: Long,
+            limit: Int,
+            cursor: IdKeysetCursor?,
+        ): PageResult<UserSavedLocation> {
+            val matching =
+                locationsById.values
+                    .filter { it.userId == userId && (cursor == null || it.id > cursor.id) }
+                    .sortedBy(UserSavedLocation::id)
+                    .take(limit + 1)
+            return pageResultFromOversized(matching, limit)
+        }
 
-        override suspend fun findAllForUsers(userIds: Collection<Int>): List<UserSavedLocation> =
+        override suspend fun delete(id: Long): Boolean = locationsById.remove(id) != null
+
+        override suspend fun findAllForUsers(userIds: Collection<Long>): List<UserSavedLocation> =
             locationsById.values.filter { it.userId in userIds }
     }
 
@@ -74,7 +90,7 @@ class SavedLocationServiceITest {
             val created = fx.service.createSavedLocation(10, "Home", 47.4979, 19.0402, 2.5)
 
             assertEquals("Home", created.label)
-            assertEquals(listOf(created.id), fx.service.listSavedLocations(10).map { it.id })
+            assertEquals(listOf(created.id), fx.service.listSavedLocations(10).items.map { it.id })
             assertTrue(fx.syncService.recorded.any { it.entityType == SyncEntityType.USER_SAVED_LOCATION })
         }
     }
@@ -97,8 +113,8 @@ class SavedLocationServiceITest {
             fx.service.createSavedLocation(10, "Home", 47.4979, 19.0402, 2.5)
             fx.service.createSavedLocation(20, "Work", 47.5, 19.1, 1.0)
 
-            assertEquals(listOf("Home"), fx.service.listSavedLocations(10).map { it.label })
-            assertEquals(listOf("Work"), fx.service.listSavedLocations(20).map { it.label })
+            assertEquals(listOf("Home"), fx.service.listSavedLocations(10).items.map { it.label })
+            assertEquals(listOf("Work"), fx.service.listSavedLocations(20).items.map { it.label })
         }
     }
 
@@ -111,7 +127,7 @@ class SavedLocationServiceITest {
             val result = fx.service.deleteSavedLocation(userId = 10, savedLocationId = created.id)
 
             result.fold(onSuccess = {}, onError = { fail("expected success but got $it") })
-            assertTrue(fx.service.listSavedLocations(10).isEmpty())
+            assertTrue(fx.service.listSavedLocations(10).items.isEmpty())
             assertTrue(fx.syncService.recorded.any { it.operation == SyncOperation.DELETE })
         }
     }
@@ -140,7 +156,11 @@ class SavedLocationServiceITest {
             result.fold(onSuccess = { fail("expected NOT_FOUND but got success") }, onError = {
                 assertEquals(SavedLocationError.NOT_FOUND, it)
             })
-            assertEquals(1, fx.service.listSavedLocations(10).size, "the victim's location must survive untouched")
+            assertEquals(
+                1,
+                fx.service.listSavedLocations(10).items.size,
+                "the victim's location must survive untouched",
+            )
         }
     }
 }

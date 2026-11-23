@@ -12,7 +12,7 @@ import kotlinx.serialization.Serializable
 data class SyncEventResponseDto(
     val id: Long,
     val entityType: String,
-    val entityId: Int,
+    val entityId: Long,
     val operation: String,
     val occurredAt: String,
 )
@@ -20,9 +20,9 @@ data class SyncEventResponseDto(
 fun SyncEvent.toResponseDto() =
     SyncEventResponseDto(
         id = id,
-        entityType = entityType.name,
+        entityType = entityTypeName,
         entityId = entityId,
-        operation = operation.name,
+        operation = operationName,
         occurredAt = occurredAt.toString(),
     )
 
@@ -30,10 +30,12 @@ fun SyncEvent.toResponseDto() =
 data class SyncPageResponseDto(
     val events: List<SyncEventResponseDto>,
     val nextCursor: Long,
+    val hasMore: Boolean,
 )
 
 fun SyncPage.toResponseDto() =
     SyncPageResponseDto(
         events = events.map { it.toResponseDto() },
         nextCursor = nextCursor,
+        hasMore = hasMore,
     )

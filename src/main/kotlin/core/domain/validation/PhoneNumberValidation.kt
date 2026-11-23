@@ -26,14 +26,35 @@ private val phoneNumberUtil: PhoneNumberUtil by lazy { PhoneNumberUtil.getInstan
  * entirely. Delegates the actual validation to Google's libphonenumber rather than a hand-rolled
  * pattern, restricted to Hungarian numbers only (see [PHONE_NUMBER_REGION]).
  */
-fun validatePhoneNumber(phoneNumber: String?): List<String> {
+fun validatePhoneNumber(phoneNumber: String?): List<String> =
+    validatePhoneNumberIssues(phoneNumber = phoneNumber, pointer = "").map { it.detail }
+
+/** Returns structured validation issues for an optional Hungarian [phoneNumber] at [pointer]. */
+fun validatePhoneNumberIssues(
+    phoneNumber: String?,
+    pointer: String = "/phoneNumber",
+): List<ValidationIssue> {
     if (phoneNumber == null) return emptyList()
-    if (phoneNumber.isBlank()) return listOf("Phone number must not be blank if provided")
+    if (phoneNumber.isBlank()) {
+        return listOf(
+            ValidationIssue(
+                pointer = pointer,
+                code = ValidationCodes.INVALID_FORMAT,
+                detail = "Phone number must not be blank if provided",
+            ),
+        )
+    }
 
     return if (isValidHungarianNumber(phoneNumber)) {
         emptyList()
     } else {
-        listOf("Phone number must be a valid Hungarian phone number")
+        listOf(
+            ValidationIssue(
+                pointer = pointer,
+                code = ValidationCodes.INVALID_FORMAT,
+                detail = "Phone number must be a valid Hungarian phone number",
+            ),
+        )
     }
 }
 
@@ -75,14 +96,40 @@ private fun parseHungarianNumber(phoneNumber: String): Phonenumber.PhoneNumber? 
 fun validateInternationalPhoneNumber(
     phoneNumber: String?,
     fieldName: String,
-): List<String> {
+): List<String> =
+    validateInternationalPhoneNumberIssues(
+        phoneNumber = phoneNumber,
+        pointer = "",
+        fieldName = fieldName,
+    ).map { it.detail }
+
+/** Returns structured validation issues for an optional international [phoneNumber] at [pointer]. */
+fun validateInternationalPhoneNumberIssues(
+    phoneNumber: String?,
+    pointer: String,
+    fieldName: String,
+): List<ValidationIssue> {
     if (phoneNumber == null) return emptyList()
-    if (phoneNumber.isBlank()) return listOf("$fieldName must not be blank if provided")
+    if (phoneNumber.isBlank()) {
+        return listOf(
+            ValidationIssue(
+                pointer = pointer,
+                code = ValidationCodes.INVALID_FORMAT,
+                detail = "$fieldName must not be blank if provided",
+            ),
+        )
+    }
 
     return if (isValidInternationalNumber(phoneNumber)) {
         emptyList()
     } else {
-        listOf("$fieldName must be a valid phone number")
+        listOf(
+            ValidationIssue(
+                pointer = pointer,
+                code = ValidationCodes.INVALID_FORMAT,
+                detail = "$fieldName must be a valid phone number",
+            ),
+        )
     }
 }
 

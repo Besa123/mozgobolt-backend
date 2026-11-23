@@ -13,13 +13,21 @@ import com.mozgobolt.feature.company.data.repository.CompanyRepositoryI
 import com.mozgobolt.feature.company.domain.model.CompanyConstraints
 import com.mozgobolt.feature.company.domain.model.CompanyRole
 import com.mozgobolt.feature.proximityNotification.domain.ProximityAlertService
+import com.mozgobolt.feature.proximityNotification.domain.model.ProximityAlertBatch
 import com.mozgobolt.feature.sync.routing.FakeSyncService
 import com.mozgobolt.feature.vehicle.data.repository.VehicleRepositoryI
+import com.mozgobolt.feature.vehicleAssignment.data.database.VehicleAssignmentsTable
 import com.mozgobolt.feature.vehicleAssignment.data.repository.VehicleAssignmentRepositoryI
 import com.mozgobolt.feature.vehicleAssignment.domain.VehicleAssignmentService
+import com.mozgobolt.feature.vehicleAssignment.domain.model.TelemetrySequenceReservation
+import com.mozgobolt.feature.vehicleAssignment.link
 import com.mozgobolt.feature.vehicleAssignment.service.VehicleAssignmentServiceI
 import com.mozgobolt.feature.vehicleAssignment.service.VehicleAssignmentStaleSessionReaper
 import com.mozgobolt.feature.vehicleTracking.NoOpVehicleLocationHub
+import com.mozgobolt.feature.vehicleTracking.data.database.VehicleLocationHistoryOutboxTable
+import com.mozgobolt.feature.vehicleTracking.data.repository.VehicleLocationHistoryOutboxRepositoryI
+import com.mozgobolt.feature.vehicleTracking.data.repository.VehicleLocationRepositoryI
+import com.mozgobolt.feature.vehicleTracking.domain.VehicleLocationHistoryOutboxRepository
 import com.mozgobolt.feature.vehicleTracking.domain.VehicleLocationHub
 import com.mozgobolt.feature.vehicleTracking.domain.model.GeoPoint
 import com.mozgobolt.feature.vehicleTracking.domain.model.TelemetryError
@@ -28,30 +36,130 @@ import com.mozgobolt.feature.vehicleTracking.domain.model.VehicleLiveEvent
 import com.mozgobolt.feature.vehicleTracking.domain.model.VehicleLocationUpdate
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.emptyFlow
+import org.jetbrains.exposed.v1.core.eq
+import org.jetbrains.exposed.v1.jdbc.selectAll
 import java.time.Duration
 import java.time.Instant
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
 import kotlin.test.fail
 
 class VehicleTrackingServiceRealDatabaseTest {
-    private data class Evaluation(
-        val vehicleId: Int,
-        val companyId: Int,
-        val points: List<GeoPoint>,
-    )
-
     private class RecordingProximityAlertService : ProximityAlertService {
-        var evaluation: Evaluation? = null
+        var evaluation: ProximityAlertBatch? = null
 
-        override suspend fun evaluateBatch(
-            vehicleId: Int,
-            companyId: Int,
-            points: List<GeoPoint>,
-        ) {
-            evaluation = Evaluation(vehicleId, companyId, points)
+        override suspend fun evaluateBatch(batch: ProximityAlertBatch) {
+            evaluation = batch
+        }
+    }
+
+    private class FailingAfterOutboxInsert(
+        private val delegate: VehicleLocationHistoryOutboxRepository,
+    ) : VehicleLocationHistoryOutboxRepository by delegate {
+        override suspend fun enqueue(updates: List<VehicleLocationUpdate>) {
+            delegate.enqueue(updates)
+            error("simulated failure after durable staging")
+        }
+    }
+
+    @Test
+    fun `only the session that started a shift can publish its GPS coordinates`() {
+        skipIfNoDocker()
+
+        withRealDatabase { _, tx ->
+            val companyRepository = CompanyRepositoryI()
+            val membershipRepository = CompanyMembershipRepositoryI()
+            val vehicleRepository = VehicleRepositoryI()
+            val assignmentRepository = VehicleAssignmentRepositoryI()
+            val vehicleId =
+                tx.transactional {
+                    val company =
+                        companyRepository.create(
+                            name = "Device-bound shift company",
+                            inviteCode = SecureTokenGenerator.generate(CompanyConstraints.INVITE_CODE_BYTE_LENGTH),
+                        )
+                    membershipRepository.addIfAbsent(company.id, 1, CompanyRole.ADMIN)
+                    checkNotNull(vehicleRepository.create(company.id, "Device-bound van", "SESSION-123")).id
+                }
+            val familyA = "10000000-0000-0000-0000-000000000001"
+            val familyB = "20000000-0000-0000-0000-000000000002"
+            val assignmentService =
+                VehicleAssignmentServiceI(
+                    vehicleAssignmentRepository = assignmentRepository,
+                    companyRepository = companyRepository,
+                    vehicleRepository = vehicleRepository,
+                    membershipRepository = membershipRepository,
+                    syncService = FakeSyncService(),
+                    hub = NoOpVehicleLocationHub(),
+                    tx = tx,
+                )
+            val assignment =
+                assignmentService
+                    .link(
+                        vendorUserId = 1,
+                        vehicleId = vehicleId,
+                        sessionFamilyId = familyA,
+                        shareLocationWithCustomers = false,
+                        expectedCurrentAssignmentId = null,
+                    ).fold(
+                        onSuccess = { it },
+                        onError = { fail("shift start failed: $it") },
+                    )
+
+            val outbox = VehicleLocationHistoryOutboxRepositoryI()
+            val service =
+                VehicleTrackingServiceI(
+                    vehicleAssignmentService = assignmentService,
+                    vehicleRepository = vehicleRepository,
+                    cellIndexer = H3CellIndexer(),
+                    hub = NoOpVehicleLocationHub(),
+                    outbox = outbox,
+                    proximityAlertService = RecordingProximityAlertService(),
+                    tx = tx,
+                )
+            val point =
+                TelemetryPoint(
+                    latitude = 47.5316,
+                    longitude = 21.6273,
+                    recordedAt = assignment.startedAt.plusSeconds(1),
+                )
+
+            val secondDeviceResult =
+                service.prepareTelemetry(
+                    vendorUserId = 1,
+                    sessionFamilyId = familyB,
+                    points = listOf(point),
+                )
+            secondDeviceResult.fold(
+                onSuccess = { fail("a second login session must not publish the active shift's location") },
+                onError = { assertEquals(TelemetryError.SHIFT_OWNED_BY_ANOTHER_SESSION, it) },
+            )
+            assertNull(
+                tx.transactional { assignmentRepository.findActiveForVendor(1)?.lastTelemetryAt },
+                "rejected GPS must not refresh the active shift heartbeat",
+            )
+            assertEquals(
+                0L,
+                tx.transactional { VehicleLocationHistoryOutboxTable.selectAll().count() },
+                "rejected GPS must not enter the durable history outbox",
+            )
+
+            service
+                .ingestTelemetry(
+                    vendorUserId = 1,
+                    sessionFamilyId = familyA,
+                    points = listOf(point),
+                ).fold(
+                    onSuccess = {},
+                    onError = { fail("starter session should be allowed to publish GPS: $it") },
+                )
+            assertEquals(
+                1L,
+                tx.transactional { VehicleLocationHistoryOutboxTable.selectAll().count() },
+            )
         }
     }
 
@@ -95,7 +203,8 @@ class VehicleTrackingServiceRealDatabaseTest {
                         onError = { error("failed to create telemetry test assignment: $it") },
                     )
             val cellIndexer = H3CellIndexer()
-            val buffer = InMemoryVehicleLocationBuffer()
+            val outbox = VehicleLocationHistoryOutboxRepositoryI()
+            val locationRepository = VehicleLocationRepositoryI()
             val proximityAlertService = RecordingProximityAlertService()
             val service =
                 VehicleTrackingServiceI(
@@ -103,11 +212,11 @@ class VehicleTrackingServiceRealDatabaseTest {
                     vehicleRepository = vehicleRepository,
                     cellIndexer = cellIndexer,
                     hub = NoOpVehicleLocationHub(),
-                    buffer = buffer,
+                    outbox = outbox,
                     proximityAlertService = proximityAlertService,
                     tx = tx,
                 )
-            val recordedAt = Instant.now()
+            val recordedAt = assignment.startedAt.plusSeconds(1)
 
             val result =
                 service.ingestTelemetry(
@@ -126,14 +235,35 @@ class VehicleTrackingServiceRealDatabaseTest {
                 onSuccess = { assertEquals(Unit, it) },
                 onError = { fail("expected telemetry success but got $it") },
             )
-            val persistedCandidates = buffer.drainAll()
-            assertEquals(1, persistedCandidates.size)
-            assertEquals(assignment.id, persistedCandidates.single().assignmentId)
+            val stagedSnapshot =
+                tx.transactionalReadOnlySnapshot {
+                    locationRepository.findLiveStateSnapshot(Duration.ofMinutes(5))
+                }
+            assertEquals(1, stagedSnapshot.latestLocations.size)
+            assertEquals(assignment.id, stagedSnapshot.latestLocations.single().assignmentId)
+            assertEquals(1L, stagedSnapshot.latestLocations.single().locationSequence)
+
+            val worker =
+                VehicleLocationHistoryOutboxWorker(
+                    outbox = outbox,
+                    repository = locationRepository,
+                    tx = tx,
+                    backgroundScope = ApplicationBackgroundScope(),
+                )
+            assertEquals(1, worker.processBatchOnce())
+            val persistedSnapshot =
+                tx.transactionalReadOnlySnapshot {
+                    locationRepository.findLiveStateSnapshot(Duration.ofMinutes(5))
+                }
+            assertEquals(1, persistedSnapshot.latestLocations.size)
+            assertEquals(1L, persistedSnapshot.latestLocations.single().locationSequence)
             val evaluation = requireNotNull(proximityAlertService.evaluation)
             assertEquals(vehicleId, evaluation.vehicleId)
             assertEquals(companyId, evaluation.companyId)
-            assertEquals(GeoPoint(47.4979, 19.0402), evaluation.points.single())
-            buffer.completeBatch(persistedCandidates)
+            assertEquals(assignment.id, evaluation.assignmentId)
+            assertEquals(1L, evaluation.points.single().locationSequence)
+            assertEquals(1L, evaluation.latestReservedLocationSequence)
+            assertEquals(GeoPoint(47.4979, 19.0402), evaluation.points.single().geoPoint)
         }
     }
 
@@ -176,13 +306,15 @@ class VehicleTrackingServiceRealDatabaseTest {
             val reaper =
                 VehicleAssignmentStaleSessionReaper(
                     vehicleAssignmentRepository = assignmentRepository,
+                    vehicleRepository = vehicleRepository,
+                    membershipRepository = membershipRepository,
                     syncService = FakeSyncService(),
                     hub = hub,
                     tx = tx,
                     backgroundScope = ApplicationBackgroundScope(),
                 )
             val racingAssignmentService = ReapBeforeRecordingTelemetry(assignmentService, reaper)
-            val buffer = InMemoryVehicleLocationBuffer()
+            val outbox = VehicleLocationHistoryOutboxRepositoryI()
             val proximityAlertService = RecordingProximityAlertService()
             val service =
                 VehicleTrackingServiceI(
@@ -190,7 +322,7 @@ class VehicleTrackingServiceRealDatabaseTest {
                     vehicleRepository = vehicleRepository,
                     cellIndexer = H3CellIndexer(),
                     hub = hub,
-                    buffer = buffer,
+                    outbox = outbox,
                     proximityAlertService = proximityAlertService,
                     tx = tx,
                 )
@@ -214,10 +346,95 @@ class VehicleTrackingServiceRealDatabaseTest {
             )
             assertEquals(1, racingAssignmentService.endedAssignments)
             assertTrue(hub.published.isEmpty(), "an assignment ended before heartbeat acceptance must not publish")
-            assertTrue(buffer.drainAll().isEmpty(), "rejected telemetry must not enter the persistence buffer")
+            assertEquals(
+                0L,
+                tx.transactional { VehicleLocationHistoryOutboxTable.selectAll().count() },
+                "rejected telemetry must not enter the durable history outbox",
+            )
             assertNull(proximityAlertService.evaluation, "rejected telemetry must not trigger buyer-facing alerts")
             assertNull(assignmentService.findActiveForVendor(1))
             assertEquals(seededAssignment.id, racingAssignmentService.endedAssignmentId)
+        }
+    }
+
+    @Test
+    fun `sequence reservation and durable history staging roll back together`() {
+        skipIfNoDocker()
+
+        withRealDatabase { _, tx ->
+            val companyRepository = CompanyRepositoryI()
+            val membershipRepository = CompanyMembershipRepositoryI()
+            val vehicleRepository = VehicleRepositoryI()
+            val assignmentRepository = VehicleAssignmentRepositoryI()
+            val vehicleId =
+                tx.transactional {
+                    val company =
+                        companyRepository.create(
+                            name = "Atomic history staging company",
+                            inviteCode = SecureTokenGenerator.generate(CompanyConstraints.INVITE_CODE_BYTE_LENGTH),
+                        )
+                    membershipRepository.addIfAbsent(company.id, 1, CompanyRole.ADMIN)
+                    checkNotNull(vehicleRepository.create(company.id, "History staging van", "HIST-OUTBOX")).id
+                }
+            val assignmentService =
+                VehicleAssignmentServiceI(
+                    vehicleAssignmentRepository = assignmentRepository,
+                    companyRepository = companyRepository,
+                    vehicleRepository = vehicleRepository,
+                    membershipRepository = membershipRepository,
+                    syncService = FakeSyncService(),
+                    hub = NoOpVehicleLocationHub(),
+                    tx = tx,
+                )
+            val sessionFamilyId = "30000000-0000-0000-0000-000000000003"
+            val assignment =
+                assignmentService
+                    .link(
+                        vendorUserId = 1,
+                        vehicleId = vehicleId,
+                        sessionFamilyId = sessionFamilyId,
+                        shareLocationWithCustomers = false,
+                        expectedCurrentAssignmentId = null,
+                    ).fold(
+                        onSuccess = { it },
+                        onError = { error("failed to create history staging assignment: $it") },
+                    )
+            val service =
+                VehicleTrackingServiceI(
+                    vehicleAssignmentService = assignmentService,
+                    vehicleRepository = vehicleRepository,
+                    cellIndexer = H3CellIndexer(),
+                    hub = NoOpVehicleLocationHub(),
+                    outbox = FailingAfterOutboxInsert(VehicleLocationHistoryOutboxRepositoryI()),
+                    proximityAlertService = RecordingProximityAlertService(),
+                    tx = tx,
+                )
+
+            assertFailsWith<IllegalStateException> {
+                service.prepareTelemetry(
+                    vendorUserId = 1,
+                    sessionFamilyId = sessionFamilyId,
+                    points =
+                        listOf(
+                            TelemetryPoint(
+                                latitude = 47.4979,
+                                longitude = 19.0402,
+                                recordedAt = assignment.startedAt.plusSeconds(1),
+                            ),
+                        ),
+                )
+            }
+
+            val assignmentAfterFailure =
+                tx.transactional {
+                    VehicleAssignmentsTable
+                        .selectAll()
+                        .where { VehicleAssignmentsTable.id eq assignment.id }
+                        .single()
+                }
+            assertEquals(0L, assignmentAfterFailure[VehicleAssignmentsTable.lastLocationSequence])
+            assertNull(assignmentAfterFailure[VehicleAssignmentsTable.lastTelemetryAt])
+            assertEquals(0L, tx.transactional { VehicleLocationHistoryOutboxTable.selectAll().count() })
         }
     }
 
@@ -227,17 +444,29 @@ class VehicleTrackingServiceRealDatabaseTest {
     ) : VehicleAssignmentService by delegate {
         var endedAssignments = 0
             private set
-        var endedAssignmentId: Int? = null
+        var endedAssignmentId: Long? = null
             private set
 
         override suspend fun recordTelemetryReceived(
-            assignmentId: Int,
-            vendorUserId: Int,
+            assignmentId: Long,
+            vendorUserId: Long,
+            sessionFamilyId: String,
             receivedAt: Instant,
         ): Boolean {
             endedAssignments = reaper.expireStaleAssignments()
             if (endedAssignments > 0) endedAssignmentId = assignmentId
-            return delegate.recordTelemetryReceived(assignmentId, vendorUserId, receivedAt)
+            return delegate.recordTelemetryReceived(assignmentId, vendorUserId, sessionFamilyId, receivedAt)
+        }
+
+        override suspend fun reserveTelemetrySequences(
+            assignmentId: Long,
+            vendorUserId: Long,
+            sessionFamilyId: String,
+            pointCount: Int,
+        ): TelemetrySequenceReservation? {
+            endedAssignments = reaper.expireStaleAssignments()
+            if (endedAssignments > 0) endedAssignmentId = assignmentId
+            return delegate.reserveTelemetrySequences(assignmentId, vendorUserId, sessionFamilyId, pointCount)
         }
     }
 
@@ -248,9 +477,9 @@ class VehicleTrackingServiceRealDatabaseTest {
             published += update
         }
 
-        override fun markOffline(vehicleId: Int) = Unit
+        override fun markOffline(vehicleId: Long) = Unit
 
-        override fun lastKnownLocation(vehicleId: Int): VehicleLocationUpdate? =
+        override fun lastKnownLocation(vehicleId: Long): VehicleLocationUpdate? =
             published.lastOrNull { it.vehicleId == vehicleId }
 
         override fun subscribeNear(

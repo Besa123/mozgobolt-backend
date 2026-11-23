@@ -4,8 +4,12 @@
 
 package com.mozgobolt.feature.company.domain.model
 
+import java.time.Instant
+
 data class CompanyMembershipSummary(
-    val companyId: Int,
+    val companyId: Long,
     val companyName: String,
     val membershipRole: CompanyRole,
+    val membershipId: Long = 0L,
+    val joinedAt: Instant = Instant.EPOCH,
 )

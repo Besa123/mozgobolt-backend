@@ -18,7 +18,7 @@ import java.time.Instant
  * their exact position.
  */
 data class VehiclePingNotification(
-    val vehicleId: Int,
+    val vehicleId: Long,
     val sentAt: Instant,
     val latitude: Double,
     val longitude: Double,

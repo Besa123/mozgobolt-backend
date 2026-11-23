@@ -14,10 +14,11 @@ class StandardPasswordValidator(
     private val passwordBreachChecker: PasswordBreachChecker,
 ) : PasswordValidator {
     override suspend fun validate(password: String): AppResult<Unit, PasswordValidationError> {
-        if (!PasswordPolicy.isValid(password)) return AppResult.Error(PasswordValidationError.INVALID)
+        val normalized = PasswordPolicy.normalize(password)
+        if (!PasswordPolicy.isValid(normalized)) return AppResult.Error(PasswordValidationError.INVALID)
 
         return passwordBreachChecker
-            .isCompromised(password)
+            .isCompromised(normalized)
             .mapError { PasswordValidationError.BREACH_CHECK_UNAVAILABLE }
             .flatMap { compromised ->
                 if (compromised) {

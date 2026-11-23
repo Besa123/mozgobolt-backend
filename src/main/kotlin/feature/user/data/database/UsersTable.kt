@@ -4,17 +4,19 @@
 
 package com.mozgobolt.feature.user.data.database
 
+import com.mozgobolt.core.database.timestamptz
 import com.mozgobolt.core.domain.validation.DISPLAY_NAME_MAX_LENGTH
 import com.mozgobolt.core.domain.validation.MESSENGER_USERNAME_MAX_LENGTH
 import com.mozgobolt.core.domain.validation.PHONE_NUMBER_MAX_LENGTH
 import com.mozgobolt.feature.user.domain.model.UserRole
 import org.jetbrains.exposed.v1.core.dao.id.EntityID
-import org.jetbrains.exposed.v1.core.dao.id.IntIdTable
-import org.jetbrains.exposed.v1.dao.IntEntity
-import org.jetbrains.exposed.v1.dao.IntEntityClass
-import org.jetbrains.exposed.v1.javatime.timestamp
+import org.jetbrains.exposed.v1.core.dao.id.LongIdTable
+import org.jetbrains.exposed.v1.core.greaterEq
+import org.jetbrains.exposed.v1.core.inList
+import org.jetbrains.exposed.v1.dao.LongEntity
+import org.jetbrains.exposed.v1.dao.LongEntityClass
 
-data object UsersTable : IntIdTable("users") {
+data object UsersTable : LongIdTable("users") {
     val email = varchar("email", 255).uniqueIndex()
     val name = varchar("name", DISPLAY_NAME_MAX_LENGTH)
     val passwordHash = varchar("password_hash", 255)
@@ -28,13 +30,26 @@ data object UsersTable : IntIdTable("users") {
     val messengerUsername = varchar("messenger_username", MESSENGER_USERNAME_MAX_LENGTH).nullable()
     val messengerVisible = bool("messenger_visible").default(false)
     val failedLoginAttempts = integer("failed_login_attempts").default(0)
-    val lockedUntil = timestamp("locked_until").nullable()
+    val lockedUntil = timestamptz("locked_until").nullable()
     val isEmailVerified = bool("is_email_verified").default(false)
+    val version = long("version").default(1L)
+
+    init {
+        check("users_role_check") {
+            role inList UserRole.entries
+        }
+        check("users_failed_login_attempts_nonnegative_check") {
+            failedLoginAttempts greaterEq 0
+        }
+        check("users_version_positive_check") {
+            version greaterEq 1L
+        }
+    }
 }
 
 class UserEntity(
-    id: EntityID<Int>,
-) : IntEntity(id) {
+    id: EntityID<Long>,
+) : LongEntity(id) {
     var email by UsersTable.email
     var name by UsersTable.name
     var passwordHash by UsersTable.passwordHash
@@ -50,6 +65,7 @@ class UserEntity(
     var failedLoginAttempts by UsersTable.failedLoginAttempts
     var lockedUntil by UsersTable.lockedUntil
     var isEmailVerified by UsersTable.isEmailVerified
+    var version by UsersTable.version
 
-    companion object : IntEntityClass<UserEntity>(UsersTable)
+    companion object : LongEntityClass<UserEntity>(UsersTable)
 }

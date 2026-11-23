@@ -1,5 +1,5 @@
 {
-  "trucks": 200,
+  "trucks": 300,
   "buyers": 500,
   "loginBurst": 150,
   "authLimitPerMinute": 5,
@@ -46,6 +46,15 @@
       "viewers": 200,
       "placement": "single-cell",
       "synchronizeTrucks": true,
+      "routeRadiusKm": 0.1,
+      "cityRadiusKm": 0.0
+    },
+    "peak-write-burst": {
+      "trucks": 300,
+      "viewers": 8,
+      "placement": "single-cell",
+      "synchronizeTrucks": true,
+      "batchesPerInterval": 2,
       "routeRadiusKm": 0.1,
       "cityRadiusKm": 0.0
     }

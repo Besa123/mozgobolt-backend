@@ -5,10 +5,18 @@
 package com.mozgobolt.feature.vehicleTracking.routing
 
 import com.mozgobolt.feature.vehicleTracking.domain.model.GeoBounds
+import kotlin.math.round
 
 // The endpoint intentionally supports only nearby lookups; it has no nationwide feed.
 internal const val DEFAULT_RADIUS_KM = 5.0
 internal const val MAX_RADIUS_KM = 25.0
+private const val HTTP_QUERY_GRID_SCALE = 100.0 // ~1.1 km grid snap to bound SubscriberGroup cardinality
+private val HTTP_RADIUS_TIERS_KM = doubleArrayOf(5.0, 10.0, 15.0, 25.0)
+
+private fun quantizeCoordinate(value: Double): Double = round(value * HTTP_QUERY_GRID_SCALE) / HTTP_QUERY_GRID_SCALE
+
+private fun quantizeRadiusKm(radiusKm: Double): Double =
+    HTTP_RADIUS_TIERS_KM.firstOrNull { radiusKm <= it } ?: HTTP_RADIUS_TIERS_KM.last()
 
 internal const val SCOPE_NEARBY = "nearby"
 
@@ -68,5 +76,9 @@ private fun parseNearbyRequest(
         return LiveRequest.Invalid("radiusKm must be greater than 0 and at most $MAX_RADIUS_KM")
     }
 
-    return LiveRequest.Nearby(latitude, longitude, radiusKm)
+    return LiveRequest.Nearby(
+        latitude = quantizeCoordinate(latitude),
+        longitude = quantizeCoordinate(longitude),
+        radiusKm = quantizeRadiusKm(radiusKm),
+    )
 }

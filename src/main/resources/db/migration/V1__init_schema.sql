@@ -1,75 +1,565 @@
-CREATE TABLE IF NOT EXISTS users (id SERIAL PRIMARY KEY, email VARCHAR(255) NOT NULL, "name" VARCHAR(100) NOT NULL, password_hash VARCHAR(255) NOT NULL, "role" VARCHAR(20) NOT NULL, phone_number VARCHAR(20) NULL, phone_number_visible BOOLEAN DEFAULT FALSE NOT NULL, whatsapp_number VARCHAR(20) NULL, whatsapp_visible BOOLEAN DEFAULT FALSE NOT NULL, viber_number VARCHAR(20) NULL, viber_visible BOOLEAN DEFAULT FALSE NOT NULL, messenger_username VARCHAR(50) NULL, messenger_visible BOOLEAN DEFAULT FALSE NOT NULL, failed_login_attempts INT DEFAULT 0 NOT NULL, locked_until TIMESTAMP NULL, is_email_verified BOOLEAN DEFAULT FALSE NOT NULL);
-ALTER TABLE users ADD CONSTRAINT users_email_unique UNIQUE (email);
-CREATE TABLE IF NOT EXISTS refresh_tokens (id SERIAL PRIMARY KEY, user_id INT NOT NULL, token VARCHAR(64) NOT NULL, family_id VARCHAR(36) NOT NULL, is_revoked BOOLEAN DEFAULT FALSE NOT NULL, created_at TIMESTAMP NOT NULL, expires_at TIMESTAMP NOT NULL, family_expires_at TIMESTAMP NOT NULL, CONSTRAINT fk_refresh_tokens_user_id__id FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE ON UPDATE RESTRICT);
+-- Clean-slate PostgreSQL 18 schema (greenfield reset phase).
+
+CREATE TABLE IF NOT EXISTS users (
+    id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    locked_until TIMESTAMPTZ NULL,
+    failed_login_attempts INT DEFAULT 0 NOT NULL,
+    phone_number_visible BOOLEAN DEFAULT FALSE NOT NULL,
+    whatsapp_visible BOOLEAN DEFAULT FALSE NOT NULL,
+    viber_visible BOOLEAN DEFAULT FALSE NOT NULL,
+    messenger_visible BOOLEAN DEFAULT FALSE NOT NULL,
+    is_email_verified BOOLEAN DEFAULT FALSE NOT NULL,
+    version BIGINT DEFAULT 1 NOT NULL,
+    email TEXT COLLATE "C" NOT NULL,
+    "name" TEXT COLLATE "pg_c_utf8" NOT NULL,
+    password_hash TEXT COLLATE "C" NOT NULL,
+    "role" TEXT COLLATE "C" NOT NULL,
+    phone_number TEXT COLLATE "C" NULL,
+    whatsapp_number TEXT COLLATE "C" NULL,
+    viber_number TEXT COLLATE "C" NULL,
+    messenger_username TEXT COLLATE "C" NULL,
+    CONSTRAINT users_role_check CHECK ("role" IN ('BUYER', 'VENDOR')),
+    CONSTRAINT users_failed_login_attempts_nonnegative_check CHECK (failed_login_attempts >= 0),
+    CONSTRAINT users_version_positive_check CHECK (version >= 1),
+    CONSTRAINT users_email_unique UNIQUE (email),
+    CONSTRAINT users_email_length_check CHECK (char_length(email) <= 255),
+    CONSTRAINT users_name_length_check CHECK (char_length("name") <= 100),
+    CONSTRAINT users_password_hash_length_check CHECK (char_length(password_hash) <= 255),
+    CONSTRAINT users_role_length_check CHECK (char_length("role") <= 20),
+    CONSTRAINT users_phone_number_length_check CHECK (char_length(phone_number) <= 20),
+    CONSTRAINT users_whatsapp_number_length_check CHECK (char_length(whatsapp_number) <= 20),
+    CONSTRAINT users_viber_number_length_check CHECK (char_length(viber_number) <= 20),
+    CONSTRAINT users_messenger_username_length_check CHECK (char_length(messenger_username) <= 50)
+);
+CREATE UNIQUE INDEX users_email_lower_unique ON users (lower(email) COLLATE "C");
+ALTER TABLE users SET (
+    fillfactor = 80,
+    autovacuum_vacuum_scale_factor = 0.05,
+    autovacuum_analyze_scale_factor = 0.02,
+    vacuum_truncate = off
+);
+
+CREATE TABLE IF NOT EXISTS refresh_tokens (
+    id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    user_id BIGINT NOT NULL,
+    created_at TIMESTAMPTZ NOT NULL,
+    expires_at TIMESTAMPTZ NOT NULL,
+    family_expires_at TIMESTAMPTZ NOT NULL,
+    is_revoked BOOLEAN DEFAULT FALSE NOT NULL,
+    token TEXT COLLATE "C" NOT NULL,
+    family_id TEXT COLLATE "C" NOT NULL,
+    CONSTRAINT fk_refresh_tokens_user_id__id FOREIGN KEY (user_id)
+        REFERENCES users(id) ON DELETE CASCADE ON UPDATE RESTRICT,
+    CONSTRAINT refresh_tokens_family_expires_at_check CHECK (family_expires_at >= expires_at),
+    CONSTRAINT refresh_tokens_token_unique UNIQUE (token),
+    CONSTRAINT refresh_tokens_token_length_check CHECK (char_length(token) <= 64),
+    CONSTRAINT refresh_tokens_family_id_length_check CHECK (char_length(family_id) <= 36)
+);
 CREATE INDEX refresh_tokens_user_id ON refresh_tokens (user_id);
-ALTER TABLE refresh_tokens ADD CONSTRAINT refresh_tokens_token_unique UNIQUE (token);
 CREATE INDEX refresh_tokens_family_id ON refresh_tokens (family_id);
 CREATE INDEX refresh_tokens_family_expires_at ON refresh_tokens (family_expires_at);
-CREATE TABLE IF NOT EXISTS email_verification_tokens (id SERIAL PRIMARY KEY, user_id INT NOT NULL, token VARCHAR(64) NOT NULL, expires_at TIMESTAMP NOT NULL, used BOOLEAN DEFAULT FALSE NOT NULL, created_at TIMESTAMP NOT NULL, CONSTRAINT fk_email_verification_tokens_user_id__id FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE ON UPDATE RESTRICT);
+CREATE INDEX IF NOT EXISTS refresh_tokens_active_user_family_idx
+    ON refresh_tokens (user_id, family_id)
+    WHERE is_revoked = FALSE;
+
+CREATE TABLE IF NOT EXISTS email_verification_tokens (
+    id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    user_id BIGINT NOT NULL,
+    expires_at TIMESTAMPTZ NOT NULL,
+    created_at TIMESTAMPTZ NOT NULL,
+    used BOOLEAN DEFAULT FALSE NOT NULL,
+    token TEXT COLLATE "C" NOT NULL,
+    CONSTRAINT fk_email_verification_tokens_user_id__id FOREIGN KEY (user_id)
+        REFERENCES users(id) ON DELETE CASCADE ON UPDATE RESTRICT,
+    CONSTRAINT email_verification_tokens_token_unique UNIQUE (token),
+    CONSTRAINT email_verification_tokens_token_length_check CHECK (char_length(token) <= 64)
+);
 CREATE INDEX email_verification_tokens_user_id ON email_verification_tokens (user_id);
-ALTER TABLE email_verification_tokens ADD CONSTRAINT email_verification_tokens_token_unique UNIQUE (token);
 CREATE INDEX email_verification_tokens_expires_at ON email_verification_tokens (expires_at);
-CREATE TABLE IF NOT EXISTS password_reset_tokens (id SERIAL PRIMARY KEY, user_id INT NOT NULL, token VARCHAR(64) NOT NULL, expires_at TIMESTAMP NOT NULL, used BOOLEAN DEFAULT FALSE NOT NULL, used_at TIMESTAMP NULL, created_at TIMESTAMP NOT NULL, CONSTRAINT fk_password_reset_tokens_user_id__id FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE ON UPDATE RESTRICT);
+
+CREATE TABLE IF NOT EXISTS password_reset_tokens (
+    id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    user_id BIGINT NOT NULL,
+    expires_at TIMESTAMPTZ NOT NULL,
+    used_at TIMESTAMPTZ NULL,
+    created_at TIMESTAMPTZ NOT NULL,
+    used BOOLEAN DEFAULT FALSE NOT NULL,
+    token TEXT COLLATE "C" NOT NULL,
+    CONSTRAINT fk_password_reset_tokens_user_id__id FOREIGN KEY (user_id)
+        REFERENCES users(id) ON DELETE CASCADE ON UPDATE RESTRICT,
+    CONSTRAINT password_reset_tokens_used_at_check CHECK (used OR (used_at IS NULL)),
+    CONSTRAINT password_reset_tokens_token_unique UNIQUE (token),
+    CONSTRAINT password_reset_tokens_token_length_check CHECK (char_length(token) <= 64)
+);
 CREATE INDEX password_reset_tokens_user_id ON password_reset_tokens (user_id);
-ALTER TABLE password_reset_tokens ADD CONSTRAINT password_reset_tokens_token_unique UNIQUE (token);
 CREATE INDEX password_reset_tokens_expires_at ON password_reset_tokens (expires_at);
-CREATE TABLE IF NOT EXISTS user_email_outbox (id BIGSERIAL PRIMARY KEY, user_id INT NOT NULL, email_type VARCHAR(20) NOT NULL, token_hash VARCHAR(64) NOT NULL, encrypted_token TEXT NOT NULL, expires_at TIMESTAMP NOT NULL, created_at TIMESTAMP NOT NULL, attempt_count INT DEFAULT 0 NOT NULL, next_attempt_at TIMESTAMP NOT NULL, lease_until TIMESTAMP NULL, lease_token VARCHAR(36) NULL, failed_at TIMESTAMP NULL, last_failure_type VARCHAR(100) NULL, CONSTRAINT fk_user_email_outbox_user_id__id FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE ON UPDATE RESTRICT);
+
+CREATE TABLE IF NOT EXISTS user_email_outbox (
+    id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    user_id BIGINT NOT NULL,
+    expires_at TIMESTAMPTZ NOT NULL,
+    created_at TIMESTAMPTZ NOT NULL,
+    next_attempt_at TIMESTAMPTZ NOT NULL,
+    lease_until TIMESTAMPTZ NULL,
+    failed_at TIMESTAMPTZ NULL,
+    attempt_count INT DEFAULT 0 NOT NULL,
+    email_type TEXT COLLATE "C" NOT NULL,
+    token_hash TEXT COLLATE "C" NOT NULL,
+    encrypted_token TEXT COLLATE "C" NOT NULL,
+    lease_token TEXT COLLATE "C" NULL,
+    last_failure_type TEXT COLLATE "C" NULL,
+    CONSTRAINT fk_user_email_outbox_user_id__id FOREIGN KEY (user_id)
+        REFERENCES users(id) ON DELETE CASCADE ON UPDATE RESTRICT,
+    CONSTRAINT user_email_outbox_email_type_token_hash_unique UNIQUE (email_type, token_hash),
+    CONSTRAINT user_email_outbox_email_type_check CHECK (email_type IN ('VERIFICATION', 'PASSWORD_RESET')),
+    CONSTRAINT user_email_outbox_attempt_count_nonnegative_check CHECK (attempt_count >= 0),
+    CONSTRAINT user_email_outbox_email_type_length_check CHECK (char_length(email_type) <= 20),
+    CONSTRAINT user_email_outbox_token_hash_length_check CHECK (char_length(token_hash) <= 64),
+    CONSTRAINT user_email_outbox_lease_token_length_check CHECK (char_length(lease_token) <= 36),
+    CONSTRAINT user_email_outbox_last_failure_type_length_check CHECK (char_length(last_failure_type) <= 100)
+);
 CREATE INDEX user_email_outbox_user_id ON user_email_outbox (user_id);
-ALTER TABLE user_email_outbox ADD CONSTRAINT user_email_outbox_email_type_token_hash_unique UNIQUE (email_type, token_hash);
-CREATE INDEX user_email_outbox_failed_at_next_attempt_at_lease_until ON user_email_outbox (failed_at, next_attempt_at, lease_until);
+CREATE INDEX user_email_outbox_failed_at_next_attempt_at_lease_until
+    ON user_email_outbox (failed_at, next_attempt_at, lease_until);
 CREATE INDEX user_email_outbox_expires_at ON user_email_outbox (expires_at);
-CREATE TABLE IF NOT EXISTS idempotency_keys ("key" VARCHAR(64) PRIMARY KEY, request_fingerprint VARCHAR(64) DEFAULT '' NOT NULL, status_code INT NULL, response_body TEXT DEFAULT '' NOT NULL, created_at TIMESTAMP NOT NULL);
-CREATE TABLE IF NOT EXISTS companies (id SERIAL PRIMARY KEY, "name" VARCHAR(100) NOT NULL, invite_code VARCHAR(8) NOT NULL, created_at TIMESTAMP NOT NULL);
-ALTER TABLE companies ADD CONSTRAINT companies_invite_code_unique UNIQUE (invite_code);
-CREATE TABLE IF NOT EXISTS company_memberships (id SERIAL PRIMARY KEY, company_id INT NOT NULL, user_id INT NOT NULL, "role" VARCHAR(10) NOT NULL, joined_at TIMESTAMP NOT NULL, CONSTRAINT fk_company_memberships_company_id__id FOREIGN KEY (company_id) REFERENCES companies(id) ON DELETE CASCADE ON UPDATE RESTRICT, CONSTRAINT fk_company_memberships_user_id__id FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE ON UPDATE RESTRICT);
-CREATE INDEX company_memberships_user_id ON company_memberships (user_id);
-ALTER TABLE company_memberships ADD CONSTRAINT company_memberships_company_id_user_id_unique UNIQUE (company_id, user_id);
-CREATE TABLE IF NOT EXISTS vehicles (id SERIAL PRIMARY KEY, company_id INT NOT NULL, "label" VARCHAR(100) NOT NULL, license_plate VARCHAR(20) NOT NULL, picture_url TEXT NULL, picture_storage_key VARCHAR(128) NULL, created_at TIMESTAMP NOT NULL, archived_at TIMESTAMP NULL, CONSTRAINT fk_vehicles_company_id__id FOREIGN KEY (company_id) REFERENCES companies(id) ON DELETE CASCADE ON UPDATE RESTRICT);
-ALTER TABLE vehicles ADD CONSTRAINT vehicles_company_id_license_plate_unique UNIQUE (company_id, license_plate);
-CREATE TABLE IF NOT EXISTS vehicle_assignments (id SERIAL PRIMARY KEY, vehicle_id INT NOT NULL, vendor_user_id INT NOT NULL, started_at TIMESTAMP NOT NULL, ended_at TIMESTAMP NULL, location_sharing_consented_at TIMESTAMP NULL, last_telemetry_at TIMESTAMP NULL, CONSTRAINT fk_vehicle_assignments_vehicle_id__id FOREIGN KEY (vehicle_id) REFERENCES vehicles(id) ON DELETE CASCADE ON UPDATE RESTRICT, CONSTRAINT fk_vehicle_assignments_vendor_user_id__id FOREIGN KEY (vendor_user_id) REFERENCES users(id) ON DELETE CASCADE ON UPDATE RESTRICT);
+ALTER TABLE user_email_outbox SET (
+    fillfactor = 80,
+    autovacuum_vacuum_scale_factor = 0.05,
+    autovacuum_analyze_scale_factor = 0.02,
+    vacuum_truncate = off
+);
+ALTER TABLE user_email_outbox ALTER COLUMN encrypted_token SET STORAGE EXTERNAL;
+
+CREATE TABLE IF NOT EXISTS idempotency_keys (
+    principal_scope TEXT COLLATE "C" NOT NULL,
+    http_method TEXT COLLATE "C" NOT NULL,
+    route_template TEXT COLLATE "C" NOT NULL,
+    idempotency_key TEXT COLLATE "C" NOT NULL,
+    request_hash TEXT COLLATE "C" NOT NULL,
+    status TEXT COLLATE "C" DEFAULT 'COMPLETED' NOT NULL,
+    status_code INT NOT NULL,
+    response_body TEXT NOT NULL,
+    response_headers TEXT DEFAULT '{}' NOT NULL,
+    created_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP NOT NULL,
+    expires_at TIMESTAMPTZ NOT NULL,
+    CONSTRAINT pk_idempotency_keys PRIMARY KEY (principal_scope, http_method, route_template, idempotency_key),
+    CONSTRAINT idempotency_keys_status_check CHECK (status IN ('PENDING', 'COMPLETED')),
+    CONSTRAINT idempotency_keys_principal_scope_length_check CHECK (char_length(principal_scope) <= 128),
+    CONSTRAINT idempotency_keys_http_method_length_check CHECK (char_length(http_method) <= 16),
+    CONSTRAINT idempotency_keys_route_template_length_check CHECK (char_length(route_template) <= 255),
+    CONSTRAINT idempotency_keys_idempotency_key_length_check CHECK (char_length(idempotency_key) <= 64),
+    CONSTRAINT idempotency_keys_request_hash_length_check CHECK (char_length(request_hash) <= 64)
+);
+CREATE INDEX idx_idempotency_keys_expires_at ON idempotency_keys (expires_at);
+
+CREATE TABLE IF NOT EXISTS companies (
+    id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    created_at TIMESTAMPTZ NOT NULL,
+    version BIGINT DEFAULT 1 NOT NULL,
+    "name" TEXT COLLATE "pg_c_utf8" NOT NULL,
+    invite_code TEXT COLLATE "C" NOT NULL,
+    CONSTRAINT companies_invite_code_unique UNIQUE (invite_code),
+    CONSTRAINT companies_version_positive_check CHECK (version >= 1),
+    CONSTRAINT companies_name_length_check CHECK (char_length("name") <= 100),
+    CONSTRAINT companies_invite_code_length_check CHECK (char_length(invite_code) <= 8)
+);
+
+CREATE TABLE IF NOT EXISTS company_memberships (
+    id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    company_id BIGINT NOT NULL,
+    user_id BIGINT NOT NULL,
+    joined_at TIMESTAMPTZ NOT NULL,
+    "role" TEXT COLLATE "C" NOT NULL,
+    CONSTRAINT fk_company_memberships_company_id__id FOREIGN KEY (company_id)
+        REFERENCES companies(id) ON DELETE CASCADE ON UPDATE RESTRICT,
+    CONSTRAINT fk_company_memberships_user_id__id FOREIGN KEY (user_id)
+        REFERENCES users(id) ON DELETE CASCADE ON UPDATE RESTRICT,
+    CONSTRAINT company_memberships_company_id_user_id_unique UNIQUE (company_id, user_id),
+    CONSTRAINT company_memberships_role_length_check CHECK (char_length("role") <= 10)
+);
+CREATE INDEX company_memberships_company_id_joined_at_id ON company_memberships (company_id, joined_at, id);
+CREATE INDEX company_memberships_user_id_joined_at_id ON company_memberships (user_id, joined_at, id);
+
+CREATE TABLE IF NOT EXISTS vehicles (
+    id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    company_id BIGINT NOT NULL,
+    created_at TIMESTAMPTZ NOT NULL,
+    archived_at TIMESTAMPTZ NULL,
+    version BIGINT DEFAULT 1 NOT NULL,
+    "label" TEXT COLLATE "pg_c_utf8" NOT NULL,
+    license_plate TEXT COLLATE "C" NOT NULL,
+    picture_url TEXT COLLATE "C" NULL,
+    picture_storage_key TEXT COLLATE "C" NULL,
+    CONSTRAINT fk_vehicles_company_id__id FOREIGN KEY (company_id)
+        REFERENCES companies(id) ON DELETE CASCADE ON UPDATE RESTRICT,
+    CONSTRAINT vehicles_company_id_license_plate_unique UNIQUE (company_id, license_plate),
+    CONSTRAINT vehicles_version_positive_check CHECK (version >= 1),
+    CONSTRAINT vehicles_label_length_check CHECK (char_length("label") <= 100),
+    CONSTRAINT vehicles_license_plate_length_check CHECK (char_length(license_plate) <= 20),
+    CONSTRAINT vehicles_picture_storage_key_length_check CHECK (char_length(picture_storage_key) <= 128)
+);
+CREATE INDEX IF NOT EXISTS vehicles_company_id_active_id_idx
+    ON vehicles (company_id, id)
+    WHERE archived_at IS NULL;
+
+CREATE TABLE IF NOT EXISTS vehicle_assignments (
+    id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    vehicle_id BIGINT NOT NULL,
+    vendor_user_id BIGINT NOT NULL,
+    started_at TIMESTAMPTZ NOT NULL,
+    ended_at TIMESTAMPTZ NULL,
+    location_sharing_consented_at TIMESTAMPTZ NULL,
+    last_telemetry_at TIMESTAMPTZ NULL,
+    last_location_sequence BIGINT DEFAULT 0 NOT NULL,
+    last_proximity_sequence BIGINT DEFAULT 0 NOT NULL,
+    session_family_id TEXT COLLATE "C" NULL,
+    CONSTRAINT fk_vehicle_assignments_vehicle_id__id FOREIGN KEY (vehicle_id)
+        REFERENCES vehicles(id) ON DELETE CASCADE ON UPDATE RESTRICT,
+    CONSTRAINT fk_vehicle_assignments_vendor_user_id__id FOREIGN KEY (vendor_user_id)
+        REFERENCES users(id) ON DELETE CASCADE ON UPDATE RESTRICT,
+    CONSTRAINT vehicle_assignments_id_vehicle_id_unique UNIQUE (id, vehicle_id),
+    CONSTRAINT vehicle_assignments_id_vendor_user_id_unique UNIQUE (id, vendor_user_id),
+    CONSTRAINT vehicle_assignments_last_location_sequence_nonnegative_check CHECK (last_location_sequence >= 0),
+    CONSTRAINT vehicle_assignments_proximity_sequence_range_check
+        CHECK ((last_proximity_sequence >= 0) AND (last_location_sequence >= last_proximity_sequence)),
+    CONSTRAINT vehicle_assignments_session_family_id_length_check CHECK (char_length(session_family_id) <= 36)
+);
 CREATE INDEX vehicle_assignments_vehicle_id ON vehicle_assignments (vehicle_id);
 CREATE INDEX vehicle_assignments_vendor_user_id ON vehicle_assignments (vendor_user_id);
-ALTER TABLE vehicle_assignments ADD CONSTRAINT vehicle_assignments_id_vehicle_id_unique UNIQUE (id, vehicle_id);
-ALTER TABLE vehicle_assignments ADD CONSTRAINT vehicle_assignments_id_vendor_user_id_unique UNIQUE (id, vendor_user_id);
-CREATE UNIQUE INDEX vehicle_assignments_vendor_user_id_unique ON vehicle_assignments (vendor_user_id) WHERE vehicle_assignments.ended_at IS NULL;
-CREATE UNIQUE INDEX vehicle_assignments_vehicle_id_unique ON vehicle_assignments (vehicle_id) WHERE vehicle_assignments.ended_at IS NULL;
-CREATE INDEX vehicle_assignments_ended_at ON vehicle_assignments (ended_at) WHERE vehicle_assignments.ended_at IS NOT NULL;
-CREATE TABLE IF NOT EXISTS vehicle_locations (id BIGSERIAL PRIMARY KEY, vehicle_id INT NOT NULL, vendor_user_id INT NULL, assignment_id INT NULL, latitude DECIMAL(9, 6) NOT NULL, longitude DECIMAL(9, 6) NOT NULL, recorded_at TIMESTAMP NOT NULL, cell_id VARCHAR(16) NOT NULL, idempotency_key VARCHAR(36) NOT NULL, CONSTRAINT fk_vehicle_locations_vehicle_id__id FOREIGN KEY (vehicle_id) REFERENCES vehicles(id) ON DELETE CASCADE ON UPDATE RESTRICT, CONSTRAINT fk_vehicle_locations_vendor_user_id__id FOREIGN KEY (vendor_user_id) REFERENCES users(id) ON UPDATE RESTRICT, CONSTRAINT fk_vehicle_locations_assignment_id_vehicle_id__id_vehicle_id FOREIGN KEY (assignment_id, vehicle_id) REFERENCES vehicle_assignments(id, vehicle_id) ON DELETE CASCADE ON UPDATE RESTRICT, CONSTRAINT fk_vehicle_locations_assignment_id_vendor_user_id__id_vendor_us FOREIGN KEY (assignment_id, vendor_user_id) REFERENCES vehicle_assignments(id, vendor_user_id) ON DELETE CASCADE ON UPDATE RESTRICT, CONSTRAINT vehicle_locations_latitude_range_check CHECK ((latitude >= -90.0) AND (latitude <= 90.0)), CONSTRAINT vehicle_locations_longitude_range_check CHECK ((longitude >= -180.0) AND (longitude <= 180.0)), CONSTRAINT vehicle_locations_assignment_vendor_required_check CHECK ((assignment_id IS NULL) OR (vendor_user_id IS NOT NULL)));
-ALTER TABLE vehicle_locations ADD CONSTRAINT vehicle_locations_idempotency_key_unique UNIQUE (idempotency_key);
-CREATE INDEX vehicle_locations_assignment_recorded_at_idx ON vehicle_locations (assignment_id, recorded_at) WHERE vehicle_locations.assignment_id IS NOT NULL;
-CREATE TABLE IF NOT EXISTS company_favorites (id SERIAL PRIMARY KEY, user_id INT NOT NULL, company_id INT NOT NULL, created_at TIMESTAMP NOT NULL, CONSTRAINT fk_company_favorites_user_id__id FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE ON UPDATE RESTRICT, CONSTRAINT fk_company_favorites_company_id__id FOREIGN KEY (company_id) REFERENCES companies(id) ON DELETE CASCADE ON UPDATE RESTRICT);
-CREATE INDEX company_favorites_company_id ON company_favorites (company_id);
-ALTER TABLE company_favorites ADD CONSTRAINT company_favorites_user_id_company_id_unique UNIQUE (user_id, company_id);
-CREATE TABLE IF NOT EXISTS user_saved_locations (id SERIAL PRIMARY KEY, user_id INT NOT NULL, "label" VARCHAR(100) NOT NULL, latitude DECIMAL(9, 6) NOT NULL, longitude DECIMAL(9, 6) NOT NULL, radius_km DECIMAL(5, 2) NOT NULL, created_at TIMESTAMP NOT NULL, CONSTRAINT fk_user_saved_locations_user_id__id FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE ON UPDATE RESTRICT, CONSTRAINT user_saved_locations_latitude_range_check CHECK ((latitude >= -90.0) AND (latitude <= 90.0)), CONSTRAINT user_saved_locations_longitude_range_check CHECK ((longitude >= -180.0) AND (longitude <= 180.0)), CONSTRAINT user_saved_locations_radius_range_check CHECK ((radius_km >= 0.1) AND (radius_km <= 50.0)));
-CREATE INDEX user_saved_locations_user_id ON user_saved_locations (user_id);
-ALTER TABLE user_saved_locations ADD CONSTRAINT user_saved_locations_id_user_id_unique UNIQUE (id, user_id);
-CREATE TABLE IF NOT EXISTS vehicle_pings (vehicle_id INT, buyer_user_id INT, sent_at TIMESTAMP NOT NULL, CONSTRAINT pk_vehicle_pings PRIMARY KEY (vehicle_id, buyer_user_id), CONSTRAINT fk_vehicle_pings_vehicle_id__id FOREIGN KEY (vehicle_id) REFERENCES vehicles(id) ON DELETE CASCADE ON UPDATE RESTRICT, CONSTRAINT fk_vehicle_pings_buyer_user_id__id FOREIGN KEY (buyer_user_id) REFERENCES users(id) ON DELETE CASCADE ON UPDATE RESTRICT);
+CREATE UNIQUE INDEX vehicle_assignments_vendor_user_id_unique ON vehicle_assignments (vendor_user_id)
+    WHERE vehicle_assignments.ended_at IS NULL;
+CREATE UNIQUE INDEX vehicle_assignments_vehicle_id_unique ON vehicle_assignments (vehicle_id)
+    WHERE vehicle_assignments.ended_at IS NULL;
+CREATE INDEX vehicle_assignments_ended_at ON vehicle_assignments (ended_at)
+    WHERE vehicle_assignments.ended_at IS NOT NULL;
+ALTER TABLE vehicle_assignments SET (
+    fillfactor = 80,
+    autovacuum_vacuum_scale_factor = 0.05,
+    autovacuum_analyze_scale_factor = 0.02,
+    vacuum_truncate = off
+);
+CREATE STATISTICS IF NOT EXISTS vehicle_assignments_vehicle_vendor_ended_stats
+    ON vehicle_id, vendor_user_id, ended_at FROM vehicle_assignments;
+
+CREATE TABLE IF NOT EXISTS vehicle_locations (
+    id BIGINT GENERATED ALWAYS AS IDENTITY NOT NULL,
+    vehicle_id BIGINT NOT NULL,
+    vendor_user_id BIGINT NULL,
+    assignment_id BIGINT NULL,
+    recorded_at TIMESTAMPTZ NOT NULL,
+    received_at TIMESTAMPTZ NOT NULL,
+    location_sequence BIGINT DEFAULT 0 NOT NULL,
+    latitude NUMERIC(9, 6) NOT NULL,
+    longitude NUMERIC(9, 6) NOT NULL,
+    cell_id TEXT COLLATE "C" NOT NULL,
+    idempotency_key TEXT COLLATE "C" NOT NULL,
+    CONSTRAINT pk_vehicle_locations PRIMARY KEY (id, received_at),
+    CONSTRAINT fk_vehicle_locations_vehicle_id__id FOREIGN KEY (vehicle_id)
+        REFERENCES vehicles(id) ON DELETE CASCADE ON UPDATE RESTRICT,
+    CONSTRAINT fk_vehicle_locations_vendor_user_id__id FOREIGN KEY (vendor_user_id)
+        REFERENCES users(id) ON UPDATE RESTRICT,
+    CONSTRAINT fk_vehicle_locations_assignment_id_vehicle_id__id_vehicle_id FOREIGN KEY (assignment_id, vehicle_id)
+        REFERENCES vehicle_assignments(id, vehicle_id) ON DELETE CASCADE ON UPDATE RESTRICT,
+    CONSTRAINT fk_vehicle_locations_assignment_id_vendor_user_id__id_vendor_us
+        FOREIGN KEY (assignment_id, vendor_user_id)
+        REFERENCES vehicle_assignments(id, vendor_user_id) ON DELETE CASCADE ON UPDATE RESTRICT,
+    CONSTRAINT vehicle_locations_idempotency_key_unique UNIQUE (idempotency_key, received_at),
+    CONSTRAINT vehicle_locations_latitude_range_check CHECK ((latitude >= -90.0) AND (latitude <= 90.0)),
+    CONSTRAINT vehicle_locations_longitude_range_check CHECK ((longitude >= -180.0) AND (longitude <= 180.0)),
+    CONSTRAINT vehicle_locations_assignment_vendor_required_check
+        CHECK ((assignment_id IS NULL) OR (vendor_user_id IS NOT NULL)),
+    CONSTRAINT vehicle_locations_sequence_nonnegative_check CHECK (location_sequence >= 0),
+    CONSTRAINT vehicle_locations_cell_id_length_check CHECK (char_length(cell_id) <= 16),
+    CONSTRAINT vehicle_locations_idempotency_key_length_check CHECK (char_length(idempotency_key) <= 36)
+) PARTITION BY RANGE (received_at);
+CREATE INDEX vehicle_locations_vehicle_id_idx ON vehicle_locations (vehicle_id);
+CREATE INDEX vehicle_locations_vendor_user_id_idx ON vehicle_locations (vendor_user_id);
+CREATE INDEX vehicle_locations_assignment_recorded_at_idx ON vehicle_locations (assignment_id, recorded_at)
+    WHERE vehicle_locations.assignment_id IS NOT NULL;
+CREATE INDEX vehicle_locations_assignment_received_sequence_idx
+    ON vehicle_locations (assignment_id, received_at, location_sequence)
+    WHERE vehicle_locations.assignment_id IS NOT NULL;
+CREATE UNIQUE INDEX vehicle_locations_assignment_id_location_sequence_unique
+    ON vehicle_locations (assignment_id, location_sequence, received_at)
+    WHERE (vehicle_locations.assignment_id IS NOT NULL) AND (vehicle_locations.location_sequence > 0);
+CREATE INDEX IF NOT EXISTS vehicle_locations_received_at_brin_idx
+    ON vehicle_locations USING brin (received_at timestamptz_minmax_multi_ops)
+    WITH (pages_per_range = 32, autosummarize = on);
+
+CREATE TABLE IF NOT EXISTS vehicle_location_history_outbox (
+    id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    vehicle_id BIGINT NOT NULL,
+    vendor_user_id BIGINT NOT NULL,
+    assignment_id BIGINT NOT NULL,
+    recorded_at TIMESTAMPTZ NOT NULL,
+    received_at TIMESTAMPTZ NOT NULL,
+    location_sequence BIGINT NOT NULL,
+    created_at TIMESTAMPTZ NOT NULL,
+    next_attempt_at TIMESTAMPTZ NOT NULL,
+    failed_at TIMESTAMPTZ NULL,
+    attempt_count INT DEFAULT 0 NOT NULL,
+    latitude NUMERIC(9, 6) NOT NULL,
+    longitude NUMERIC(9, 6) NOT NULL,
+    cell_id TEXT COLLATE "C" NOT NULL,
+    idempotency_key TEXT COLLATE "C" NOT NULL,
+    last_failure_type TEXT COLLATE "C" NULL,
+    CONSTRAINT fk_vehicle_location_history_outbox_vehicle_id__id FOREIGN KEY (vehicle_id)
+        REFERENCES vehicles(id) ON DELETE CASCADE ON UPDATE RESTRICT,
+    CONSTRAINT fk_vehicle_location_history_outbox_vendor_user_id__id FOREIGN KEY (vendor_user_id)
+        REFERENCES users(id) ON DELETE CASCADE ON UPDATE RESTRICT,
+    CONSTRAINT fk_vehicle_location_history_outbox_assignment_id_vehicle_id__id
+        FOREIGN KEY (assignment_id, vehicle_id)
+        REFERENCES vehicle_assignments(id, vehicle_id) ON DELETE CASCADE ON UPDATE RESTRICT,
+    CONSTRAINT fk_vehicle_location_history_outbox_assignment_id_vendor_user_id
+        FOREIGN KEY (assignment_id, vendor_user_id)
+        REFERENCES vehicle_assignments(id, vendor_user_id) ON DELETE CASCADE ON UPDATE RESTRICT,
+    CONSTRAINT vehicle_location_history_outbox_idempotency_key_unique UNIQUE (idempotency_key),
+    CONSTRAINT vehicle_location_history_outbox_assignment_id_location_sequence UNIQUE (assignment_id, location_sequence),
+    CONSTRAINT vehicle_location_history_outbox_latitude_range_check CHECK ((latitude >= -90.0) AND (latitude <= 90.0)),
+    CONSTRAINT vehicle_location_history_outbox_longitude_range_check
+        CHECK ((longitude >= -180.0) AND (longitude <= 180.0)),
+    CONSTRAINT vehicle_location_history_outbox_sequence_positive_check CHECK (location_sequence > 0),
+    CONSTRAINT vehicle_location_history_outbox_attempt_count_nonnegative_check CHECK (attempt_count >= 0),
+    CONSTRAINT vehicle_location_history_outbox_cell_id_length_check CHECK (char_length(cell_id) <= 16),
+    CONSTRAINT vehicle_location_history_outbox_idempotency_key_length_check CHECK (char_length(idempotency_key) <= 36),
+    CONSTRAINT vehicle_location_history_outbox_last_failure_type_length_check
+        CHECK (char_length(last_failure_type) <= 100)
+);
+CREATE INDEX vehicle_location_history_outbox_vehicle_id_idx ON vehicle_location_history_outbox (vehicle_id);
+CREATE INDEX vehicle_location_history_outbox_vendor_user_id_idx ON vehicle_location_history_outbox (vendor_user_id);
+CREATE INDEX vehicle_location_history_outbox_due_id_idx
+    ON vehicle_location_history_outbox (next_attempt_at, id)
+    WHERE vehicle_location_history_outbox.failed_at IS NULL;
+ALTER TABLE vehicle_location_history_outbox SET (
+    fillfactor = 80,
+    autovacuum_vacuum_scale_factor = 0.05,
+    autovacuum_analyze_scale_factor = 0.02,
+    vacuum_truncate = off
+);
+
+CREATE TABLE IF NOT EXISTS company_favorites (
+    user_id BIGINT NOT NULL,
+    company_id BIGINT NOT NULL,
+    created_at TIMESTAMPTZ NOT NULL,
+    CONSTRAINT pk_company_favorites PRIMARY KEY (user_id, company_id),
+    CONSTRAINT fk_company_favorites_user_id__id FOREIGN KEY (user_id)
+        REFERENCES users(id) ON DELETE CASCADE ON UPDATE RESTRICT,
+    CONSTRAINT fk_company_favorites_company_id__id FOREIGN KEY (company_id)
+        REFERENCES companies(id) ON DELETE CASCADE ON UPDATE RESTRICT
+);
+CREATE INDEX company_favorites_company_id ON company_favorites (company_id, user_id);
+
+CREATE TABLE IF NOT EXISTS user_saved_locations (
+    id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    user_id BIGINT NOT NULL,
+    created_at TIMESTAMPTZ NOT NULL,
+    latitude NUMERIC(9, 6) NOT NULL,
+    longitude NUMERIC(9, 6) NOT NULL,
+    radius_km NUMERIC(5, 2) NOT NULL,
+    "label" TEXT COLLATE "pg_c_utf8" NOT NULL,
+    CONSTRAINT fk_user_saved_locations_user_id__id FOREIGN KEY (user_id)
+        REFERENCES users(id) ON DELETE CASCADE ON UPDATE RESTRICT,
+    CONSTRAINT user_saved_locations_id_user_id_unique UNIQUE (id, user_id),
+    CONSTRAINT user_saved_locations_latitude_range_check CHECK ((latitude >= -90.0) AND (latitude <= 90.0)),
+    CONSTRAINT user_saved_locations_longitude_range_check CHECK ((longitude >= -180.0) AND (longitude <= 180.0)),
+    CONSTRAINT user_saved_locations_radius_range_check CHECK ((radius_km >= 0.1) AND (radius_km <= 50.0)),
+    CONSTRAINT user_saved_locations_label_length_check CHECK (char_length("label") <= 100)
+);
+CREATE INDEX user_saved_locations_user_id_id ON user_saved_locations (user_id, id);
+
+CREATE TABLE IF NOT EXISTS vehicle_pings (
+    vehicle_id BIGINT NOT NULL,
+    buyer_user_id BIGINT NOT NULL,
+    sent_at TIMESTAMPTZ NOT NULL,
+    CONSTRAINT pk_vehicle_pings PRIMARY KEY (vehicle_id, buyer_user_id),
+    CONSTRAINT fk_vehicle_pings_vehicle_id__id FOREIGN KEY (vehicle_id)
+        REFERENCES vehicles(id) ON DELETE CASCADE ON UPDATE RESTRICT,
+    CONSTRAINT fk_vehicle_pings_buyer_user_id__id FOREIGN KEY (buyer_user_id)
+        REFERENCES users(id) ON DELETE CASCADE ON UPDATE RESTRICT
+);
 CREATE INDEX vehicle_pings_buyer_user_id ON vehicle_pings (buyer_user_id);
 CREATE INDEX vehicle_pings_sent_at ON vehicle_pings (sent_at);
-CREATE TABLE IF NOT EXISTS device_installations (id SERIAL PRIMARY KEY, user_id INT NOT NULL, installation_id VARCHAR(4096) NOT NULL, installation_id_hash VARCHAR(64) NOT NULL, platform VARCHAR(10) NOT NULL, created_at TIMESTAMP NOT NULL, updated_at TIMESTAMP NOT NULL, registration_version BIGINT DEFAULT 1 NOT NULL, CONSTRAINT fk_device_installations_user_id__id FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE ON UPDATE RESTRICT, CONSTRAINT device_installations_registration_version_positive_check CHECK (registration_version >= 1));
+
+CREATE TABLE IF NOT EXISTS device_installations (
+    id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    user_id BIGINT NOT NULL,
+    created_at TIMESTAMPTZ NOT NULL,
+    updated_at TIMESTAMPTZ NOT NULL,
+    registration_version BIGINT DEFAULT 1 NOT NULL,
+    installation_id TEXT COLLATE "C" NOT NULL,
+    installation_id_hash TEXT COLLATE "C" NOT NULL,
+    platform TEXT COLLATE "C" NOT NULL,
+    CONSTRAINT fk_device_installations_user_id__id FOREIGN KEY (user_id)
+        REFERENCES users(id) ON DELETE CASCADE ON UPDATE RESTRICT,
+    CONSTRAINT device_installations_installation_id_hash_unique UNIQUE (installation_id_hash),
+    CONSTRAINT device_installations_platform_check CHECK (platform IN ('ANDROID', 'IOS')),
+    CONSTRAINT device_installations_registration_version_positive_check CHECK (registration_version >= 1),
+    CONSTRAINT device_installations_installation_id_length_check CHECK (char_length(installation_id) <= 4096),
+    CONSTRAINT device_installations_installation_id_hash_length_check CHECK (char_length(installation_id_hash) <= 64),
+    CONSTRAINT device_installations_platform_length_check CHECK (char_length(platform) <= 10)
+);
 CREATE INDEX device_installations_user_id ON device_installations (user_id);
-ALTER TABLE device_installations ADD CONSTRAINT device_installations_installation_id_hash_unique UNIQUE (installation_id_hash);
-CREATE TABLE IF NOT EXISTS proximity_notifications (id SERIAL PRIMARY KEY, buyer_user_id INT NOT NULL, saved_location_id INT NOT NULL, vehicle_id INT NOT NULL, currently_inside BOOLEAN NOT NULL, last_attempted_at TIMESTAMP NOT NULL, CONSTRAINT fk_proximity_notifications_buyer_user_id__id FOREIGN KEY (buyer_user_id) REFERENCES users(id) ON DELETE CASCADE ON UPDATE RESTRICT, CONSTRAINT fk_proximity_notifications_vehicle_id__id FOREIGN KEY (vehicle_id) REFERENCES vehicles(id) ON DELETE CASCADE ON UPDATE RESTRICT, CONSTRAINT fk_proximity_notifications_saved_location_id_buyer_user_id__id_ FOREIGN KEY (saved_location_id, buyer_user_id) REFERENCES user_saved_locations(id, user_id) ON DELETE CASCADE ON UPDATE RESTRICT);
-ALTER TABLE proximity_notifications ADD CONSTRAINT proximity_notifications_buyer_user_id_saved_location_id_vehicle UNIQUE (buyer_user_id, saved_location_id, vehicle_id);
+ALTER TABLE device_installations ALTER COLUMN installation_id SET STORAGE EXTERNAL;
+
+CREATE TABLE IF NOT EXISTS proximity_notifications (
+    id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    buyer_user_id BIGINT NOT NULL,
+    saved_location_id BIGINT NOT NULL,
+    vehicle_id BIGINT NOT NULL,
+    last_attempted_at TIMESTAMPTZ NOT NULL,
+    currently_inside BOOLEAN NOT NULL,
+    CONSTRAINT fk_proximity_notifications_buyer_user_id__id FOREIGN KEY (buyer_user_id)
+        REFERENCES users(id) ON DELETE CASCADE ON UPDATE RESTRICT,
+    CONSTRAINT fk_proximity_notifications_vehicle_id__id FOREIGN KEY (vehicle_id)
+        REFERENCES vehicles(id) ON DELETE CASCADE ON UPDATE RESTRICT,
+    CONSTRAINT fk_proximity_notifications_saved_location_id_buyer_user_id__id_
+        FOREIGN KEY (saved_location_id, buyer_user_id)
+        REFERENCES user_saved_locations(id, user_id) ON DELETE CASCADE ON UPDATE RESTRICT,
+    CONSTRAINT proximity_notifications_buyer_user_id_saved_location_id_vehicle
+        UNIQUE (buyer_user_id, saved_location_id, vehicle_id)
+);
 CREATE INDEX proximity_notifications_saved_location_id ON proximity_notifications (saved_location_id);
 CREATE INDEX proximity_notifications_vehicle_id ON proximity_notifications (vehicle_id);
-CREATE TABLE IF NOT EXISTS sync_events (id BIGSERIAL PRIMARY KEY, user_id INT NOT NULL, entity_type VARCHAR(30) NOT NULL, entity_id INT NOT NULL, operation VARCHAR(10) NOT NULL, occurred_at TIMESTAMP NOT NULL, CONSTRAINT fk_sync_events_user_id__id FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE ON UPDATE RESTRICT);
+ALTER TABLE proximity_notifications SET (
+    fillfactor = 80,
+    autovacuum_vacuum_scale_factor = 0.05,
+    autovacuum_analyze_scale_factor = 0.02,
+    vacuum_truncate = off
+);
+CREATE STATISTICS IF NOT EXISTS proximity_notifications_buyer_saved_vehicle_stats
+    ON buyer_user_id, saved_location_id, vehicle_id FROM proximity_notifications;
+
+CREATE TABLE IF NOT EXISTS sync_events (
+    id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    user_id BIGINT NOT NULL,
+    entity_id BIGINT NOT NULL,
+    occurred_at TIMESTAMPTZ NOT NULL,
+    entity_type TEXT COLLATE "C" NOT NULL,
+    operation TEXT COLLATE "C" NOT NULL,
+    CONSTRAINT fk_sync_events_user_id__id FOREIGN KEY (user_id)
+        REFERENCES users(id) ON DELETE CASCADE ON UPDATE RESTRICT,
+    CONSTRAINT sync_events_entity_type_length_check CHECK (char_length(entity_type) <= 30),
+    CONSTRAINT sync_events_operation_length_check CHECK (char_length(operation) <= 10)
+);
 CREATE INDEX sync_events_user_id_id ON sync_events (user_id, id);
-CREATE SEQUENCE IF NOT EXISTS users_id_seq START WITH 1 MINVALUE 1 MAXVALUE 9223372036854775807;
-CREATE SEQUENCE IF NOT EXISTS refresh_tokens_id_seq START WITH 1 MINVALUE 1 MAXVALUE 9223372036854775807;
-CREATE SEQUENCE IF NOT EXISTS email_verification_tokens_id_seq START WITH 1 MINVALUE 1 MAXVALUE 9223372036854775807;
-CREATE SEQUENCE IF NOT EXISTS password_reset_tokens_id_seq START WITH 1 MINVALUE 1 MAXVALUE 9223372036854775807;
-CREATE SEQUENCE IF NOT EXISTS user_email_outbox_id_seq START WITH 1 MINVALUE 1 MAXVALUE 9223372036854775807;
-CREATE SEQUENCE IF NOT EXISTS companies_id_seq START WITH 1 MINVALUE 1 MAXVALUE 9223372036854775807;
-CREATE SEQUENCE IF NOT EXISTS company_memberships_id_seq START WITH 1 MINVALUE 1 MAXVALUE 9223372036854775807;
-CREATE SEQUENCE IF NOT EXISTS vehicles_id_seq START WITH 1 MINVALUE 1 MAXVALUE 9223372036854775807;
-CREATE SEQUENCE IF NOT EXISTS vehicle_assignments_id_seq START WITH 1 MINVALUE 1 MAXVALUE 9223372036854775807;
-CREATE SEQUENCE IF NOT EXISTS vehicle_locations_id_seq START WITH 1 MINVALUE 1 MAXVALUE 9223372036854775807;
-CREATE SEQUENCE IF NOT EXISTS company_favorites_id_seq START WITH 1 MINVALUE 1 MAXVALUE 9223372036854775807;
-CREATE SEQUENCE IF NOT EXISTS user_saved_locations_id_seq START WITH 1 MINVALUE 1 MAXVALUE 9223372036854775807;
-CREATE SEQUENCE IF NOT EXISTS device_installations_id_seq START WITH 1 MINVALUE 1 MAXVALUE 9223372036854775807;
-CREATE SEQUENCE IF NOT EXISTS proximity_notifications_id_seq START WITH 1 MINVALUE 1 MAXVALUE 9223372036854775807;
-CREATE SEQUENCE IF NOT EXISTS sync_events_id_seq START WITH 1 MINVALUE 1 MAXVALUE 9223372036854775807;
+
+CREATE TABLE IF NOT EXISTS sync_hint_outbox (
+    id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    user_id BIGINT NOT NULL,
+    event_id BIGINT NOT NULL,
+    created_at TIMESTAMPTZ NOT NULL,
+    next_attempt_at TIMESTAMPTZ NOT NULL,
+    lease_until TIMESTAMPTZ NULL,
+    failed_at TIMESTAMPTZ NULL,
+    attempt_count INT DEFAULT 0 NOT NULL,
+    "target" TEXT COLLATE "C" NOT NULL,
+    lease_token TEXT COLLATE "C" NULL,
+    last_failure_type TEXT COLLATE "C" NULL,
+    CONSTRAINT fk_sync_hint_outbox_user_id__id FOREIGN KEY (user_id)
+        REFERENCES users(id) ON DELETE CASCADE ON UPDATE RESTRICT,
+    CONSTRAINT fk_sync_hint_outbox_event_id__id FOREIGN KEY (event_id)
+        REFERENCES sync_events(id) ON DELETE CASCADE ON UPDATE RESTRICT,
+    CONSTRAINT sync_hint_outbox_event_id_target_unique UNIQUE (event_id, "target"),
+    CONSTRAINT sync_hint_outbox_target_check CHECK ("target" IN ('FCM', 'PUBNUB')),
+    CONSTRAINT sync_hint_outbox_attempt_count_nonnegative_check CHECK (attempt_count >= 0),
+    CONSTRAINT sync_hint_outbox_target_length_check CHECK (char_length("target") <= 10),
+    CONSTRAINT sync_hint_outbox_lease_token_length_check CHECK (char_length(lease_token) <= 36),
+    CONSTRAINT sync_hint_outbox_last_failure_type_length_check CHECK (char_length(last_failure_type) <= 100)
+);
+CREATE INDEX sync_hint_outbox_user_id_idx ON sync_hint_outbox (user_id);
+CREATE INDEX sync_hint_outbox_next_attempt_at_id ON sync_hint_outbox (next_attempt_at, id)
+    WHERE sync_hint_outbox.failed_at IS NULL;
+ALTER TABLE sync_hint_outbox SET (
+    fillfactor = 80,
+    autovacuum_vacuum_scale_factor = 0.05,
+    autovacuum_analyze_scale_factor = 0.02,
+    vacuum_truncate = off
+);
+
+CREATE OR REPLACE FUNCTION ensure_vehicle_locations_partition_for(target_ts TIMESTAMPTZ)
+RETURNS TEXT
+LANGUAGE plpgsql
+AS $$
+DECLARE
+    week_start_utc TIMESTAMP;
+    week_end_utc TIMESTAMP;
+    partition_name TEXT;
+BEGIN
+    week_start_utc := date_trunc('week', target_ts AT TIME ZONE 'UTC');
+    week_end_utc := week_start_utc + INTERVAL '7 days';
+    partition_name := 'vehicle_locations_p_' || to_char(week_start_utc, 'YYYYMMDD');
+
+    PERFORM pg_advisory_xact_lock(hashtext('vehicle_locations_partition'), hashtext(partition_name));
+
+    EXECUTE format(
+        'CREATE TABLE IF NOT EXISTS %I PARTITION OF vehicle_locations FOR VALUES FROM (%L) TO (%L)',
+        partition_name,
+        to_char(week_start_utc, 'YYYY-MM-DD"T"HH24:MI:SS"Z"'),
+        to_char(week_end_utc, 'YYYY-MM-DD"T"HH24:MI:SS"Z"')
+    );
+
+    RETURN partition_name;
+END;
+$$;
+
+CREATE OR REPLACE FUNCTION ensure_vehicle_locations_partitions(
+    anchor_ts TIMESTAMPTZ DEFAULT now(),
+    weeks_back INT DEFAULT 10,
+    weeks_ahead INT DEFAULT 4
+)
+RETURNS INT
+LANGUAGE plpgsql
+AS $$
+DECLARE
+    anchor_week_utc TIMESTAMP;
+    target_week_utc TIMESTAMP;
+    target_partition_name TEXT;
+    created_count INT := 0;
+    week_offset INT;
+BEGIN
+    IF weeks_back < 0 THEN
+        RAISE EXCEPTION 'weeks_back must be non-negative, got %', weeks_back;
+    END IF;
+    IF weeks_ahead < 0 THEN
+        RAISE EXCEPTION 'weeks_ahead must be non-negative, got %', weeks_ahead;
+    END IF;
+
+    anchor_week_utc := date_trunc('week', anchor_ts AT TIME ZONE 'UTC');
+
+    FOR week_offset IN -weeks_back..weeks_ahead LOOP
+        target_week_utc := anchor_week_utc + make_interval(weeks => week_offset);
+        target_partition_name := 'vehicle_locations_p_' || to_char(target_week_utc, 'YYYYMMDD');
+        IF to_regclass(format('%I', target_partition_name)) IS NULL THEN
+            PERFORM ensure_vehicle_locations_partition_for(target_week_utc AT TIME ZONE 'UTC');
+            created_count := created_count + 1;
+        END IF;
+    END LOOP;
+
+    RETURN created_count;
+END;
+$$;
+
+CREATE OR REPLACE FUNCTION list_expired_vehicle_locations_partitions(
+    cutoff_ts TIMESTAMPTZ DEFAULT (now() - INTERVAL '35 days')
+)
+RETURNS TABLE (partition_name TEXT, upper_bound TIMESTAMPTZ, detach_pending BOOLEAN)
+LANGUAGE sql
+STABLE
+AS $$
+    SELECT
+        child.relname::TEXT AS partition_name,
+        substring(pg_get_expr(child.relpartbound, child.oid) FROM 'TO \(''([^'']+)''\)')::TIMESTAMPTZ AS upper_bound,
+        inh.inhdetachpending AS detach_pending
+    FROM pg_inherits AS inh
+    INNER JOIN pg_class AS child ON child.oid = inh.inhrelid
+    WHERE inh.inhparent = 'vehicle_locations'::regclass
+      AND child.relispartition
+      AND pg_get_expr(child.relpartbound, child.oid) ~ 'TO \(''[^'']+''\)'
+      AND substring(pg_get_expr(child.relpartbound, child.oid) FROM 'TO \(''([^'']+)''\)')::TIMESTAMPTZ <= cutoff_ts
+    ORDER BY inh.inhdetachpending DESC, upper_bound ASC, partition_name ASC;
+$$;
+
+SELECT ensure_vehicle_locations_partitions(now(), 10, 4);
 
 CREATE OR REPLACE FUNCTION prevent_last_company_admin_user_delete()
 RETURNS TRIGGER

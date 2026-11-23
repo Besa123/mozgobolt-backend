@@ -16,6 +16,8 @@ import io.github.resilience4j.retry.RetryConfig
 import io.github.resilience4j.timelimiter.TimeLimiter
 import io.github.resilience4j.timelimiter.TimeLimiterConfig
 import java.time.Duration
+import kotlin.math.pow
+import kotlin.random.Random
 
 private val logger = KotlinLogging.logger {}
 
@@ -23,8 +25,8 @@ private const val FAILURE_RATE_THRESHOLD = 50f
 private const val SLOW_CALL_RATE_THRESHOLD = 50f
 private const val CIRCUIT_BREAKER_OPEN_SECONDS = 30L
 private const val HALF_OPEN_PROBE_CALLS = 3
-private const val RETRY_BACKOFF_MULTIPLIER = 2.0
-private const val RETRY_JITTER = 0.5
+private const val RETRY_BACKOFF_BASE = 2.0
+private const val DEFAULT_MAX_RETRY_BACKOFF_SECONDS = 10L
 
 internal fun createCircuitBreaker(
     name: String,
@@ -58,6 +60,7 @@ internal fun createRetry(
     maxAttempts: Int,
     initialBackoff: Duration,
     shouldRetry: (Throwable) -> Boolean,
+    maxBackoff: Duration = Duration.ofSeconds(DEFAULT_MAX_RETRY_BACKOFF_SECONDS),
 ): Retry =
     Retry
         .of(
@@ -65,13 +68,8 @@ internal fun createRetry(
             RetryConfig
                 .custom<Any>()
                 .maxAttempts(maxAttempts)
-                .intervalFunction(
-                    IntervalFunction.ofExponentialRandomBackoff(
-                        initialBackoff.toMillis(),
-                        RETRY_BACKOFF_MULTIPLIER,
-                        RETRY_JITTER,
-                    ),
-                ).retryOnException(shouldRetry)
+                .intervalFunction(fullJitterIntervalFunction(initialBackoff, maxBackoff))
+                .retryOnException(shouldRetry)
                 .build(),
         ).apply {
             eventPublisher
@@ -86,6 +84,24 @@ internal fun createRetry(
                     }
                 }
         }
+
+internal fun fullJitterIntervalFunction(
+    initialBackoff: Duration,
+    maxBackoff: Duration = Duration.ofSeconds(DEFAULT_MAX_RETRY_BACKOFF_SECONDS),
+    randomLong: (Long, Long) -> Long = { origin, bound -> Random.Default.nextLong(origin, bound) },
+): IntervalFunction {
+    require(!initialBackoff.isNegative) { "initialBackoff must be non-negative" }
+    require(!maxBackoff.isNegative) { "maxBackoff must be non-negative" }
+    val initialMs = initialBackoff.toMillis()
+    val maxMs = maxBackoff.toMillis()
+    return IntervalFunction { attempt ->
+        val exponent = maxOf(0, attempt - 1)
+        val expMs = (initialMs * RETRY_BACKOFF_BASE.pow(exponent)).toLong()
+        val cappedMs = minOf(maxMs, expMs)
+        val upperBound = if (cappedMs == Long.MAX_VALUE) Long.MAX_VALUE else maxOf(1L, cappedMs + 1L)
+        randomLong(0L, upperBound)
+    }
+}
 
 internal fun createBulkhead(
     name: String,

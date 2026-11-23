@@ -4,6 +4,7 @@
 
 package com.mozgobolt.feature.vehicleTracking.data.database
 
+import com.mozgobolt.core.database.timestamptz
 import com.mozgobolt.feature.user.data.database.UsersTable
 import com.mozgobolt.feature.vehicle.data.database.VehiclesTable
 import com.mozgobolt.feature.vehicleAssignment.data.database.VehicleAssignmentsTable
@@ -12,17 +13,17 @@ import com.mozgobolt.feature.vehicleTracking.service.H3CellIndexer
 import org.jetbrains.exposed.v1.core.ReferenceOption
 import org.jetbrains.exposed.v1.core.and
 import org.jetbrains.exposed.v1.core.dao.id.LongIdTable
+import org.jetbrains.exposed.v1.core.greater
 import org.jetbrains.exposed.v1.core.greaterEq
 import org.jetbrains.exposed.v1.core.isNotNull
 import org.jetbrains.exposed.v1.core.isNull
 import org.jetbrains.exposed.v1.core.lessEq
 import org.jetbrains.exposed.v1.core.or
-import org.jetbrains.exposed.v1.javatime.timestamp
 import java.math.BigDecimal
 
 data object VehicleLocationsTable : LongIdTable("vehicle_locations") {
     val vehicleId =
-        integer("vehicle_id").references(
+        long("vehicle_id").references(
             VehiclesTable.id,
             onDelete = ReferenceOption.CASCADE,
             onUpdate = ReferenceOption.RESTRICT,
@@ -30,7 +31,7 @@ data object VehicleLocationsTable : LongIdTable("vehicle_locations") {
 
     // The V1 user-delete trigger removes assigned rows and nulls only unassigned history.
     val vendorUserId =
-        integer("vendor_user_id")
+        long("vendor_user_id")
             .references(
                 UsersTable.id,
                 onDelete = ReferenceOption.NO_ACTION,
@@ -40,10 +41,14 @@ data object VehicleLocationsTable : LongIdTable("vehicle_locations") {
     // Which driving session this point was recorded during — backs VehicleLocationRepositoryI's
     // retention purge, which scopes its 30-day cutoff to a session's ended_at, not each row's own
     // recordedAt.
-    val assignmentId = integer("assignment_id").nullable()
+    val assignmentId = long("assignment_id").nullable()
+
     val latitude = decimal("latitude", 9, 6)
     val longitude = decimal("longitude", 9, 6)
-    val recordedAt = timestamp("recorded_at")
+    val recordedAt = timestamptz("recorded_at")
+
+    val receivedAt = timestamptz("received_at")
+    val locationSequence = long("location_sequence").default(0)
 
     // Persist the ingestion-time H3 cell so a future historical proximity query can index it
     // without recomputing every stored coordinate.
@@ -61,6 +66,9 @@ data object VehicleLocationsTable : LongIdTable("vehicle_locations") {
         }
         check("vehicle_locations_assignment_vendor_required_check") {
             assignmentId.isNull() or vendorUserId.isNotNull()
+        }
+        check("vehicle_locations_sequence_nonnegative_check") {
+            locationSequence greaterEq 0
         }
         foreignKey(
             assignmentId to VehicleAssignmentsTable.id,
@@ -80,6 +88,19 @@ data object VehicleLocationsTable : LongIdTable("vehicle_locations") {
             assignmentId,
             recordedAt,
             filterCondition = { assignmentId.isNotNull() },
+        )
+        index(
+            "vehicle_locations_assignment_received_sequence_idx",
+            false,
+            assignmentId,
+            receivedAt,
+            locationSequence,
+            filterCondition = { assignmentId.isNotNull() },
+        )
+        uniqueIndex(
+            assignmentId,
+            locationSequence,
+            filterCondition = { assignmentId.isNotNull() and (locationSequence greater 0L) },
         )
     }
 }

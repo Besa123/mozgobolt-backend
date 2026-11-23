@@ -16,6 +16,50 @@ import kotlin.test.fail
 
 class UserServiceLogoutTest {
     @Test
+    fun `logging out another login session does not end the starter session shift`() {
+        runBlocking {
+            val harness = newHarness()
+            val user = harness.repository.seedVerifiedUser(email = "user@example.com", password = "Str0ngPass")
+            val assignment =
+                VehicleAssignment(
+                    id = 12,
+                    vehicleId = 4,
+                    vendorUserId = user.id,
+                    startedAt = java.time.Instant.parse("2026-01-01T00:00:00Z"),
+                    sessionFamilyId = "starter-session",
+                )
+            harness.assignmentTerminator.activeAssignment = assignment
+
+            harness.sessionService.logoutUser(user.id, familyId = "other-device-session")
+
+            assertEquals(assignment, harness.assignmentTerminator.activeAssignment)
+            assertEquals(emptyList(), harness.assignmentTerminator.notifiedAssignments)
+        }
+    }
+
+    @Test
+    fun `logging out the shift starter ends that session shift`() {
+        runBlocking {
+            val harness = newHarness()
+            val user = harness.repository.seedVerifiedUser(email = "user@example.com", password = "Str0ngPass")
+            val assignment =
+                VehicleAssignment(
+                    id = 12,
+                    vehicleId = 4,
+                    vendorUserId = user.id,
+                    startedAt = java.time.Instant.parse("2026-01-01T00:00:00Z"),
+                    sessionFamilyId = "starter-session",
+                )
+            harness.assignmentTerminator.activeAssignment = assignment
+
+            harness.sessionService.logoutUser(user.id, familyId = "starter-session")
+
+            assertNull(harness.assignmentTerminator.activeAssignment)
+            assertEquals(listOf(assignment), harness.assignmentTerminator.notifiedAssignments)
+        }
+    }
+
+    @Test
     fun `logging out revokes only the presented refresh token`() {
         runBlocking {
             val harness = newHarness()
@@ -136,6 +180,8 @@ class UserServiceLogoutTest {
                     userRepository = harness.repository,
                     passwordService = passwordService,
                     vehicleAssignmentSessionTerminator = harness.assignmentTerminator,
+                    accountDeletionSyncChangePlanner = { emptyList() },
+                    syncService = harness.syncService,
                     tx = NoopTransactionalRunner(),
                 )
 

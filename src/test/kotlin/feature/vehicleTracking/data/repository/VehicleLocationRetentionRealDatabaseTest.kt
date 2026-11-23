@@ -5,8 +5,10 @@
 package com.mozgobolt.feature.vehicleTracking.data.repository
 
 import com.mozgobolt.core.skipIfNoDocker
+import com.mozgobolt.core.utility.ApplicationBackgroundScope
 import com.mozgobolt.feature.vehicleTracking.VehicleTrackingTestHarness
 import com.mozgobolt.feature.vehicleTracking.service.LOCATION_RETENTION_PERIOD
+import com.mozgobolt.feature.vehicleTracking.service.VehicleLocationRetentionPurger
 import com.mozgobolt.feature.vehicleTracking.withRealVehicleTrackingDatabase
 import java.time.Instant
 import kotlin.test.Test
@@ -23,6 +25,58 @@ import kotlin.time.toJavaDuration
  */
 class VehicleLocationRetentionRealDatabaseTest {
     private fun VehicleTrackingTestHarness.now() = Instant.now()
+
+    @Test
+    fun `retention purger clears expired history and staged points together`() {
+        skipIfNoDocker()
+
+        withRealVehicleTrackingDatabase { harness ->
+            val databaseNow = harness.tx.transactional { harness.historyOutboxRepository.currentDatabaseTime() }
+            val vehicleId = harness.seedVehicle()
+            val endedAt = databaseNow.minus((LOCATION_RETENTION_PERIOD + 1.days).toJavaDuration())
+            val assignmentId = harness.seedEndedAssignment(vehicleId, endedAt)
+            harness.seedLocation(vehicleId, assignmentId, endedAt)
+            harness.seedHistoryOutboxPoints(vehicleId, assignmentId, endedAt)
+
+            val purger =
+                VehicleLocationRetentionPurger(
+                    repository = harness.locationRepository,
+                    outbox = harness.historyOutboxRepository,
+                    tx = harness.tx,
+                    backgroundScope = ApplicationBackgroundScope(),
+                )
+
+            assertEquals(2, purger.purge())
+            assertEquals(0, harness.countLocationsForAssignment(assignmentId))
+            assertEquals(0, harness.countHistoryOutboxPointsForAssignment(assignmentId))
+        }
+    }
+
+    @Test
+    fun `retention purger preserves staged points for active assignments`() {
+        skipIfNoDocker()
+
+        withRealVehicleTrackingDatabase { harness ->
+            val databaseNow = harness.tx.transactional { harness.historyOutboxRepository.currentDatabaseTime() }
+            val vehicleId = harness.seedVehicle()
+            val startedAt = databaseNow.minus((LOCATION_RETENTION_PERIOD * 2).toJavaDuration())
+            val assignmentId = harness.seedActiveAssignment(vehicleId, startedAt)
+            harness.seedLocation(vehicleId, assignmentId, startedAt)
+            harness.seedHistoryOutboxPoints(vehicleId, assignmentId, startedAt)
+
+            val purger =
+                VehicleLocationRetentionPurger(
+                    repository = harness.locationRepository,
+                    outbox = harness.historyOutboxRepository,
+                    tx = harness.tx,
+                    backgroundScope = ApplicationBackgroundScope(),
+                )
+
+            assertEquals(0, purger.purge())
+            assertEquals(1, harness.countLocationsForAssignment(assignmentId))
+            assertEquals(1, harness.countHistoryOutboxPointsForAssignment(assignmentId))
+        }
+    }
 
     @Test
     fun `a session that ended well past the retention window has its points purged`() {

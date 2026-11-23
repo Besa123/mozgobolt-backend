@@ -10,10 +10,12 @@ import com.mozgobolt.core.utility.functions.runSuspendCatching
 import com.mozgobolt.feature.company.data.repository.CompanyRepositoryI
 import com.mozgobolt.feature.company.domain.model.CompanyConstraints
 import com.mozgobolt.feature.sync.SyncTestHarness
+import com.mozgobolt.feature.sync.data.database.SyncEventsTable
 import com.mozgobolt.feature.sync.data.repository.SYNC_USER_LOCK_NAMESPACE
 import com.mozgobolt.feature.sync.domain.model.SyncChange
 import com.mozgobolt.feature.sync.domain.model.SyncEntityType
 import com.mozgobolt.feature.sync.domain.model.SyncOperation
+import com.mozgobolt.feature.sync.routing.dto.response.toResponseDto
 import com.mozgobolt.feature.sync.withRealSyncDatabase
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
@@ -21,13 +23,17 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withTimeout
-import org.jetbrains.exposed.v1.core.IntegerColumnType
+import org.jetbrains.exposed.v1.core.LongColumnType
+import org.jetbrains.exposed.v1.core.VarCharColumnType
 import org.jetbrains.exposed.v1.core.statements.StatementType
+import org.jetbrains.exposed.v1.jdbc.insert
 import org.jetbrains.exposed.v1.jdbc.transactions.TransactionManager
 import java.sql.SQLException
+import java.time.Instant
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
+import kotlin.test.assertFalse
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
 import kotlin.time.Duration.Companion.milliseconds
@@ -46,9 +52,38 @@ class SyncServiceTest {
             assertEquals(1, page.events.size)
             val event = page.events.first()
             assertEquals(SyncEntityType.COMPANY, event.entityType)
-            assertEquals(42, event.entityId)
+            assertEquals(42L, event.entityId)
             assertEquals(SyncOperation.UPSERT, event.operation)
             assertEquals(page.nextCursor, event.id)
+        }
+    }
+
+    @Test
+    fun `unknown persisted event names are returned and do not get skipped by the cursor`() {
+        skipIfNoDocker()
+
+        withRealSyncDatabase { harness ->
+            val eventId =
+                harness.tx.transactional {
+                    SyncEventsTable.insert {
+                        it[SyncEventsTable.userId] = 1
+                        it[SyncEventsTable.entityType] = "FUTURE_ENTITY"
+                        it[SyncEventsTable.entityId] = 42
+                        it[SyncEventsTable.operation] = "FUTURE_OP"
+                        it[SyncEventsTable.occurredAt] = Instant.now()
+                    }[SyncEventsTable.id]
+                }
+
+            val page = harness.service.changesSince(userId = 1, cursor = 0, limit = null)
+
+            assertNull(page.events.single().entityType)
+            assertNull(page.events.single().operation)
+            assertEquals(listOf("FUTURE_ENTITY"), page.events.map { it.entityTypeName })
+            assertEquals(listOf("FUTURE_OP"), page.events.map { it.operationName })
+            assertEquals(eventId, page.nextCursor)
+            val responseEvent = page.toResponseDto().events.single()
+            assertEquals("FUTURE_ENTITY", responseEvent.entityType)
+            assertEquals("FUTURE_OP", responseEvent.operation)
         }
     }
 
@@ -69,8 +104,8 @@ class SyncServiceTest {
             val userOne = harness.service.changesSince(userId = 1, cursor = 0, limit = null)
             val userTwo = harness.service.changesSince(userId = 2, cursor = 0, limit = null)
 
-            assertEquals(listOf(10, 11), userOne.events.map { it.entityId })
-            assertEquals(listOf(20, 21), userTwo.events.map { it.entityId })
+            assertEquals(listOf(10L, 11L), userOne.events.map { it.entityId })
+            assertEquals(listOf(20L, 21L), userTwo.events.map { it.entityId })
             assertTrue(userOne.events.last().id < userTwo.events.first().id)
         }
     }
@@ -84,7 +119,7 @@ class SyncServiceTest {
                 harness.service.recordChanges(
                     listOf(
                         SyncChange(1, SyncEntityType.VEHICLE, 10, SyncOperation.UPSERT),
-                        SyncChange(Int.MAX_VALUE, SyncEntityType.VEHICLE, 20, SyncOperation.UPSERT),
+                        SyncChange(Long.MAX_VALUE, SyncEntityType.VEHICLE, 20, SyncOperation.UPSERT),
                     ),
                 )
             }
@@ -148,7 +183,7 @@ class SyncServiceTest {
             val secondPage = harness.service.changesSince(userId = 1, cursor = firstPage.nextCursor, limit = null)
 
             assertEquals(1, secondPage.events.size)
-            assertEquals(2, secondPage.events.first().entityId)
+            assertEquals(2L, secondPage.events.first().entityId)
         }
     }
 
@@ -202,7 +237,7 @@ class SyncServiceTest {
                 second.await()
 
                 val page = harness.service.changesSince(userId = 1, cursor = firstId - 1, limit = 10)
-                assertEquals(listOf(1, 2), page.events.map { it.entityId })
+                assertEquals(listOf(1L, 2L), page.events.map { it.entityId })
                 assertEquals(page.events.last().id, page.nextCursor)
             }
         }
@@ -257,7 +292,7 @@ class SyncServiceTest {
                     second.await()
 
                     val page = harness.service.changesSince(userId = 1, cursor = 0, limit = 10)
-                    assertEquals(listOf(2), page.events.map { it.entityId })
+                    assertEquals(listOf(2L), page.events.map { it.entityId })
                     assertTrue(page.events.single().id > failedEventId, "rolled-back sequence values may leave gaps")
                     assertEquals(page.events.single().id, page.nextCursor)
                 } finally {
@@ -273,7 +308,7 @@ class SyncServiceTest {
 
         withRealSyncDatabase { harness ->
             val companyRepository = CompanyRepositoryI()
-            var companyId: Int? = null
+            var companyId: Long? = null
 
             assertFailsWith<IllegalStateException> {
                 harness.tx.transactional {
@@ -311,11 +346,11 @@ class SyncServiceTest {
             val page = harness.service.changesSince(userId = 1, cursor = 0, limit = null)
 
             assertEquals(1, page.events.size)
-            assertEquals(1, page.events.first().userId)
+            assertEquals(1L, page.events.first().userId)
         }
     }
 
-    private suspend fun SyncTestHarness.awaitWaitingForUserSyncLock(userId: Int) {
+    private suspend fun SyncTestHarness.awaitWaitingForUserSyncLock(userId: Long) {
         withTimeout(5.seconds) {
             while (!tx.transactional { isWaitingForUserSyncLock(userId) }) {
                 delay(10.milliseconds)
@@ -323,7 +358,7 @@ class SyncServiceTest {
         }
     }
 
-    private suspend fun SyncTestHarness.isWaitingForUserSyncLock(userId: Int): Boolean =
+    private suspend fun SyncTestHarness.isWaitingForUserSyncLock(userId: Long): Boolean =
         tx.transactional {
             val isWaiting =
                 TransactionManager.current().exec(
@@ -332,17 +367,20 @@ class SyncServiceTest {
                             |SELECT EXISTS (
                             |    SELECT 1
                             |    FROM pg_locks
+                            |    CROSS JOIN LATERAL (
+                            |        SELECT hashtextextended(?::text, ?::bigint) AS lock_key
+                            |    ) k
                             |    WHERE locktype = 'advisory'
-                            |      AND classid = ?::oid
-                            |      AND objid = ?::oid
-                            |      AND objsubid = 2
+                            |      AND objsubid = 1
+                            |      AND classid = ((k.lock_key >> 32) & x'ffffffff'::bigint)::oid
+                            |      AND objid = (k.lock_key & x'ffffffff'::bigint)::oid
                             |      AND NOT granted
                             |)
                         """.trimMargin(),
                     args =
                         listOf(
-                            IntegerColumnType() to SYNC_USER_LOCK_NAMESPACE,
-                            IntegerColumnType() to userId,
+                            VarCharColumnType() to "sync_events:$userId",
+                            LongColumnType() to SYNC_USER_LOCK_NAMESPACE,
                         ),
                     explicitStatementType = StatementType.SELECT,
                 ) { resultSet ->
@@ -400,7 +438,7 @@ class SyncServiceTest {
             // twice. Collapsing redundant pointers to the same entity is a client-side
             // optimization, if the client wants one; the backend never re-derives it (backend
             // does persistence and correctness only, never sort/group/format).
-            assertEquals(listOf(10, 20, 30, 30, 31), page.events.map { it.entityId })
+            assertEquals(listOf(10L, 20L, 30L, 30L, 31L), page.events.map { it.entityId })
             assertEquals(page.nextCursor, page.events.last().id)
 
             // The device is now caught up; calling again with its new cursor gets nothing new.
@@ -423,20 +461,28 @@ class SyncServiceTest {
             harness.service.recordChange(1, SyncEntityType.VEHICLE, 14, SyncOperation.UPSERT)
 
             val first = harness.service.changesSince(userId = 1, cursor = 0, limit = 2)
-            assertEquals(listOf(10, 11), first.events.map { it.entityId })
+            assertEquals(listOf(10L, 11L), first.events.map { it.entityId })
             assertEquals(first.events.last().id, first.nextCursor)
+            assertTrue(first.hasMore)
 
             val second = harness.service.changesSince(userId = 1, cursor = first.nextCursor, limit = 2)
-            assertEquals(listOf(12, 13), second.events.map { it.entityId })
+            assertEquals(listOf(12L, 13L), second.events.map { it.entityId })
             assertEquals(second.events.last().id, second.nextCursor)
+            assertTrue(second.hasMore)
 
             val final = harness.service.changesSince(userId = 1, cursor = second.nextCursor, limit = 2)
-            assertEquals(listOf(14), final.events.map { it.entityId })
+            assertEquals(listOf(14L), final.events.map { it.entityId })
             assertEquals(final.events.last().id, final.nextCursor)
+            assertFalse(final.hasMore)
 
             val caughtUp = harness.service.changesSince(userId = 1, cursor = final.nextCursor, limit = 2)
             assertTrue(caughtUp.events.isEmpty())
             assertEquals(final.nextCursor, caughtUp.nextCursor)
+            assertFalse(caughtUp.hasMore)
+
+            val exactBoundary = harness.service.changesSince(userId = 1, cursor = 0, limit = 5)
+            assertEquals(5, exactBoundary.events.size)
+            assertFalse(exactBoundary.hasMore)
         }
     }
 
@@ -452,7 +498,9 @@ class SyncServiceTest {
             val negativeLimit = harness.service.changesSince(userId = 1, cursor = 0, limit = -100)
 
             assertEquals(1, zeroLimit.events.size)
+            assertTrue(zeroLimit.hasMore)
             assertEquals(1, negativeLimit.events.size)
+            assertTrue(negativeLimit.hasMore)
         }
     }
 }

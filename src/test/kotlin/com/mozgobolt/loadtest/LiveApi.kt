@@ -10,8 +10,8 @@ import com.mozgobolt.feature.vehicleTracking.domain.model.GeoPoint
 import com.mozgobolt.feature.vehicleTracking.domain.model.TelemetryPoint
 import com.mozgobolt.feature.vehicleTracking.routing.dto.request.TelemetryBatchRequestDto
 import com.mozgobolt.feature.vehicleTracking.routing.dto.request.TelemetryPointDto
+import com.mozgobolt.feature.vehicleTracking.routing.dto.response.VehicleLocationBatchResponseDto
 import com.mozgobolt.feature.vehicleTracking.routing.dto.response.VehicleLocationResponseDto
-import com.mozgobolt.feature.vehicleTracking.routing.dto.response.VehicleOfflineResponseDto
 import io.ktor.client.HttpClient
 import io.ktor.client.engine.cio.CIO
 import io.ktor.client.plugins.HttpTimeout
@@ -46,8 +46,8 @@ private val REQUEST_TIMEOUT = 15.seconds
 private val STREAM_SILENCE_TIMEOUT = 45.seconds
 private const val MAX_CONNECTIONS = 4_000
 
-private const val EVENT_LOCATION = "location"
-private const val EVENT_OFFLINE = "offline"
+private const val EVENT_SNAPSHOT = "snapshot"
+private const val EVENT_UPDATES = "updates"
 private const val EVENT_RECONNECT = "reconnect"
 private const val EVENT_ERROR = "error"
 
@@ -68,6 +68,16 @@ internal fun newLoadHttpClient(): HttpClient =
         install(SSE)
     }
 
+internal interface LiveFeedApi {
+    val nodeName: String
+
+    fun liveFeed(
+        buyer: BuyerAccount,
+        center: GeoPoint,
+        radiusKm: Double,
+    ): Flow<LiveFeedEvent>
+}
+
 /**
  * The HTTP surface the workload drives: public login, vendor telemetry, buyer live map. Request
  * timings go to [sink]; everything else is returned to the caller.
@@ -76,8 +86,8 @@ internal class LiveApi(
     private val http: HttpClient,
     private val baseUrl: String,
     private val sink: ObservationSink,
-    val nodeName: String = "node-a",
-) {
+    override val nodeName: String = "node-a",
+) : LiveFeedApi {
     suspend fun health(): Int = executeAndRecordTiming("health") { url("$baseUrl/health") }
 
     suspend fun readiness(): Int = executeAndRecordTiming("ready") { url("$baseUrl/ready") }
@@ -87,7 +97,7 @@ internal class LiveApi(
         idempotencyKey: String,
         points: List<TelemetryPoint>,
     ): Int =
-        executeAndRecordTiming("telemetry.post", method = HttpMethod.Post) {
+        executeAndRecordTiming(TELEMETRY_POST, method = HttpMethod.Post) {
             url("$baseUrl$API_PREFIX/vehicle-tracking/telemetry")
             bearerAuth(vendor.credentials.accessToken)
             header("Idempotency-Key", idempotencyKey)
@@ -113,7 +123,7 @@ internal class LiveApi(
      * or dropped connection becomes a terminal [LiveFeedEvent.Rejected] / [LiveFeedEvent.Closed],
      * and cancelling the collector closes the connection.
      */
-    fun liveFeed(
+    override fun liveFeed(
         buyer: BuyerAccount,
         center: GeoPoint,
         radiusKm: Double,
@@ -136,7 +146,7 @@ internal class LiveApi(
                 },
             ) {
                 emit(LiveFeedEvent.Connected(started.elapsedNow()))
-                incoming.collect { emit(it.toLiveFeedEvent()) }
+                incoming.collect { event -> event.toLiveFeedEvents().forEach { emit(it) } }
             }
         }.catch { failure ->
             emit(
@@ -166,11 +176,13 @@ internal class LiveApi(
                         request()
                     }.status.value
             }.getOrElse { TRANSPORT_FAILURE }
-        sink.record(Observation.RequestCompleted(metricName, status, started.elapsedNow()))
+        sink.record(Observation.RequestCompleted(metricName, status, started.elapsedNow(), nodeName))
         return status
     }
 
     companion object {
+        const val TELEMETRY_POST = "telemetry.post"
+
         /** Recorded instead of an HTTP status when no response arrived (timeout, refused or reset connection). */
         const val TRANSPORT_FAILURE = 0
     }
@@ -181,30 +193,44 @@ private fun List<TelemetryPoint>.toRequestDto() =
         points = map { TelemetryPointDto(it.latitude, it.longitude, it.recordedAt.toString()) },
     )
 
-private fun ServerSentEvent.toLiveFeedEvent(): LiveFeedEvent =
+private fun ServerSentEvent.toLiveFeedEvents(): List<LiveFeedEvent> =
     runCatching {
         when (event) {
-            EVENT_LOCATION -> {
-                val dto = Json.decodeFromString<VehicleLocationResponseDto>(requireNotNull(data))
-                LiveFeedEvent.Location(
-                    VehicleFix(dto.vehicleId, GeoPoint(dto.latitude, dto.longitude), Instant.parse(dto.recordedAt)),
-                )
+            EVENT_SNAPSHOT -> {
+                listOf(LiveFeedEvent.Snapshot) +
+                    Json.decodeFromString<VehicleLocationBatchResponseDto>(requireNotNull(data)).toLiveFeedEvents()
             }
 
-            EVENT_OFFLINE -> {
-                LiveFeedEvent.Offline(Json.decodeFromString<VehicleOfflineResponseDto>(requireNotNull(data)).vehicleId)
+            EVENT_UPDATES -> {
+                Json.decodeFromString<VehicleLocationBatchResponseDto>(requireNotNull(data)).toLiveFeedEvents()
             }
 
             EVENT_RECONNECT -> {
-                LiveFeedEvent.Reconnect
+                listOf(LiveFeedEvent.Reconnect)
             }
 
             EVENT_ERROR -> {
-                LiveFeedEvent.ServerError(data)
+                listOf(LiveFeedEvent.ServerError(data))
             }
 
             else -> {
-                LiveFeedEvent.Malformed(event, "unexpected event name")
+                listOf(LiveFeedEvent.Malformed(event, "unexpected event name"))
             }
         }
-    }.getOrElse { failure -> LiveFeedEvent.Malformed(event, failure.javaClass.simpleName) }
+    }.getOrElse { failure -> listOf(LiveFeedEvent.Malformed(event, failure.javaClass.simpleName)) }
+
+private fun VehicleLocationBatchResponseDto.toLiveFeedEvents(): List<LiveFeedEvent> =
+    buildList {
+        positions.forEach { dto ->
+            add(
+                LiveFeedEvent.Location(
+                    VehicleFix(
+                        dto.vehicleId,
+                        GeoPoint(dto.latitude, dto.longitude),
+                        Instant.parse(dto.recordedAt),
+                    ),
+                ),
+            )
+        }
+        offlineVehicleIds.forEach { add(LiveFeedEvent.Offline(it)) }
+    }

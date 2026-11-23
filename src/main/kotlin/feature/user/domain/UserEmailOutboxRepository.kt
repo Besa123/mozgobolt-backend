@@ -10,9 +10,12 @@ import java.time.Instant
 
 /** Transactional persistence operations for queued verification and password-reset emails. */
 interface UserEmailOutboxRepository {
+    /** Returns the authoritative database time; call within the transaction that evaluates outbox state. */
+    suspend fun currentDatabaseTime(): Instant
+
     /** Call within the transaction that creates the corresponding verification/reset token. */
     suspend fun enqueue(
-        userId: Int,
+        userId: Long,
         type: UserEmailType,
         tokenHash: String,
         rawToken: String,
@@ -21,7 +24,7 @@ interface UserEmailOutboxRepository {
 
     /** Removes pending messages for tokens that the same transaction is superseding or consuming. */
     suspend fun cancelPending(
-        userId: Int,
+        userId: Long,
         type: UserEmailType,
     )
 

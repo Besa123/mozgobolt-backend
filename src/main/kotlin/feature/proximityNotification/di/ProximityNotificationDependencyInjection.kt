@@ -12,6 +12,7 @@ import com.mozgobolt.feature.proximityNotification.domain.ProximityAlertCandidat
 import com.mozgobolt.feature.proximityNotification.domain.ProximityAlertService
 import com.mozgobolt.feature.proximityNotification.domain.ProximityNotificationRepository
 import com.mozgobolt.feature.proximityNotification.service.ProximityAlertServiceI
+import com.mozgobolt.feature.vehicleTracking.domain.VehicleTrackingMetrics
 import io.ktor.server.application.Application
 import io.ktor.server.plugins.di.dependencies
 import io.ktor.server.plugins.di.provide
@@ -27,6 +28,7 @@ fun Application.configureProximityNotificationDependencyInjection() {
                 proximityNotificationRepository = resolve<ProximityNotificationRepository>(),
                 deviceInstallationService = resolve<DeviceInstallationService>(),
                 tx = resolve<TransactionalRunner>(),
+                metrics = resolve<VehicleTrackingMetrics>(),
             )
         }
     }

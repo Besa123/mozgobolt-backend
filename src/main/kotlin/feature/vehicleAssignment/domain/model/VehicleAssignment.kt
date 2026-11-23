@@ -7,13 +7,14 @@ package com.mozgobolt.feature.vehicleAssignment.domain.model
 import java.time.Instant
 
 data class VehicleAssignment(
-    val id: Int,
-    val vehicleId: Int,
-    val vendorUserId: Int,
+    val id: Long,
+    val vehicleId: Long,
+    val vendorUserId: Long,
     val startedAt: Instant,
     val endedAt: Instant? = null,
     val locationSharingConsentedAt: Instant? = null,
     val lastTelemetryAt: Instant? = null,
+    val sessionFamilyId: String? = null,
 ) {
     val isActive: Boolean
         get() = endedAt == null

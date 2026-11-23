@@ -11,21 +11,25 @@ import com.mozgobolt.feature.user.data.database.RefreshTokensTable
 import com.mozgobolt.feature.user.domain.model.TokenValidationResult
 import com.mozgobolt.feature.user.domain.model.UserContactInfo
 import com.mozgobolt.feature.user.domain.model.UserRole
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.withTimeout
+import org.jetbrains.exposed.v1.core.eq
 import org.jetbrains.exposed.v1.jdbc.selectAll
 import java.time.Instant
 import java.util.concurrent.CyclicBarrier
 import java.util.concurrent.TimeUnit
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertIs
 import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
-import kotlin.time.Duration.Companion.seconds
 
 class UserRepositoryRealDatabaseTest {
     @Test
@@ -46,12 +50,14 @@ class UserRepositoryRealDatabaseTest {
                     userId = 1,
                     token = "expired-family-token",
                     familyId = "expired-family",
+                    tokenExpiresAt = now.minusSeconds(1),
                     familyExpiresAt = now.minusSeconds(1),
                 )
                 repository.saveRefreshToken(
                     userId = 1,
                     token = "active-family-token",
                     familyId = "active-family",
+                    tokenExpiresAt = now.plusSeconds(60),
                     familyExpiresAt = now.plusSeconds(60),
                 )
             }
@@ -89,7 +95,11 @@ class UserRepositoryRealDatabaseTest {
                     messengerVisible = false,
                 )
 
-            assertFalse(tx.transactional { repository.updateContactInfo(userId = -1, contactInfo = contactInfo) })
+            assertFalse(
+                tx.transactional {
+                    repository.updateContactInfo(userId = -1, contactInfo = contactInfo, expectedVersion = 1L)
+                },
+            )
             assertEquals(before, tx.transactional { repository.findUserById(1) })
         }
     }
@@ -134,7 +144,7 @@ class UserRepositoryRealDatabaseTest {
 
             tx.transactional {
                 assertEquals("test-user-1@example.com", repository.findUser("test-user-1@example.com")?.email)
-                assertEquals(1, repository.findUserById(1)?.id)
+                assertEquals(1L, repository.findUserById(1)?.id)
                 assertNull(repository.findUser("missing@example.com"))
                 assertNull(repository.findUserById(-1))
 
@@ -171,23 +181,48 @@ class UserRepositoryRealDatabaseTest {
 
         withRealDatabase { _, tx ->
             val repository = UserRepositoryI()
-            val expiredRepository = UserRepositoryI(refreshTokenExpiration = -1.seconds)
 
             tx.transactional {
-                val familyExpiresAt =
-                    repository.saveRefreshToken(
-                        userId = 1,
-                        token = "fresh-token",
-                        familyId = "fresh-family",
-                    )
+                val now = repository.currentDatabaseTime()
+                val familyExpiresAt = now.plusSeconds(3600)
+                repository.saveRefreshToken(
+                    userId = 1,
+                    token = "fresh-token",
+                    familyId = "fresh-family",
+                    tokenExpiresAt = familyExpiresAt,
+                    familyExpiresAt = familyExpiresAt,
+                )
 
-                assertTrue(repository.isTokenFamilyActive(1, "fresh-family", Instant.now()))
+                assertInstantMatchesPostgresPrecision(
+                    familyExpiresAt,
+                    assertNotNull(
+                        repository.activeTokenFamilyExpiresAt(
+                            1,
+                            "fresh-family",
+                            repository.currentDatabaseTime(),
+                        ),
+                    ),
+                )
+                val persistedRow =
+                    RefreshTokensTable
+                        .selectAll()
+                        .where { RefreshTokensTable.token eq "fresh-token" }
+                        .single()
+                assertEquals(familyExpiresAt, persistedRow[RefreshTokensTable.expiresAt])
+                assertEquals(familyExpiresAt, persistedRow[RefreshTokensTable.familyExpiresAt])
+
                 val validation =
                     repository.validateAndRevokeRefreshToken(userId = 1, token = "fresh-token")
                 val valid = assertIs<TokenValidationResult.Valid>(validation)
                 assertEquals("fresh-family", valid.familyId)
                 assertInstantMatchesPostgresPrecision(familyExpiresAt, valid.familyExpiresAt)
-                assertFalse(repository.isTokenFamilyActive(1, "fresh-family", Instant.now()))
+                assertNull(
+                    repository.activeTokenFamilyExpiresAt(
+                        1,
+                        "fresh-family",
+                        repository.currentDatabaseTime(),
+                    ),
+                )
                 assertEquals(
                     TokenValidationResult.AlreadyRevoked("fresh-family"),
                     repository.validateAndRevokeRefreshToken(userId = 1, token = "fresh-token"),
@@ -201,14 +236,45 @@ class UserRepositoryRealDatabaseTest {
                     repository.validateAndRevokeRefreshToken(userId = 1, token = "missing-token"),
                 )
 
-                expiredRepository.saveRefreshToken(
+                val expiredAt = repository.currentDatabaseTime().minusSeconds(1)
+                repository.saveRefreshToken(
                     userId = 1,
                     token = "expired-token",
                     familyId = "expired-family",
+                    tokenExpiresAt = expiredAt,
+                    familyExpiresAt = expiredAt.plusSeconds(60),
                 )
                 assertEquals(
                     TokenValidationResult.NotFound,
-                    expiredRepository.validateAndRevokeRefreshToken(userId = 1, token = "expired-token"),
+                    repository.validateAndRevokeRefreshToken(userId = 1, token = "expired-token"),
+                )
+            }
+        }
+    }
+
+    @Test
+    fun `refresh token cannot expire after its family`() {
+        skipIfNoDocker()
+
+        withRealDatabase { _, tx ->
+            val repository = UserRepositoryI()
+            tx.transactional {
+                val now = repository.currentDatabaseTime()
+                assertFailsWith<IllegalArgumentException> {
+                    repository.saveRefreshToken(
+                        userId = 1,
+                        token = "outliving-family-token",
+                        familyId = "family-expiry-invariant",
+                        tokenExpiresAt = now.plusSeconds(120),
+                        familyExpiresAt = now.plusSeconds(60),
+                    )
+                }
+                assertEquals(
+                    0L,
+                    RefreshTokensTable
+                        .selectAll()
+                        .where { RefreshTokensTable.token eq "outliving-family-token" }
+                        .count(),
                 )
             }
         }
@@ -222,16 +288,43 @@ class UserRepositoryRealDatabaseTest {
             val repository = UserRepositoryI()
 
             tx.transactional {
-                repository.saveRefreshToken(userId = 1, token = "family-user-one", familyId = "shared-family")
-                repository.saveRefreshToken(userId = 2, token = "family-user-two", familyId = "shared-family")
-                repository.saveRefreshToken(userId = 1, token = "specific-token", familyId = "specific-family")
-                repository.saveRefreshToken(userId = 1, token = "user-token", familyId = "user-family")
-                val otherFamilyExpiresAt =
-                    repository.saveRefreshToken(
-                        userId = 2,
-                        token = "unrelated-user-token",
-                        familyId = "other-family",
-                    )
+                val familyExpiresAt = repository.currentDatabaseTime().plusSeconds(3600)
+                repository.saveRefreshToken(
+                    userId = 1,
+                    token = "family-user-one",
+                    familyId = "shared-family",
+                    tokenExpiresAt = familyExpiresAt,
+                    familyExpiresAt = familyExpiresAt,
+                )
+                repository.saveRefreshToken(
+                    userId = 2,
+                    token = "family-user-two",
+                    familyId = "shared-family",
+                    tokenExpiresAt = familyExpiresAt,
+                    familyExpiresAt = familyExpiresAt,
+                )
+                repository.saveRefreshToken(
+                    userId = 1,
+                    token = "specific-token",
+                    familyId = "specific-family",
+                    tokenExpiresAt = familyExpiresAt,
+                    familyExpiresAt = familyExpiresAt,
+                )
+                repository.saveRefreshToken(
+                    userId = 1,
+                    token = "user-token",
+                    familyId = "user-family",
+                    tokenExpiresAt = familyExpiresAt,
+                    familyExpiresAt = familyExpiresAt,
+                )
+                val otherFamilyExpiresAt = familyExpiresAt
+                repository.saveRefreshToken(
+                    userId = 2,
+                    token = "unrelated-user-token",
+                    familyId = "other-family",
+                    tokenExpiresAt = otherFamilyExpiresAt,
+                    familyExpiresAt = otherFamilyExpiresAt,
+                )
 
                 repository.revokeTokenFamily("shared-family")
                 repository.revokeSpecificRefreshToken(userId = 1, token = "specific-token")
@@ -316,6 +409,65 @@ class UserRepositoryRealDatabaseTest {
     }
 
     @Test
+    fun `findUserByEmailForUpdate locks case-insensitively and updateLoginFailureState persists explicit state`() {
+        skipIfNoDocker()
+
+        withRealDatabase { _, tx ->
+            val repository = UserRepositoryI()
+            val lockUntil = Instant.parse("2030-01-01T00:00:00Z")
+
+            tx.transactional {
+                assertNull(repository.findUserByEmailForUpdate("missing@example.com"))
+                repository.updateLoginFailureState(userId = 1, failedAttempts = 4, lockedUntil = null)
+                val updated = assertNotNull(repository.findUserById(1))
+                assertEquals(4, updated.failedLoginAttempts)
+                assertNull(updated.lockedUntil)
+            }
+
+            val tx1Locked = CompletableDeferred<Unit>()
+            val tx2Started = CompletableDeferred<Unit>()
+            val releaseTx1 = CompletableDeferred<Unit>()
+            val tx2ReadAttempts =
+                coroutineScope {
+                    val tx1 =
+                        async(Dispatchers.IO) {
+                            tx.transactional {
+                                val user = assertNotNull(repository.findUserByEmailForUpdate("TEST-USER-1@EXAMPLE.COM"))
+                                assertEquals("test-user-1@example.com", user.email)
+                                tx1Locked.complete(Unit)
+                                withTimeout(10_000) { releaseTx1.await() }
+                                repository.updateLoginFailureState(
+                                    userId = user.id,
+                                    failedAttempts = 5,
+                                    lockedUntil = lockUntil,
+                                )
+                            }
+                        }
+                    val tx2 =
+                        async(Dispatchers.IO) {
+                            tx1Locked.await()
+                            tx2Started.complete(Unit)
+                            tx.transactional {
+                                assertNotNull(repository.findUserByEmailForUpdate("Test-User-1@example.com"))
+                            }
+                        }
+                    try {
+                        tx2Started.await()
+                        delay(50)
+                        assertFalse(tx2.isCompleted, "tx2 must block on the row lock held by tx1")
+                    } finally {
+                        releaseTx1.complete(Unit)
+                    }
+                    tx1.await()
+                    tx2.await()
+                }
+
+            assertEquals(5, tx2ReadAttempts.failedLoginAttempts)
+            assertEquals(lockUntil, tx2ReadAttempts.lockedUntil)
+        }
+    }
+
+    @Test
     fun `verification tokens can be found consumed invalidated and linked to email verification`() {
         skipIfNoDocker()
 
@@ -328,7 +480,7 @@ class UserRepositoryRealDatabaseTest {
                 repository.createVerificationToken(userId = 1, token = "verify-two", expiresAt = expiresAt)
 
                 val token = assertNotNull(repository.findVerificationToken("verify-one"))
-                assertEquals(1, token.userId)
+                assertEquals(1L, token.userId)
                 assertEquals(expiresAt, token.expiresAt)
                 assertFalse(token.used)
                 assertNull(repository.findVerificationToken("missing-verification-token"))
@@ -341,8 +493,13 @@ class UserRepositoryRealDatabaseTest {
             tx.transactional { repository.invalidateVerificationTokens(userId = 1) }
             assertTrue(assertNotNull(tx.transactional { repository.findVerificationToken("verify-two") }).used)
 
+            val beforeVerify = assertNotNull(tx.transactional { repository.findUserById(1) })
+            assertEquals(1L, beforeVerify.version)
+
             tx.transactional { repository.markEmailVerified(userId = 1) }
-            assertTrue(assertNotNull(tx.transactional { repository.findUserById(1) }).isEmailVerified)
+            val afterVerify = assertNotNull(tx.transactional { repository.findUserById(1) })
+            assertTrue(afterVerify.isEmailVerified)
+            assertEquals(2L, afterVerify.version)
         }
     }
 
@@ -372,11 +529,11 @@ class UserRepositoryRealDatabaseTest {
                     repository.createPasswordResetToken(userId = 1, token = "reset-two", expiresAt = expiresAt)
 
                     val token = assertNotNull(repository.findPasswordResetToken("reset-one"))
-                    assertEquals(1, token.userId)
+                    assertEquals(1L, token.userId)
                     assertEquals(expiresAt, token.expiresAt)
                     assertFalse(token.used)
                     assertNull(token.usedAt)
-                    assertTrue(token.createdAt <= Instant.now())
+                    assertTrue(token.createdAt <= repository.currentDatabaseTime())
                     assertNull(repository.findPasswordResetToken("missing-reset-token"))
 
                     token.id
@@ -394,10 +551,13 @@ class UserRepositoryRealDatabaseTest {
 
             tx.transactional {
                 repository.updatePassword(userId = 1, newPasswordHash = "new-hashed-password")
-                repository.updateContactInfo(userId = 1, contactInfo = contactInfo)
+                assertTrue(
+                    repository.updateContactInfo(userId = 1, contactInfo = contactInfo, expectedVersion = 1L),
+                )
             }
 
             val user = assertNotNull(tx.transactional { repository.findUserById(1) })
+            assertEquals(2L, user.version)
             assertEquals("new-hashed-password", user.passwordHash)
             assertEquals(contactInfo.phoneNumber, user.phoneNumber)
             assertEquals(contactInfo.phoneNumberVisible, user.phoneNumberVisible)
@@ -407,6 +567,29 @@ class UserRepositoryRealDatabaseTest {
             assertEquals(contactInfo.viberVisible, user.viberVisible)
             assertEquals(contactInfo.messengerUsername, user.messengerUsername)
             assertEquals(contactInfo.messengerVisible, user.messengerVisible)
+
+            assertFalse(
+                tx.transactional {
+                    repository.updateContactInfo(
+                        userId = 1,
+                        contactInfo = contactInfo.copy(phoneNumber = null),
+                        expectedVersion = 1L,
+                    )
+                },
+            )
+            assertEquals(contactInfo.phoneNumber, tx.transactional { repository.findUserById(1)?.phoneNumber })
+            assertTrue(
+                tx.transactional {
+                    repository.updateContactInfo(
+                        userId = 1,
+                        contactInfo = contactInfo.copy(phoneNumber = null),
+                        expectedVersion = 2L,
+                    )
+                },
+            )
+            val afterThirdUpdate = assertNotNull(tx.transactional { repository.findUserById(1) })
+            assertEquals(3L, afterThirdUpdate.version)
+            assertNull(afterThirdUpdate.phoneNumber)
         }
     }
 

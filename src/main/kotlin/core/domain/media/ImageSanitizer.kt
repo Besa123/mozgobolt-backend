@@ -5,6 +5,7 @@
 package com.mozgobolt.core.domain.media
 
 import com.mozgobolt.core.domain.AppResult
+import java.nio.file.Path
 
 /** A bounded, re-encoded image ready for safe storage and delivery. */
 @Suppress("UseDataClass")
@@ -33,6 +34,6 @@ enum class ImageSanitizationError {
 
 /** Validates image content and re-encodes accepted images into a bounded format. */
 interface ImageSanitizer {
-    /** Sanitizes [rawBytes] or returns an expected validation error. */
-    suspend fun sanitize(rawBytes: ByteArray): AppResult<SanitizedImage, ImageSanitizationError>
+    /** Sanitizes [file] or returns an expected validation error. */
+    suspend fun sanitize(file: Path): AppResult<SanitizedImage, ImageSanitizationError>
 }

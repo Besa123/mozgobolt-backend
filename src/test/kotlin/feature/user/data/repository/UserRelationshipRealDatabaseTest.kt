@@ -33,6 +33,7 @@ import org.jetbrains.exposed.v1.core.SortOrder
 import org.jetbrains.exposed.v1.core.eq
 import org.jetbrains.exposed.v1.jdbc.deleteWhere
 import org.jetbrains.exposed.v1.jdbc.insert
+import java.util.UUID
 import org.jetbrains.exposed.v1.jdbc.selectAll
 import java.sql.SQLException
 import java.time.Instant
@@ -45,11 +46,11 @@ import kotlin.test.assertTrue
 
 class UserRelationshipRealDatabaseTest {
     private data class Fixture(
-        val companyId: Int,
-        val vehicleId: Int,
-        val assignmentId: Int,
-        val deletedUserSavedLocationId: Int,
-        val retainedUserSavedLocationId: Int,
+        val companyId: Long,
+        val vehicleId: Long,
+        val assignmentId: Long,
+        val deletedUserSavedLocationId: Long,
+        val retainedUserSavedLocationId: Long,
     )
 
     @Test
@@ -83,7 +84,7 @@ class UserRelationshipRealDatabaseTest {
                 "a rejected user delete must not partially cascade owned records",
             )
             assertEquals(
-                setOf(1 to null, 1 to fixture.assignmentId, 2 to null),
+                setOf(1L to null, 1L to fixture.assignmentId, 2L to null),
                 tx.transactional {
                     VehicleLocationsTable
                         .selectAll()
@@ -111,7 +112,8 @@ class UserRelationshipRealDatabaseTest {
         val userRepository = UserRepositoryI()
         val favoriteRepository = CompanyFavoriteRepositoryI()
         val savedLocationRepository = SavedLocationRepositoryI()
-        val deviceInstallationRepository = DeviceInstallationRepositoryI()
+        val deviceInstallationRepository =
+            DeviceInstallationRepositoryI(installationHashKey = UUID.randomUUID().toString())
         val proximityNotificationRepository = ProximityNotificationRepositoryI()
         val vehicleLocationRepository = VehicleLocationRepositoryI()
         val syncRepository = SyncRepositoryI()
@@ -139,8 +141,21 @@ class UserRelationshipRealDatabaseTest {
             favoriteRepository.addIfAbsent(userId = 2, companyId = company.id)
             deviceInstallationRepository.register(1, "deleted-user-installation", DevicePlatform.ANDROID, now)
             deviceInstallationRepository.register(2, "retained-user-installation", DevicePlatform.IOS, now)
-            userRepository.saveRefreshToken(1, "deleted-user-refresh-hash", "deleted-user-family")
-            userRepository.saveRefreshToken(2, "retained-user-refresh-hash", "retained-user-family")
+            val refreshExpiry = now.plusSeconds(3600)
+            userRepository.saveRefreshToken(
+                1,
+                "deleted-user-refresh-hash",
+                "deleted-user-family",
+                tokenExpiresAt = refreshExpiry,
+                familyExpiresAt = refreshExpiry,
+            )
+            userRepository.saveRefreshToken(
+                2,
+                "retained-user-refresh-hash",
+                "retained-user-family",
+                tokenExpiresAt = refreshExpiry,
+                familyExpiresAt = refreshExpiry,
+            )
             userRepository.createVerificationToken(1, "deleted-user-verification", now.plusSeconds(60))
             userRepository.createPasswordResetToken(1, "deleted-user-reset", now.plusSeconds(60))
 
@@ -164,7 +179,7 @@ class UserRelationshipRealDatabaseTest {
                 attemptedAt = now,
             )
 
-            listOf(1, 2).forEach { buyerUserId ->
+            listOf(1L, 2L).forEach { buyerUserId ->
                 VehiclePingsTable.insert {
                     it[VehiclePingsTable.vehicleId] = vehicle.id
                     it[VehiclePingsTable.buyerUserId] = buyerUserId
@@ -200,7 +215,8 @@ class UserRelationshipRealDatabaseTest {
         val assignmentRepository = VehicleAssignmentRepositoryI()
         val favoriteRepository = CompanyFavoriteRepositoryI()
         val savedLocationRepository = SavedLocationRepositoryI()
-        val deviceInstallationRepository = DeviceInstallationRepositoryI()
+        val deviceInstallationRepository =
+            DeviceInstallationRepositoryI(installationHashKey = UUID.randomUUID().toString())
         val proximityNotificationRepository = ProximityNotificationRepositoryI()
         val syncRepository = SyncRepositoryI()
 
@@ -211,7 +227,7 @@ class UserRelationshipRealDatabaseTest {
 
         assertNull(tx.transactional { membershipRepository.find(fixture.companyId, 1) })
         assertEquals(CompanyRole.ADMIN, tx.transactional { membershipRepository.find(fixture.companyId, 2)?.role })
-        assertEquals(listOf(2), tx.transactional { favoriteRepository.findUserIdsFavoritingCompany(fixture.companyId) })
+        assertEquals(listOf(2L), tx.transactional { favoriteRepository.findUserIdsFavoritingCompany(fixture.companyId) })
         assertTrue(tx.transactional { favoriteRepository.findAllForUser(1) }.isEmpty())
 
         assertTrue(tx.transactional { deviceInstallationRepository.findAllForUser(1) }.isEmpty())
@@ -264,7 +280,7 @@ class UserRelationshipRealDatabaseTest {
         )
         assertNull(tx.transactional { assignmentRepository.findActiveForVendor(1) })
         assertEquals(
-            listOf(2),
+            listOf(2L),
             tx.transactional {
                 VehiclePingsTable
                     .selectAll()
@@ -285,18 +301,18 @@ class UserRelationshipRealDatabaseTest {
                     .toSet()
             }
         assertEquals(
-            setOf(null to null, 2 to null),
+            setOf(null to null, 2L to null),
             remainingLocationOwners,
             "unassigned telemetry must survive with the deleted vendor set to null; assigned telemetry cascades",
         )
     }
 
     private fun locationUpdate(
-        vehicleId: Int,
-        vendorUserId: Int,
+        vehicleId: Long,
+        vendorUserId: Long,
         cellIndexer: H3CellIndexer,
         recordedAt: Instant,
-        assignmentId: Int? = null,
+        assignmentId: Long? = null,
     ): VehicleLocationUpdate {
         val latitude = 47.4979
         val longitude = 19.0402

@@ -6,6 +6,9 @@ package com.mozgobolt.feature.companyFavorite.service
 
 import com.mozgobolt.core.database.TransactionalRunner
 import com.mozgobolt.core.domain.AppResult
+import com.mozgobolt.core.domain.pagination.IdKeysetCursor
+import com.mozgobolt.core.domain.pagination.MAX_ALLOWED_PAGE_SIZE
+import com.mozgobolt.core.domain.pagination.PageResult
 import com.mozgobolt.feature.company.domain.CompanyRepository
 import com.mozgobolt.feature.companyFavorite.domain.CompanyFavoriteRepository
 import com.mozgobolt.feature.companyFavorite.domain.CompanyFavoriteService
@@ -25,8 +28,8 @@ class CompanyFavoriteServiceI(
 ) : CompanyFavoriteService {
     @Suppress("ReturnCount")
     override suspend fun favoriteCompany(
-        userId: Int,
-        companyId: Int,
+        userId: Long,
+        companyId: Long,
     ): AppResult<Unit, CompanyFavoriteError> =
         tx.transactional {
             companyRepository.findByIdForUpdate(companyId)
@@ -48,8 +51,8 @@ class CompanyFavoriteServiceI(
         }
 
     override suspend fun unfavoriteCompany(
-        userId: Int,
-        companyId: Int,
+        userId: Long,
+        companyId: Long,
     ): AppResult<Unit, CompanyFavoriteError> =
         tx.transactional {
             companyRepository.findByIdForUpdate(companyId)
@@ -69,6 +72,12 @@ class CompanyFavoriteServiceI(
             AppResult.Success(Unit)
         }
 
-    override suspend fun listFavorites(userId: Int): List<CompanyFavorite> =
-        tx.transactional { favoriteRepository.findAllForUser(userId) }
+    override suspend fun listFavorites(
+        userId: Long,
+        maxPageSize: Int,
+        cursor: IdKeysetCursor?,
+    ): PageResult<CompanyFavorite> {
+        val boundedLimit = maxPageSize.coerceIn(1, MAX_ALLOWED_PAGE_SIZE)
+        return tx.transactional { favoriteRepository.findPageForUser(userId, boundedLimit, cursor) }
+    }
 }

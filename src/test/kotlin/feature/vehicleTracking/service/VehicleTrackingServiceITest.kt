@@ -5,28 +5,42 @@
 package com.mozgobolt.feature.vehicleTracking.service
 
 import com.mozgobolt.core.domain.AppResult
+import com.mozgobolt.core.domain.pagination.IdKeysetCursor
 import com.mozgobolt.feature.proximityNotification.domain.ProximityAlertService
+import com.mozgobolt.feature.proximityNotification.domain.model.ProximityAlertBatch
 import com.mozgobolt.feature.user.service.NoopTransactionalRunner
 import com.mozgobolt.feature.vehicle.domain.VehicleRepository
 import com.mozgobolt.feature.vehicle.domain.model.Vehicle
 import com.mozgobolt.feature.vehicleAssignment.domain.VehicleAssignmentService
 import com.mozgobolt.feature.vehicleAssignment.domain.model.ActiveVehicleAssignment
+import com.mozgobolt.feature.vehicleAssignment.domain.model.TelemetrySequenceReservation
 import com.mozgobolt.feature.vehicleAssignment.domain.model.VehicleAssignment
 import com.mozgobolt.feature.vehicleAssignment.domain.model.VehicleAssignmentError
-import com.mozgobolt.feature.vehicleTracking.domain.VehicleLocationBuffer
+import com.mozgobolt.feature.vehicleTracking.domain.NoOpVehicleTrackingMetrics
+import com.mozgobolt.feature.vehicleTracking.domain.PendingOutboxTimestamps
+import com.mozgobolt.feature.vehicleTracking.domain.VehicleLocationHistoryOutboxPoint
+import com.mozgobolt.feature.vehicleTracking.domain.VehicleLocationHistoryOutboxRepository
 import com.mozgobolt.feature.vehicleTracking.domain.VehicleLocationHub
-import com.mozgobolt.feature.vehicleTracking.domain.model.GeoPoint
+import com.mozgobolt.feature.vehicleTracking.domain.VehicleTrackingMetrics
+import com.mozgobolt.feature.vehicleTracking.domain.model.TelemetryDispatchPlan
 import com.mozgobolt.feature.vehicleTracking.domain.model.TelemetryError
 import com.mozgobolt.feature.vehicleTracking.domain.model.TelemetryPoint
 import com.mozgobolt.feature.vehicleTracking.domain.model.VehicleLiveEvent
 import com.mozgobolt.feature.vehicleTracking.domain.model.VehicleLocationUpdate
+import io.micrometer.core.instrument.simple.SimpleMeterRegistry
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import java.time.Instant
+import java.util.UUID
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
+import kotlin.test.assertIs
 import kotlin.test.assertTrue
 import kotlin.test.fail
+import kotlin.time.Duration.Companion.seconds
 
 class VehicleTrackingServiceITest {
     private val budapest = 47.4979 to 19.0402
@@ -39,11 +53,11 @@ class VehicleTrackingServiceITest {
     ) = TelemetryPoint(latitude, longitude, recordedAt)
 
     @Test
-    fun `a vendor with no active vehicle assignment is rejected before touching the hub or buffer`() {
+    fun `a vendor with no active vehicle assignment is rejected before touching the hub or history outbox`() {
         runBlocking {
             val hub = FakeVehicleLocationHub()
-            val buffer = FakeVehicleLocationBuffer()
-            val service = newService(activeAssignment = null, hub = hub, buffer = buffer)
+            val outbox = FakeVehicleLocationHistoryOutboxRepository()
+            val service = newService(activeAssignment = null, hub = hub, outbox = outbox)
             val (lat, lon) = budapest
 
             val result = service.ingestTelemetry(vendorUserId = 1, points = listOf(point(lat, lon, Instant.now())))
@@ -53,7 +67,7 @@ class VehicleTrackingServiceITest {
                 onError = { assertEquals(TelemetryError.NOT_LINKED_TO_VEHICLE, it) },
             )
             assertTrue(hub.published.isEmpty())
-            assertTrue(buffer.enqueued.isEmpty())
+            assertTrue(outbox.enqueued.isEmpty())
         }
     }
 
@@ -61,14 +75,14 @@ class VehicleTrackingServiceITest {
     fun `telemetry rejected by the assignment heartbeat is not published or persisted`() {
         runBlocking {
             val hub = FakeVehicleLocationHub()
-            val buffer = FakeVehicleLocationBuffer()
+            val outbox = FakeVehicleLocationHistoryOutboxRepository()
             val proximityAlertService = FakeProximityAlertService()
             val service =
                 newService(
                     activeAssignment = activeAssignment(vehicleId = 7),
                     hub = hub,
-                    buffer = buffer,
-                    vehicleRepository = FakeVehicleRepository(companyIdByVehicleId = mapOf(7 to 42)),
+                    outbox = outbox,
+                    vehicleRepository = FakeVehicleRepository(companyIdByVehicleId = mapOf(7L to 42L)),
                     proximityAlertService = proximityAlertService,
                     recordTelemetryResult = false,
                 )
@@ -85,7 +99,7 @@ class VehicleTrackingServiceITest {
                 onError = { assertEquals(TelemetryError.NOT_LINKED_TO_VEHICLE, it) },
             )
             assertTrue(hub.published.isEmpty())
-            assertTrue(buffer.enqueued.isEmpty())
+            assertTrue(outbox.enqueued.isEmpty())
             assertTrue(proximityAlertService.evaluations.isEmpty())
         }
     }
@@ -94,23 +108,71 @@ class VehicleTrackingServiceITest {
     fun `a plausible point is published to the hub and enqueued for the durable history`() {
         runBlocking {
             val hub = FakeVehicleLocationHub()
-            val buffer = FakeVehicleLocationBuffer()
+            val outbox = FakeVehicleLocationHistoryOutboxRepository()
             val assignment = activeAssignment(vehicleId = 7)
-            val service = newService(activeAssignment = assignment, hub = hub, buffer = buffer)
+            val service = newService(activeAssignment = assignment, hub = hub, outbox = outbox)
             val (lat, lon) = budapest
 
             val result = service.ingestTelemetry(vendorUserId = 1, points = listOf(point(lat, lon, Instant.now())))
 
             result.fold(onSuccess = {}, onError = { fail("expected success but got $it") })
             assertEquals(1, hub.published.size)
-            assertEquals(7, hub.published.single().vehicleId)
+            assertEquals(7L, hub.published.single().vehicleId)
             // The retention purge scopes its cutoff to a session's ended_at, not each point's own
             // recordedAt — this only works if every point is actually tagged with the assignment
             // it was recorded during, sourced from the vendor's real active assignment, not
             // re-derived some other way.
             assertEquals(assignment.id, hub.published.single().assignmentId)
-            assertEquals(1, buffer.enqueued.size)
-            assertEquals(assignment.id, buffer.enqueued.single().assignmentId)
+            assertEquals(1, outbox.enqueued.size)
+            assertEquals(assignment.id, outbox.enqueued.single().assignmentId)
+        }
+    }
+
+    @Test
+    fun `live map receives the final batch point while history retains every accepted point`() {
+        runBlocking {
+            val cellIndexer = H3CellIndexer()
+            val hub = InMemoryVehicleLocationHub(cellIndexer)
+            val outbox = FakeVehicleLocationHistoryOutboxRepository()
+            val receivedAt = Instant.now()
+            val firstRecordedAt = receivedAt.minusSeconds(30)
+            val points =
+                listOf(
+                    point(47.4979, 19.0402, firstRecordedAt),
+                    point(47.4980, 19.0402, firstRecordedAt.plusSeconds(5)),
+                    point(47.4981, 19.0402, firstRecordedAt.plusSeconds(10)),
+                )
+            val service =
+                newService(
+                    activeAssignment =
+                        activeAssignment(
+                            vehicleId = 7,
+                            startedAt = firstRecordedAt.minusSeconds(1),
+                        ),
+                    hub = hub,
+                    outbox = outbox,
+                )
+            val feed = hub.openNearby(47.4979, 19.0402, radiusKm = 1.0)
+
+            try {
+                service
+                    .ingestTelemetry(vendorUserId = 1, points = points)
+                    .fold(onSuccess = {}, onError = { fail("expected success but got $it") })
+
+                assertEquals(points, outbox.enqueued.map { TelemetryPoint(it.latitude, it.longitude, it.recordedAt) })
+                assertEquals(listOf(1L, 2L, 3L), outbox.enqueued.map(VehicleLocationUpdate::locationSequence))
+                val finalEvent =
+                    assertIs<VehicleLiveEvent.Position>(
+                        withTimeout(2.seconds) {
+                            feed
+                                .individualEvents()
+                                .first()
+                        },
+                    )
+                assertEquals(outbox.enqueued.last(), finalEvent.update)
+            } finally {
+                feed.close()
+            }
         }
     }
 
@@ -118,13 +180,13 @@ class VehicleTrackingServiceITest {
     fun `points recorded before the active assignment started are dropped instead of being misattributed`() {
         runBlocking {
             val hub = FakeVehicleLocationHub()
-            val buffer = FakeVehicleLocationBuffer()
+            val outbox = FakeVehicleLocationHistoryOutboxRepository()
             val startedAt = Instant.parse("2026-11-04T10:00:00Z")
             val service =
                 newService(
                     activeAssignment = activeAssignment(vehicleId = 7, startedAt = startedAt),
                     hub = hub,
-                    buffer = buffer,
+                    outbox = outbox,
                 )
             val (latitude, longitude) = budapest
 
@@ -141,16 +203,16 @@ class VehicleTrackingServiceITest {
             result.fold(onSuccess = {}, onError = { fail("expected success but got $it") })
             assertEquals(1, hub.published.size)
             assertEquals(startedAt, hub.published.single().recordedAt)
-            assertEquals(listOf(startedAt), buffer.enqueued.map(VehicleLocationUpdate::recordedAt))
+            assertEquals(listOf(startedAt), outbox.enqueued.map(VehicleLocationUpdate::recordedAt))
         }
     }
 
     @Test
-    fun `a full history buffer drops only the history copy and still publishes live location`() {
+    fun `history staging is independent of local live-projection acceptance`() {
         runBlocking {
-            val hub = FakeVehicleLocationHub()
-            val buffer = FakeVehicleLocationBuffer(acceptEnqueues = false)
-            val service = newService(activeAssignment = activeAssignment(vehicleId = 7), hub = hub, buffer = buffer)
+            val hub = FakeVehicleLocationHub(acceptUpdates = false)
+            val outbox = FakeVehicleLocationHistoryOutboxRepository()
+            val service = newService(activeAssignment = activeAssignment(vehicleId = 7), hub = hub, outbox = outbox)
             val (latitude, longitude) = budapest
 
             val result =
@@ -160,8 +222,28 @@ class VehicleTrackingServiceITest {
                 )
 
             result.fold(onSuccess = {}, onError = { fail("expected success but got $it") })
-            assertEquals(1, hub.published.size)
-            assertTrue(buffer.enqueued.isEmpty())
+            assertTrue(hub.published.isEmpty())
+            assertEquals(1, outbox.enqueued.size)
+        }
+    }
+
+    @Test
+    fun `failed durable history staging prevents live publication`() {
+        runBlocking {
+            val hub = FakeVehicleLocationHub()
+            val outbox = FakeVehicleLocationHistoryOutboxRepository(failEnqueue = true)
+            val service = newService(activeAssignment = activeAssignment(vehicleId = 7), hub = hub, outbox = outbox)
+            val (latitude, longitude) = budapest
+
+            assertFailsWith<IllegalStateException> {
+                service.ingestTelemetry(
+                    vendorUserId = 1,
+                    points = listOf(point(latitude, longitude, Instant.now())),
+                )
+            }
+
+            assertTrue(hub.published.isEmpty())
+            assertTrue(outbox.enqueued.isEmpty())
         }
     }
 
@@ -169,8 +251,8 @@ class VehicleTrackingServiceITest {
     fun `an implausible GPS jump within a batch is dropped, the rest of the batch still lands`() {
         runBlocking {
             val hub = FakeVehicleLocationHub()
-            val buffer = FakeVehicleLocationBuffer()
-            val service = newService(activeAssignment = activeAssignment(vehicleId = 7), hub = hub, buffer = buffer)
+            val outbox = FakeVehicleLocationHistoryOutboxRepository()
+            val service = newService(activeAssignment = activeAssignment(vehicleId = 7), hub = hub, outbox = outbox)
             val (fromLat, fromLon) = budapest
             val (jumpLat, jumpLon) = debrecen
             val first = point(fromLat, fromLon, Instant.now())
@@ -188,7 +270,7 @@ class VehicleTrackingServiceITest {
             assertEquals(2, hub.published.size)
             assertEquals(fromLat, hub.published[0].latitude)
             assertEquals(fromLat + 0.001, hub.published[1].latitude)
-            assertEquals(2, buffer.enqueued.size)
+            assertEquals(2, outbox.enqueued.size)
         }
     }
 
@@ -196,15 +278,18 @@ class VehicleTrackingServiceITest {
     fun `a plausible point triggers a proximity check for the vehicle's company`() {
         runBlocking {
             val hub = FakeVehicleLocationHub()
-            val buffer = FakeVehicleLocationBuffer()
+            val outbox = FakeVehicleLocationHistoryOutboxRepository()
             val proximityAlertService = FakeProximityAlertService()
+            val registry = SimpleMeterRegistry()
+            val metrics = MicrometerVehicleTrackingMetrics(registry)
             val service =
                 newService(
                     activeAssignment = activeAssignment(vehicleId = 7),
                     hub = hub,
-                    buffer = buffer,
-                    vehicleRepository = FakeVehicleRepository(companyIdByVehicleId = mapOf(7 to 42)),
+                    outbox = outbox,
+                    vehicleRepository = FakeVehicleRepository(companyIdByVehicleId = mapOf(7L to 42L)),
                     proximityAlertService = proximityAlertService,
+                    metrics = metrics,
                 )
             val (lat, lon) = budapest
 
@@ -214,10 +299,28 @@ class VehicleTrackingServiceITest {
 
             assertEquals(1, proximityAlertService.evaluations.size)
             val evaluation = proximityAlertService.evaluations.single()
-            assertEquals(7, evaluation.vehicleId)
-            assertEquals(42, evaluation.companyId)
+            assertEquals(7L, evaluation.vehicleId)
+            assertEquals(1L, evaluation.assignmentId)
+            assertEquals(42L, evaluation.companyId)
+            assertEquals(1L, evaluation.locationSequence)
             assertEquals(lat, evaluation.latitude)
             assertEquals(lon, evaluation.longitude)
+            assertEquals(
+                1,
+                registry.get("mozgobolt.vehicle_tracking.telemetry.preparation").timer().count(),
+            )
+            assertEquals(
+                1,
+                registry.get("mozgobolt.vehicle_tracking.telemetry.post_commit").timer().count(),
+            )
+            assertEquals(
+                1.0,
+                registry.get("mozgobolt.vehicle_tracking.telemetry.history.outbox.points.staged").counter().count(),
+            )
+            assertEquals(
+                1,
+                registry.get("mozgobolt.vehicle_tracking.telemetry.proximity_alert.evaluation").timer().count(),
+            )
         }
     }
 
@@ -225,7 +328,7 @@ class VehicleTrackingServiceITest {
     fun `a shift without customer sharing consent never emits buyer-facing alerts`() {
         runBlocking {
             val hub = FakeVehicleLocationHub()
-            val buffer = FakeVehicleLocationBuffer()
+            val outbox = FakeVehicleLocationHistoryOutboxRepository()
             val proximityAlertService = FakeProximityAlertService()
             val assignment =
                 activeAssignment(vehicleId = 7)
@@ -234,8 +337,8 @@ class VehicleTrackingServiceITest {
                 newService(
                     activeAssignment = assignment,
                     hub = hub,
-                    buffer = buffer,
-                    vehicleRepository = FakeVehicleRepository(companyIdByVehicleId = mapOf(7 to 42)),
+                    outbox = outbox,
+                    vehicleRepository = FakeVehicleRepository(companyIdByVehicleId = mapOf(7L to 42L)),
                     proximityAlertService = proximityAlertService,
                 )
             val (latitude, longitude) = budapest
@@ -253,14 +356,14 @@ class VehicleTrackingServiceITest {
     fun `a batch of several plausible points triggers exactly one proximity check, not one per point`() {
         runBlocking {
             val hub = FakeVehicleLocationHub()
-            val buffer = FakeVehicleLocationBuffer()
+            val outbox = FakeVehicleLocationHistoryOutboxRepository()
             val proximityAlertService = FakeProximityAlertService()
             val service =
                 newService(
                     activeAssignment = activeAssignment(vehicleId = 7),
                     hub = hub,
-                    buffer = buffer,
-                    vehicleRepository = FakeVehicleRepository(companyIdByVehicleId = mapOf(7 to 42)),
+                    outbox = outbox,
+                    vehicleRepository = FakeVehicleRepository(companyIdByVehicleId = mapOf(7L to 42L)),
                     proximityAlertService = proximityAlertService,
                 )
             val (lat, lon) = budapest
@@ -278,6 +381,10 @@ class VehicleTrackingServiceITest {
                 "the candidate-fetching queries inside evaluateBatch must run once per batch, not once per point",
             )
             assertEquals(3, proximityAlertService.evaluations.size, "all three points should still be checked")
+            assertEquals(
+                listOf(1L, 2L, 3L),
+                proximityAlertService.evaluations.map { it.locationSequence },
+            )
         }
     }
 
@@ -285,14 +392,14 @@ class VehicleTrackingServiceITest {
     fun `a dropped implausible point never triggers a proximity check`() {
         runBlocking {
             val hub = FakeVehicleLocationHub()
-            val buffer = FakeVehicleLocationBuffer()
+            val outbox = FakeVehicleLocationHistoryOutboxRepository()
             val proximityAlertService = FakeProximityAlertService()
             val service =
                 newService(
                     activeAssignment = activeAssignment(vehicleId = 7),
                     hub = hub,
-                    buffer = buffer,
-                    vehicleRepository = FakeVehicleRepository(companyIdByVehicleId = mapOf(7 to 42)),
+                    outbox = outbox,
+                    vehicleRepository = FakeVehicleRepository(companyIdByVehicleId = mapOf(7L to 42L)),
                     proximityAlertService = proximityAlertService,
                 )
             val (fromLat, fromLon) = budapest
@@ -312,14 +419,14 @@ class VehicleTrackingServiceITest {
     fun `a vehicle with no resolvable company never triggers a proximity check`() {
         runBlocking {
             val hub = FakeVehicleLocationHub()
-            val buffer = FakeVehicleLocationBuffer()
+            val outbox = FakeVehicleLocationHistoryOutboxRepository()
             val proximityAlertService = FakeProximityAlertService()
             // No entry for vehicle 7 — findById returns null, so there is no companyId to check.
             val service =
                 newService(
                     activeAssignment = activeAssignment(vehicleId = 7),
                     hub = hub,
-                    buffer = buffer,
+                    outbox = outbox,
                     vehicleRepository = FakeVehicleRepository(companyIdByVehicleId = emptyMap()),
                     proximityAlertService = proximityAlertService,
                 )
@@ -333,8 +440,156 @@ class VehicleTrackingServiceITest {
         }
     }
 
+    @Test
+    fun `clientEventId propagates to idempotencyKey and duplicate clientEventId within a batch is deduplicated`() {
+        runBlocking {
+            val hub = FakeVehicleLocationHub()
+            val outbox = FakeVehicleLocationHistoryOutboxRepository()
+            val t0 = Instant.parse("2026-01-01T10:00:00Z")
+            val service =
+                newService(
+                    activeAssignment = activeAssignment(vehicleId = 10, startedAt = t0),
+                    hub = hub,
+                    outbox = outbox,
+                )
+            val eventId1 = UUID.randomUUID()
+            val eventId2 = UUID.randomUUID()
+            val points =
+                listOf(
+                    TelemetryPoint(
+                        budapest.first,
+                        budapest.second,
+                        t0.plusSeconds(10),
+                        clientEventId = eventId1,
+                        clientSequence = 1L,
+                    ),
+                    TelemetryPoint(
+                        budapest.first + 0.001,
+                        budapest.second,
+                        t0.plusSeconds(20),
+                        clientEventId = eventId1,
+                        clientSequence = 2L,
+                    ),
+                    TelemetryPoint(
+                        budapest.first + 0.002,
+                        budapest.second,
+                        t0.plusSeconds(30),
+                        clientEventId = eventId2,
+                        clientSequence = 3L,
+                    ),
+                )
+
+            val result = service.prepareTelemetry(vendorUserId = 1, sessionFamilyId = "family-1", points = points)
+
+            val plan = assertIs<AppResult.Success<TelemetryDispatchPlan>>(result).data
+            assertEquals(2, plan.updates.size)
+            assertEquals(eventId1, plan.updates[0].idempotencyKey)
+            assertEquals(eventId2, plan.updates[1].idempotencyKey)
+            assertEquals(budapest.first, plan.updates[0].latitude)
+        }
+    }
+
+    @Test
+    fun `out-of-order offline batch earlier than hub lastKnownLocation is validated chronologically`() {
+        runBlocking {
+            val t0 = Instant.parse("2026-01-01T10:00:00Z")
+            val liveTime = t0.plusSeconds(600)
+            val hub = FakeVehicleLocationHub()
+            val outbox = FakeVehicleLocationHistoryOutboxRepository()
+            val service =
+                newService(
+                    activeAssignment = activeAssignment(vehicleId = 10, startedAt = t0),
+                    hub = hub,
+                    outbox = outbox,
+                )
+
+            // Live point is ~5 km north of Budapest
+            service.ingestTelemetry(
+                vendorUserId = 1,
+                points = listOf(point(budapest.first + 0.045, budapest.second, liveTime)),
+            )
+
+            // Offline batch from 5-6 min earlier: >0.5 km from live point, plus a teleport to Debrecen
+            val offline1 = point(budapest.first, budapest.second, t0.plusSeconds(60))
+            val offline2 = point(budapest.first + 0.01, budapest.second, t0.plusSeconds(120))
+            val teleport = point(debrecen.first, debrecen.second, t0.plusSeconds(125))
+
+            val result =
+                service.prepareTelemetry(
+                    vendorUserId = 1,
+                    sessionFamilyId = "family-1",
+                    points = listOf(offline2, teleport, offline1),
+                )
+
+            val plan = assertIs<AppResult.Success<TelemetryDispatchPlan>>(result).data
+            assertEquals(2, plan.updates.size)
+            assertEquals(offline1.recordedAt, plan.updates[0].recordedAt)
+            assertEquals(offline2.recordedAt, plan.updates[1].recordedAt)
+        }
+    }
+
+    @Test
+    fun `offline backfill does not regress live map, drops implausible boundary, and skips cross-batch duplicates`() {
+        runBlocking {
+            val t0 = Instant.parse("2026-01-01T10:00:00Z")
+            val liveTime = t0.plusSeconds(600)
+            val liveEventId = UUID.randomUUID()
+            val hub = FakeVehicleLocationHub()
+            val outbox = FakeVehicleLocationHistoryOutboxRepository()
+            val service =
+                newService(
+                    activeAssignment = activeAssignment(vehicleId = 10, startedAt = t0),
+                    hub = hub,
+                    outbox = outbox,
+                )
+
+            val livePoint =
+                TelemetryPoint(
+                    latitude = budapest.first + 0.045,
+                    longitude = budapest.second,
+                    recordedAt = liveTime,
+                    clientEventId = liveEventId,
+                )
+            service
+                .ingestTelemetry(vendorUserId = 1, points = listOf(livePoint))
+                .fold(onSuccess = {}, onError = { fail("expected success but got $it") })
+
+            val validHistorical =
+                TelemetryPoint(
+                    latitude = budapest.first,
+                    longitude = budapest.second,
+                    recordedAt = t0.plusSeconds(60),
+                    clientEventId = UUID.randomUUID(),
+                )
+            val implausibleBoundary =
+                TelemetryPoint(
+                    latitude = debrecen.first,
+                    longitude = debrecen.second,
+                    recordedAt = liveTime.minusSeconds(1),
+                    clientEventId = UUID.randomUUID(),
+                )
+            val duplicateLive =
+                TelemetryPoint(
+                    latitude = budapest.first + 0.045,
+                    longitude = budapest.second,
+                    recordedAt = liveTime,
+                    clientEventId = liveEventId,
+                )
+
+            service
+                .ingestTelemetry(
+                    vendorUserId = 1,
+                    points = listOf(validHistorical, implausibleBoundary, duplicateLive),
+                ).fold(onSuccess = {}, onError = { fail("expected success but got $it") })
+
+            assertEquals(liveTime, hub.lastKnownLocation(10)?.recordedAt)
+            assertEquals(2, outbox.enqueued.size)
+            assertEquals(listOf(liveEventId, validHistorical.clientEventId), outbox.enqueued.map { it.idempotencyKey })
+        }
+    }
+
     private fun activeAssignment(
-        vehicleId: Int,
+        vehicleId: Long,
         startedAt: Instant = Instant.now(),
     ) = VehicleAssignment(
         id = 1,
@@ -347,32 +602,34 @@ class VehicleTrackingServiceITest {
     private fun newService(
         activeAssignment: VehicleAssignment?,
         hub: VehicleLocationHub,
-        buffer: VehicleLocationBuffer,
+        outbox: VehicleLocationHistoryOutboxRepository = FakeVehicleLocationHistoryOutboxRepository(),
         vehicleRepository: VehicleRepository = FakeVehicleRepository(companyIdByVehicleId = emptyMap()),
         proximityAlertService: ProximityAlertService = FakeProximityAlertService(),
         recordTelemetryResult: Boolean = true,
+        metrics: VehicleTrackingMetrics = NoOpVehicleTrackingMetrics,
     ) = VehicleTrackingServiceI(
         vehicleAssignmentService = FakeVehicleAssignmentService(activeAssignment, recordTelemetryResult),
         vehicleRepository = vehicleRepository,
         cellIndexer = H3CellIndexer(),
         hub = hub,
-        buffer = buffer,
+        outbox = outbox,
         proximityAlertService = proximityAlertService,
         tx = NoopTransactionalRunner(),
+        metrics = metrics,
     )
 }
 
 private class FakeVehicleRepository(
-    private val companyIdByVehicleId: Map<Int, Int>,
+    private val companyIdByVehicleId: Map<Long, Long>,
 ) : VehicleRepository {
     override suspend fun create(
-        companyId: Int,
+        companyId: Long,
         label: String,
         licensePlate: String,
         pictureUrl: String?,
     ) = error("not exercised by this test")
 
-    override suspend fun findById(vehicleId: Int): Vehicle? =
+    override suspend fun findById(vehicleId: Long): Vehicle? =
         companyIdByVehicleId[vehicleId]?.let { companyId ->
             Vehicle(
                 id = vehicleId,
@@ -384,26 +641,40 @@ private class FakeVehicleRepository(
             )
         }
 
-    override suspend fun findByIdForUpdate(vehicleId: Int): Vehicle? = findById(vehicleId)
+    override suspend fun findByIdForUpdate(vehicleId: Long): Vehicle? = findById(vehicleId)
 
-    override suspend fun findAllByCompany(companyId: Int) = error("not exercised by this test")
+    override suspend fun findAllByCompany(companyId: Long) = error("not exercised by this test")
+
+    override suspend fun findPageByCompany(
+        companyId: Long,
+        limit: Int,
+        cursor: IdKeysetCursor?,
+    ) = error("not exercised by this test")
+
+    override suspend fun findAllIdsByCompany(companyId: Long) =
+        companyIdByVehicleId
+            .filterValues { it == companyId }
+            .keys
+            .sorted()
 
     override suspend fun findByCompanyAndPlate(
-        companyId: Int,
+        companyId: Long,
         licensePlate: String,
     ) = error("not exercised by this test")
 
     override suspend fun updateDetails(
-        vehicleId: Int,
+        vehicleId: Long,
+        companyId: Long,
         licensePlate: String,
         pictureUrl: String?,
         pictureStorageKey: String?,
+        expectedVersion: Long,
     ) = error("not exercised by this test")
 
-    override suspend fun archive(vehicleId: Int) = error("not exercised by this test")
+    override suspend fun archive(vehicleId: Long) = error("not exercised by this test")
 
     override suspend fun updatePictureUrl(
-        vehicleId: Int,
+        vehicleId: Long,
         pictureUrl: String?,
         pictureStorageKey: String?,
     ) = error("not exercised by this test")
@@ -411,8 +682,10 @@ private class FakeVehicleRepository(
 
 private class FakeProximityAlertService : ProximityAlertService {
     data class Evaluation(
-        val vehicleId: Int,
-        val companyId: Int,
+        val vehicleId: Long,
+        val assignmentId: Long,
+        val companyId: Long,
+        val locationSequence: Long,
         val latitude: Double,
         val longitude: Double,
     )
@@ -424,13 +697,19 @@ private class FakeProximityAlertService : ProximityAlertService {
     var evaluateBatchCallCount = 0
         private set
 
-    override suspend fun evaluateBatch(
-        vehicleId: Int,
-        companyId: Int,
-        points: List<GeoPoint>,
-    ) {
+    override suspend fun evaluateBatch(batch: ProximityAlertBatch) {
         evaluateBatchCallCount++
-        points.forEach { point -> evaluations += Evaluation(vehicleId, companyId, point.latitude, point.longitude) }
+        batch.points.forEach { point ->
+            evaluations +=
+                Evaluation(
+                    vehicleId = batch.vehicleId,
+                    assignmentId = batch.assignmentId,
+                    companyId = batch.companyId,
+                    locationSequence = point.locationSequence,
+                    latitude = point.geoPoint.latitude,
+                    longitude = point.geoPoint.longitude,
+                )
+        }
     }
 }
 
@@ -438,58 +717,91 @@ private class FakeVehicleAssignmentService(
     private val activeAssignment: VehicleAssignment?,
     private val recordTelemetryResult: Boolean,
 ) : VehicleAssignmentService {
+    private var nextLocationSequence = 1L
+
     override suspend fun link(
-        vendorUserId: Int,
-        vehicleId: Int,
+        vendorUserId: Long,
+        vehicleId: Long,
+        sessionFamilyId: String,
+        shareLocationWithCustomers: Boolean,
+        expectedCurrentAssignmentId: Long?,
     ): AppResult<VehicleAssignment, VehicleAssignmentError> = error("not exercised by this test")
 
     override suspend fun unlink(
-        vendorUserId: Int,
-        vehicleId: Int,
+        vendorUserId: Long,
+        vehicleId: Long,
     ): AppResult<Unit, VehicleAssignmentError> = error("not exercised by this test")
 
     override suspend fun endActiveAssignment(
-        adminUserId: Int,
-        vehicleId: Int,
+        adminUserId: Long,
+        vehicleId: Long,
     ): AppResult<Unit, VehicleAssignmentError> = error("not exercised by this test")
 
     override suspend fun endActiveAssignmentForVendorInCompany(
-        vendorUserId: Int,
-        companyId: Int,
+        vendorUserId: Long,
+        companyId: Long,
     ) = error("not exercised by this test")
 
-    override suspend fun endAllActiveAssignmentsForCompany(companyId: Int) = error("not exercised by this test")
+    override suspend fun endAllActiveAssignmentsForCompany(companyId: Long) = error("not exercised by this test")
 
-    override suspend fun findAllForCompany(companyId: Int) = error("not exercised by this test")
+    override suspend fun findAllForCompany(companyId: Long) = error("not exercised by this test")
 
     override fun notifyEndedAssignments(assignments: List<VehicleAssignment>) = Unit
 
-    override suspend fun findActiveForVendor(vendorUserId: Int): VehicleAssignment? = activeAssignment
+    override suspend fun findActiveForVendor(vendorUserId: Long): VehicleAssignment? = activeAssignment
 
-    override suspend fun findActiveDetailsForVendor(vendorUserId: Int): ActiveVehicleAssignment? =
-        error("not exercised by this test")
+    override suspend fun findActiveDetailsForVendor(
+        vendorUserId: Long,
+        sessionFamilyId: String?,
+    ): ActiveVehicleAssignment? = error("not exercised by this test")
 
-    override suspend fun findActiveForVehicle(vehicleId: Int): VehicleAssignment? = error("not exercised by this test")
+    override suspend fun findActiveForVehicle(vehicleId: Long): VehicleAssignment? = error("not exercised by this test")
 
     override suspend fun recordTelemetryReceived(
-        assignmentId: Int,
-        vendorUserId: Int,
+        assignmentId: Long,
+        vendorUserId: Long,
+        sessionFamilyId: String,
         receivedAt: Instant,
-    ): Boolean = recordTelemetryResult
+    ): Boolean =
+        recordTelemetryResult &&
+            (activeAssignment?.sessionFamilyId == null || activeAssignment.sessionFamilyId == sessionFamilyId)
+
+    override suspend fun reserveTelemetrySequences(
+        assignmentId: Long,
+        vendorUserId: Long,
+        sessionFamilyId: String,
+        pointCount: Int,
+    ): TelemetrySequenceReservation? {
+        require(pointCount > 0)
+        if (!recordTelemetryReceived(assignmentId, vendorUserId, sessionFamilyId, Instant.now())) return null
+
+        return TelemetrySequenceReservation(
+            firstSequence = nextLocationSequence.also { nextLocationSequence += pointCount },
+            receivedAt = Instant.now(),
+        )
+    }
 }
 
-private class FakeVehicleLocationHub : VehicleLocationHub {
+private class FakeVehicleLocationHub(
+    private val acceptUpdates: Boolean = true,
+) : VehicleLocationHub {
     val published = mutableListOf<VehicleLocationUpdate>()
-    private val latestByVehicleId = mutableMapOf<Int, VehicleLocationUpdate>()
+    private val latestByVehicleId = mutableMapOf<Long, VehicleLocationUpdate>()
 
     override fun publish(update: VehicleLocationUpdate) {
         published += update
         latestByVehicleId[update.vehicleId] = update
     }
 
-    override fun markOffline(vehicleId: Int) = error("not exercised by this test")
+    override fun publishIfCurrent(update: VehicleLocationUpdate): Boolean {
+        if (!acceptUpdates) return false
+        publish(update)
+        return true
+    }
 
-    override fun lastKnownLocation(vehicleId: Int): VehicleLocationUpdate? = latestByVehicleId[vehicleId]
+    override fun markOffline(vehicleId: Long) = error("not exercised by this test")
+
+    override fun lastKnownLocation(vehicleId: Long): VehicleLocationUpdate? = latestByVehicleId[vehicleId]
 
     override fun subscribeNear(
         latitude: Double,
@@ -504,22 +816,42 @@ private class FakeVehicleLocationHub : VehicleLocationHub {
     ): List<VehicleLocationUpdate> = error("not exercised by this test")
 }
 
-private class FakeVehicleLocationBuffer(
-    private val acceptEnqueues: Boolean = true,
-) : VehicleLocationBuffer {
-    val enqueued = mutableListOf<VehicleLocationUpdate>()
+private class FakeVehicleLocationHistoryOutboxRepository(
+    private val failEnqueue: Boolean = false,
+) : VehicleLocationHistoryOutboxRepository {
+    val enqueuedBatches = mutableListOf<List<VehicleLocationUpdate>>()
+    val enqueued get() = enqueuedBatches.flatten()
 
-    override fun enqueue(update: VehicleLocationUpdate): Boolean {
-        if (!acceptEnqueues) return false
-        enqueued += update
-        return true
+    override suspend fun currentDatabaseTime(): Instant = Instant.now()
+
+    override suspend fun enqueue(updates: List<VehicleLocationUpdate>) {
+        if (failEnqueue) error("simulated durable history outbox failure")
+        if (updates.isNotEmpty()) enqueuedBatches += updates.toList()
     }
 
-    override fun drainAll(): List<VehicleLocationUpdate> = enqueued.toList().also { enqueued.clear() }
+    override suspend fun claimBatch(
+        now: Instant,
+        limit: Int,
+    ): List<VehicleLocationHistoryOutboxPoint> = error("not exercised by this test")
 
-    override fun completeBatch(batch: List<VehicleLocationUpdate>) = Unit
+    override suspend fun deleteProcessed(ids: Collection<Long>): Int = error("not exercised by this test")
 
-    override fun restoreFailedBatch(batch: List<VehicleLocationUpdate>) {
-        enqueued.addAll(0, batch)
-    }
+    override suspend fun findOldestPendingTimestamps(): PendingOutboxTimestamps? = null
+
+    override suspend fun findExistingIdempotencyKeys(keys: Set<UUID>): Set<UUID> =
+        enqueued.mapTo(HashSet()) { it.idempotencyKey }.intersect(keys)
+
+    override suspend fun scheduleRetry(
+        ids: Collection<Long>,
+        nextAttemptAt: Instant,
+        failureType: String,
+    ): Int = error("not exercised by this test")
+
+    override suspend fun markFailed(
+        id: Long,
+        failedAt: Instant,
+        failureType: String,
+    ): Boolean = error("not exercised by this test")
+
+    override suspend fun purgeOlderThan(cutoff: Instant): Int = error("not exercised by this test")
 }

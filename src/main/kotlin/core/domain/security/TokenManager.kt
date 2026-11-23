@@ -8,22 +8,35 @@ import java.time.Instant
 
 /** Generates, verifies, and hashes authentication tokens. */
 interface TokenManager {
-    /** Creates an access token for a user, role, and refresh-token family. */
+    /** Creates an access token for a user, role, and refresh-token family at [issuedAt]. */
     fun generateAccessToken(
-        userId: Int,
+        userId: Long,
         role: String,
         familyId: String,
+        issuedAt: Instant,
     ): String
 
-    /** Creates a refresh token with an optional family expiration time. */
+    /** Creates a refresh token at [issuedAt], capped by [familyExpiresAt] when supplied. */
     fun generateRefreshToken(
-        userId: Int,
+        userId: Long,
+        issuedAt: Instant,
         familyExpiresAt: Instant? = null,
-    ): String
+    ): GeneratedRefreshToken
 
-    /** Verifies a refresh token and returns its user identifier, or `null` when invalid. */
-    fun verifyAndGetUserIdFromRefreshToken(token: String): Int?
+    /**
+     * Verifies a refresh token's signature and context, returning its user identifier or `null`.
+     * Callers must validate expiry and revocation against the persisted session.
+     */
+    fun verifyAndGetUserIdFromRefreshToken(token: String): Long?
 
     /** Produces the one-way digest used to persist a token safely. */
     fun hashTokenForStorage(token: String): String
+}
+
+/** A signed refresh token paired with the exact expiry encoded in its JWT. */
+data class GeneratedRefreshToken(
+    val token: String,
+    val expiresAt: Instant,
+) {
+    override fun toString(): String = "GeneratedRefreshToken(token=<redacted>, expiresAt=$expiresAt)"
 }

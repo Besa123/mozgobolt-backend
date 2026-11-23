@@ -31,6 +31,17 @@ class RegisterDeviceInstallationRequestDtoTest {
     }
 
     @Test
+    fun `control characters in an installation id are rejected`() {
+        listOf("fid\u0000suffix", "fid\u001Bsuffix").forEach { installationId ->
+            assertTrue(
+                RegisterDeviceInstallationRequestDto(installationId = installationId, platform = "ANDROID")
+                    .validate()
+                    .isNotEmpty(),
+            )
+        }
+    }
+
+    @Test
     fun `an installation id over the max length is rejected`() {
         val tooLong = "a".repeat(DeviceInstallationConstraints.INSTALLATION_ID_MAX_LENGTH + 1)
         assertTrue(

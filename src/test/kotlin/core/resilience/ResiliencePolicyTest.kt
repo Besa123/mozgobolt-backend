@@ -111,10 +111,75 @@ class ResiliencePolicyTest {
         )
 
     @Test
-    fun `emailRetry is configured for three attempts with exponential backoff`() {
+    fun `emailRetry is configured for three attempts with full-jitter exponential backoff`() {
         val config = policies.email.retry!!.retryConfig
 
         assertEquals(3, config.maxAttempts)
+        val intervalBiFunction = config.getIntervalBiFunction<Any>()
+        val attempt1Samples = (1..40).map { intervalBiFunction.apply(1, null) }
+        val attempt2Samples = (1..40).map { intervalBiFunction.apply(2, null) }
+        assertTrue(attempt1Samples.all { it in 0L..100L })
+        assertTrue(attempt2Samples.all { it in 0L..200L })
+        assertTrue(attempt2Samples.distinct().size > 1, "expected randomized full-jitter backoff samples")
+    }
+
+    @Test
+    fun `fullJitterIntervalFunction caps exponential growth and samples half-open bounds`() {
+        val recordedBounds = mutableListOf<Pair<Long, Long>>()
+        val interval =
+            fullJitterIntervalFunction(
+                initialBackoff = Duration.ofMillis(100),
+                maxBackoff = Duration.ofMillis(350),
+            ) { origin, bound ->
+                recordedBounds += origin to bound
+                bound - 1
+            }
+
+        assertEquals(100L, interval.apply(1))
+        assertEquals(200L, interval.apply(2))
+        assertEquals(350L, interval.apply(3))
+        assertEquals(350L, interval.apply(10))
+        assertEquals(
+            listOf(0L to 101L, 0L to 201L, 0L to 351L, 0L to 351L),
+            recordedBounds,
+        )
+    }
+
+    @Test
+    fun `fullJitterIntervalFunction handles zero initial backoff and rejects negative durations`() {
+        val zeroInterval =
+            fullJitterIntervalFunction(
+                initialBackoff = Duration.ZERO,
+                maxBackoff = Duration.ofSeconds(1),
+            )
+        assertEquals(0L, zeroInterval.apply(1))
+        assertEquals(0L, zeroInterval.apply(3))
+        assertEquals(0L, zeroInterval.apply(1025))
+
+        val zeroCapInterval =
+            fullJitterIntervalFunction(
+                initialBackoff = Duration.ofMillis(100),
+                maxBackoff = Duration.ZERO,
+            )
+        assertEquals(0L, zeroCapInterval.apply(1))
+        assertEquals(0L, zeroCapInterval.apply(1025))
+
+        val hugeAttemptInterval =
+            fullJitterIntervalFunction(
+                initialBackoff = Duration.ofMillis(100),
+                maxBackoff = Duration.ofMillis(500),
+            ) { _, bound -> bound - 1 }
+        assertEquals(500L, hugeAttemptInterval.apply(1025))
+
+        assertFailsWith<IllegalArgumentException> {
+            fullJitterIntervalFunction(initialBackoff = Duration.ofMillis(-1))
+        }
+        assertFailsWith<IllegalArgumentException> {
+            fullJitterIntervalFunction(
+                initialBackoff = Duration.ofMillis(100),
+                maxBackoff = Duration.ofMillis(-1),
+            )
+        }
     }
 
     @Test

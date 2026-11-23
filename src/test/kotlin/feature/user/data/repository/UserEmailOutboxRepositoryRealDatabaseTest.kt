@@ -11,9 +11,11 @@ import com.mozgobolt.feature.user.data.security.UserEmailTokenCipherI
 import com.mozgobolt.feature.user.domain.model.UserEmailOutboxDelivery
 import com.mozgobolt.feature.user.domain.model.UserEmailType
 import com.mozgobolt.feature.user.domain.model.userEmailOutboxEncryptionContext
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.withTimeout
 import java.time.Instant
 import java.util.concurrent.CyclicBarrier
 import java.util.concurrent.TimeUnit
@@ -22,6 +24,7 @@ import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertNotEquals
 import kotlin.test.assertTrue
+import kotlin.time.Duration.Companion.seconds
 
 class UserEmailOutboxRepositoryRealDatabaseTest {
     private val cipher = UserEmailTokenCipherI("real-database-outbox-test-pepper")
@@ -223,6 +226,66 @@ class UserEmailOutboxRepositoryRealDatabaseTest {
             assertFalse(firstLeaseIsCurrent)
             assertTrue(reclaimedLeaseIsCurrent)
             assertFalse(staleLeaseCanDelete)
+        }
+    }
+
+    @Test
+    fun `claim skips rows held by another worker and claims the next available message`() {
+        skipIfNoDocker()
+
+        withRealDatabase { _, tx ->
+            val userRepository = UserRepositoryI()
+            val outboxRepository = UserEmailOutboxRepositoryI(cipher)
+            val expiresAt =
+                tx.transactional {
+                    outboxRepository.currentDatabaseTime().plusSeconds(3600)
+                }
+
+            tx.transactional {
+                repeat(2) { index ->
+                    val tokenHash = "skip-locked-email-$index"
+                    userRepository.createVerificationToken(1, tokenHash, expiresAt)
+                    outboxRepository.enqueue(
+                        userId = 1,
+                        type = UserEmailType.VERIFICATION,
+                        tokenHash = tokenHash,
+                        rawToken = "skip-locked-raw-$index",
+                        expiresAt = expiresAt,
+                    )
+                }
+            }
+
+            val claimTime = tx.transactional { outboxRepository.currentDatabaseTime() }
+            val leaseUntil = claimTime.plusSeconds(60)
+            val firstClaim = CompletableDeferred<UserEmailOutboxDelivery>()
+            val releaseFirstClaim = CompletableDeferred<Unit>()
+
+            coroutineScope {
+                val firstWorker =
+                    async(Dispatchers.IO) {
+                        tx.transactional {
+                            val claimed = outboxRepository.claimBatch(claimTime, leaseUntil, limit = 1).single()
+                            firstClaim.complete(claimed)
+                            withTimeout(5.seconds) { releaseFirstClaim.await() }
+                            claimed
+                        }
+                    }
+                val lockedDelivery = withTimeout(5.seconds) { firstClaim.await() }
+
+                try {
+                    val secondDelivery =
+                        withTimeout(5.seconds) {
+                            tx.transactional {
+                                outboxRepository.claimBatch(claimTime, leaseUntil, limit = 1).single()
+                            }
+                        }
+                    assertNotEquals(lockedDelivery.id, secondDelivery.id)
+                } finally {
+                    releaseFirstClaim.complete(Unit)
+                }
+
+                firstWorker.await()
+            }
         }
     }
 

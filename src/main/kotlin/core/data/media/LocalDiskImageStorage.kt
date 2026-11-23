@@ -20,17 +20,22 @@ import java.nio.file.Files
 import java.nio.file.NoSuchFileException
 import java.nio.file.Path
 import java.nio.file.StandardCopyOption
+import java.nio.file.attribute.PosixFilePermissions
 
 private val logger = KotlinLogging.logger {}
+private val OWNER_ONLY_DIR_PERMISSIONS = PosixFilePermissions.fromString("rwx------")
+private val OWNER_ONLY_FILE_PERMISSIONS = PosixFilePermissions.fromString("rw-------")
 
 class LocalDiskImageStorage(
     rootDirectory: String,
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
 ) : ImageStorage {
-    private val root: Path = Path.of(rootDirectory).toAbsolutePath().normalize()
+    private val root: Path
 
     init {
-        Files.createDirectories(root)
+        val created = Files.createDirectories(Path.of(rootDirectory).toAbsolutePath().normalize())
+        runCatching { Files.setPosixFilePermissions(created, OWNER_ONLY_DIR_PERMISSIONS) }
+        root = created.toRealPath()
     }
 
     override suspend fun store(
@@ -39,9 +44,12 @@ class LocalDiskImageStorage(
     ) {
         val target = resolveWithinRoot(key)
         withContext(ioDispatcher) {
-            Files.createDirectories(target.parent)
+            val createdParent = Files.createDirectories(target.parent)
+            runCatching { Files.setPosixFilePermissions(createdParent, OWNER_ONLY_DIR_PERMISSIONS) }
+            check(createdParent.toRealPath().startsWith(root)) { "Resolved storage parent escaped the storage root" }
             val tempFile = Files.createTempFile(root, "upload-", ".tmp")
             try {
+                runCatching { Files.setPosixFilePermissions(tempFile, OWNER_ONLY_FILE_PERMISSIONS) }
                 Files.write(tempFile, bytes)
                 Files.move(tempFile, target, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
             } finally {

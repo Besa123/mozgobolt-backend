@@ -4,15 +4,22 @@
 
 package com.mozgobolt.feature.sync.service
 
+import com.mozgobolt.feature.sync.domain.model.SyncHint
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.yield
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertNull
+import kotlin.test.assertTrue
+import kotlin.time.Duration.Companion.seconds
 
 class InMemorySyncEventHubTest {
     @Test
@@ -57,6 +64,72 @@ class InMemorySyncEventHubTest {
 
             assertEquals(42L, device1Received.await().eventId)
             assertEquals(42L, device2Received.await().eventId)
+            assertEquals(0, hub.activeUserChannelCount)
+        }
+
+    @Test
+    fun `many devices receive their user hint without waking an unrelated account`() =
+        runBlocking {
+            val hub = InMemorySyncEventHub()
+            val deviceCount = 32
+            val devices = List(deviceCount) { async { hub.subscribe(1).first() } }
+            val unrelatedDevice = async { hub.subscribe(2).first() }
+            withTimeout(5.seconds) {
+                while (hub.activeSubscriberCountForUser(1) != deviceCount ||
+                    hub.activeSubscriberCountForUser(2) != 1
+                ) {
+                    delay(1)
+                }
+            }
+
+            hub.publish(1, 42L, originDeviceId = "writer-device")
+
+            val hints = devices.awaitAll()
+            assertTrue(hints.all { it.eventId == 42L && it.originDeviceId == "writer-device" })
+            assertTrue(unrelatedDevice.isActive, "another account must not receive this user's hint")
+
+            hub.publish(2, 99L, originDeviceId = "other-writer")
+            assertEquals(99L, unrelatedDevice.await().eventId)
+            assertEquals(0, hub.activeUserChannelCount)
+        }
+
+    @Test
+    fun `slow subscriber retains the newest cursor hint during a burst`() =
+        runBlocking {
+            val hub = InMemorySyncEventHub()
+            val firstHint = CompletableDeferred<SyncHint>()
+            val releaseSubscriber = CompletableDeferred<Unit>()
+            val afterBurst = CompletableDeferred<SyncHint>()
+            val subscriber =
+                launch {
+                    var isFirstHint = true
+                    hub.subscribe(1).collect { hint ->
+                        if (isFirstHint) {
+                            isFirstHint = false
+                            firstHint.complete(hint)
+                            releaseSubscriber.await()
+                        } else {
+                            afterBurst.complete(hint)
+                        }
+                    }
+                }
+
+            try {
+                withTimeout(5.seconds) {
+                    while (hub.activeSubscriberCountForUser(1) != 1) yield()
+                }
+                hub.publish(1, 1L)
+                assertEquals(1L, withTimeout(5.seconds) { firstHint.await() }.eventId)
+
+                (2L..100L).forEach { eventId -> hub.publish(1, eventId) }
+                releaseSubscriber.complete(Unit)
+
+                assertEquals(100L, withTimeout(5.seconds) { afterBurst.await() }.eventId)
+            } finally {
+                releaseSubscriber.complete(Unit)
+                subscriber.cancelAndJoin()
+            }
+
             assertEquals(0, hub.activeUserChannelCount)
         }
 

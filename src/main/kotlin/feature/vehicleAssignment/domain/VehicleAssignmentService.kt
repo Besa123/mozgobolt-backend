@@ -6,35 +6,36 @@ package com.mozgobolt.feature.vehicleAssignment.domain
 
 import com.mozgobolt.core.domain.AppResult
 import com.mozgobolt.feature.vehicleAssignment.domain.model.ActiveVehicleAssignment
+import com.mozgobolt.feature.vehicleAssignment.domain.model.TelemetrySequenceReservation
 import com.mozgobolt.feature.vehicleAssignment.domain.model.VehicleAssignment
 import com.mozgobolt.feature.vehicleAssignment.domain.model.VehicleAssignmentError
 import java.time.Instant
 
 /** Use cases for linking vendors to vehicles and ending active shifts. */
 interface VehicleAssignmentService {
-    /** Links a vendor to a vehicle without requesting customer location sharing. */
+    /**
+     * Links a vendor to a vehicle, replacing an active assignment only when its ID matches
+     * [expectedCurrentAssignmentId]. Null means the caller expects no active assignment. Linking to
+     * the same already-active target remains an unchanged success.
+     */
     suspend fun link(
-        vendorUserId: Int,
-        vehicleId: Int,
-    ): AppResult<VehicleAssignment, VehicleAssignmentError>
-
-    /** Links a vendor to a vehicle with the requested location-sharing consent state. */
-    suspend fun link(
-        vendorUserId: Int,
-        vehicleId: Int,
+        vendorUserId: Long,
+        vehicleId: Long,
+        sessionFamilyId: String,
         shareLocationWithCustomers: Boolean,
-    ): AppResult<VehicleAssignment, VehicleAssignmentError> = link(vendorUserId, vehicleId)
+        expectedCurrentAssignmentId: Long?,
+    ): AppResult<VehicleAssignment, VehicleAssignmentError>
 
     /** Ends the vendor's active assignment to the specified vehicle. */
     suspend fun unlink(
-        vendorUserId: Int,
-        vehicleId: Int,
+        vendorUserId: Long,
+        vehicleId: Long,
     ): AppResult<Unit, VehicleAssignmentError>
 
     /** Ends a vehicle's active assignment when the caller is an authorized company admin. */
     suspend fun endActiveAssignment(
-        adminUserId: Int,
-        vehicleId: Int,
+        adminUserId: Long,
+        vehicleId: Long,
     ): AppResult<Unit, VehicleAssignmentError>
 
     /**
@@ -43,15 +44,16 @@ interface VehicleAssignmentService {
      *
      * This deliberately does not record a sync event or notify the live hub. The caller must
      * batch the returned assignment change with any other affected entities in the same business
-     * transaction, then call [notifyEndedAssignments] after commit.
+     * transaction, then call [notifyEndedAssignments] after commit. A non-null result has
+     * [VehicleAssignment.endedAt] set.
      *
      * Trust boundary: unlike [endActiveAssignment], this performs **no permission check of its
      * own**. It's an internal cross-feature primitive for callers that have *already* established
      * permission — never expose this directly behind a route.
      */
     suspend fun endActiveAssignmentForVendorInCompany(
-        vendorUserId: Int,
-        companyId: Int,
+        vendorUserId: Long,
+        companyId: Long,
     ): VehicleAssignment?
 
     /**
@@ -62,16 +64,17 @@ interface VehicleAssignmentService {
      * Same trust boundary as [endActiveAssignmentForVendorInCompany]: no permission check of its
      * own, an internal primitive for a caller (company deletion) that already validated the caller
      * may do this. Returns only assignments this call actually ended so the caller can notify the
-     * live hub after commit. Use [findAllForCompany] for the complete history whose rows are
-     * removed by the company cascade and need sync tombstones.
+     * live hub after commit; every returned assignment has [VehicleAssignment.endedAt] set. Use
+     * [findAllForCompany] for the complete history whose rows are removed by the company cascade
+     * and need sync tombstones.
      */
-    suspend fun endAllActiveAssignmentsForCompany(companyId: Int): List<VehicleAssignment>
+    suspend fun endAllActiveAssignmentsForCompany(companyId: Long): List<VehicleAssignment>
 
     /** Lists the assignment history associated with [companyId]. */
-    suspend fun findAllForCompany(companyId: Int): List<VehicleAssignment>
+    suspend fun findAllForCompany(companyId: Long): List<VehicleAssignment>
 
     /** Lists active assignments associated with vehicles in [companyId]. */
-    suspend fun findActiveForCompany(companyId: Int): List<VehicleAssignment> =
+    suspend fun findActiveForCompany(companyId: Long): List<VehicleAssignment> =
         findAllForCompany(companyId).filter { it.isActive }
 
     /**
@@ -81,18 +84,30 @@ interface VehicleAssignmentService {
     fun notifyEndedAssignments(assignments: List<VehicleAssignment>)
 
     /** Returns the active assignment belonging to a vendor, if one exists. */
-    suspend fun findActiveForVendor(vendorUserId: Int): VehicleAssignment?
+    suspend fun findActiveForVendor(vendorUserId: Long): VehicleAssignment?
 
-    /** Returns the active assignment plus vehicle details for a vendor, if one exists. */
-    suspend fun findActiveDetailsForVendor(vendorUserId: Int): ActiveVehicleAssignment?
+    /** Returns active shift details and whether [sessionFamilyId] may submit telemetry. */
+    suspend fun findActiveDetailsForVendor(
+        vendorUserId: Long,
+        sessionFamilyId: String? = null,
+    ): ActiveVehicleAssignment?
 
     /** Returns the active assignment for a vehicle, if one exists. */
-    suspend fun findActiveForVehicle(vehicleId: Int): VehicleAssignment?
+    suspend fun findActiveForVehicle(vehicleId: Long): VehicleAssignment?
 
     /** Records when telemetry was received and reports whether it was accepted. */
     suspend fun recordTelemetryReceived(
-        assignmentId: Int,
-        vendorUserId: Int,
+        assignmentId: Long,
+        vendorUserId: Long,
+        sessionFamilyId: String,
         receivedAt: Instant,
-    ): Boolean = true
+    ): Boolean = false
+
+    /** Reserves a contiguous server-ordered sequence range for this accepted telemetry batch. */
+    suspend fun reserveTelemetrySequences(
+        assignmentId: Long,
+        vendorUserId: Long,
+        sessionFamilyId: String,
+        pointCount: Int,
+    ): TelemetrySequenceReservation? = null
 }

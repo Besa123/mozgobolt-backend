@@ -7,10 +7,10 @@ package com.mozgobolt.feature.proximityNotification.domain.model
 import java.time.Instant
 
 data class ProximityNotificationRecord(
-    val id: Int,
-    val buyerUserId: Int,
-    val savedLocationId: Int,
-    val vehicleId: Int,
+    val id: Long,
+    val buyerUserId: Long,
+    val savedLocationId: Long,
+    val vehicleId: Long,
     val currentlyInside: Boolean,
     val lastAttemptedAt: Instant,
 )

@@ -7,6 +7,7 @@ package com.mozgobolt.core.data.validator
 import com.mozgobolt.core.domain.AppResult
 import com.mozgobolt.core.domain.security.PasswordBreachCheckError
 import com.mozgobolt.core.domain.security.PasswordBreachChecker
+import com.mozgobolt.core.domain.security.PasswordPolicy
 import com.mozgobolt.core.domain.validation.PasswordValidationError
 import kotlinx.coroutines.runBlocking
 import kotlin.test.Test
@@ -108,5 +109,75 @@ class StandardPasswordValidatorTest {
                 breachAwareValidator.validate("A long compromised passphrase"),
             )
         }
+    }
+
+    @Test
+    fun `passes NFKC-normalized password to breach checker`() {
+        runBlocking {
+            val checkedInputs = mutableListOf<String>()
+            val validator =
+                StandardPasswordValidator(
+                    PasswordBreachChecker { candidate ->
+                        checkedInputs += candidate
+                        AppResult.Success(false)
+                    },
+                )
+
+            val fullwidthPassword = "\uFF4D\uFF59-unique-pass-12345"
+            assertEquals(AppResult.Success(Unit), validator.validate(fullwidthPassword))
+            assertEquals(listOf("my-unique-pass-12345"), checkedInputs)
+        }
+    }
+
+    @Test
+    fun `PasswordPolicy containsContextTerm rejects brand, email, and display-name tokens`() {
+        assertTrue(PasswordPolicy.containsContextTerm("my-MozgoBolt-passphrase"))
+        assertTrue(
+            PasswordPolicy.containsContextTerm("\uFF4D\uFF4F\uFF5A\uFF47\uFF4F\uFF42\uFF4F\uFF4C\uFF54-pass-123"),
+        )
+
+        assertTrue(
+            PasswordPolicy.containsContextTerm(
+                password = "secret-alice.smith@example.com",
+                email = "Alice.Smith@Example.COM",
+            ),
+        )
+        assertTrue(
+            PasswordPolicy.containsContextTerm(
+                password = "my-alice.smith-passphrase",
+                email = "Alice.Smith@Example.COM",
+            ),
+        )
+        assertFalse(
+            PasswordPolicy.containsContextTerm(
+                password = "my-bobcat-passphrase-1",
+                email = "bob@example.com",
+            ),
+        )
+        assertTrue(
+            PasswordPolicy.containsContextTerm(
+                password = "secret-bob@example.com-1",
+                email = "bob@example.com",
+            ),
+        )
+
+        assertTrue(
+            PasswordPolicy.containsContextTerm(
+                password = "passphrase-picard-2026",
+                displayName = "Jean-Luc Picard",
+            ),
+        )
+        assertTrue(
+            PasswordPolicy.containsContextTerm(
+                password = "passphrase-jean-2026",
+                displayName = "Jean-Luc Picard",
+            ),
+        )
+        assertFalse(
+            PasswordPolicy.containsContextTerm(
+                password = "passphrase-luc-2026",
+                displayName = "Jean-Luc Picard",
+            ),
+        )
     }
 }

@@ -13,6 +13,7 @@ import com.mozgobolt.core.utility.functions.runSuspendCatching
 import com.mozgobolt.feature.deviceInstallation.domain.DeviceInstallationRepository
 import com.mozgobolt.feature.deviceInstallation.domain.DeviceInstallationService
 import com.mozgobolt.feature.deviceInstallation.domain.model.DeviceInstallation
+import com.mozgobolt.feature.deviceInstallation.domain.model.DeviceInstallationDeliveryException
 import com.mozgobolt.feature.deviceInstallation.domain.model.DeviceInstallationError
 import com.mozgobolt.feature.deviceInstallation.domain.model.DevicePlatform
 import io.github.oshai.kotlinlogging.KotlinLogging
@@ -31,7 +32,7 @@ class DeviceInstallationServiceI(
     private val pushNotificationSender: PushNotificationSender,
 ) : DeviceInstallationService {
     override suspend fun registerInstallation(
-        userId: Int,
+        userId: Long,
         installationId: String,
         platform: DevicePlatform,
     ): DeviceInstallation =
@@ -45,27 +46,44 @@ class DeviceInstallationServiceI(
         }
 
     override suspend fun unregisterInstallation(
-        userId: Int,
+        userId: Long,
         installationId: String,
     ): AppResult<Unit, DeviceInstallationError> =
         tx.transactional {
-            if (deviceInstallationRepository.deleteForUser(userId, installationId)) {
-                AppResult.Success(Unit)
-            } else {
-                AppResult.Error(DeviceInstallationError.NOT_FOUND)
-            }
+            deviceInstallationRepository.deleteForUser(userId, installationId).toDeleteResult()
+        }
+
+    override suspend fun unregisterInstallationById(
+        userId: Long,
+        id: Long,
+    ): AppResult<Unit, DeviceInstallationError> =
+        tx.transactional {
+            deviceInstallationRepository.deleteByIdForUser(userId, id).toDeleteResult()
+        }
+
+    private fun Boolean.toDeleteResult(): AppResult<Unit, DeviceInstallationError> =
+        if (this) {
+            AppResult.Success(Unit)
+        } else {
+            AppResult.Error(DeviceInstallationError.NOT_FOUND)
         }
 
     override suspend fun sendPush(
-        userId: Int,
+        userId: Long,
         data: Map<String, String>,
     ) {
-        installationPages(userId).collect { page -> sendPage(page, data) }
+        var failedInstallationCount = 0
+        installationPages(userId).collect { page ->
+            failedInstallationCount += sendPage(page, data)
+        }
+        if (failedInstallationCount > 0) {
+            throw DeviceInstallationDeliveryException(failedInstallationCount)
+        }
     }
 
-    private fun installationPages(userId: Int): Flow<List<DeviceInstallation>> =
+    private fun installationPages(userId: Long): Flow<List<DeviceInstallation>> =
         flow {
-            // Capture the watermark and first page together, then close the transaction before push I/O.
+            // Bound new rows, then close the transaction before push I/O; later pages can observe updates to old ids.
             val snapshot =
                 tx.transactional {
                     deviceInstallationRepository.findLatestIdForUser(userId)?.let { throughId ->
@@ -102,30 +120,56 @@ class DeviceInstallationServiceI(
     private suspend fun sendPage(
         page: List<DeviceInstallation>,
         data: Map<String, String>,
-    ) {
+    ): Int =
         coroutineScope {
-            val sends =
-                page.map { installation ->
-                    async {
-                        runSuspendCatching {
-                            pushNotificationSender.send(installation.installationId, data)
-                        }.onError { throwable ->
-                            if (throwable is InvalidPushTargetException) {
-                                runSuspendCatching {
-                                    tx.transactional {
-                                        deviceInstallationRepository.deleteIfCurrent(installation)
-                                    }
-                                }.onError { cleanupFailure ->
-                                    logger.warn {
-                                        "Failed to clean up invalid push target for user ${installation.userId} " +
-                                            "(${cleanupFailure.javaClass.simpleName})"
-                                    }
-                                }
-                            }
-                        }
+            page
+                .map { installation -> async { sendInstallation(installation, data) } }
+                .awaitAll()
+                .count { it }
+        }
+
+    private suspend fun sendInstallation(
+        installation: DeviceInstallation,
+        data: Map<String, String>,
+    ): Boolean =
+        when (
+            val result =
+                runSuspendCatching {
+                    pushNotificationSender.send(installation.installationId, data)
+                }
+        ) {
+            is AppResult.Success -> {
+                false
+            }
+
+            is AppResult.Error -> {
+                if (result.errorType is InvalidPushTargetException) {
+                    cleanupInvalidInstallation(installation)
+                } else {
+                    true
+                }
+            }
+        }
+
+    private suspend fun cleanupInvalidInstallation(installation: DeviceInstallation): Boolean =
+        when (
+            val result =
+                runSuspendCatching {
+                    tx.transactional {
+                        deviceInstallationRepository.deleteIfCurrent(installation)
                     }
                 }
-            sends.awaitAll()
+        ) {
+            is AppResult.Success -> {
+                false
+            }
+
+            is AppResult.Error -> {
+                logger.warn {
+                    "Failed to clean up invalid push target for user ${installation.userId} " +
+                        "(${result.errorType.javaClass.simpleName})"
+                }
+                true
+            }
         }
-    }
 }

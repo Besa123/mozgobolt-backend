@@ -8,6 +8,10 @@ import com.mozgobolt.core.domain.AppResult
 import com.mozgobolt.core.domain.media.ImageSanitizer
 import com.mozgobolt.core.domain.media.ImageStorage
 import com.mozgobolt.core.domain.media.SanitizedImage
+import com.mozgobolt.core.domain.pagination.IdKeysetCursor
+import com.mozgobolt.core.domain.pagination.JoinedAtIdKeysetCursor
+import com.mozgobolt.core.domain.pagination.PageResult
+import com.mozgobolt.core.domain.pagination.pageResultFromOversized
 import com.mozgobolt.core.domain.security.VirusScanResult
 import com.mozgobolt.core.domain.security.VirusScanner
 import com.mozgobolt.feature.company.domain.CompanyMembershipRepository
@@ -23,14 +27,16 @@ import com.mozgobolt.feature.vehicleAssignment.domain.VehicleAssignmentService
 import com.mozgobolt.feature.vehicleAssignment.domain.model.ActiveVehicleAssignment
 import com.mozgobolt.feature.vehicleAssignment.domain.model.VehicleAssignment
 import com.mozgobolt.feature.vehicleAssignment.domain.model.VehicleAssignmentError
+import java.nio.file.Files
+import java.nio.file.Path
 import java.time.Instant
 
 internal class FakeVehicleRepository : VehicleRepository {
-    private val vehiclesById = mutableMapOf<Int, Vehicle>()
-    private var nextId = 1
+    private val vehiclesById = mutableMapOf<Long, Vehicle>()
+    private var nextId = 1L
 
     override suspend fun create(
-        companyId: Int,
+        companyId: Long,
         label: String,
         licensePlate: String,
         pictureUrl: String?,
@@ -49,36 +55,61 @@ internal class FakeVehicleRepository : VehicleRepository {
         return vehicle
     }
 
-    override suspend fun findById(vehicleId: Int): Vehicle? = vehiclesById[vehicleId]
+    override suspend fun findById(vehicleId: Long): Vehicle? = vehiclesById[vehicleId]
 
-    override suspend fun findByIdForUpdate(vehicleId: Int): Vehicle? = findById(vehicleId)
+    override suspend fun findByIdForUpdate(vehicleId: Long): Vehicle? = findById(vehicleId)
 
-    override suspend fun findAllByCompany(companyId: Int): List<Vehicle> =
+    override suspend fun findAllByCompany(companyId: Long): List<Vehicle> =
         vehiclesById.values.filter { it.companyId == companyId && it.archivedAt == null }
 
+    override suspend fun findPageByCompany(
+        companyId: Long,
+        limit: Int,
+        cursor: IdKeysetCursor?,
+    ): PageResult<Vehicle> {
+        val matching =
+            vehiclesById.values
+                .filter { it.companyId == companyId && it.archivedAt == null && (cursor == null || it.id > cursor.id) }
+                .sortedBy(Vehicle::id)
+                .take(limit + 1)
+        return pageResultFromOversized(matching, limit)
+    }
+
+    override suspend fun findAllIdsByCompany(companyId: Long): List<Long> =
+        vehiclesById.values
+            .filter { it.companyId == companyId }
+            .map(Vehicle::id)
+            .sorted()
+
     override suspend fun findByCompanyAndPlate(
-        companyId: Int,
+        companyId: Long,
         licensePlate: String,
     ): Vehicle? = vehiclesById.values.find { it.companyId == companyId && it.licensePlate == licensePlate }
 
     override suspend fun updateDetails(
-        vehicleId: Int,
+        vehicleId: Long,
+        companyId: Long,
         licensePlate: String,
         pictureUrl: String?,
         pictureStorageKey: String?,
+        expectedVersion: Long,
     ): Vehicle? {
         val existing = vehiclesById[vehicleId] ?: return null
+        if (existing.companyId != companyId || existing.archivedAt != null || existing.version != expectedVersion) {
+            return null
+        }
         val updated =
             existing.copy(
                 licensePlate = licensePlate,
                 pictureUrl = pictureUrl,
                 pictureStorageKey = pictureStorageKey,
+                version = expectedVersion + 1L,
             )
         vehiclesById[vehicleId] = updated
         return updated
     }
 
-    override suspend fun archive(vehicleId: Int): Boolean {
+    override suspend fun archive(vehicleId: Long): Boolean {
         val existing = vehiclesById[vehicleId] ?: return false
         if (existing.archivedAt != null) return false
         vehiclesById[vehicleId] = existing.copy(archivedAt = Instant.now())
@@ -86,12 +117,17 @@ internal class FakeVehicleRepository : VehicleRepository {
     }
 
     override suspend fun updatePictureUrl(
-        vehicleId: Int,
+        vehicleId: Long,
         pictureUrl: String?,
         pictureStorageKey: String?,
     ): Vehicle? {
         val existing = vehiclesById[vehicleId] ?: return null
-        val updated = existing.copy(pictureUrl = pictureUrl, pictureStorageKey = pictureStorageKey)
+        val updated =
+            existing.copy(
+                pictureUrl = pictureUrl,
+                pictureStorageKey = pictureStorageKey,
+                version = existing.version + 1L,
+            )
         vehiclesById[vehicleId] = updated
         return updated
     }
@@ -99,48 +135,63 @@ internal class FakeVehicleRepository : VehicleRepository {
 
 internal class FakeCompanyMembershipRepository : CompanyMembershipRepository {
     private val memberships = mutableListOf<CompanyMembership>()
-    private var nextId = 1
+    private var nextId = 1L
 
     fun seed(
-        companyId: Int,
-        userId: Int,
+        companyId: Long,
+        userId: Long,
         role: CompanyRole,
     ) {
         memberships += CompanyMembership(nextId++, companyId, userId, role, Instant.now())
     }
 
     override suspend fun addIfAbsent(
-        companyId: Int,
-        userId: Int,
+        companyId: Long,
+        userId: Long,
         role: CompanyRole,
     ) = error("not exercised by this test")
 
     override suspend fun find(
-        companyId: Int,
-        userId: Int,
+        companyId: Long,
+        userId: Long,
     ): CompanyMembership? = memberships.find { it.companyId == companyId && it.userId == userId }
 
-    override suspend fun findAllForCompany(companyId: Int) = error("not exercised by this test")
+    override suspend fun findAllForCompany(companyId: Long) = error("not exercised by this test")
 
-    override suspend fun findCompanySummariesForUser(userId: Int) = error("not exercised by this test")
+    override suspend fun findPageForCompany(
+        companyId: Long,
+        limit: Int,
+        cursor: JoinedAtIdKeysetCursor?,
+    ) = error("not exercised by this test")
 
-    override suspend fun countAdmins(companyId: Int) = error("not exercised by this test")
+    override suspend fun findUserIdsForCompany(companyId: Long): List<Long> =
+        memberships.filter { it.companyId == companyId }.map(CompanyMembership::userId)
+
+    override suspend fun findCompanySummariesForUser(userId: Long) = error("not exercised by this test")
+
+    override suspend fun findCompanySummariesPageForUser(
+        userId: Long,
+        limit: Int,
+        cursor: JoinedAtIdKeysetCursor?,
+    ) = error("not exercised by this test")
+
+    override suspend fun countAdmins(companyId: Long) = error("not exercised by this test")
 
     override suspend fun updateRole(
-        companyId: Int,
-        userId: Int,
+        companyId: Long,
+        userId: Long,
         role: CompanyRole,
     ) = error("not exercised by this test")
 
     override suspend fun remove(
-        companyId: Int,
-        userId: Int,
+        companyId: Long,
+        userId: Long,
     ) = error("not exercised by this test")
 }
 
 internal class FakeVehicleAssignmentService : VehicleAssignmentService {
     private var activeAssignment: VehicleAssignment? = null
-    private var activeAssignmentCompanyId: Int? = null
+    private var activeAssignmentCompanyId: Long? = null
     private var failEndingActiveAssignment = false
     val notifiedEndedAssignments = mutableListOf<VehicleAssignment>()
 
@@ -148,9 +199,9 @@ internal class FakeVehicleAssignmentService : VehicleAssignmentService {
         private set
 
     fun seedActiveAssignment(
-        companyId: Int,
-        vehicleId: Int,
-        vendorUserId: Int,
+        companyId: Long,
+        vehicleId: Long,
+        vendorUserId: Long,
     ) {
         activeAssignment =
             VehicleAssignment(
@@ -167,23 +218,26 @@ internal class FakeVehicleAssignmentService : VehicleAssignmentService {
     }
 
     override suspend fun link(
-        vendorUserId: Int,
-        vehicleId: Int,
+        vendorUserId: Long,
+        vehicleId: Long,
+        sessionFamilyId: String,
+        shareLocationWithCustomers: Boolean,
+        expectedCurrentAssignmentId: Long?,
     ) = error("not exercised by this test")
 
     override suspend fun unlink(
-        vendorUserId: Int,
-        vehicleId: Int,
+        vendorUserId: Long,
+        vehicleId: Long,
     ) = error("not exercised by this test")
 
     override suspend fun endActiveAssignment(
-        adminUserId: Int,
-        vehicleId: Int,
+        adminUserId: Long,
+        vehicleId: Long,
     ): AppResult<Unit, VehicleAssignmentError> = error("not exercised by this test")
 
     override suspend fun endActiveAssignmentForVendorInCompany(
-        vendorUserId: Int,
-        companyId: Int,
+        vendorUserId: Long,
+        companyId: Long,
     ): VehicleAssignment? {
         endActiveAssignmentForVendorInCompanyCallCount++
         val active = activeAssignment?.takeIf { it.vendorUserId == vendorUserId } ?: return null
@@ -194,21 +248,24 @@ internal class FakeVehicleAssignmentService : VehicleAssignmentService {
         return active
     }
 
-    override suspend fun endAllActiveAssignmentsForCompany(companyId: Int) = error("not exercised by this test")
+    override suspend fun endAllActiveAssignmentsForCompany(companyId: Long) = error("not exercised by this test")
 
-    override suspend fun findAllForCompany(companyId: Int) = error("not exercised by this test")
+    override suspend fun findAllForCompany(companyId: Long) = error("not exercised by this test")
 
     override fun notifyEndedAssignments(assignments: List<VehicleAssignment>) {
         notifiedEndedAssignments += assignments
     }
 
-    override suspend fun findActiveForVendor(vendorUserId: Int): VehicleAssignment? =
+    override suspend fun findActiveForVendor(vendorUserId: Long): VehicleAssignment? =
         activeAssignment?.takeIf { it.vendorUserId == vendorUserId }
 
-    override suspend fun findActiveDetailsForVendor(vendorUserId: Int): ActiveVehicleAssignment? =
+    override suspend fun findActiveDetailsForVendor(
+        vendorUserId: Long,
+        sessionFamilyId: String?,
+    ): ActiveVehicleAssignment? =
         error("not exercised by this test")
 
-    override suspend fun findActiveForVehicle(vehicleId: Int): VehicleAssignment? =
+    override suspend fun findActiveForVehicle(vehicleId: Long): VehicleAssignment? =
         activeAssignment?.takeIf { it.vehicleId == vehicleId }
 }
 
@@ -220,23 +277,26 @@ internal class FakeVehicleCompanyRepository : CompanyRepository {
 
     override suspend fun findByInviteCode(inviteCode: String): Company? = error("not exercised by this test")
 
-    override suspend fun findById(companyId: Int): Company = fakeCompany(companyId)
+    override suspend fun findById(companyId: Long): Company = fakeCompany(companyId)
 
-    override suspend fun findByIdForUpdate(companyId: Int): Company = fakeCompany(companyId)
+    override suspend fun findByIdForUpdate(companyId: Long): Company = fakeCompany(companyId)
 
     override suspend fun rename(
-        companyId: Int,
+        companyId: Long,
         newName: String,
+        expectedVersion: Long,
     ): Company? = error("not exercised by this test")
 
     override suspend fun updateInviteCode(
-        companyId: Int,
+        companyId: Long,
         newInviteCode: String,
     ): Company? = error("not exercised by this test")
 
-    override suspend fun delete(companyId: Int): Boolean = error("not exercised by this test")
+    override suspend fun incrementVersion(companyId: Long) = error("not exercised by this test")
 
-    private fun fakeCompany(companyId: Int) =
+    override suspend fun delete(companyId: Long): Boolean = error("not exercised by this test")
+
+    private fun fakeCompany(companyId: Long) =
         Company(
             id = companyId,
             name = "Company $companyId",
@@ -276,13 +336,26 @@ internal class FakeImageSanitizer(
     private val result: AppResult<SanitizedImage, com.mozgobolt.core.domain.media.ImageSanitizationError> =
         AppResult.Success(SanitizedImage(bytes = byteArrayOf(1), width = 1, height = 1, contentType = "image/jpeg")),
 ) : ImageSanitizer {
-    override suspend fun sanitize(rawBytes: ByteArray) = result
+    override suspend fun sanitize(file: Path) = result
 }
 
 internal class FakeVirusScanner(
     private val result: VirusScanResult = VirusScanResult.Clean,
 ) : VirusScanner {
-    override suspend fun scan(bytes: ByteArray) = result
+    override suspend fun scan(file: Path) = result
+}
+
+internal suspend fun <T> withTempUploadFile(
+    bytes: ByteArray = byteArrayOf(1),
+    block: suspend (Path) -> T,
+): T {
+    val file = Files.createTempFile("vehicle-upload-test-", ".tmp")
+    return try {
+        Files.write(file, bytes)
+        block(file)
+    } finally {
+        Files.deleteIfExists(file)
+    }
 }
 
 internal class FakeImageStorage : ImageStorage {

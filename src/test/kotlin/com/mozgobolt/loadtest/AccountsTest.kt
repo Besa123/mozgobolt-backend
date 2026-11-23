@@ -64,7 +64,7 @@ class AccountsTest {
 
     @Test
     fun `tokens that expire during the run are rejected up front`() {
-        val credentials = { exp: Long -> Credentials(1, "a@x.invalid", "pw", tokenExpiringAt(exp)) }
+        val credentials = { exp: Long -> Credentials(1L, "a@x.invalid", "pw", tokenExpiringAt(exp)) }
         val soon = Instant.now().plusSeconds(30).epochSecond
         val later = Instant.now().plusSeconds(3_600).epochSecond
         val book = { exp: Long ->

@@ -63,3 +63,10 @@ Thumbs.db
 ehthumbs.db
 Desktop.ini
 $RECYCLE.BIN/
+
+# -----------------------------
+# Local Skill Synthesis Workspace
+# -----------------------------
+# Multi-session roadmap, per-book extraction dossiers, and cross-pillar spillover notes
+# stay strictly local; only compiled runtime skills under .agents/skills/ are committed.
+docs/backend-skills/

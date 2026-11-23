@@ -13,21 +13,23 @@ import com.mozgobolt.core.utility.ApplicationBackgroundScope
 import com.mozgobolt.feature.proximityNotification.domain.ProximityAlertService
 import com.mozgobolt.feature.vehicle.domain.VehicleRepository
 import com.mozgobolt.feature.vehicleAssignment.domain.VehicleAssignmentService
+import com.mozgobolt.feature.vehicleTracking.data.repository.PostgresVehicleLocationPartitionManager
+import com.mozgobolt.feature.vehicleTracking.data.repository.VehicleLocationHistoryOutboxRepositoryI
 import com.mozgobolt.feature.vehicleTracking.data.repository.VehicleLocationRepositoryI
 import com.mozgobolt.feature.vehicleTracking.domain.CellIndexer
 import com.mozgobolt.feature.vehicleTracking.domain.NoOpVehicleTrackingMetrics
-import com.mozgobolt.feature.vehicleTracking.domain.VehicleLocationBuffer
+import com.mozgobolt.feature.vehicleTracking.domain.VehicleLocationHistoryOutboxRepository
 import com.mozgobolt.feature.vehicleTracking.domain.VehicleLocationHub
+import com.mozgobolt.feature.vehicleTracking.domain.VehicleLocationPartitionManager
 import com.mozgobolt.feature.vehicleTracking.domain.VehicleLocationRepository
 import com.mozgobolt.feature.vehicleTracking.domain.VehicleTrackingMetrics
 import com.mozgobolt.feature.vehicleTracking.domain.VehicleTrackingService
 import com.mozgobolt.feature.vehicleTracking.routing.VEHICLE_TRACKING_LIVE_PATH
 import com.mozgobolt.feature.vehicleTracking.service.H3CellIndexer
-import com.mozgobolt.feature.vehicleTracking.service.InMemoryVehicleLocationBuffer
 import com.mozgobolt.feature.vehicleTracking.service.InMemoryVehicleLocationHub
 import com.mozgobolt.feature.vehicleTracking.service.MicrometerVehicleTrackingMetrics
 import com.mozgobolt.feature.vehicleTracking.service.RedisRelayVehicleLocationHub
-import com.mozgobolt.feature.vehicleTracking.service.VehicleLocationBatchWriter
+import com.mozgobolt.feature.vehicleTracking.service.VehicleLocationHistoryOutboxWorker
 import com.mozgobolt.feature.vehicleTracking.service.VehicleLocationHubMaintenanceSweeper
 import com.mozgobolt.feature.vehicleTracking.service.VehicleLocationRetentionPurger
 import com.mozgobolt.feature.vehicleTracking.service.VehicleLocationStateReconciler
@@ -68,39 +70,49 @@ fun Application.configureVehicleTrackingDependencyInjection() {
                 delegate = resolve<InMemoryVehicleLocationHub>(),
                 relay = resolve<MessageRelay>(),
                 backgroundScope = resolve<ApplicationBackgroundScope>(),
+                metrics = resolve<VehicleTrackingMetrics>(),
             )
         }
         provide<VehicleLocationHub> { resolve<RedisRelayVehicleLocationHub>() }
-        provide<VehicleLocationBuffer> { InMemoryVehicleLocationBuffer() }
         provide<VehicleLocationRepository> { VehicleLocationRepositoryI() }
+        provide<VehicleLocationHistoryOutboxRepository> { VehicleLocationHistoryOutboxRepositoryI() }
         provide<VehicleTrackingService> {
             VehicleTrackingServiceI(
                 vehicleAssignmentService = resolve<VehicleAssignmentService>(),
                 vehicleRepository = resolve<VehicleRepository>(),
                 cellIndexer = resolve<CellIndexer>(),
                 hub = resolve<VehicleLocationHub>(),
-                buffer = resolve<VehicleLocationBuffer>(),
+                outbox = resolve<VehicleLocationHistoryOutboxRepository>(),
                 proximityAlertService = resolve<ProximityAlertService>(),
                 tx = resolve<TransactionalRunner>(),
                 metrics = resolve<VehicleTrackingMetrics>(),
+                wakeHistoryOutbox = resolve<VehicleLocationHistoryOutboxWorker>()::wake,
+                locationRepository = resolve<VehicleLocationRepository>(),
             )
         }
 
-        provide<VehicleLocationBatchWriter> {
-            VehicleLocationBatchWriter(
-                buffer = resolve<VehicleLocationBuffer>(),
+        provide<VehicleLocationPartitionManager> {
+            PostgresVehicleLocationPartitionManager(dataSource = resolve())
+        }
+
+        provide<VehicleLocationHistoryOutboxWorker> {
+            VehicleLocationHistoryOutboxWorker(
+                outbox = resolve<VehicleLocationHistoryOutboxRepository>(),
                 repository = resolve<VehicleLocationRepository>(),
                 tx = resolve<TransactionalRunner>(),
                 backgroundScope = resolve<ApplicationBackgroundScope>(),
                 metrics = resolve<VehicleTrackingMetrics>(),
+                partitionManager = resolve<VehicleLocationPartitionManager>(),
             )
         }
 
         provide<VehicleLocationRetentionPurger> {
             VehicleLocationRetentionPurger(
                 repository = resolve<VehicleLocationRepository>(),
+                outbox = resolve<VehicleLocationHistoryOutboxRepository>(),
                 tx = resolve<TransactionalRunner>(),
                 backgroundScope = resolve<ApplicationBackgroundScope>(),
+                partitionManager = resolve<VehicleLocationPartitionManager>(),
             )
         }
         provide<VehicleLocationStateReconciler> {
@@ -114,9 +126,9 @@ fun Application.configureVehicleTrackingDependencyInjection() {
     }
 }
 
-fun Application.configureVehicleLocationBatchWriter() {
-    val writer: VehicleLocationBatchWriter by dependencies
-    writer.start()
+fun Application.configureVehicleLocationHistoryOutboxWorker() {
+    val worker: VehicleLocationHistoryOutboxWorker by dependencies
+    worker.start()
 }
 
 fun Application.configureVehicleLocationRetentionPurger() {

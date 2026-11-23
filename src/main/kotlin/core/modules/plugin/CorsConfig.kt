@@ -27,8 +27,8 @@ fun Application.configureCors() {
             allowHost(host, schemes = listOf("https"))
         }
 
-        val isDev = env != "production"
-        if (isDev) {
+        val isLocal = env == "local"
+        if (isLocal) {
             allowHost("localhost:3000")
             allowHost("localhost:5173")
             allowHost("127.0.0.1:3000")
@@ -38,19 +38,24 @@ fun Application.configureCors() {
         allowHeader(HttpHeaders.Authorization)
         allowHeader(HttpHeaders.ContentType)
         allowHeader(HttpHeaders.Accept)
+        allowHeader(HttpHeaders.IfMatch)
+        allowHeader(HttpHeaders.IfNoneMatch)
         allowHeader(IDEMPOTENCY_KEY_HEADER)
         allowHeader(DEVICE_ID_HEADER)
         allowHeader(HttpHeaders.XRequestId)
 
         exposeHeader(HttpHeaders.XRequestId)
+        exposeHeader(HttpHeaders.ETag)
+        exposeHeader(HttpHeaders.Location)
+        exposeHeader("RateLimit")
+        exposeHeader("RateLimit-Policy")
+        exposeHeader(HttpHeaders.RetryAfter)
 
         allowMethod(HttpMethod.Get)
         allowMethod(HttpMethod.Post)
         allowMethod(HttpMethod.Put)
         allowMethod(HttpMethod.Delete)
         allowMethod(HttpMethod.Patch)
-
-        allowCredentials = true
 
         maxAgeInSeconds = CORS_MAX_AGE_SECONDS.inWholeSeconds
     }

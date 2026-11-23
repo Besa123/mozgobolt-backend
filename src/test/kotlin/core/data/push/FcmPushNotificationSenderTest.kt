@@ -4,8 +4,11 @@
 
 package com.mozgobolt.core.data.push
 
+import com.google.firebase.messaging.AndroidConfig
 import com.google.firebase.messaging.Message
 import com.google.firebase.messaging.MessagingErrorCode
+import com.mozgobolt.core.domain.push.PUSH_DATA_KEY_TYPE
+import com.mozgobolt.core.domain.push.PushEventType
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.runBlocking
 import java.io.IOException
@@ -25,6 +28,18 @@ import kotlin.test.assertIs
  * [FcmMessageSender] genuinely can exercise.
  */
 class FcmPushNotificationSenderTest {
+    @Test
+    fun `sync wakeups use normal Android priority while time-sensitive push events stay high priority`() {
+        assertEquals(
+            AndroidConfig.Priority.NORMAL,
+            androidPriorityFor(mapOf(PUSH_DATA_KEY_TYPE to PushEventType.SYNC_CHANGED.name)),
+        )
+        assertEquals(
+            AndroidConfig.Priority.HIGH,
+            androidPriorityFor(mapOf(PUSH_DATA_KEY_TYPE to PushEventType.PING.name)),
+        )
+    }
+
     @Test
     fun `a successful send does not throw`() {
         runBlocking {

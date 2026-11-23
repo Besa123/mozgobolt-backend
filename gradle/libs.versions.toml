@@ -1,7 +1,7 @@
 [versions]
 kotlin = "2.4.21"
 logback = "1.6.7"
-exposed = "1.6.1"
+exposed = "1.6.2"
 postgresql = "42.7.14"
 hikariCP = "7.1.0"
 dotenv = "6.5.1"
@@ -28,6 +28,7 @@ h3 = "4.5.1"
 micrometer = "1.18.0"
 libphonenumber = "9.0.44"
 firebase-admin = "9.12.0"
+pubnub-kotlin = "14.2.0"
 lettuce = "7.9.0.RELEASE"
 kotlinx-coroutines-reactive = "1.11.0"
 
@@ -39,8 +40,6 @@ konsist = { module = "com.lemonappdev:konsist", version.ref = "konsist" }
 exposed-core = { module = "org.jetbrains.exposed:exposed-core", version.ref = "exposed" }
 exposed-jdbc = { module = "org.jetbrains.exposed:exposed-jdbc", version.ref = "exposed" }
 exposed-dao = { module = "org.jetbrains.exposed:exposed-dao", version.ref = "exposed" }
-exposed-migration-core = { module = "org.jetbrains.exposed:exposed-migration-core", version.ref = "exposed" }
-exposed-migration-jdbc = { module = "org.jetbrains.exposed:exposed-migration-jdbc", version.ref = "exposed" }
 exposed-java-time = { module = "org.jetbrains.exposed:exposed-java-time", version.ref = "exposed" }
 postgresql = { module = "org.postgresql:postgresql", version.ref = "postgresql" }
 hikariCP = { module = "com.zaxxer:HikariCP", version.ref = "hikariCP" }
@@ -67,10 +66,12 @@ micrometer-registry-prometheus = { module = "io.micrometer:micrometer-registry-p
 h3 = { module = "com.uber:h3", version.ref = "h3" }
 libphonenumber = { module = "com.googlecode.libphonenumber:libphonenumber", version.ref = "libphonenumber" }
 firebase-admin = { module = "com.google.firebase:firebase-admin", version.ref = "firebase-admin" }
+pubnub-kotlin = { module = "com.pubnub:pubnub-kotlin", version.ref = "pubnub-kotlin" }
 lettuce-core = { module = "io.lettuce:lettuce-core", version.ref = "lettuce" }
 kotlinx-coroutines-reactive = { module = "org.jetbrains.kotlinx:kotlinx-coroutines-reactive", version.ref = "kotlinx-coroutines-reactive" }
 
 [plugins]
+exposed = { id = "org.jetbrains.exposed.plugin", version.ref = "exposed" }
 kotlin-serialization = { id = "org.jetbrains.kotlin.plugin.serialization", version.ref = "kotlin" }
 kotlin-jvm = { id = "org.jetbrains.kotlin.jvm", version.ref = "kotlin" }
 kotlin-multiplatform = { id = "org.jetbrains.kotlin.multiplatform", version.ref = "kotlin" }

@@ -9,7 +9,7 @@ import kotlinx.serialization.Serializable
 
 @Serializable
 data class CompanyFavoriteResponseDto(
-    val companyId: Int,
+    val companyId: Long,
 )
 
 fun CompanyFavorite.toResponseDto() = CompanyFavoriteResponseDto(companyId = companyId)

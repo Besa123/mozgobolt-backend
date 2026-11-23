@@ -12,13 +12,13 @@ import com.mozgobolt.feature.vehiclePing.domain.model.VehiclePing
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
 import java.io.IOException
-import java.time.Clock
 import java.time.Instant
-import java.time.ZoneOffset
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
 import kotlin.test.assertTrue
 import kotlin.test.fail
+import kotlin.time.Duration
 import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.Duration.Companion.minutes
 import kotlin.time.toJavaDuration
@@ -37,21 +37,25 @@ class VehiclePingRetentionPurgerTest {
             transactional { block().value }
     }
 
-    private class FakeVehiclePingRepository : VehiclePingRepository {
+    private class FakeVehiclePingRepository(
+        var databaseNow: Instant = Instant.now(),
+    ) : VehiclePingRepository {
         val cutoffs = mutableListOf<Instant>()
         var attemptCount = 0
             private set
         var throwOnNextPurge: Throwable? = null
         var deletedCount = 0
 
+        override suspend fun currentDatabaseTime(): Instant = databaseNow
+
         override suspend fun lastSentAt(
-            vehicleId: Int,
-            buyerUserId: Int,
+            vehicleId: Long,
+            buyerUserId: Long,
         ): Instant? = error("not exercised by this test")
 
         override suspend fun recordLatest(
-            vehicleId: Int,
-            buyerUserId: Int,
+            vehicleId: Long,
+            buyerUserId: Long,
             sentAt: Instant,
         ): VehiclePing = error("not exercised by this test")
 
@@ -80,17 +84,40 @@ class VehiclePingRetentionPurgerTest {
     }
 
     @Test
+    fun `nonpositive and infinite purge intervals or retention periods are rejected`() {
+        val scope = ApplicationBackgroundScope()
+        try {
+            fun purger(
+                checkInterval: Duration = 20.milliseconds,
+                retentionPeriod: Duration = PING_COOLDOWN,
+            ) = VehiclePingRetentionPurger(
+                repository = FakeVehiclePingRepository(),
+                tx = CountingTransactionalRunner(),
+                backgroundScope = scope,
+                checkInterval = checkInterval,
+                retentionPeriod = retentionPeriod,
+            )
+
+            assertFailsWith<IllegalArgumentException> { purger(checkInterval = Duration.ZERO) }
+            assertFailsWith<IllegalArgumentException> { purger(checkInterval = Duration.INFINITE) }
+            assertFailsWith<IllegalArgumentException> { purger(retentionPeriod = Duration.ZERO) }
+            assertFailsWith<IllegalArgumentException> { purger(retentionPeriod = Duration.INFINITE) }
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    @Test
     fun `purge runs inside one transaction using the configured retention cutoff`() =
         runBlocking {
             val now = Instant.parse("2026-01-01T00:00:00Z")
-            val repository = FakeVehiclePingRepository()
+            val repository = FakeVehiclePingRepository(databaseNow = now)
             val tx = CountingTransactionalRunner()
             val purger =
                 VehiclePingRetentionPurger(
                     repository = repository,
                     tx = tx,
                     backgroundScope = ApplicationBackgroundScope(),
-                    clock = Clock.fixed(now, ZoneOffset.UTC),
                     retentionPeriod = 5.minutes,
                 )
 

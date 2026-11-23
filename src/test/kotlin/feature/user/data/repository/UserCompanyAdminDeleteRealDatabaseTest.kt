@@ -45,7 +45,7 @@ class UserCompanyAdminDeleteRealDatabaseTest {
                     }
                 }
 
-            val deletionResults = concurrentlyDeleteUsers(tx, listOf(1, 2))
+            val deletionResults = concurrentlyDeleteUsers(tx, listOf(1L, 2L))
 
             assertEquals(1, deletionResults.count { it }, "one admin delete should succeed")
             assertEquals(1, deletionResults.count { !it }, "the competing delete must be rejected")
@@ -53,7 +53,7 @@ class UserCompanyAdminDeleteRealDatabaseTest {
 
             val userRepository = UserRepositoryI()
             val remainingUserIds =
-                listOf(1, 2).filter { userId ->
+                listOf(1L, 2L).filter { userId ->
                     tx.transactional { userRepository.findUserById(userId) != null }
                 }
             assertEquals(1, remainingUserIds.size)
@@ -116,7 +116,7 @@ class UserCompanyAdminDeleteRealDatabaseTest {
 
     private suspend fun concurrentlyDeleteUsers(
         tx: com.mozgobolt.core.database.TransactionalRunner,
-        userIds: List<Int>,
+        userIds: List<Long>,
     ): List<Boolean> {
         val start = CyclicBarrier(userIds.size)
         return coroutineScope {
@@ -132,7 +132,7 @@ class UserCompanyAdminDeleteRealDatabaseTest {
 
     private suspend fun deleteUser(
         tx: com.mozgobolt.core.database.TransactionalRunner,
-        userId: Int,
+        userId: Long,
     ): Boolean =
         try {
             tx.transactional {

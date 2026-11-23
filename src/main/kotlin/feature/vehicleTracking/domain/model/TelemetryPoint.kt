@@ -5,6 +5,7 @@
 package com.mozgobolt.feature.vehicleTracking.domain.model
 
 import java.time.Instant
+import java.util.UUID
 
 /** One already-parsed, already-validated GPS reading — the service layer's input shape, decoupled
  * from the wire format ([com.mozgobolt.feature.vehicleTracking.routing.dto.request.TelemetryPointDto]
@@ -13,4 +14,6 @@ data class TelemetryPoint(
     val latitude: Double,
     val longitude: Double,
     val recordedAt: Instant,
+    val clientEventId: UUID? = null,
+    val clientSequence: Long? = null,
 )

@@ -11,6 +11,7 @@ import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.first
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.CopyOnWriteArrayList
 
 private const val BROADCAST_BUFFER_CAPACITY = 64
 
@@ -27,7 +28,7 @@ class FakeMessageRelay : MessageRelay {
         val message: String,
     )
 
-    val published = mutableListOf<Published>()
+    val published = CopyOnWriteArrayList<Published>()
     private val flowsByChannel = ConcurrentHashMap<String, MutableSharedFlow<String>>()
 
     override fun start() = Unit

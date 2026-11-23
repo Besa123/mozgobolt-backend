@@ -12,10 +12,13 @@ import com.mozgobolt.feature.user.domain.model.VerifyEmailError
 import io.ktor.client.request.bearerAuth
 import io.ktor.client.request.header
 import io.ktor.client.request.post
+import io.ktor.client.statement.bodyAsText
+import io.ktor.http.HttpHeaders
 import io.ktor.http.HttpStatusCode
 import io.ktor.server.testing.testApplication
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertNull
 
 class ResendVerificationRouteTest {
     @Test
@@ -27,8 +30,10 @@ class ResendVerificationRouteTest {
 
             val response = client.post(AuthPaths.RESEND_VERIFICATION) { bearerAuth(testAccessTokenFor(userId = 7)) }
 
-            assertEquals(HttpStatusCode.OK, response.status)
-            assertEquals(listOf(7), userService.resendVerificationEmailCalls)
+            assertEquals(HttpStatusCode.NoContent, response.status)
+            assertEquals("", response.bodyAsText())
+            assertNull(response.headers[HttpHeaders.ContentType])
+            assertEquals(listOf(7L), userService.resendVerificationEmailCalls)
         }
 
     @Test
@@ -51,14 +56,18 @@ class ResendVerificationRouteTest {
                     header("Idempotency-Key", "resend-1")
                 }
 
-            assertEquals(HttpStatusCode.OK, first.status)
-            assertEquals(HttpStatusCode.OK, replay.status)
+            assertEquals(HttpStatusCode.NoContent, first.status)
+            assertEquals("", first.bodyAsText())
+            assertNull(first.headers[HttpHeaders.ContentType])
+            assertEquals(HttpStatusCode.NoContent, replay.status)
+            assertEquals("", replay.bodyAsText())
+            assertNull(replay.headers[HttpHeaders.ContentType])
             assertEquals("true", replay.headers["X-Idempotency-Replayed"])
-            assertEquals(listOf(7), userService.resendVerificationEmailCalls)
+            assertEquals(listOf(7L), userService.resendVerificationEmailCalls)
         }
 
     @Test
-    fun `a resend idempotency key cannot be reused by another user`() =
+    fun `a resend idempotency key is isolated per user`() =
         testApplication {
             configureTestEnvironment()
             val userService = FakeUserService()
@@ -70,15 +79,16 @@ class ResendVerificationRouteTest {
                     bearerAuth(testAccessTokenFor(userId = 7))
                     header("Idempotency-Key", "resend-2")
                 }
-            val conflict =
+            val secondUser =
                 client.post(AuthPaths.RESEND_VERIFICATION) {
                     bearerAuth(testAccessTokenFor(userId = 8))
                     header("Idempotency-Key", "resend-2")
                 }
 
-            assertEquals(HttpStatusCode.OK, first.status)
-            assertEquals(HttpStatusCode.UnprocessableEntity, conflict.status)
-            assertEquals(listOf(7), userService.resendVerificationEmailCalls)
+            assertEquals(HttpStatusCode.NoContent, first.status)
+            assertEquals(HttpStatusCode.NoContent, secondUser.status)
+            assertEquals(null, secondUser.headers["X-Idempotency-Replayed"])
+            assertEquals(listOf(7L, 8L), userService.resendVerificationEmailCalls)
         }
 
     @Test

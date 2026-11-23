@@ -18,11 +18,12 @@ private val SUBSCRIPTION_SETTLE = 250.milliseconds
 private const val SETTLED_MARGIN_KM = 0.2
 
 private const val SCHEDULER_LAG_WARNING_MS = 50.0
+private const val MILLIS_PER_SECOND = 1_000.0
 private const val DELIVERY_RATIO_WARNING = 0.99
 private const val NO_MARGIN_KM = 0.0
 
 private data class PointKey(
-    val vehicleId: Int,
+    val vehicleId: Long,
     val recordedAt: Instant,
 )
 
@@ -31,7 +32,7 @@ private data class SessionLog(
     val center: GeoPoint,
     val radiusKm: Double,
     val liveFrom: MonotonicMark? = null,
-    val lastEventByVehicle: MutableMap<Int, LiveFeedEvent> = HashMap(),
+    val lastEventByVehicle: MutableMap<Long, LiveFeedEvent> = HashMap(),
 )
 
 private val LiveFeedEvent.failureReason: String?
@@ -46,6 +47,7 @@ private val LiveFeedEvent.failureReason: String?
             is LiveFeedEvent.Closed -> "live stream ended without the client closing it"
 
             is LiveFeedEvent.Connected,
+            LiveFeedEvent.Snapshot,
             is LiveFeedEvent.Location,
             is LiveFeedEvent.Offline,
             LiveFeedEvent.Reconnect,
@@ -56,6 +58,7 @@ private val LiveFeedEvent.name: String
     get() =
         when (this) {
             is LiveFeedEvent.Connected -> "connected"
+            LiveFeedEvent.Snapshot -> "snapshot"
             is LiveFeedEvent.Location -> "location"
             is LiveFeedEvent.Offline -> "offline"
             LiveFeedEvent.Reconnect -> "reconnect"
@@ -77,10 +80,11 @@ internal class RunLedger {
     private val generatorLag = mutableMapOf<LagSource, LatencyHistogram>()
     private val failures = linkedMapOf<String, Int>()
     private val deliveryLatency = LatencyHistogram()
+    private val telemetryPostsByNode = sortedMapOf<String, Int>()
 
     private val sentAt = HashMap<PointKey, MonotonicMark>()
-    private val inFlightBatches = HashMap<Int, List<TelemetryPoint>>()
-    private val lastAcceptedByVehicle = HashMap<Int, VehicleFix>()
+    private val inFlightBatches = HashMap<Long, List<TelemetryPoint>>()
+    private val lastAcceptedByVehicle = HashMap<Long, VehicleFix>()
     private val sessions = HashMap<Int, SessionLog>()
     private val connectedConnectionsByNode = sortedMapOf<String, Int>()
     private val concurrentConnectionsByNode = HashMap<String, Int>()
@@ -139,6 +143,7 @@ internal class RunLedger {
             run = description,
             requests = requestLatency.mapValues { it.value.summary() }.toSortedMap(),
             httpStatuses = statusCounts,
+            telemetryPostsByNode = telemetryPostsByNode,
             liveFeed =
                 LiveFeedSummary(
                     events = eventCounts,
@@ -153,7 +158,7 @@ internal class RunLedger {
                     deliveryLatency = deliveryLatency.summary(),
                 ),
             generator = generatorLag.mapKeys { it.key.name }.mapValues { it.value.summary() }.toSortedMap(),
-            warnings = warnings(deliveryRatio),
+            warnings = warnings(description, deliveryRatio),
             functionalFailures = failures,
         )
     }
@@ -175,22 +180,33 @@ internal class RunLedger {
         }
     }
 
+    fun requireTelemetryPostsByNode(expectedNodes: Collection<String>) {
+        expectedNodes.forEach { nodeName ->
+            if ((telemetryPostsByNode[nodeName] ?: 0) == 0) {
+                fail("no telemetry posts were sent through $nodeName")
+            }
+        }
+    }
+
     private fun recordRequest(observation: Observation.RequestCompleted) {
         requestLatency.getOrPut(observation.name, ::LatencyHistogram).record(observation.latency)
         statusCounts.merge("${observation.name}:${observation.status}", 1, Int::plus)
+        if (observation.name == LiveApi.TELEMETRY_POST) {
+            telemetryPostsByNode.merge(observation.nodeName, 1, Int::plus)
+        }
     }
 
     private fun recordTelemetrySent(observation: Observation.TelemetrySent) {
-        observation.points.forEach { sentAt[PointKey(observation.vehicleId, it.recordedAt)] = observation.sentAt }
+        val finalPoint = observation.points.last()
+        val finalPosition = GeoPoint(finalPoint.latitude, finalPoint.longitude)
+        sentAt[PointKey(observation.vehicleId, finalPoint.recordedAt)] = observation.sentAt
         inFlightBatches[observation.vehicleId] = observation.points
-        sessions.values
-            .filter { it.isLiveAt(observation.sentAt) }
-            .forEach { session ->
-                expectedDeliveries +=
-                    observation.points.count { point ->
-                        session.center.distanceKmTo(GeoPoint(point.latitude, point.longitude)) <= session.radiusKm
-                    }
+        for (session in sessions.values) {
+            if (!session.isLiveAt(observation.sentAt)) continue
+            if (session.center.distanceKmTo(finalPosition) <= session.radiusKm) {
+                expectedDeliveries++
             }
+        }
     }
 
     private fun recordTelemetryAcknowledged(observation: Observation.TelemetryAcknowledged) {
@@ -257,6 +273,10 @@ internal class RunLedger {
         }
         if (event is LiveFeedEvent.Rejected) statusCounts.merge("$SSE_CONNECT:${event.status}", 1, Int::plus)
         when (event) {
+            LiveFeedEvent.Snapshot -> {
+                session.lastEventByVehicle.clear()
+            }
+
             is LiveFeedEvent.Location -> {
                 session.lastEventByVehicle[event.fix.vehicleId] = event
                 recordLocation(session, event.fix, observation.at)
@@ -296,16 +316,23 @@ internal class RunLedger {
         val session = sessions[observation.sessionId] ?: return
         val margin = if (observation.phase == CheckPhase.SETTLED) SETTLED_MARGIN_KM else NO_MARGIN_KM
 
-        fun distanceKm(vehicleId: Int) =
+        fun distanceKm(vehicleId: Long) =
             lastAcceptedByVehicle
                 .getValue(vehicleId)
                 .position
                 .let(session.center::distanceKmTo)
 
-        val mustShow = lastAcceptedByVehicle.keys.filter { distanceKm(it) <= session.radiusKm - margin }
-        val mayShow = lastAcceptedByVehicle.keys.filter { distanceKm(it) <= session.radiusKm + margin }.toSet()
         val shown = observation.map.vehicles.keys
-        val missing = mustShow.filterNot(shown::contains).sorted()
+        val requiredRadiusKm = session.radiusKm - margin
+        val allowedRadiusKm = session.radiusKm + margin
+        val missingVehicleIds = ArrayList<Long>()
+        val mayShow = HashSet<Long>()
+        lastAcceptedByVehicle.keys.forEach { vehicleId ->
+            val distance = distanceKm(vehicleId)
+            if (distance <= requiredRadiusKm && vehicleId !in shown) missingVehicleIds += vehicleId
+            if (distance <= allowedRadiusKm) mayShow += vehicleId
+        }
+        val missing = missingVehicleIds.sorted()
         val unexpected = shown.filterNot(mayShow::contains).sorted()
         val missingDetails =
             missing.map { vehicleId ->
@@ -316,18 +343,17 @@ internal class RunLedger {
             }
         val unexpectedDetails =
             unexpected.map { vehicleId ->
-                val expected = lastAcceptedByVehicle.getValue(vehicleId)
-                val shownPosition =
-                    observation
-                        .map
-                        .vehicles
-                        .getValue(vehicleId)
-                        .position
+                val shownVehicle = observation.map.vehicles.getValue(vehicleId)
+                val shownPosition = shownVehicle.position
                 val shownDistance = session.center.distanceKmTo(shownPosition)
+                val expectedDetails =
+                    lastAcceptedByVehicle[vehicleId]
+                        ?.let { expected ->
+                            "${expected.position}@${expected.recordedAt}, " +
+                                "expectedDistance=${distanceKm(vehicleId)}km"
+                        } ?: "no accepted telemetry in this run"
                 "$vehicleId(shown=$shownPosition, shownDistance=${shownDistance}km, " +
-                    "expected=${expected.position}@${expected.recordedAt}, " +
-                    "expectedDistance=${distanceKm(vehicleId)}km, " +
-                    "lastEvent=${session.lastEventByVehicle[vehicleId] ?: "none"})"
+                    "expected=$expectedDetails, lastEvent=${session.lastEventByVehicle[vehicleId] ?: "none"})"
             }
         val context =
             "session=${observation.sessionId}, center=${session.center}, radiusKm=${session.radiusKm}"
@@ -352,7 +378,10 @@ internal class RunLedger {
         failures.merge(message, 1, Int::plus)
     }
 
-    private fun warnings(deliveryRatio: Double): List<String> =
+    private fun warnings(
+        description: RunDescription,
+        deliveryRatio: Double,
+    ): List<String> =
         buildList {
             val schedulerLagP99 = generatorLag[LagSource.SCHEDULER]?.summary()?.p99Ms ?: 0.0
             if (schedulerLagP99 > SCHEDULER_LAG_WARNING_MS) {
@@ -361,10 +390,21 @@ internal class RunLedger {
                         "so latencies are inflated. Run it on a separate machine or reduce the load.",
                 )
             }
+            val truckTickLagP95 = generatorLag[LagSource.TRUCK_TICK]?.summary()?.p95Ms ?: 0.0
+            val requestIntervalMillis =
+                description.truckIntervalSeconds * MILLIS_PER_SECOND / description.batchesPerInterval
+            if (truckTickLagP95 > requestIntervalMillis) {
+                add(
+                    "Per-truck telemetry tick lag p95 is ${truckTickLagP95}ms, exceeding the configured " +
+                        "${requestIntervalMillis}ms request interval; a truck cannot start its next upload " +
+                        "until its previous one completes, so this run did not sustain the requested cadence.",
+                )
+            }
             if (deliveryRatio < DELIVERY_RATIO_WARNING) {
                 add(
-                    "Only ${"%.2f".format(deliveryRatio * PERCENT)}% of in-radius live positions were delivered; " +
-                        "intermediate points are coalesced when a subscriber's bounded buffer overflows.",
+                    "Only ${"%.2f".format(deliveryRatio * PERCENT)}% of expected in-radius batch positions " +
+                        "were observed; intermediate updates may be coalesced under backpressure. Use final-map " +
+                        "convergence and reconnect counts to assess correctness.",
                 )
             }
         }

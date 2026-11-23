@@ -10,6 +10,8 @@ import com.mozgobolt.feature.user.domain.model.RegisterError
 import com.mozgobolt.feature.user.domain.model.UserRole
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.runBlocking
+import java.time.Instant
+import java.time.temporal.ChronoUnit
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
@@ -316,6 +318,8 @@ class UserServiceCreateUserTest {
     fun `registration queues verification delivery without storing a raw token`() {
         runBlocking {
             val harness = newHarness()
+            val databaseNow = Instant.parse("2026-03-01T00:00:00Z")
+            harness.repository.databaseNow = databaseNow
 
             val result =
                 harness.service.createUser(
@@ -331,6 +335,10 @@ class UserServiceCreateUserTest {
             val queued = harness.emailOutbox.verificationEmails.single()
             assertEquals(user.id, queued.userId)
             assertEquals(queued.tokenHash, harness.tokenManager.hashTokenForStorage(queued.rawToken))
+            assertEquals(
+                databaseNow.plus(harness.appConfig.email.verificationTokenExpirationHours, ChronoUnit.HOURS),
+                queued.expiresAt,
+            )
 
             assertError(
                 RegisterError.ALREADY_EXISTS,
@@ -338,6 +346,41 @@ class UserServiceCreateUserTest {
                     password = "Str0ngPassphrase1",
                     email = "email-failure@example.com",
                     name = "User",
+                    role = UserRole.BUYER,
+                ),
+            )
+        }
+    }
+
+    @Test
+    fun `registration rejects passwords containing brand, email, or display name context terms`() {
+        runBlocking {
+            val harness = newHarness()
+
+            assertError(
+                RegisterError.WEAK_PASSWORD,
+                harness.service.createUser(
+                    password = "My-MozgoBolt-Passphrase-1",
+                    email = "alice.smith@example.com",
+                    name = "Alice Smith",
+                    role = UserRole.BUYER,
+                ),
+            )
+            assertError(
+                RegisterError.WEAK_PASSWORD,
+                harness.service.createUser(
+                    password = "Secret-alice.smith-1234",
+                    email = "Alice.Smith@Example.com",
+                    name = "Other Name",
+                    role = UserRole.BUYER,
+                ),
+            )
+            assertError(
+                RegisterError.WEAK_PASSWORD,
+                harness.service.createUser(
+                    password = "Secret-Smith-Passphrase-1",
+                    email = "bob@example.com",
+                    name = "Bob Smith",
                     role = UserRole.BUYER,
                 ),
             )

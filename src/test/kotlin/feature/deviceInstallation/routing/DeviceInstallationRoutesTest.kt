@@ -8,9 +8,11 @@ import com.mozgobolt.core.configureTestEnvironment
 import com.mozgobolt.core.domain.AppResult
 import com.mozgobolt.core.installTestModules
 import com.mozgobolt.core.routing.apiV1
+import com.mozgobolt.core.routing.dto.response.ProblemDetails
 import com.mozgobolt.core.testAccessTokenFor
 import com.mozgobolt.feature.deviceInstallation.domain.DeviceInstallationService
 import com.mozgobolt.feature.deviceInstallation.domain.model.DeviceInstallation
+import com.mozgobolt.feature.deviceInstallation.domain.model.DeviceInstallationConstraints
 import com.mozgobolt.feature.deviceInstallation.domain.model.DeviceInstallationError
 import com.mozgobolt.feature.deviceInstallation.domain.model.DevicePlatform
 import com.mozgobolt.feature.deviceInstallation.routing.dto.response.DeviceInstallationResponseDto
@@ -22,7 +24,10 @@ import io.ktor.http.HttpStatusCode
 import io.ktor.server.routing.routing
 import io.ktor.server.testing.testApplication
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 import java.time.Instant
+import java.util.UUID
 import kotlin.test.Test
 import kotlin.test.assertEquals
 
@@ -32,12 +37,17 @@ class DeviceInstallationRoutesTest {
             private set
         var unregisterCallCount = 0
             private set
-        var lastUnregisterCall: Pair<Int, String>? = null
+        var lastUnregisterCall: Pair<Long, String>? = null
             private set
         var unregisterResult: AppResult<Unit, DeviceInstallationError> = AppResult.Success(Unit)
+        var unregisterByIdCallCount = 0
+            private set
+        var lastUnregisterByIdCall: Pair<Long, Long>? = null
+            private set
+        var unregisterByIdResult: AppResult<Unit, DeviceInstallationError> = AppResult.Success(Unit)
 
         override suspend fun registerInstallation(
-            userId: Int,
+            userId: Long,
             installationId: String,
             platform: DevicePlatform,
         ): DeviceInstallation {
@@ -46,7 +56,7 @@ class DeviceInstallationRoutesTest {
         }
 
         override suspend fun unregisterInstallation(
-            userId: Int,
+            userId: Long,
             installationId: String,
         ): AppResult<Unit, DeviceInstallationError> {
             unregisterCallCount++
@@ -54,8 +64,17 @@ class DeviceInstallationRoutesTest {
             return unregisterResult
         }
 
+        override suspend fun unregisterInstallationById(
+            userId: Long,
+            id: Long,
+        ): AppResult<Unit, DeviceInstallationError> {
+            unregisterByIdCallCount++
+            lastUnregisterByIdCall = userId to id
+            return unregisterByIdResult
+        }
+
         override suspend fun sendPush(
-            userId: Int,
+            userId: Long,
             data: Map<String, String>,
         ) = Unit
     }
@@ -122,6 +141,27 @@ class DeviceInstallationRoutesTest {
         }
 
     @Test
+    fun `registering an installation id with NUL is rejected before reaching the service`() =
+        testApplication {
+            configureTestEnvironment()
+            val service = FakeDeviceInstallationService()
+            application {
+                installTestModules()
+                routing { apiV1 { deviceInstallationRoutes(service) } }
+            }
+            val token = testAccessTokenFor(userId = 1)
+
+            val response =
+                postJson(
+                    "/api/v1/device-installations",
+                    """{"installationId":"fcm\u0000fid","platform":"ANDROID"}""",
+                ) { bearerAuth(token) }
+
+            assertEquals(HttpStatusCode.BadRequest, response.status)
+            assertEquals(0, service.registerCallCount)
+        }
+
+    @Test
     fun `registering with an unknown platform value is rejected before reaching the service`() =
         testApplication {
             configureTestEnvironment()
@@ -142,8 +182,62 @@ class DeviceInstallationRoutesTest {
             assertEquals(0, service.registerCallCount)
         }
 
+    private fun unregisterJson(installationId: String): String =
+        JsonObject(mapOf("installationId" to JsonPrimitive(installationId))).toString()
+
     @Test
-    fun `unregistering an unknown installation id maps NOT_FOUND to a 404`() =
+    fun `unregistering via body returns no content and forwards user and installation id`() =
+        testApplication {
+            configureTestEnvironment()
+            val service = FakeDeviceInstallationService()
+            application {
+                installTestModules()
+                routing { apiV1 { deviceInstallationRoutes(service) } }
+            }
+            val installationId = UUID.randomUUID().toString()
+
+            val response =
+                postJson("/api/v1/device-installations/unregister", unregisterJson(installationId)) {
+                    bearerAuth(testAccessTokenFor(userId = 42))
+                }
+
+            assertEquals(HttpStatusCode.NoContent, response.status)
+            assertEquals(1, service.unregisterCallCount)
+            assertEquals(42L to installationId, service.lastUnregisterCall)
+        }
+
+    @Test
+    fun `unregistering via body rejects invalid installation ids before reaching the service`() =
+        testApplication {
+            configureTestEnvironment()
+            val service = FakeDeviceInstallationService()
+            application {
+                installTestModules()
+                routing { apiV1 { deviceInstallationRoutes(service) } }
+            }
+            val token = testAccessTokenFor(userId = 1)
+            val invalidIds =
+                listOf(
+                    "",
+                    "   ",
+                    "${UUID.randomUUID()}\u0000suffix",
+                    "a".repeat(DeviceInstallationConstraints.INSTALLATION_ID_MAX_LENGTH + 1),
+                )
+
+            invalidIds.forEach { invalidId ->
+                val response =
+                    postJson("/api/v1/device-installations/unregister", unregisterJson(invalidId)) {
+                        bearerAuth(token)
+                    }
+
+                assertEquals(HttpStatusCode.BadRequest, response.status)
+                assertEquals("VALIDATION_FAILED", Json.decodeFromString<ProblemDetails>(response.bodyAsText()).code)
+            }
+            assertEquals(0, service.unregisterCallCount)
+        }
+
+    @Test
+    fun `unregistering via body maps NOT_FOUND to a 404`() =
         testApplication {
             configureTestEnvironment()
             val service = FakeDeviceInstallationService()
@@ -154,29 +248,18 @@ class DeviceInstallationRoutesTest {
             }
             val token = testAccessTokenFor(userId = 1)
 
-            val response = client.delete("/api/v1/device-installations/some-fid") { bearerAuth(token) }
+            val response =
+                postJson("/api/v1/device-installations/unregister", unregisterJson(UUID.randomUUID().toString())) {
+                    bearerAuth(token)
+                }
 
             assertEquals(HttpStatusCode.NotFound, response.status)
+            assertEquals("NOT_FOUND", Json.decodeFromString<ProblemDetails>(response.bodyAsText()).code)
             assertEquals(1, service.unregisterCallCount)
         }
 
     @Test
-    fun `unregistering without authentication is rejected`() =
-        testApplication {
-            configureTestEnvironment()
-            val service = FakeDeviceInstallationService()
-            application {
-                installTestModules()
-                routing { apiV1 { deviceInstallationRoutes(service) } }
-            }
-
-            val response = client.delete("/api/v1/device-installations/some-fid")
-
-            assertEquals(HttpStatusCode.Unauthorized, response.status)
-        }
-
-    @Test
-    fun `unregistering a registered installation returns no content and forwards the authenticated user`() =
+    fun `unregistering via body without authentication is rejected`() =
         testApplication {
             configureTestEnvironment()
             val service = FakeDeviceInstallationService()
@@ -186,12 +269,108 @@ class DeviceInstallationRoutesTest {
             }
 
             val response =
-                client.delete("/api/v1/device-installations/fcm-fid") {
+                postJson("/api/v1/device-installations/unregister", unregisterJson(UUID.randomUUID().toString()))
+
+            assertEquals(HttpStatusCode.Unauthorized, response.status)
+            assertEquals(0, service.unregisterCallCount)
+        }
+
+    @Test
+    fun `unregistering via body with an unknown role is forbidden`() =
+        testApplication {
+            configureTestEnvironment()
+            val service = FakeDeviceInstallationService()
+            application {
+                installTestModules()
+                routing { apiV1 { deviceInstallationRoutes(service) } }
+            }
+            val token = testAccessTokenFor(userId = 1, role = "UNKNOWN_ROLE")
+
+            val response =
+                postJson("/api/v1/device-installations/unregister", unregisterJson(UUID.randomUUID().toString())) {
+                    bearerAuth(token)
+                }
+
+            assertEquals(HttpStatusCode.Forbidden, response.status)
+            assertEquals(0, service.unregisterCallCount)
+        }
+
+    @Test
+    fun `unregistering by record id returns no content and forwards user and id`() =
+        testApplication {
+            configureTestEnvironment()
+            val service = FakeDeviceInstallationService()
+            application {
+                installTestModules()
+                routing { apiV1 { deviceInstallationRoutes(service) } }
+            }
+
+            val response =
+                client.delete("/api/v1/device-installations/17") {
                     bearerAuth(testAccessTokenFor(userId = 42))
                 }
 
             assertEquals(HttpStatusCode.NoContent, response.status)
-            assertEquals(1, service.unregisterCallCount)
-            assertEquals(42 to "fcm-fid", service.lastUnregisterCall)
+            assertEquals(1, service.unregisterByIdCallCount)
+            assertEquals(42L to 17L, service.lastUnregisterByIdCall)
+        }
+
+    @Test
+    fun `unregistering by invalid record id returns INVALID_DEVICE_INSTALLATION_ID`() =
+        testApplication {
+            configureTestEnvironment()
+            val service = FakeDeviceInstallationService()
+            application {
+                installTestModules()
+                routing { apiV1 { deviceInstallationRoutes(service) } }
+            }
+            val token = testAccessTokenFor(userId = 1)
+            val invalidIds = listOf("not-a-number", "0", "-1", UUID.randomUUID().toString())
+
+            invalidIds.forEach { invalidId ->
+                val response = client.delete("/api/v1/device-installations/$invalidId") { bearerAuth(token) }
+
+                assertEquals(HttpStatusCode.BadRequest, response.status)
+                assertEquals(
+                    "INVALID_DEVICE_INSTALLATION_ID",
+                    Json.decodeFromString<ProblemDetails>(response.bodyAsText()).code,
+                )
+            }
+            assertEquals(0, service.unregisterByIdCallCount)
+        }
+
+    @Test
+    fun `unregistering an unknown record id maps NOT_FOUND to a 404`() =
+        testApplication {
+            configureTestEnvironment()
+            val service = FakeDeviceInstallationService()
+            service.unregisterByIdResult = AppResult.Error(DeviceInstallationError.NOT_FOUND)
+            application {
+                installTestModules()
+                routing { apiV1 { deviceInstallationRoutes(service) } }
+            }
+            val token = testAccessTokenFor(userId = 1)
+
+            val response = client.delete("/api/v1/device-installations/99") { bearerAuth(token) }
+
+            assertEquals(HttpStatusCode.NotFound, response.status)
+            assertEquals("NOT_FOUND", Json.decodeFromString<ProblemDetails>(response.bodyAsText()).code)
+            assertEquals(1, service.unregisterByIdCallCount)
+        }
+
+    @Test
+    fun `unregistering by record id without authentication is rejected`() =
+        testApplication {
+            configureTestEnvironment()
+            val service = FakeDeviceInstallationService()
+            application {
+                installTestModules()
+                routing { apiV1 { deviceInstallationRoutes(service) } }
+            }
+
+            val response = client.delete("/api/v1/device-installations/99")
+
+            assertEquals(HttpStatusCode.Unauthorized, response.status)
+            assertEquals(0, service.unregisterByIdCallCount)
         }
 }

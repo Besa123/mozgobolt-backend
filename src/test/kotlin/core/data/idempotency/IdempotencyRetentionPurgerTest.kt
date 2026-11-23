@@ -8,29 +8,26 @@ import com.mozgobolt.core.utility.ApplicationBackgroundScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
 import java.io.IOException
-import java.time.Clock
-import java.time.Instant
-import java.time.ZoneOffset
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
 import kotlin.test.fail
 import kotlin.time.Duration.Companion.milliseconds
+import kotlin.time.TimeSource
 
 class IdempotencyRetentionPurgerTest {
     private class RecordingStore : IdempotencyStore by FakeIdempotencyStore() {
-        val purgeTimes = mutableListOf<Instant>()
         var attemptCount = 0
             private set
         var throwOnNextPurge: Throwable? = null
         var deletedCountToReturn = 0
 
-        override suspend fun purgeExpiredRecords(now: Instant): Int {
+        override suspend fun purgeExpiredRecords(): Int {
             attemptCount++
             throwOnNextPurge?.let {
                 throwOnNextPurge = null
                 throw it
             }
-            purgeTimes += now
             return deletedCountToReturn
         }
     }
@@ -40,8 +37,9 @@ class IdempotencyRetentionPurgerTest {
         intervalMs: Long = 15,
         condition: () -> Boolean,
     ) {
-        val deadline = System.currentTimeMillis() + timeoutMs
-        while (System.currentTimeMillis() < deadline) {
+        val startedAt = TimeSource.Monotonic.markNow()
+        val timeout = timeoutMs.milliseconds
+        while (startedAt.elapsedNow() < timeout) {
             if (condition()) return
             delay(intervalMs)
         }
@@ -49,19 +47,33 @@ class IdempotencyRetentionPurgerTest {
     }
 
     @Test
-    fun `purge delegates to the store using the injected clock`() =
+    fun `nonpositive and infinite check intervals are rejected`() {
+        val store = RecordingStore()
+        val backgroundScope = ApplicationBackgroundScope()
+
+        assertFailsWith<IllegalArgumentException> {
+            IdempotencyRetentionPurger(store, backgroundScope, checkInterval = 0.milliseconds)
+        }
+        assertFailsWith<IllegalArgumentException> {
+            IdempotencyRetentionPurger(store, backgroundScope, checkInterval = (-1).milliseconds)
+        }
+        assertFailsWith<IllegalArgumentException> {
+            IdempotencyRetentionPurger(store, backgroundScope, checkInterval = kotlin.time.Duration.INFINITE)
+        }
+    }
+
+    @Test
+    fun `purge delegates to the store`() =
         runBlocking {
-            val now = Instant.parse("2026-11-04T12:00:00Z")
             val store = RecordingStore().apply { deletedCountToReturn = 3 }
             val purger =
                 IdempotencyRetentionPurger(
                     store = store,
                     backgroundScope = ApplicationBackgroundScope(),
-                    clock = Clock.fixed(now, ZoneOffset.UTC),
                 )
 
             assertEquals(3, purger.purge())
-            assertEquals(listOf(now), store.purgeTimes)
+            assertEquals(1, store.attemptCount)
         }
 
     @Test
@@ -78,7 +90,7 @@ class IdempotencyRetentionPurgerTest {
             try {
                 purger.start()
                 pollUntil { store.attemptCount >= 1 }
-                pollUntil { store.purgeTimes.isNotEmpty() }
+                pollUntil { store.attemptCount >= 2 }
             } finally {
                 purger.stop()
             }

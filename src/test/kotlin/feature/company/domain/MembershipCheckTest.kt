@@ -10,8 +10,8 @@ import kotlinx.coroutines.runBlocking
 import kotlin.test.Test
 import kotlin.test.assertEquals
 
-private const val COMPANY_ID = 1
-private const val USER_ID = 100
+private const val COMPANY_ID = 1L
+private const val USER_ID = 100L
 
 class MembershipCheckTest {
     @Test

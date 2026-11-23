@@ -46,6 +46,7 @@ import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertNotNull
 import kotlin.test.assertNull
+import kotlin.test.assertTrue
 
 /**
  * The unit tests in [CompanyServiceITest] prove the *service* correctly reacts to
@@ -58,11 +59,11 @@ import kotlin.test.assertNull
  */
 class CompanyServiceRealDatabaseTest {
     private data class CompanyDeleteFixture(
-        val companyId: Int,
-        val survivingCompanyId: Int,
-        val vehicleId: Int,
-        val assignmentId: Int,
-        val savedLocationId: Int,
+        val companyId: Long,
+        val survivingCompanyId: Long,
+        val vehicleId: Long,
+        val assignmentId: Long,
+        val savedLocationId: Long,
     )
 
     @Test
@@ -82,27 +83,222 @@ class CompanyServiceRealDatabaseTest {
 
             val members =
                 harness.service.listMembers(userId = 1, companyId = company.id).fold(
-                    onSuccess = { it },
+                    onSuccess = { it.items },
                     onError = { error("member listing failed: $it") },
                 )
 
             assertEquals(
                 listOf(
-                    CompanyMemberSummary(
-                        userId = 1,
-                        name = "Test User One",
-                        role = CompanyRole.ADMIN,
-                        hasActiveShiftInCompany = false,
-                    ),
-                    CompanyMemberSummary(
-                        userId = 2,
-                        name = "Test User Two",
-                        role = CompanyRole.MEMBER,
-                        hasActiveShiftInCompany = false,
-                    ),
+                    listOf(1L, "Test User One", CompanyRole.ADMIN, false),
+                    listOf(2L, "Test User Two", CompanyRole.MEMBER, false),
                 ),
-                members,
+                members.map { listOf(it.userId, it.name, it.role, it.hasActiveShiftInCompany) },
             )
+            assertTrue(members.all { it.membershipId > 0L })
+        }
+    }
+
+    @Test
+    fun `company rename records a refresh event for every current member`() {
+        skipIfNoDocker()
+
+        withRealCompanyDatabase { harness ->
+            val company =
+                harness.service.createCompany(creatorUserId = 1, name = "Rename Fanout Company").fold(
+                    onSuccess = { it },
+                    onError = { error("setup failed: $it") },
+                )
+            harness.service.joinCompany(userId = 2, inviteCode = company.inviteCode).fold(
+                onSuccess = {},
+                onError = { error("join failed: $it") },
+            )
+            harness.syncService.recorded.clear()
+
+            val renamed =
+                harness.service
+                    .renameCompany(
+                        adminUserId = 1,
+                        companyId = company.id,
+                        newName = "Renamed Company",
+                        expectedVersion = company.version,
+                    ).fold(
+                        onSuccess = { it },
+                        onError = { error("rename failed: $it") },
+                    )
+            assertEquals(company.version + 1L, renamed.version)
+
+            harness.service
+                .renameCompany(
+                    adminUserId = 1,
+                    companyId = company.id,
+                    newName = "Stale Rename",
+                    expectedVersion = company.version,
+                ).fold(
+                    onSuccess = { error("expected PRECONDITION_FAILED") },
+                    onError = { assertEquals(CompanyError.PRECONDITION_FAILED, it) },
+                )
+
+            val events =
+                harness.syncService.recorded.filter {
+                    it.entityType == SyncEntityType.COMPANY &&
+                        it.entityId == company.id &&
+                        it.operation == SyncOperation.UPSERT
+                }
+            assertEquals(setOf(1L, 2L), events.map { it.userId }.toSet())
+        }
+    }
+
+    @Test
+    fun `concurrent same-row renameCompany race produces one winner and one precondition failure`() {
+        skipIfNoDocker()
+
+        withRealCompanyDatabase { harness ->
+            val company =
+                harness.service.createCompany(creatorUserId = 1, name = "Race Company").fold(
+                    onSuccess = { it },
+                    onError = { error("setup failed: $it") },
+                )
+
+            val firstLockAcquired = CompletableDeferred<Unit>()
+            val secondLockRequested = CompletableDeferred<Unit>()
+            val secondLockAcquired = CompletableDeferred<Unit>()
+            val releaseFirstLock = CompletableDeferred<Unit>()
+            val syncService = FakeSyncService()
+            val vehicleRepository = VehicleRepositoryI()
+            val vehicleAssignmentService =
+                VehicleAssignmentServiceI(
+                    vehicleAssignmentRepository = VehicleAssignmentRepositoryI(),
+                    companyRepository = CompanyRepositoryI(),
+                    vehicleRepository = vehicleRepository,
+                    membershipRepository = harness.membershipRepository,
+                    syncService = syncService,
+                    hub = InMemoryVehicleLocationHub(H3CellIndexer()),
+                    tx = harness.tx,
+                )
+            val service =
+                CompanyServiceI(
+                    companyRepository =
+                        CoordinatedCompanyRepository(
+                            delegate = CompanyRepositoryI(),
+                            firstLockAcquired = firstLockAcquired,
+                            secondLockRequested = secondLockRequested,
+                            secondLockAcquired = secondLockAcquired,
+                            releaseFirstLock = releaseFirstLock,
+                        ),
+                    membershipRepository = harness.membershipRepository,
+                    companyFavoriteRepository = CompanyFavoriteRepositoryI(),
+                    vehicleRepository = vehicleRepository,
+                    vehicleAssignmentService = vehicleAssignmentService,
+                    syncService = syncService,
+                    tx = harness.tx,
+                )
+
+            val results =
+                coroutineScope {
+                    val first =
+                        async(Dispatchers.IO) {
+                            service.renameCompany(
+                                adminUserId = 1,
+                                companyId = company.id,
+                                newName = "Rename One",
+                                expectedVersion = company.version,
+                            )
+                        }
+                    withTimeout(5_000) { firstLockAcquired.await() }
+
+                    val second =
+                        async(Dispatchers.IO) {
+                            service.renameCompany(
+                                adminUserId = 1,
+                                companyId = company.id,
+                                newName = "Rename Two",
+                                expectedVersion = company.version,
+                            )
+                        }
+                    try {
+                        withTimeout(5_000) { secondLockRequested.await() }
+                        assertNull(withTimeoutOrNull(250) { secondLockAcquired.await() })
+                    } finally {
+                        releaseFirstLock.complete(Unit)
+                    }
+
+                    listOf(first.await(), second.await())
+                }
+
+            val winners = results.filterIsInstance<AppResult.Success<Company>>()
+            val losers = results.filterIsInstance<AppResult.Error<CompanyError>>()
+            assertEquals(1, winners.size)
+            assertEquals(2L, winners.single().data.version)
+            assertEquals(1, losers.size)
+            assertEquals(CompanyError.PRECONDITION_FAILED, losers.single().errorType)
+            assertEquals(1, syncService.recorded.size)
+            assertEquals(SyncEntityType.COMPANY, syncService.recorded.single().entityType)
+            assertEquals(company.id, syncService.recorded.single().entityId)
+            assertEquals(SyncOperation.UPSERT, syncService.recorded.single().operation)
+            assertEquals(2L, harness.tx.transactional { CompanyRepositoryI().findById(company.id)?.version })
+        }
+    }
+
+    @Test
+    fun `getCompany enforces membership, exposes role, and bumps version on role change`() {
+        skipIfNoDocker()
+
+        withRealCompanyDatabase { harness ->
+            val company =
+                harness.service.createCompany(creatorUserId = 1, name = "Detail Company").fold(
+                    onSuccess = { it },
+                    onError = { error("setup failed: $it") },
+                )
+            harness.service.joinCompany(userId = 2, inviteCode = company.inviteCode).fold(
+                onSuccess = {},
+                onError = { error("join failed: $it") },
+            )
+
+            val adminDetail =
+                harness.service.getCompany(userId = 1, companyId = company.id).fold(
+                    onSuccess = { it },
+                    onError = { error("admin getCompany failed: $it") },
+                )
+            assertEquals(CompanyRole.ADMIN, adminDetail.role)
+            assertEquals(company.inviteCode, adminDetail.company.inviteCode)
+            assertEquals(1L, adminDetail.company.version)
+
+            val memberDetail =
+                harness.service.getCompany(userId = 2, companyId = company.id).fold(
+                    onSuccess = { it },
+                    onError = { error("member getCompany failed: $it") },
+                )
+            assertEquals(CompanyRole.MEMBER, memberDetail.role)
+            assertEquals(1L, memberDetail.company.version)
+
+            harness.service.getCompany(userId = 3, companyId = company.id).fold(
+                onSuccess = { error("expected non-member rejection") },
+                onError = { assertEquals(CompanyError.NOT_A_MEMBER, it) },
+            )
+
+            harness.service.promoteMember(adminUserId = 1, companyId = company.id, targetUserId = 2).fold(
+                onSuccess = {},
+                onError = { error("promote failed: $it") },
+            )
+            val promotedDetail =
+                harness.service.getCompany(userId = 2, companyId = company.id).fold(
+                    onSuccess = { it },
+                    onError = { error("promoted getCompany failed: $it") },
+                )
+            assertEquals(CompanyRole.ADMIN, promotedDetail.role)
+            assertEquals(2L, promotedDetail.company.version)
+
+            harness.service.demoteMember(adminUserId = 1, companyId = company.id, targetUserId = 2).fold(
+                onSuccess = {},
+                onError = { error("demote failed: $it") },
+            )
+            val demotedDetail =
+                harness.service.getCompany(userId = 2, companyId = company.id).fold(
+                    onSuccess = { it },
+                    onError = { error("demoted getCompany failed: $it") },
+                )
+            assertEquals(CompanyRole.MEMBER, demotedDetail.role)
+            assertEquals(3L, demotedDetail.company.version)
         }
     }
 
@@ -181,17 +377,17 @@ class CompanyServiceRealDatabaseTest {
 
             val adminView =
                 harness.service.listMembers(userId = 1, companyId = company.id).fold(
-                    onSuccess = { it },
+                    onSuccess = { it.items },
                     onError = { error("admin member listing failed: $it") },
                 )
             assertEquals(
-                mapOf(1 to true, 2 to false),
+                mapOf(1L to true, 2L to false),
                 adminView.associate { it.userId to it.hasActiveShiftInCompany },
             )
 
             val memberView =
                 harness.service.listMembers(userId = 2, companyId = company.id).fold(
-                    onSuccess = { it },
+                    onSuccess = { it.items },
                     onError = { error("member listing failed: $it") },
                 )
             assertEquals(listOf(null, null), memberView.map { it.hasActiveShiftInCompany })
@@ -201,10 +397,10 @@ class CompanyServiceRealDatabaseTest {
             }
             val afterShiftEnds =
                 harness.service.listMembers(userId = 1, companyId = company.id).fold(
-                    onSuccess = { it },
+                    onSuccess = { it.items },
                     onError = { error("member listing failed: $it") },
                 )
-            assertEquals(false, afterShiftEnds.single { it.userId == 2 }.hasActiveShiftInCompany)
+            assertEquals(false, afterShiftEnds.single { it.userId == 2L }.hasActiveShiftInCompany)
         }
     }
 
@@ -236,17 +432,13 @@ class CompanyServiceRealDatabaseTest {
             assertNull(harness.tx.transactional { harness.membershipRepository.find(companyToDelete.id, 1) })
             assertNotNull(harness.tx.transactional { harness.membershipRepository.find(survivingCompany.id, 1) })
             assertEquals(
-                listOf(
-                    CompanyMembershipSummary(
-                        companyId = survivingCompany.id,
-                        companyName = "Surviving Company",
-                        membershipRole = CompanyRole.MEMBER,
-                    ),
-                ),
-                harness.service.listCompaniesForUser(1).fold(
-                    onSuccess = { it },
-                    onError = { error("company listing failed: $it") },
-                ),
+                listOf(Triple(survivingCompany.id, "Surviving Company", CompanyRole.MEMBER)),
+                harness.service
+                    .listCompaniesForUser(1)
+                    .fold(
+                        onSuccess = { it.items },
+                        onError = { error("company listing failed: $it") },
+                    ).map { Triple(it.companyId, it.companyName, it.membershipRole) },
             )
         }
     }
@@ -287,17 +479,18 @@ class CompanyServiceRealDatabaseTest {
 
             val companies =
                 harness.service.listCompaniesForUser(1).fold(
-                    onSuccess = { it },
+                    onSuccess = { it.items },
                     onError = { error("company listing failed: $it") },
                 )
 
             assertEquals(
                 listOf(
-                    CompanyMembershipSummary(adminCompany.id, "Admin Company", CompanyRole.ADMIN),
-                    CompanyMembershipSummary(memberCompany.id, "Member Company", CompanyRole.MEMBER),
+                    Triple(adminCompany.id, "Admin Company", CompanyRole.ADMIN),
+                    Triple(memberCompany.id, "Member Company", CompanyRole.MEMBER),
                 ),
-                companies,
+                companies.map { Triple(it.companyId, it.companyName, it.membershipRole) },
             )
+            assertTrue(companies.all { it.membershipId > 0L })
         }
     }
 
@@ -399,11 +592,12 @@ class CompanyServiceRealDatabaseTest {
                     secondLockAcquired = secondLockAcquired,
                     releaseFirstLock = releaseFirstLock,
                 )
+            val vehicleRepository = VehicleRepositoryI()
             val vehicleAssignmentService =
                 VehicleAssignmentServiceI(
                     vehicleAssignmentRepository = VehicleAssignmentRepositoryI(),
                     companyRepository = CompanyRepositoryI(),
-                    vehicleRepository = VehicleRepositoryI(),
+                    vehicleRepository = vehicleRepository,
                     membershipRepository = harness.membershipRepository,
                     syncService = FakeSyncService(),
                     hub = InMemoryVehicleLocationHub(H3CellIndexer()),
@@ -414,6 +608,7 @@ class CompanyServiceRealDatabaseTest {
                     companyRepository = companyRepository,
                     membershipRepository = harness.membershipRepository,
                     companyFavoriteRepository = CompanyFavoriteRepositoryI(),
+                    vehicleRepository = vehicleRepository,
                     vehicleAssignmentService = vehicleAssignmentService,
                     syncService = FakeSyncService(),
                     tx = harness.tx,
@@ -476,7 +671,7 @@ class CompanyServiceRealDatabaseTest {
     ) : CompanyRepository by delegate {
         private val lockCallCount = AtomicInteger()
 
-        override suspend fun findByIdForUpdate(companyId: Int): Company? {
+        override suspend fun findByIdForUpdate(companyId: Long): Company? {
             val callNumber = lockCallCount.incrementAndGet()
             if (callNumber == 2) secondLockRequested.complete(Unit)
 
@@ -660,12 +855,12 @@ class CompanyServiceRealDatabaseTest {
             harness.syncService.recorded.filter {
                 it.entityType == SyncEntityType.COMPANY_FAVORITE && it.operation == SyncOperation.DELETE
             }
-        assertEquals(listOf(2 to fixture.companyId), favoriteDeleteEvents.map { it.userId to it.entityId })
+        assertEquals(listOf(2L to fixture.companyId), favoriteDeleteEvents.map { it.userId to it.entityId })
         val assignmentDeleteEvents =
             harness.syncService.recorded.filter {
                 it.entityType == SyncEntityType.VEHICLE_ASSIGNMENT && it.operation == SyncOperation.DELETE
             }
-        assertEquals(listOf(2 to fixture.assignmentId), assignmentDeleteEvents.map { it.userId to it.entityId })
+        assertEquals(listOf(2L to fixture.assignmentId), assignmentDeleteEvents.map { it.userId to it.entityId })
         assertEquals(
             fixture.savedLocationId,
             harness.tx.transactional { savedLocationRepository.findById(fixture.savedLocationId)?.id },

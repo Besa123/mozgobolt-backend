@@ -7,6 +7,6 @@ package com.mozgobolt.feature.vehiclePing.domain.model
 /** Durable ping state plus the transient, privacy-coarsened delivery details. */
 data class VehiclePingOutcome(
     val ping: VehiclePing,
-    val vendorUserId: Int,
+    val vendorUserId: Long,
     val notification: VehiclePingNotification,
 )

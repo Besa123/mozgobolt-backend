@@ -29,8 +29,8 @@ sealed interface MembershipCheck {
 
 /** Resolves whether [userId] has an administrator membership in [companyId]. */
 suspend fun CompanyMembershipRepository.requireAdminMembership(
-    companyId: Int,
-    userId: Int,
+    companyId: Long,
+    userId: Long,
 ): MembershipCheck {
     val membership = find(companyId, userId) ?: return MembershipCheck.NotAMember
     return if (membership.role == CompanyRole.ADMIN) MembershipCheck.Admin(membership) else MembershipCheck.NotAdmin

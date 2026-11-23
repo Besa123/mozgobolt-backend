@@ -65,6 +65,8 @@ internal data class WorkloadSpec(
         val viewers: Int,
         val placement: Placement,
         val synchronizeTrucks: Boolean = false,
+        /** Number of telemetry requests sent per configured truck interval. */
+        val batchesPerInterval: Int = 1,
         val routeRadiusKm: Double? = null,
         val cityRadiusKm: Double? = null,
     )

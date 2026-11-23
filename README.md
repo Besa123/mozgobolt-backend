@@ -36,8 +36,10 @@ For multi-instance deployments, Valkey/Redis relays each accepted telemetry batc
 Relay delivery is volatile and is not a durable history mechanism.
 
 `METRICS_ENABLED` defaults to `false`. When enabled, `/metrics` exposes Prometheus-compatible HTTP histograms, JVM and
-Hikari pool metrics, live-map subscriber counts, and telemetry-history writer health. The endpoint has no application
-authentication; restrict it to a trusted monitoring network or authenticated ingress before enabling it.
+Hikari pool metrics, live-map subscriber counts, and telemetry-history writer health. Configure `METRICS_AUTH_TOKEN`
+(mandatory in production when `METRICS_ENABLED=true`, optional in local development) to enforce
+`Authorization: Bearer <token>` authentication on `/metrics` — in production, requests fail closed with `401` if it is
+unset, and deployments should also restrict scraping to a trusted monitoring network or authenticated ingress.
 For local development, start the loopback-only Prometheus dashboard with
 `METRICS_ENABLED=true docker compose --profile observability up --build`, then open `http://127.0.0.1:9090`. Prometheus
 scrapes the app over Compose's private network; the app and dashboard ports are published only on loopback. This is a
@@ -74,34 +76,17 @@ two real bugs — see that README's "What it found" section.
 
 ## Exposed migration preview
 
-`V1__init_schema.sql` is generated from the Exposed table declarations registered in
-`GenerateExposedMigrationPreview.kt`; `db/schema/v1_custom.sql` supplies PostgreSQL-only user-delete triggers for the
-last-company-admin guard and vehicle-location cleanup that Exposed cannot generate. For future changes, set
-`EXPOSED_MIGRATION_PREVIEW_JDBC_URL`, `EXPOSED_MIGRATION_PREVIEW_USER`, and `EXPOSED_MIGRATION_PREVIEW_PASSWORD` to a
-local PostgreSQL database whose name ends in `_migration_preview`; its `public` schema must be empty. The helper
-applies the committed Flyway history to that disposable database, then compares it with the Exposed table registry in
-`GenerateExposedMigrationPreview.kt`.
+`V1__init_schema.sql` captures the initial schema (`db/schema/v1_custom.sql` documents the PostgreSQL-only user-delete triggers for the last-company-admin guard and vehicle-location cleanup that Exposed cannot generate). Never modify or regenerate committed migrations once deployed.
+
+For forward migrations (`V2..Vx`), update the Exposed `Table` definitions (ensuring any new table package is registered in `exposed.migrations.tablesPackages` in `build.gradle.kts`, enforced by `ArchitectureRulesTest`), then run the official Exposed Gradle plugin with Docker running:
 
 ```bash
-./gradlew generateExposedMigrationPreview -PmigrationPreviewScriptName=V2__describe_change
+./gradlew generateMigrations
+# Or combine all diff statements into one explicit versioned Flyway file:
+./gradlew generateMigrations --filename=V2__describe_change.sql
 ```
 
-Add any new table object to that registry, then give the task a new Flyway script name. Candidate SQL is written to
-`build/exposed-migration-preview/`; the helper refuses to overwrite a preview and never applies it. Review the
-generated SQL before promoting it to `src/main/resources/db/migration`, especially destructive statements, column
-renames/type changes, data backfills, and partial-index predicate changes that Exposed cannot reliably detect.
-
-To regenerate the greenfield V1, generate the full schema from an empty disposable database without first applying
-Flyway, review `build/exposed-migration-preview/V1__init_schema.sql`, then explicitly promote that generated candidate:
-
-```bash
-./gradlew generateExposedInitialV1Candidate
-# Review the generated SQL before replacing V1.
-./gradlew promoteExposedInitialV1
-```
-
-The promotion task copies only that candidate over V1; it does not create a V2 migration. The initial-schema mode uses
-the same complete table registry as the preview task and appends the checked-in custom trigger SQL.
+The plugin starts an ephemeral `postgres:18-alpine` Testcontainer, applies the committed Flyway migrations in `src/main/resources/db/migration`, diffs the schema against your Exposed tables, writes the draft `V<N>__*.sql` file, and destroys the container. Always review and harden the generated SQL before committing (e.g., `SET LOCAL lock_timeout`, `CREATE INDEX CONCURRENTLY`, `NOT VALID` + `VALIDATE CONSTRAINT`, expand-and-contract for drops/renames/type changes, and PostgreSQL-specific partial/expression indexes or triggers).
 
 ## API
 

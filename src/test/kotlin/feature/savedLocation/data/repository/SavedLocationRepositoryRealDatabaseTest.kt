@@ -4,6 +4,7 @@
 
 package com.mozgobolt.feature.savedLocation.data.repository
 
+import com.mozgobolt.core.domain.pagination.IdKeysetCursor
 import com.mozgobolt.core.skipIfNoDocker
 import com.mozgobolt.core.withRealDatabase
 import com.mozgobolt.feature.savedLocation.data.database.UserSavedLocationsTable
@@ -40,7 +41,7 @@ class SavedLocationRepositoryRealDatabaseTest {
 
             val found = assertNotNull(tx.transactional { repository.findById(created.id) })
             assertEquals(created.id, found.id)
-            assertEquals(1, found.userId)
+            assertEquals(1L, found.userId)
             assertEquals("Budapest home", found.label)
             assertEquals(47.4979, found.latitude)
             assertEquals(19.0402, found.longitude)
@@ -133,7 +134,7 @@ class SavedLocationRepositoryRealDatabaseTest {
                 assertFails {
                     tx.transactional {
                         repository.create(1, "Would be partial", 47.4979, 19.0402, 2.5)
-                        repository.create(Int.MAX_VALUE, "Orphan", 47.5, 19.1, 2.5)
+                        repository.create(Long.MAX_VALUE, "Orphan", 47.5, 19.1, 2.5)
                     }
                 }
 
@@ -160,7 +161,7 @@ class SavedLocationRepositoryRealDatabaseTest {
             val firstUserLocations = tx.transactional { repository.findAllForUser(1) }
             val secondUserLocations = tx.transactional { repository.findAllForUser(2) }
             val missingUserLocations = tx.transactional { repository.findAllForUser(999) }
-            val selectedUsersLocations = tx.transactional { repository.findAllForUsers(listOf(1, 2, 1)) }
+            val selectedUsersLocations = tx.transactional { repository.findAllForUsers(listOf(1L, 2L, 1L)) }
             val noUserLocations = tx.transactional { repository.findAllForUsers(emptyList()) }
 
             assertEquals(setOf(ids[0], ids[1]), firstUserLocations.map { it.id }.toSet())
@@ -193,6 +194,42 @@ class SavedLocationRepositoryRealDatabaseTest {
             assertFalse(deletionResults.second)
             assertNull(tx.transactional { repository.findById(deletedId) })
             assertEquals(retainedId, tx.transactional { repository.findById(retainedId)?.id })
+        }
+    }
+
+    @Test
+    fun `findPageForUser paginates deterministically by id ascending and isolates users`() {
+        skipIfNoDocker()
+
+        withRealDatabase { _, tx ->
+            val repository = SavedLocationRepositoryI()
+            val user1Ids =
+                tx.transactional {
+                    repository.create(2L, "Other User", 47.6, 19.2, 5.0)
+                    listOf(
+                        repository.create(1L, "Loc 1", 47.4, 19.0, 2.0).id,
+                        repository.create(1L, "Loc 2", 47.5, 19.1, 2.0).id,
+                        repository.create(1L, "Loc 3", 47.7, 19.3, 2.0).id,
+                    ).sorted()
+                }
+
+            val page1 = tx.transactional { repository.findPageForUser(1L, limit = 2) }
+            assertEquals(user1Ids.take(2), page1.items.map { it.id })
+            assertTrue(page1.hasMore)
+
+            val page2 =
+                tx.transactional {
+                    repository.findPageForUser(1L, limit = 2, cursor = IdKeysetCursor(page1.items.last().id))
+                }
+            assertEquals(listOf(user1Ids[2]), page2.items.map { it.id })
+            assertFalse(page2.hasMore)
+
+            val empty =
+                tx.transactional {
+                    repository.findPageForUser(999L, limit = 10)
+                }
+            assertTrue(empty.items.isEmpty())
+            assertFalse(empty.hasMore)
         }
     }
 

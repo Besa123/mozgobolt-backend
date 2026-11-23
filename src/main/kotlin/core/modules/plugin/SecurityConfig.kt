@@ -11,7 +11,8 @@ import com.mozgobolt.core.domain.security.AuthConstants.CLAIM_TOKEN_TYPE
 import com.mozgobolt.core.domain.security.AuthConstants.CLAIM_USER_ID
 import com.mozgobolt.core.domain.security.AuthConstants.PROTECT_ENDPOINT_JWT
 import com.mozgobolt.core.domain.security.AuthConstants.TOKEN_TYPE_ACCESS
-import com.mozgobolt.core.routing.dto.response.ErrorResponse
+import com.mozgobolt.core.routing.dto.response.respondProblem
+import io.ktor.http.HttpHeaders
 import io.ktor.http.HttpStatusCode
 import io.ktor.server.application.Application
 import io.ktor.server.application.install
@@ -19,7 +20,6 @@ import io.ktor.server.auth.Authentication
 import io.ktor.server.auth.jwt.JWTPrincipal
 import io.ktor.server.auth.jwt.jwt
 import io.ktor.server.plugins.di.dependencies
-import io.ktor.server.response.respond
 
 fun Application.configureSecurity() {
     val jwtRealm = "MozgoBolt"
@@ -33,10 +33,11 @@ fun Application.configureSecurity() {
             verifier(accessTokenVerifier)
 
             validate { credential ->
-                val userId = credential.payload.getClaim(CLAIM_USER_ID).asInt()
+                val userId = credential.payload.getClaim(CLAIM_USER_ID).asLong()
                 val tokenType = credential.payload.getClaim(CLAIM_TOKEN_TYPE).asString()
                 val familyId = credential.payload.getClaim(CLAIM_TOKEN_FAMILY_ID).asString()
                 val tokenFamilyId = familyId?.takeIf { it.isNotBlank() }
+                val tokenExpiresAt = credential.payload.expiresAt?.toInstant()
 
                 when {
                     userId == null -> {
@@ -51,18 +52,36 @@ fun Application.configureSecurity() {
                         null
                     }
 
+                    tokenExpiresAt == null -> {
+                        null
+                    }
+
                     else -> {
-                        credential
-                            .takeIf { accessTokenSessionValidator.isActive(userId, tokenFamilyId) }
-                            ?.let { JWTPrincipal(it.payload) }
+                        if (
+                            accessTokenSessionValidator.isActive(
+                                userId = userId,
+                                familyId = tokenFamilyId,
+                                expiresAt = tokenExpiresAt,
+                            )
+                        ) {
+                            JWTPrincipal(credential.payload)
+                        } else {
+                            null
+                        }
                     }
                 }
             }
 
             challenge { _, _ ->
-                call.respond(
-                    HttpStatusCode.Unauthorized,
-                    ErrorResponse(error = "UNAUTHORIZED", message = "Token is not valid or has expired"),
+                val errorDescription = "Token is not valid or has expired"
+                val challengeHeader =
+                    """Bearer realm="$jwtRealm", error="invalid_token", """ +
+                        """error_description="$errorDescription""""
+                call.response.headers.append(HttpHeaders.WWWAuthenticate, challengeHeader)
+                call.respondProblem(
+                    status = HttpStatusCode.Unauthorized,
+                    code = "UNAUTHORIZED",
+                    detail = errorDescription,
                 )
             }
         }

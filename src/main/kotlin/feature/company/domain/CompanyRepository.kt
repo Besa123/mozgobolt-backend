@@ -18,26 +18,30 @@ interface CompanyRepository {
     suspend fun findByInviteCode(inviteCode: String): Company?
 
     /** Finds a company by its identifier. */
-    suspend fun findById(companyId: Int): Company?
+    suspend fun findById(companyId: Long): Company?
 
     /**
      * Reads and locks the company row for the remainder of the caller's transaction.
      * Membership mutations use this stable row to serialize company-wide invariants.
      */
-    suspend fun findByIdForUpdate(companyId: Int): Company?
+    suspend fun findByIdForUpdate(companyId: Long): Company?
 
-    /** Replaces a company's name and returns the updated record, if it exists. */
+    /** Replaces a company's name when its version matches [expectedVersion], returning the updated record. */
     suspend fun rename(
-        companyId: Int,
+        companyId: Long,
         newName: String,
+        expectedVersion: Long,
     ): Company?
 
     /** Replaces a company's invite code and returns the updated record, if it exists. */
     suspend fun updateInviteCode(
-        companyId: Int,
+        companyId: Long,
         newInviteCode: String,
     ): Company?
 
+    /** Atomically increments a company's version counter. */
+    suspend fun incrementVersion(companyId: Long)
+
     /** Deletes a company and reports whether a row was removed. */
-    suspend fun delete(companyId: Int): Boolean
+    suspend fun delete(companyId: Long): Boolean
 }

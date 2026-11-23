@@ -22,17 +22,18 @@ internal sealed interface Observation {
         val name: String,
         val status: Int,
         val latency: Duration,
+        val nodeName: String = "node-a",
     ) : Observation
 
     /** Emitted before the request leaves, so any live event it causes can be matched to its send time. */
     data class TelemetrySent(
-        val vehicleId: Int,
+        val vehicleId: Long,
         val points: List<TelemetryPoint>,
         val sentAt: MonotonicMark,
     ) : Observation
 
     data class TelemetryAcknowledged(
-        val vehicleId: Int,
+        val vehicleId: Long,
         val status: Int,
     ) : Observation
 

@@ -4,6 +4,8 @@
 
 package com.mozgobolt.feature.vehicle.domain
 
+import com.mozgobolt.core.domain.pagination.IdKeysetCursor
+import com.mozgobolt.core.domain.pagination.PageResult
 import com.mozgobolt.feature.vehicle.domain.model.Vehicle
 
 /** Persistence operations for vehicle records and their archival state. */
@@ -16,38 +18,66 @@ interface VehicleRepository {
      * rather than letting a raw constraint violation surface.
      */
     suspend fun create(
-        companyId: Int,
+        companyId: Long,
         label: String,
         licensePlate: String,
         pictureUrl: String? = null,
     ): Vehicle?
 
     /** Finds a vehicle by its identifier. */
-    suspend fun findById(vehicleId: Int): Vehicle?
+    suspend fun findById(vehicleId: Long): Vehicle?
+
+    /** Finds the company IDs for a bounded set of existing vehicles. */
+    suspend fun findCompanyIdsByVehicleIds(vehicleIds: Set<Long>): Map<Long, Long> {
+        val companyIdsByVehicleId = mutableMapOf<Long, Long>()
+        for (vehicleId in vehicleIds) {
+            findById(vehicleId)?.let { vehicle -> companyIdsByVehicleId[vehicleId] = vehicle.companyId }
+        }
+        return companyIdsByVehicleId
+    }
 
     /**
      * Reads a fresh vehicle snapshot while locking its row for the caller's transaction.
      * Use after locking the owning company row when a vehicle state change must serialize with
      * company membership, assignment, or deletion operations.
      */
-    suspend fun findByIdForUpdate(vehicleId: Int): Vehicle?
+    suspend fun findByIdForUpdate(vehicleId: Long): Vehicle?
 
-    /** Lists the vehicles associated with a company. */
-    suspend fun findAllByCompany(companyId: Int): List<Vehicle>
+    /** Lists active vehicles associated with a company. */
+    suspend fun findAllByCompany(companyId: Long): List<Vehicle>
+
+    /** Lists a keyset-paginated slice of active vehicles in [companyId] ordered by `id` ascending. */
+    suspend fun findPageByCompany(
+        companyId: Long,
+        limit: Int,
+        cursor: IdKeysetCursor? = null,
+    ): PageResult<Vehicle>
+
+    /**
+     * Lists every vehicle ID owned by a company, including archived vehicles, in ascending order.
+     * Use while the company row is locked when planning a cascade deletion.
+     */
+    suspend fun findAllIdsByCompany(companyId: Long): List<Long>
 
     /** Finds a vehicle by its company and license plate. */
     suspend fun findByCompanyAndPlate(
-        companyId: Int,
+        companyId: Long,
         licensePlate: String,
     ): Vehicle?
 
-    /** `null` if [vehicleId] doesn't exist. Does not check plate uniqueness — the caller is
-     * expected to have already checked via [findByCompanyAndPlate] inside the same transaction. */
+    /**
+     * Atomically updates an active vehicle in [companyId] when its version matches
+     * [expectedVersion], returning `null` if the vehicle is missing, archived, or stale. Does not
+     * check plate uniqueness — the caller is expected to have already checked via
+     * [findByCompanyAndPlate] inside the same transaction.
+     */
     suspend fun updateDetails(
-        vehicleId: Int,
+        vehicleId: Long,
+        companyId: Long,
         licensePlate: String,
         pictureUrl: String?,
         pictureStorageKey: String? = null,
+        expectedVersion: Long,
     ): Vehicle?
 
     /**
@@ -57,11 +87,11 @@ interface VehicleRepository {
      * caller (which already loaded the vehicle to check this) treats either as "nothing left to
      * do," not an error.
      */
-    suspend fun archive(vehicleId: Int): Boolean
+    suspend fun archive(vehicleId: Long): Boolean
 
     /** `null` if [vehicleId] doesn't exist — mirrors [updateDetails]'s contract, scoped to just the picture. */
     suspend fun updatePictureUrl(
-        vehicleId: Int,
+        vehicleId: Long,
         pictureUrl: String?,
         pictureStorageKey: String? = null,
     ): Vehicle?

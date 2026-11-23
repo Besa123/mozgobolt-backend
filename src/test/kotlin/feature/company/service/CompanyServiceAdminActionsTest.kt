@@ -9,10 +9,12 @@ import com.mozgobolt.feature.company.domain.model.CompanyRole
 import com.mozgobolt.feature.sync.domain.model.SyncEntityType
 import com.mozgobolt.feature.sync.domain.model.SyncOperation
 import kotlinx.coroutines.runBlocking
+import java.time.Instant
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertNotEquals
 import kotlin.test.assertNull
+import kotlin.test.assertTrue
 import kotlin.test.fail
 
 class CompanyServiceAdminActionsTest {
@@ -23,10 +25,84 @@ class CompanyServiceAdminActionsTest {
         runBlocking {
             val fx = CompanyServiceFixture()
             val created = fx.service.createCompany(1, "FamilyFrost").fold(onSuccess = { it }, onError = { fail("$it") })
+            fx.service.joinCompany(2, created.inviteCode).fold(onSuccess = {}, onError = { fail("$it") })
+            fx.service.createCompany(3, "Unrelated Company").fold(onSuccess = {}, onError = { fail("$it") })
+            fx.syncService.recorded.clear()
 
-            val result = fx.service.renameCompany(adminUserId = 1, companyId = created.id, newName = "  New Name  ")
+            val result =
+                fx.service.renameCompany(
+                    adminUserId = 1,
+                    companyId = created.id,
+                    newName = "  New Name  ",
+                    expectedVersion = created.version,
+                )
 
-            result.fold(onSuccess = { assertEquals("New Name", it.name) }, onError = { fail("$it") })
+            result.fold(
+                onSuccess = {
+                    assertEquals("New Name", it.name)
+                    assertEquals(created.version + 1L, it.version)
+                },
+                onError = { fail("$it") },
+            )
+            val renameEvents = fx.syncService.recorded.filter { it.entityType == SyncEntityType.COMPANY }
+            assertEquals(setOf(1L, 2L), renameEvents.map { it.userId }.toSet())
+            assertTrue(renameEvents.all { it.entityId == created.id && it.operation == SyncOperation.UPSERT })
+        }
+    }
+
+    @Test
+    fun `getCompany returns company and role for members and rejects non-members`() {
+        runBlocking {
+            val fx = CompanyServiceFixture()
+            val created = fx.service.createCompany(1, "FamilyFrost").fold(onSuccess = { it }, onError = { fail("$it") })
+            fx.service.joinCompany(2, created.inviteCode).fold(onSuccess = {}, onError = { fail("$it") })
+
+            val adminDetail =
+                fx.service.getCompany(userId = 1, companyId = created.id).fold(
+                    onSuccess = { it },
+                    onError = { fail("$it") },
+                )
+            assertEquals(CompanyRole.ADMIN, adminDetail.role)
+            assertEquals(created, adminDetail.company)
+
+            val memberDetail =
+                fx.service.getCompany(userId = 2, companyId = created.id).fold(
+                    onSuccess = { it },
+                    onError = { fail("$it") },
+                )
+            assertEquals(CompanyRole.MEMBER, memberDetail.role)
+
+            fx.service.getCompany(userId = 99, companyId = created.id).fold(
+                onSuccess = { fail("expected NOT_A_MEMBER") },
+                onError = { assertEquals(CompanyError.NOT_A_MEMBER, it) },
+            )
+        }
+    }
+
+    @Test
+    fun `renameCompany rejects stale version and invite code regeneration invalidates stale versions`() {
+        runBlocking {
+            val fx = CompanyServiceFixture()
+            val created = fx.service.createCompany(1, "FamilyFrost").fold(onSuccess = { it }, onError = { fail("$it") })
+            val regenerated =
+                fx.service.regenerateInviteCode(adminUserId = 1, companyId = created.id).fold(
+                    onSuccess = { it },
+                    onError = { fail("$it") },
+                )
+            assertEquals(created.version + 1L, regenerated.version)
+            fx.syncService.recorded.clear()
+
+            fx.service
+                .renameCompany(
+                    adminUserId = 1,
+                    companyId = created.id,
+                    newName = "Stale Rename",
+                    expectedVersion = created.version,
+                ).fold(
+                    onSuccess = { fail("expected PRECONDITION_FAILED") },
+                    onError = { assertEquals(CompanyError.PRECONDITION_FAILED, it) },
+                )
+            assertTrue(fx.syncService.recorded.isEmpty(), "stale rename must not record sync changes")
         }
     }
 
@@ -37,7 +113,13 @@ class CompanyServiceAdminActionsTest {
             val created = fx.service.createCompany(1, "FamilyFrost").fold(onSuccess = { it }, onError = { fail("$it") })
             fx.service.joinCompany(2, created.inviteCode).fold(onSuccess = {}, onError = { fail("$it") })
 
-            val result = fx.service.renameCompany(adminUserId = 2, companyId = created.id, newName = "Hijacked")
+            val result =
+                fx.service.renameCompany(
+                    adminUserId = 2,
+                    companyId = created.id,
+                    newName = "Hijacked",
+                    expectedVersion = 999L,
+                )
 
             result.fold(onSuccess = { fail("expected NOT_ADMIN but got success") }, onError = {
                 assertEquals(CompanyError.NOT_ADMIN, it)
@@ -53,9 +135,10 @@ class CompanyServiceAdminActionsTest {
 
             fx.service
                 .renameCompany(
-                    99,
-                    created.id,
-                    "Hijacked",
+                    adminUserId = 99,
+                    companyId = created.id,
+                    newName = "Hijacked",
+                    expectedVersion = 999L,
                 ).fold(onSuccess = { fail("expected NOT_A_MEMBER") }, onError = {
                     assertEquals(CompanyError.NOT_A_MEMBER, it)
                 })
@@ -85,6 +168,11 @@ class CompanyServiceAdminActionsTest {
             val created = fx.service.createCompany(1, "FamilyFrost").fold(onSuccess = { it }, onError = { fail("$it") })
             fx.service.joinCompany(2, created.inviteCode).fold(onSuccess = {}, onError = { fail("$it") })
             val vehicle = fx.vehicleRepository.seed(created.id)
+            val archivedVehicle =
+                fx.vehicleRepository.seed(
+                    created.id,
+                    archivedAt = Instant.parse("2030-01-01T00:00:00Z"),
+                )
             val assignment = fx.assignmentRepository.seedActive(vehicle.id, vendorUserId = 2)
             fx.syncService.recorded.clear()
 
@@ -93,23 +181,36 @@ class CompanyServiceAdminActionsTest {
             result.fold(onSuccess = {}, onError = { fail("expected success but got $it") })
             val deleteEvents = fx.syncService.recorded.filter { it.operation == SyncOperation.DELETE }
             assertEquals(
-                setOf(1, 2),
+                setOf(1L, 2L),
                 deleteEvents
                     .filter { it.entityType == SyncEntityType.COMPANY }
                     .map { it.userId }
                     .toSet(),
             )
             assertEquals(
-                setOf(1, 2),
+                setOf(1L, 2L),
                 deleteEvents
                     .filter { it.entityType == SyncEntityType.COMPANY_MEMBERSHIP }
                     .map { it.userId }
                     .toSet(),
             )
             val assignmentDelete = fx.syncService.recorded.single { it.entityType == SyncEntityType.VEHICLE_ASSIGNMENT }
-            assertEquals(2, assignmentDelete.userId)
+            assertEquals(2L, assignmentDelete.userId)
             assertEquals(assignment.id, assignmentDelete.entityId)
             assertEquals(SyncOperation.DELETE, assignmentDelete.operation)
+            assertEquals(
+                setOf(
+                    1L to vehicle.id,
+                    1L to archivedVehicle.id,
+                    2L to vehicle.id,
+                    2L to archivedVehicle.id,
+                ),
+                fx.syncService.recorded
+                    .filter { it.entityType == SyncEntityType.VEHICLE && it.operation == SyncOperation.DELETE }
+                    .map { it.userId to it.entityId }
+                    .toSet(),
+                "every company member must receive a tombstone for each vehicle removed by the cascade",
+            )
             val recordedUserIds = fx.syncService.recorded.map { it.userId }
             assertEquals(
                 recordedUserIds.sorted(),
@@ -131,7 +232,7 @@ class CompanyServiceAdminActionsTest {
 
             result.fold(onSuccess = {}, onError = { fail("expected success but got $it") })
             val favoriteDelete = fx.syncService.recorded.single { it.entityType == SyncEntityType.COMPANY_FAVORITE }
-            assertEquals(3, favoriteDelete.userId)
+            assertEquals(3L, favoriteDelete.userId)
             assertEquals(created.id, favoriteDelete.entityId)
             assertEquals(SyncOperation.DELETE, favoriteDelete.operation)
         }
@@ -181,9 +282,9 @@ class CompanyServiceAdminActionsTest {
                     .listMembers(
                         userId = 2,
                         companyId = created.id,
-                    ).fold(onSuccess = { it }, onError = { fail("$it") })
+                    ).fold(onSuccess = { it.items }, onError = { fail("$it") })
 
-            assertEquals(setOf(1, 2), members.map { it.userId }.toSet())
+            assertEquals(setOf(1L, 2L), members.map { it.userId }.toSet())
             assertEquals(listOf(null, null), members.map { it.hasActiveShiftInCompany })
         }
     }
@@ -208,10 +309,10 @@ class CompanyServiceAdminActionsTest {
             val members =
                 fx.service
                     .listMembers(userId = 1, companyId = company.id)
-                    .fold(onSuccess = { it }, onError = { fail("$it") })
+                    .fold(onSuccess = { it.items }, onError = { fail("$it") })
 
             assertEquals(
-                mapOf(1 to true, 2 to false, 3 to false),
+                mapOf(1L to true, 2L to false, 3L to false),
                 members.associate { it.userId to it.hasActiveShiftInCompany },
             )
         }
@@ -239,11 +340,20 @@ class CompanyServiceAdminActionsTest {
             val fx = CompanyServiceFixture()
             val created = fx.service.createCompany(1, "FamilyFrost").fold(onSuccess = { it }, onError = { fail("$it") })
             fx.service.joinCompany(2, created.inviteCode).fold(onSuccess = {}, onError = { fail("$it") })
+            fx.service.joinCompany(3, created.inviteCode).fold(onSuccess = {}, onError = { fail("$it") })
+            fx.syncService.recorded.clear()
 
             val result = fx.service.promoteMember(adminUserId = 1, companyId = created.id, targetUserId = 2)
 
             result.fold(onSuccess = {}, onError = { fail("expected success but got $it") })
             assertEquals(CompanyRole.ADMIN, fx.membershipRepository.find(created.id, 2)?.role)
+            assertEquals(
+                setOf(1L, 2L, 3L),
+                fx.syncService.recorded
+                    .filter { it.entityType == SyncEntityType.COMPANY_MEMBERSHIP }
+                    .map { it.userId }
+                    .toSet(),
+            )
         }
     }
 
@@ -326,12 +436,24 @@ class CompanyServiceAdminActionsTest {
         runBlocking {
             val fx = CompanyServiceFixture()
             val created = fx.service.createCompany(1, "FamilyFrost").fold(onSuccess = { it }, onError = { fail("$it") })
+            fx.service.joinCompany(2, created.inviteCode).fold(onSuccess = {}, onError = { fail("$it") })
+            fx.service.promoteMember(1, created.id, 2).fold(onSuccess = {}, onError = { fail("$it") })
+            fx.service.joinCompany(3, created.inviteCode).fold(onSuccess = {}, onError = { fail("$it") })
+            fx.syncService.recorded.clear()
 
             val result = fx.service.regenerateInviteCode(adminUserId = 1, companyId = created.id)
 
             val updated = result.fold(onSuccess = { it }, onError = { fail("expected success but got $it") })
             assertEquals(created.id, updated.id)
             assertNotEquals(created.inviteCode, updated.inviteCode)
+            assertEquals(
+                setOf(1L, 2L),
+                fx.syncService.recorded
+                    .filter { it.entityType == SyncEntityType.COMPANY }
+                    .map { it.userId }
+                    .toSet(),
+                "invite code changes are limited to company admins",
+            )
         }
     }
 
@@ -437,6 +559,28 @@ class CompanyServiceAdminActionsTest {
 
             result.fold(onSuccess = {}, onError = { fail("expected success but got $it") })
             assertEquals(CompanyRole.ADMIN, fx.membershipRepository.find(created.id, 2)?.role)
+        }
+    }
+
+    @Test
+    fun `promoting or demoting a member increments the company version`() {
+        runBlocking {
+            val fx = CompanyServiceFixture()
+            val created = fx.service.createCompany(1, "FamilyFrost").fold(onSuccess = { it }, onError = { fail("$it") })
+            fx.service.joinCompany(2, created.inviteCode).fold(onSuccess = {}, onError = { fail("$it") })
+            assertEquals(1L, created.version)
+
+            fx.service.promoteMember(adminUserId = 1, companyId = created.id, targetUserId = 2).fold(
+                onSuccess = {},
+                onError = { fail("$it") },
+            )
+            assertEquals(2L, fx.companyRepository.findById(created.id)?.version)
+
+            fx.service.demoteMember(adminUserId = 1, companyId = created.id, targetUserId = 2).fold(
+                onSuccess = {},
+                onError = { fail("$it") },
+            )
+            assertEquals(3L, fx.companyRepository.findById(created.id)?.version)
         }
     }
 }

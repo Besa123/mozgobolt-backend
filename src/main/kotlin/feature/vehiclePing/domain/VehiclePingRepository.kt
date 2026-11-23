@@ -9,16 +9,19 @@ import java.time.Instant
 
 /** Persistence operations for ping cooldown state. */
 interface VehiclePingRepository {
+    /** Returns PostgreSQL's authoritative time within the caller's active transaction. */
+    suspend fun currentDatabaseTime(): Instant
+
     /** `null` if this buyer has never pinged this vehicle before. */
     suspend fun lastSentAt(
-        vehicleId: Int,
-        buyerUserId: Int,
+        vehicleId: Long,
+        buyerUserId: Long,
     ): Instant?
 
     /** Upserts this buyer/vehicle pair's single cooldown-state row and returns its latest state. */
     suspend fun recordLatest(
-        vehicleId: Int,
-        buyerUserId: Int,
+        vehicleId: Long,
+        buyerUserId: Long,
         sentAt: Instant,
     ): VehiclePing
 

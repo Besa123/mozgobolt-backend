@@ -5,6 +5,12 @@
 package com.mozgobolt.core.modules.plugin
 
 import com.mozgobolt.core.domain.validation.ValidatedRequest
+import com.mozgobolt.core.domain.validation.ValidationCodes
+import com.mozgobolt.core.domain.validation.ValidationIssue
+import com.mozgobolt.core.routing.dto.response.PROBLEM_JSON_CONTENT_TYPE
+import com.mozgobolt.core.routing.dto.response.ProblemDetails
+import com.mozgobolt.core.routing.dto.response.ProblemFieldError
+import com.mozgobolt.feature.vehicleTracking.routing.dto.request.TelemetryBatchRequestDto
 import io.ktor.client.request.get
 import io.ktor.client.request.post
 import io.ktor.client.request.setBody
@@ -25,6 +31,8 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withTimeout
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.jsonObject
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
@@ -34,14 +42,15 @@ import kotlin.time.Duration.Companion.milliseconds
 private data class AlwaysInvalidRequest(
     val value: String = "",
 ) : ValidatedRequest {
-    override fun validate() = listOf("always invalid")
+    override fun validateIssues() =
+        listOf(ValidationIssue(pointer = "", code = ValidationCodes.INVALID_VALUE, detail = "always invalid"))
 }
 
 @Serializable
 private data class AlwaysValidRequest(
     val value: String = "ok",
 ) : ValidatedRequest {
-    override fun validate() = emptyList<String>()
+    override fun validateIssues() = emptyList<ValidationIssue>()
 }
 
 class StatusPagesConfigTest {
@@ -67,8 +76,50 @@ class StatusPagesConfigTest {
                 }
 
             assertEquals(HttpStatusCode.BadRequest, response.status)
-            assertEquals(true, response.bodyAsText().contains("VALIDATION_FAILED"))
-            assertEquals(true, response.bodyAsText().contains("always invalid"))
+            assertEquals(PROBLEM_JSON_CONTENT_TYPE, response.contentType())
+            val problem = Json.decodeFromString<ProblemDetails>(response.bodyAsText())
+            assertEquals("urn:mozgobolt:problem:validation-failed", problem.type)
+            assertEquals("Bad Request", problem.title)
+            assertEquals(400, problem.status)
+            assertEquals("Request validation failed", problem.detail)
+            assertEquals("/validate-test", problem.instance)
+            assertEquals("VALIDATION_FAILED", problem.code)
+            assertEquals(
+                listOf(ProblemFieldError(pointer = "", code = "INVALID_VALUE", detail = "always invalid")),
+                problem.errors,
+            )
+        }
+
+    @Test
+    fun `a structured validation failure returns RFC 6901 nested pointers`() =
+        testApplication {
+            application {
+                install(ContentNegotiation) { json() }
+                configureRequestValidation()
+                configureStatusPages()
+                routing {
+                    post("/api/v1/vehicle-tracking/telemetry") {
+                        call.receive<TelemetryBatchRequestDto>()
+                        call.respond(HttpStatusCode.Accepted)
+                    }
+                }
+            }
+
+            val response =
+                client.post("/api/v1/vehicle-tracking/telemetry") {
+                    contentType(ContentType.Application.Json)
+                    setBody("""{"points":[{"latitude":91.0,"longitude":19.04,"recordedAt":"2026-01-01T00:00:00Z"}]}""")
+                }
+
+            assertEquals(HttpStatusCode.BadRequest, response.status)
+            assertEquals(PROBLEM_JSON_CONTENT_TYPE, response.contentType())
+            val problem = Json.decodeFromString<ProblemDetails>(response.bodyAsText())
+            assertEquals("VALIDATION_FAILED", problem.code)
+            assertEquals("/api/v1/vehicle-tracking/telemetry", problem.instance)
+            assertEquals(1, problem.errors?.size)
+            val fieldError = problem.errors?.first()
+            assertEquals("/points/0/latitude", fieldError?.pointer)
+            assertEquals("OUT_OF_RANGE", fieldError?.code)
         }
 
     @Test
@@ -90,7 +141,8 @@ class StatusPagesConfigTest {
             val response = client.get("/timeout-test")
 
             assertEquals(HttpStatusCode.GatewayTimeout, response.status)
-            assertEquals(true, response.bodyAsText().contains("REQUEST_TIMEOUT"))
+            assertEquals(PROBLEM_JSON_CONTENT_TYPE, response.contentType())
+            assertEquals("REQUEST_TIMEOUT", Json.decodeFromString<ProblemDetails>(response.bodyAsText()).code)
         }
 
     @Test
@@ -133,7 +185,8 @@ class StatusPagesConfigTest {
                 }
 
             assertEquals(HttpStatusCode.BadRequest, response.status)
-            assertEquals(true, response.bodyAsText().contains("MALFORMED_REQUEST"))
+            assertEquals(PROBLEM_JSON_CONTENT_TYPE, response.contentType())
+            assertEquals("MALFORMED_REQUEST", Json.decodeFromString<ProblemDetails>(response.bodyAsText()).code)
         }
 
     @Test
@@ -157,7 +210,8 @@ class StatusPagesConfigTest {
                 }
 
             assertEquals(HttpStatusCode.BadRequest, response.status)
-            assertEquals(true, response.bodyAsText().contains("INVALID_BODY"))
+            assertEquals(PROBLEM_JSON_CONTENT_TYPE, response.contentType())
+            assertEquals("INVALID_BODY", Json.decodeFromString<ProblemDetails>(response.bodyAsText()).code)
         }
 
     @Test
@@ -176,8 +230,18 @@ class StatusPagesConfigTest {
             val response = client.get("/boom-test")
 
             assertEquals(HttpStatusCode.InternalServerError, response.status)
+            assertEquals(PROBLEM_JSON_CONTENT_TYPE, response.contentType())
             val body = response.bodyAsText()
-            assertEquals(true, body.contains("INTERNAL_SERVER_ERROR"))
+            val json = Json.parseToJsonElement(body).jsonObject
+            assertFalse("errors" in json)
+            val problem = Json.decodeFromString<ProblemDetails>(body)
+            assertEquals("urn:mozgobolt:problem:internal-server-error", problem.type)
+            assertEquals("Internal Server Error", problem.title)
+            assertEquals(500, problem.status)
+            assertEquals("An unexpected error occurred", problem.detail)
+            assertEquals("/boom-test", problem.instance)
+            assertEquals("INTERNAL_SERVER_ERROR", problem.code)
+            assertEquals(null, problem.errors)
             assertFalse(body.contains("password"), "the response must not leak the exception message: $body")
             assertFalse(body.contains("Str0ngPass1"), "the response must not leak the exception message: $body")
         }

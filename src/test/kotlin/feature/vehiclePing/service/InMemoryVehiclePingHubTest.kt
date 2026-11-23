@@ -4,8 +4,6 @@
 
 package com.mozgobolt.feature.vehiclePing.service
 
-import com.mozgobolt.core.utility.ApplicationBackgroundScope
-import com.mozgobolt.core.utility.IdleSharedFlowSweeper
 import com.mozgobolt.feature.vehiclePing.domain.model.VehiclePingNotification
 import kotlinx.coroutines.async
 import kotlinx.coroutines.flow.first
@@ -20,7 +18,7 @@ import kotlin.time.Duration.Companion.seconds
 private val TEST_AWAIT_TIMEOUT = 2.seconds
 
 class InMemoryVehiclePingHubTest {
-    private fun notification(vehicleId: Int) =
+    private fun notification(vehicleId: Long) =
         VehiclePingNotification(vehicleId = vehicleId, sentAt = Instant.now(), latitude = 47.4979, longitude = 19.0402)
 
     @Test
@@ -32,7 +30,7 @@ class InMemoryVehiclePingHubTest {
 
             hub.publish(vendorUserId = 500, notification = notification(vehicleId = 10))
 
-            assertEquals(10, received.await().vehicleId)
+            assertEquals(10L, received.await().vehicleId)
         }
 
     @Test
@@ -47,7 +45,7 @@ class InMemoryVehiclePingHubTest {
 
             // If vendor 600's publish had leaked into vendor 500's subscription, .first() would
             // have resolved to vehicle 20 instead — proving the per-vendor partition isolates it.
-            assertEquals(10, forVendorA.await().vehicleId)
+            assertEquals(10L, forVendorA.await().vehicleId)
         }
 
     @Test
@@ -60,6 +58,24 @@ class InMemoryVehiclePingHubTest {
     }
 
     @Test
+    fun `a cold subscription remains registered when an idle sweep runs before collection`() =
+        runBlocking {
+            val hub = InMemoryVehiclePingHub()
+            val subscription = hub.subscribe(vendorUserId = 500)
+
+            assertEquals(0, hub.activeVendorChannelCount)
+            hub.sweepIdleFlows()
+            val received = async { withTimeout(TEST_AWAIT_TIMEOUT) { subscription.first() } }
+            yield()
+            assertEquals(1, hub.activeSubscriberCountForVendor(vendorUserId = 500))
+            hub.sweepIdleFlows()
+            hub.publish(vendorUserId = 500, notification = notification(vehicleId = 17))
+
+            assertEquals(17L, received.await().vehicleId)
+            assertEquals(0, hub.activeSubscriberCountForVendor(vendorUserId = 500))
+        }
+
+    @Test
     fun `two independent subscribers for the same vendor both receive the same notification`() =
         runBlocking {
             val hub = InMemoryVehiclePingHub()
@@ -70,8 +86,8 @@ class InMemoryVehiclePingHubTest {
 
             hub.publish(vendorUserId = 500, notification = notification(vehicleId = 42))
 
-            assertEquals(42, first.await().vehicleId)
-            assertEquals(42, second.await().vehicleId)
+            assertEquals(42L, first.await().vehicleId)
+            assertEquals(42L, second.await().vehicleId)
         }
 
     @Test
@@ -81,10 +97,10 @@ class InMemoryVehiclePingHubTest {
             val received = async { withTimeout(TEST_AWAIT_TIMEOUT) { hub.subscribe(vendorUserId = 500).first() } }
             yield()
 
-            IdleSharedFlowSweeper(hub.flowsByVendorUserId, ApplicationBackgroundScope()).sweepOnce()
+            hub.sweepIdleFlows()
             hub.publish(vendorUserId = 500, notification = notification(vehicleId = 10))
 
-            assertEquals(10, received.await().vehicleId)
+            assertEquals(10L, received.await().vehicleId)
         }
 
     @Test
@@ -95,17 +111,18 @@ class InMemoryVehiclePingHubTest {
                 async { withTimeout(TEST_AWAIT_TIMEOUT) { hub.subscribe(vendorUserId = 500).first() } }
             yield()
             hub.publish(vendorUserId = 500, notification = notification(vehicleId = 10))
-            assertEquals(10, firstReceived.await().vehicleId)
+            assertEquals(10L, firstReceived.await().vehicleId)
 
             // The collector above already completed on its first element — nobody is subscribed
             // as vendor 500 right now, so that flow is genuinely idle and should be evicted.
-            IdleSharedFlowSweeper(hub.flowsByVendorUserId, ApplicationBackgroundScope()).sweepOnce()
+            hub.sweepIdleFlows()
+            assertEquals(0, hub.activeVendorChannelCount)
 
             val secondReceived =
                 async { withTimeout(TEST_AWAIT_TIMEOUT) { hub.subscribe(vendorUserId = 500).first() } }
             yield()
             hub.publish(vendorUserId = 500, notification = notification(vehicleId = 20))
 
-            assertEquals(20, secondReceived.await().vehicleId)
+            assertEquals(20L, secondReceived.await().vehicleId)
         }
 }

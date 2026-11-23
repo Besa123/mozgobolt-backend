@@ -30,7 +30,8 @@ import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.Duration.Companion.seconds
 
 private val logger = KotlinLogging.logger {}
-private val POLL_TIMEOUT_MILLIS = 10.seconds.inWholeMilliseconds.toInt()
+// Bound JDBC's blocking notification wait so application shutdown can join the listener promptly.
+private val POLL_TIMEOUT_MILLIS = 1.seconds.inWholeMilliseconds.toInt()
 private val INITIAL_RECONNECT_DELAY = 1.seconds
 private val MAX_RECONNECT_DELAY = 30.seconds
 private const val RECONNECT_BACKOFF_MULTIPLIER = 2.0
@@ -41,6 +42,7 @@ class PostgresNotifyListener(
     private val dbPassword: String,
     private val syncEventHub: SyncEventHub,
     private val backgroundScope: ApplicationBackgroundScope,
+    private val wakeOutbox: () -> Unit = {},
     private val openConnection: () -> Connection = { DriverManager.getConnection(dbUrl, dbUser, dbPassword) },
     private val reconnectIntervalFunction: IntervalFunction =
         IntervalFunction.ofExponentialRandomBackoff(
@@ -103,7 +105,7 @@ class PostgresNotifyListener(
     private fun handle(payload: String) {
         try {
             val parts = payload.split(":", limit = 3)
-            val userId = parts.getOrNull(0)?.toIntOrNull()
+            val userId = parts.getOrNull(0)?.toLongOrNull()
             val eventId = parts.getOrNull(1)?.toLongOrNull()
             val originDeviceId = parts.getOrNull(2)?.takeIf { it.isNotEmpty() }
 
@@ -113,6 +115,7 @@ class PostgresNotifyListener(
             }
 
             syncEventHub.publish(userId, eventId, originDeviceId)
+            wakeOutbox()
         } catch (e: CancellationException) {
             throw e
         } catch (

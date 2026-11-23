@@ -11,23 +11,38 @@ import com.mozgobolt.feature.vehicleTracking.domain.model.ActiveVehicleLocationA
 import com.mozgobolt.feature.vehicleTracking.domain.model.CellId
 import com.mozgobolt.feature.vehicleTracking.domain.model.GeoPoint
 import com.mozgobolt.feature.vehicleTracking.domain.model.VehicleLiveEvent
+import com.mozgobolt.feature.vehicleTracking.domain.model.VehicleLiveEventBatch
 import com.mozgobolt.feature.vehicleTracking.domain.model.VehicleLocationStateSnapshot
 import com.mozgobolt.feature.vehicleTracking.domain.model.VehicleLocationUpdate
+import com.mozgobolt.feature.vehicleTracking.routing.dto.request.MAX_TELEMETRY_POINTS_PER_REQUEST
+import io.micrometer.core.instrument.simple.SimpleMeterRegistry
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.firstOrNull
 import kotlinx.coroutines.flow.take
 import kotlinx.coroutines.flow.toList
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.yield
 import java.time.Instant
+import java.util.UUID
 import kotlin.math.cos
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
+import kotlin.test.assertIs
+import kotlin.test.assertNotSame
 import kotlin.test.assertNull
+import kotlin.test.assertSame
 import kotlin.test.assertTrue
 import kotlin.time.Duration.Companion.seconds
 
@@ -57,6 +72,7 @@ private fun VehicleLiveEvent.expectPosition(): VehicleLocationUpdate =
     when (this) {
         is VehicleLiveEvent.Position -> update
         is VehicleLiveEvent.Offline -> error("expected a Position event but got Offline(vehicleId=$vehicleId)")
+        VehicleLiveEvent.ResyncRequired -> error("expected a Position event but got ResyncRequired")
     }
 
 class InMemoryVehicleLocationHubTest {
@@ -100,11 +116,106 @@ class InMemoryVehicleLocationHubTest {
     // FakeCellIndexer a given test constructed its own hub with.
     private val cellIndexerForFixtures = FakeCellIndexer()
 
+    @Test
+    fun `concurrent 300 vehicle batches coalesce 200 points per vehicle`() =
+        runBlocking {
+            val registry = SimpleMeterRegistry()
+            val hub = InMemoryVehicleLocationHub(FakeCellIndexer(), MicrometerVehicleTrackingMetrics(registry))
+            val feeds = List(3) { hub.openNearby(latitude = 10.0, longitude = 10.0, radiusKm = 1.0) }
+            val vehicleCount = 300
+            val updatesPerVehicle = 200
+            val submittedUpdateCount = vehicleCount * updatesPerVehicle
+            val updatesByVehicle =
+                (1L..vehicleCount.toLong()).map { vehicleId ->
+                    (1L..updatesPerVehicle).map { sequence ->
+                        update(vehicleId = vehicleId, latitude = 10.0, longitude = 10.0, assignmentId = 10)
+                            .copy(
+                                recordedAt = Instant.EPOCH.plusSeconds(sequence),
+                                locationSequence = sequence,
+                            )
+                    }
+                }
+            val startTogether = CompletableDeferred<Unit>()
+
+            try {
+                val publishers =
+                    updatesByVehicle.map { updates ->
+                        async(Dispatchers.Default) {
+                            startTogether.await()
+                            updates.chunked(MAX_TELEMETRY_POINTS_PER_REQUEST).flatMap(hub::publishBatchIfCurrent)
+                        }
+                    }
+                startTogether.complete(Unit)
+                val acceptedByVehicle = publishers.awaitAll()
+                val finalUpdates = updatesByVehicle.map { it.last() }
+
+                assertEquals(updatesByVehicle, acceptedByVehicle)
+                assertEquals(finalUpdates, (1L..vehicleCount.toLong()).map(hub::lastKnownLocation))
+                feeds.forEach { feed ->
+                    val events =
+                        withTimeout(10.seconds) {
+                            feed
+                                .individualEvents()
+                                .take(vehicleCount)
+                                .toList()
+                                .map { it.expectPosition() }
+                        }
+                    assertEquals(finalUpdates.toSet(), events.toSet())
+                }
+
+                assertEquals(
+                    submittedUpdateCount.toDouble(),
+                    registry.get("mozgobolt.vehicle_tracking.live_map.updates.submitted").counter().count(),
+                )
+                assertEquals(
+                    submittedUpdateCount.toDouble(),
+                    registry.get("mozgobolt.vehicle_tracking.live_map.updates.accepted").counter().count(),
+                )
+                assertEquals(
+                    (vehicleCount * feeds.size * 2).toDouble(),
+                    registry.get("mozgobolt.vehicle_tracking.live_map.subscriber.candidates").counter().count(),
+                    "each nearby connection remains a fan-out candidate per vehicle in each request",
+                )
+                assertEquals(
+                    2L * vehicleCount,
+                    registry.get("mozgobolt.vehicle_tracking.live_map.publish").timer().count(),
+                )
+            } finally {
+                feeds.forEach(AutoCloseable::close)
+                registry.close()
+            }
+        }
+
+    @Test
+    fun `slow subscriber is asked to resync instead of losing pending offline states at the cap`() =
+        runBlocking {
+            val hub = InMemoryVehicleLocationHub(FakeCellIndexer())
+            val updates =
+                (1L..(MAX_PENDING_VEHICLE_STATES_PER_SUBSCRIBER + 1).toLong()).map { vehicleId ->
+                    update(vehicleId = vehicleId, latitude = 10.0, longitude = 10.0)
+                }
+            assertEquals(updates, hub.publishBatchIfCurrent(updates))
+            val feed = hub.openNearby(latitude = 10.0, longitude = 10.0, radiusKm = 1.0)
+            assertEquals(updates.size, feed.snapshot.size)
+
+            try {
+                updates.forEach { hub.markOffline(it.vehicleId) }
+                assertEquals(
+                    listOf(VehicleLiveEvent.ResyncRequired),
+                    withTimeout(TEST_AWAIT_TIMEOUT) { feed.individualEvents().toList() },
+                )
+                assertTrue(hub.snapshotNear(10.0, 10.0, 1.0).isEmpty())
+                assertEquals(0, hub.indexedNearbyCellCount())
+            } finally {
+                feed.close()
+            }
+        }
+
     private fun update(
-        vehicleId: Int,
+        vehicleId: Long,
         latitude: Double,
         longitude: Double,
-        assignmentId: Int? = null,
+        assignmentId: Long? = null,
     ) = VehicleLocationUpdate(
         vehicleId = vehicleId,
         vendorUserId = vehicleId,
@@ -126,7 +237,7 @@ class InMemoryVehicleLocationHubTest {
 
             hub.publish(update(vehicleId = 1, latitude = 10.002, longitude = 10.002))
 
-            assertEquals(1, received.await().expectPosition().vehicleId)
+            assertEquals(1L, received.await().expectPosition().vehicleId)
         }
 
     @Test
@@ -142,7 +253,7 @@ class InMemoryVehicleLocationHubTest {
 
             // If the far-away publish had leaked into this subscription, .first() would have
             // resolved to vehicle 99 instead — proving the partition actually isolates traffic.
-            assertEquals(1, nearby.await().expectPosition().vehicleId)
+            assertEquals(1L, nearby.await().expectPosition().vehicleId)
         }
 
     @Test
@@ -176,7 +287,7 @@ class InMemoryVehicleLocationHubTest {
 
         val snapshot = hub.snapshotNear(latitude = 10.0, longitude = 10.0, radiusKm = 1.0)
 
-        assertEquals(listOf(1), snapshot.map { it.vehicleId })
+        assertEquals(listOf(1L), snapshot.map { it.vehicleId })
     }
 
     @Test
@@ -184,7 +295,7 @@ class InMemoryVehicleLocationHubTest {
         runBlocking {
             val hub = InMemoryVehicleLocationHub(FakeCellIndexer())
             val publicUpdate = update(vehicleId = 1, latitude = 10.0, longitude = 10.0, assignmentId = 10)
-            val startOfReconciliation = System.currentTimeMillis()
+            val startOfReconciliation = System.nanoTime()
             hub.reconcileSnapshot(
                 VehicleLocationStateSnapshot(
                     activeAssignments =
@@ -199,7 +310,7 @@ class InMemoryVehicleLocationHubTest {
                         ),
                     latestLocations = listOf(publicUpdate),
                 ),
-                snapshotStartedAtMillis = startOfReconciliation,
+                snapshotStartedAtNanos = startOfReconciliation,
             )
             assertEquals(publicUpdate, hub.lastKnownLocation(1))
 
@@ -212,11 +323,54 @@ class InMemoryVehicleLocationHubTest {
             awaitAllCollectorsAttached()
             hub.reconcileSnapshot(
                 VehicleLocationStateSnapshot(activeAssignments = emptyList(), latestLocations = emptyList()),
-                snapshotStartedAtMillis = System.currentTimeMillis() + 1,
+                snapshotStartedAtNanos = System.nanoTime() + 1,
             )
 
             assertEquals(VehicleLiveEvent.Offline(vehicleId = 1), offline.await())
             assertNull(hub.lastKnownLocation(1))
+        }
+
+    @Test
+    fun `snapshot reconciliation removes multiple stale positions without skipping entries`() =
+        runBlocking {
+            val hub = InMemoryVehicleLocationHub(FakeCellIndexer())
+            val updates =
+                (1L..3L).map { vehicleId ->
+                    update(vehicleId = vehicleId, latitude = 10.0, longitude = 10.0, assignmentId = vehicleId * 10)
+                }
+            updates.forEach(hub::publish)
+            val feed = hub.openNearby(latitude = 10.0, longitude = 10.0, radiusKm = 1.0)
+
+            try {
+                hub.reconcileSnapshot(
+                    VehicleLocationStateSnapshot(activeAssignments = emptyList(), latestLocations = emptyList()),
+                    snapshotStartedAtNanos = System.nanoTime() + 1,
+                )
+                val offlineVehicleIds =
+                    withTimeout(TEST_AWAIT_TIMEOUT) {
+                        feed.individualEvents().take(updates.size).toList().map { event ->
+                            when (event) {
+                                is VehicleLiveEvent.Offline -> {
+                                    event.vehicleId
+                                }
+
+                                is VehicleLiveEvent.Position -> {
+                                    error("reconciliation must remove stale locations, not reposition them")
+                                }
+
+                                VehicleLiveEvent.ResyncRequired -> {
+                                    error("three stale locations must not overflow the subscriber")
+                                }
+                            }
+                        }
+                    }
+
+                assertEquals(updates.map { it.vehicleId }.toSet(), offlineVehicleIds.toSet())
+                assertTrue(hub.snapshotNear(10.0, 10.0, 1.0).isEmpty())
+                assertEquals(0, hub.indexedNearbyCellCount())
+            } finally {
+                feed.close()
+            }
         }
 
     @Test
@@ -225,7 +379,7 @@ class InMemoryVehicleLocationHubTest {
         val newer =
             update(vehicleId = 1, latitude = 10.0, longitude = 10.0, assignmentId = 10)
                 .copy(recordedAt = Instant.now())
-        val snapshotStartedAt = System.currentTimeMillis() - 1
+        val snapshotStartedAt = System.nanoTime() - 1
         assertTrue(hub.publishIfCurrent(newer))
         val olderSnapshotUpdate = newer.copy(recordedAt = newer.recordedAt.minusSeconds(1))
 
@@ -243,7 +397,7 @@ class InMemoryVehicleLocationHubTest {
                     ),
                 latestLocations = listOf(olderSnapshotUpdate),
             ),
-            snapshotStartedAtMillis = snapshotStartedAt,
+            snapshotStartedAtNanos = snapshotStartedAt,
         )
 
         assertEquals(newer, hub.lastKnownLocation(1))
@@ -266,7 +420,9 @@ class InMemoryVehicleLocationHubTest {
     fun `withdrawing location consent removes the public position and emits offline`() =
         runBlocking {
             val hub = InMemoryVehicleLocationHub(FakeCellIndexer())
-            val publicUpdate = update(vehicleId = 1, latitude = 10.0, longitude = 10.0, assignmentId = 10)
+            val publicUpdate =
+                update(vehicleId = 1, latitude = 10.0, longitude = 10.0, assignmentId = 10)
+                    .copy(locationSequence = 1)
             assertTrue(hub.publishIfCurrent(publicUpdate))
 
             val offline =
@@ -274,9 +430,26 @@ class InMemoryVehicleLocationHubTest {
             awaitAllCollectorsAttached()
             val privateUpdate = publicUpdate.copy(sharesLocationWithCustomers = false)
 
-            assertTrue(hub.publishIfCurrent(privateUpdate))
-
+            hub.reconcileSnapshot(
+                VehicleLocationStateSnapshot(
+                    activeAssignments =
+                        listOf(
+                            ActiveVehicleLocationAssignmentSnapshot(
+                                vehicleId = publicUpdate.vehicleId,
+                                assignmentId = requireNotNull(publicUpdate.assignmentId),
+                                vendorUserId = publicUpdate.vendorUserId,
+                                startedAt = publicUpdate.recordedAt.minusSeconds(1),
+                                sharesLocationWithCustomers = false,
+                            ),
+                        ),
+                    latestLocations = listOf(privateUpdate),
+                ),
+                snapshotStartedAtNanos = System.nanoTime(),
+            )
+            assertFalse(hub.publishIfCurrent(publicUpdate))
+            assertFalse(requireNotNull(hub.lastKnownLocation(vehicleId = 1)).sharesLocationWithCustomers)
             assertEquals(VehicleLiveEvent.Offline(vehicleId = 1), offline.await())
+            assertEquals(0, hub.indexedPublicVehicleCount())
             assertTrue(hub.snapshotNear(10.0, 10.0, 1.0).isEmpty())
             assertEquals(privateUpdate, hub.lastKnownLocation(1))
         }
@@ -322,10 +495,10 @@ class InMemoryVehicleLocationHubTest {
                 async { hub.subscribeNear(latitude = 10.0, longitude = 10.0, radiusKm = 1.0).firstWithTimeout() }
             awaitAllCollectorsAttached()
 
-            hub.sweepStaleLocations(System.currentTimeMillis() + 6 * 60 * 1000)
+            hub.sweepStaleLocations(System.nanoTime() + 6 * 60 * 1_000_000_000L)
             hub.publish(update(vehicleId = 2, latitude = 10.0, longitude = 10.0))
 
-            assertEquals(2, nextPosition.await().expectPosition().vehicleId)
+            assertEquals(2L, nextPosition.await().expectPosition().vehicleId)
             assertNull(hub.lastKnownLocation(1))
         }
 
@@ -339,7 +512,7 @@ class InMemoryVehicleLocationHubTest {
                 async { hub.subscribeNear(latitude = 10.0, longitude = 10.0, radiusKm = 1.0).firstWithTimeout() }
             awaitAllCollectorsAttached()
 
-            hub.sweepStaleLocations(System.currentTimeMillis() + 6 * 60 * 1000)
+            hub.sweepStaleLocations(System.nanoTime() + 6 * 60 * 1_000_000_000L)
 
             assertEquals(VehicleLiveEvent.Offline(vehicleId = 1), offline.await())
             assertTrue(hub.snapshotNear(10.0, 10.0, 1.0).isEmpty())
@@ -350,22 +523,24 @@ class InMemoryVehicleLocationHubTest {
     fun `stale sweep removes multiple public locations and emits each offline event`() =
         runBlocking {
             val hub = InMemoryVehicleLocationHub(FakeCellIndexer())
-            val vehicleIds = (1..20).toSet()
+            val vehicleIds = (1L..20L).toSet()
             vehicleIds.forEach { vehicleId ->
                 hub.publish(update(vehicleId = vehicleId, latitude = 10.0, longitude = 10.0))
             }
             val feed = hub.openNearby(latitude = 10.0, longitude = 10.0, radiusKm = 1.0)
             assertEquals(vehicleIds, feed.snapshot.map(VehicleLocationUpdate::vehicleId).toSet())
 
-            hub.sweepStaleLocations(System.currentTimeMillis() + 6 * 60 * 1000)
+            hub.sweepStaleLocations(System.nanoTime() + 6 * 60 * 1_000_000_000L)
             val offlineVehicleIds =
-                feed.events
+                feed
+                    .individualEvents()
                     .take(vehicleIds.size)
                     .toList()
                     .map { event ->
                         when (event) {
                             is VehicleLiveEvent.Offline -> event.vehicleId
                             is VehicleLiveEvent.Position -> error("stale locations must be removed, not repositioned")
+                            VehicleLiveEvent.ResyncRequired -> error("stale sweep must not request a resync")
                         }
                     }.toSet()
             feed.close()
@@ -392,14 +567,14 @@ class InMemoryVehicleLocationHubTest {
         hub.publish(update(vehicleId = 2, latitude = 10.0, longitude = 10.0))
         hub.publish(update(vehicleId = 1, latitude = 50.0, longitude = 50.0))
 
-        assertEquals(listOf(2), hub.snapshotNear(10.0, 10.0, 1.0).map { it.vehicleId })
-        assertEquals(listOf(1), hub.snapshotNear(50.0, 50.0, 1.0).map { it.vehicleId })
+        assertEquals(listOf(2L), hub.snapshotNear(10.0, 10.0, 1.0).map { it.vehicleId })
+        assertEquals(listOf(1L), hub.snapshotNear(50.0, 50.0, 1.0).map { it.vehicleId })
 
         hub.publish(
             update(vehicleId = 2, latitude = 50.0, longitude = 50.0)
                 .copy(sharesLocationWithCustomers = false),
         )
-        assertEquals(listOf(1), hub.snapshotNear(50.0, 50.0, 1.0).map { it.vehicleId })
+        assertEquals(listOf(1L), hub.snapshotNear(50.0, 50.0, 1.0).map { it.vehicleId })
 
         hub.markOffline(vehicleId = 1)
         assertTrue(hub.snapshotNear(50.0, 50.0, 1.0).isEmpty())
@@ -489,12 +664,12 @@ class InMemoryVehicleLocationHubTest {
             val hub = InMemoryVehicleLocationHub(indexer)
             hub.publish(h3Update(indexer, vehicleId = 1, point = inside, second = 0))
             val feed = hub.openNearby(center.latitude, center.longitude, radiusKm = 5.0)
-            assertEquals(listOf(1), feed.snapshot.map(VehicleLocationUpdate::vehicleId))
+            assertEquals(listOf(1L), feed.snapshot.map(VehicleLocationUpdate::vehicleId))
 
             hub.publish(h3Update(indexer, vehicleId = 1, point = outside, second = 1))
             hub.publish(h3Update(indexer, vehicleId = 1, point = inside, second = 2))
 
-            val latest = feed.events.firstWithTimeout().expectPosition()
+            val latest = feed.individualEvents().firstWithTimeout().expectPosition()
             assertEquals(inside.latitude, latest.latitude)
             assertEquals(inside.longitude, latest.longitude)
             feed.close()
@@ -502,7 +677,7 @@ class InMemoryVehicleLocationHubTest {
 
     private fun h3Update(
         indexer: H3CellIndexer,
-        vehicleId: Int,
+        vehicleId: Long,
         point: GeoPoint,
         second: Long,
     ) = VehicleLocationUpdate(
@@ -523,9 +698,23 @@ class InMemoryVehicleLocationHubTest {
 
         hub.markOffline(vehicleId = 1)
 
-        assertEquals(listOf(2), hub.snapshotNear(20.0, 20.0, 1.0).map { it.vehicleId })
+        assertEquals(listOf(2L), hub.snapshotNear(20.0, 20.0, 1.0).map { it.vehicleId })
         assertTrue(hub.snapshotNear(10.0, 10.0, 1.0).isEmpty())
         assertNull(hub.lastKnownLocation(vehicleId = 1))
+    }
+
+    @Test
+    fun `an unscoped offline signal cannot end an assigned shift`() {
+        val hub = InMemoryVehicleLocationHub(FakeCellIndexer())
+        val currentAssignment =
+            update(vehicleId = 1, latitude = 10.0, longitude = 10.0, assignmentId = 10)
+                .copy(locationSequence = 1)
+        assertTrue(hub.publishIfCurrent(currentAssignment))
+
+        hub.markOffline(vehicleId = 1)
+
+        assertEquals(currentAssignment, hub.lastKnownLocation(vehicleId = 1))
+        assertTrue(hub.publishIfCurrent(currentAssignment.copy(locationSequence = 2)))
     }
 
     @Test
@@ -539,14 +728,38 @@ class InMemoryVehicleLocationHubTest {
         assertNull(hub.lastKnownLocation(vehicleId = 1))
 
         assertTrue(hub.publishIfCurrent(newAssignment))
-        assertFalse(hub.publishIfCurrent(oldAssignment.copy(recordedAt = Instant.now().plusSeconds(1))))
+        assertFalse(
+            hub.publishIfCurrent(
+                oldAssignment.copy(recordedAt = Instant.now().plusSeconds(1)),
+            ),
+        )
         assertFalse(hub.markOffline(vehicleId = 1, assignmentId = 10))
 
         assertEquals(newAssignment, hub.lastKnownLocation(vehicleId = 1))
     }
 
     @Test
-    fun `expired ended-assignment fences can be reclaimed`() {
+    fun `assignment sequence wins when device timestamps tie or move backward`() {
+        val hub = InMemoryVehicleLocationHub(FakeCellIndexer())
+        val first =
+            update(vehicleId = 1, latitude = 10.0, longitude = 10.0, assignmentId = 10)
+                .copy(locationSequence = 1)
+        val second =
+            first.copy(
+                latitude = 10.001,
+                recordedAt = first.recordedAt.minusSeconds(60),
+                locationSequence = 2,
+            )
+
+        assertTrue(hub.publishIfCurrent(first))
+        assertTrue(hub.publishIfCurrent(second))
+        assertEquals(second, hub.lastKnownLocation(vehicleId = 1))
+        assertFalse(hub.publishIfCurrent(first.copy(recordedAt = Instant.now().plusSeconds(1))))
+        assertEquals(second, hub.lastKnownLocation(vehicleId = 1))
+    }
+
+    @Test
+    fun `ended-assignment fences survive stale-location cleanup`() {
         val hub = InMemoryVehicleLocationHub(FakeCellIndexer())
         val oldAssignment = update(vehicleId = 1, latitude = 10.0, longitude = 10.0, assignmentId = 10)
 
@@ -554,11 +767,122 @@ class InMemoryVehicleLocationHubTest {
         assertTrue(hub.markOffline(vehicleId = 1, assignmentId = 10))
         assertFalse(hub.publishIfCurrent(oldAssignment))
 
-        hub.pruneExpiredAssignmentFences(
-            Instant.now().plusSeconds(ASSIGNMENT_FENCE_RETENTION_SECONDS + 1),
+        hub.sweepStaleLocations(System.nanoTime() + 6 * 60 * 1_000_000_000L)
+
+        assertFalse(hub.publishIfCurrent(oldAssignment.copy(recordedAt = Instant.now().plusSeconds(1))))
+    }
+
+    @Test
+    fun `active assignment sequence fence rejects a delayed replay after stale cleanup`() {
+        val hub = InMemoryVehicleLocationHub(FakeCellIndexer())
+        val staleUpdate =
+            update(vehicleId = 1, latitude = 10.0, longitude = 10.0, assignmentId = 10)
+                .copy(sharesLocationWithCustomers = true, locationSequence = 5)
+
+        assertTrue(hub.publishIfCurrent(staleUpdate))
+        hub.sweepStaleLocations(System.nanoTime() + LIVE_LOCATION_STALE_AFTER_NANOS + 1)
+        assertNull(hub.lastKnownLocation(vehicleId = 1))
+
+        assertFalse(
+            hub.publishIfCurrent(
+                staleUpdate.copy(recordedAt = Instant.now().plusSeconds(1)),
+            ),
+        )
+        assertNull(hub.lastKnownLocation(vehicleId = 1))
+
+        val nextUpdate = staleUpdate.copy(locationSequence = 6)
+        assertTrue(hub.publishIfCurrent(nextUpdate))
+        assertEquals(nextUpdate, hub.lastKnownLocation(vehicleId = 1))
+    }
+
+    @Test
+    fun `snapshot removes an old public point but keeps the active assignment sequence fence`() {
+        val hub = InMemoryVehicleLocationHub(FakeCellIndexer())
+        val staleUpdate =
+            update(vehicleId = 1, latitude = 10.0, longitude = 10.0, assignmentId = 10)
+                .copy(sharesLocationWithCustomers = true, locationSequence = 5)
+
+        assertTrue(hub.publishIfCurrent(staleUpdate))
+        hub.reconcileSnapshot(
+            VehicleLocationStateSnapshot(
+                activeAssignments =
+                    listOf(
+                        ActiveVehicleLocationAssignmentSnapshot(
+                            vehicleId = staleUpdate.vehicleId,
+                            assignmentId = requireNotNull(staleUpdate.assignmentId),
+                            vendorUserId = staleUpdate.vendorUserId,
+                            startedAt = staleUpdate.recordedAt.minusSeconds(1),
+                            sharesLocationWithCustomers = true,
+                            lastLocationSequence = 5,
+                        ),
+                    ),
+                latestLocations = emptyList(),
+            ),
+            snapshotStartedAtNanos = System.nanoTime() + 1,
         )
 
-        assertTrue(hub.publishIfCurrent(oldAssignment.copy(recordedAt = Instant.now().plusSeconds(1))))
+        assertNull(hub.lastKnownLocation(vehicleId = staleUpdate.vehicleId))
+        assertEquals(0, hub.indexedPublicVehicleCount())
+        assertFalse(hub.publishIfCurrent(staleUpdate))
+
+        val nextUpdate = staleUpdate.copy(locationSequence = 6)
+        assertTrue(hub.publishIfCurrent(nextUpdate))
+        assertEquals(nextUpdate, hub.lastKnownLocation(vehicleId = staleUpdate.vehicleId))
+    }
+
+    @Test
+    fun `snapshot removes a mismatched vendor point without ending its active assignment`() {
+        val hub = InMemoryVehicleLocationHub(FakeCellIndexer())
+        val mismatchedUpdate =
+            update(vehicleId = 1, latitude = 10.0, longitude = 10.0, assignmentId = 10)
+                .copy(locationSequence = 5)
+
+        assertTrue(hub.publishIfCurrent(mismatchedUpdate))
+        hub.reconcileSnapshot(
+            VehicleLocationStateSnapshot(
+                activeAssignments =
+                    listOf(
+                        ActiveVehicleLocationAssignmentSnapshot(
+                            vehicleId = mismatchedUpdate.vehicleId,
+                            assignmentId = requireNotNull(mismatchedUpdate.assignmentId),
+                            vendorUserId = 2,
+                            startedAt = mismatchedUpdate.recordedAt.minusSeconds(1),
+                            sharesLocationWithCustomers = true,
+                            lastLocationSequence = 5,
+                        ),
+                    ),
+                latestLocations = emptyList(),
+            ),
+            snapshotStartedAtNanos = System.nanoTime() + 1,
+        )
+
+        assertNull(hub.lastKnownLocation(vehicleId = mismatchedUpdate.vehicleId))
+
+        val validUpdate = mismatchedUpdate.copy(vendorUserId = 2, locationSequence = 6)
+        assertTrue(hub.publishIfCurrent(validUpdate))
+        assertEquals(validUpdate, hub.lastKnownLocation(vehicleId = validUpdate.vehicleId))
+    }
+
+    @Test
+    fun `reconciliation restores the latest ended assignment fence`() {
+        val hub = InMemoryVehicleLocationHub(FakeCellIndexer())
+        val oldAssignment = update(vehicleId = 1, latitude = 10.0, longitude = 10.0, assignmentId = 10)
+
+        hub.reconcileSnapshot(
+            VehicleLocationStateSnapshot(
+                activeAssignments = emptyList(),
+                latestLocations = emptyList(),
+                latestAssignmentIdsByVehicle =
+                    mapOf(oldAssignment.vehicleId to requireNotNull(oldAssignment.assignmentId)),
+            ),
+            snapshotStartedAtNanos = System.nanoTime(),
+        )
+
+        assertFalse(
+            hub.publishIfCurrent(
+                oldAssignment.copy(recordedAt = Instant.now().plusSeconds(1)),
+            ),
+        )
     }
 
     @Test
@@ -601,7 +925,7 @@ class InMemoryVehicleLocationHubTest {
             // leaked into this subscription instead, .first() would already have resolved to it.
             hub.publish(update(vehicleId = 2, latitude = 80.0, longitude = 80.0))
 
-            assertEquals(2, farAway.await().expectPosition().vehicleId)
+            assertEquals(2L, farAway.await().expectPosition().vehicleId)
         }
 
     @Test
@@ -615,7 +939,7 @@ class InMemoryVehicleLocationHubTest {
             assertTrue(hub.indexedNearbyCellCount() > 0)
             hub.publish(update(vehicleId = 1, latitude = 10.0, longitude = 10.0))
 
-            assertEquals(1, received.await().expectPosition().vehicleId)
+            assertEquals(1L, received.await().expectPosition().vehicleId)
             assertEquals(0, hub.indexedNearbyCellCount())
         }
 
@@ -630,12 +954,232 @@ class InMemoryVehicleLocationHubTest {
             hub.publish(update(vehicleId = 1, latitude = 10.0, longitude = 10.0))
 
             val position =
-                feed.events
+                feed
+                    .individualEvents()
                     .firstWithTimeout()
                     .expectPosition()
-            assertEquals(1, position.vehicleId)
+            assertEquals(1L, position.vehicleId)
             feed.close()
             assertEquals(0, hub.indexedNearbyCellCount())
+        }
+
+    @Test
+    fun `identical viewports share snapshot state but keep independent live feeds`() =
+        runBlocking {
+            val hub = InMemoryVehicleLocationHub(FakeCellIndexer())
+            val firstFeed = hub.openNearby(latitude = 10.0, longitude = 10.0, radiusKm = 1.0)
+            val firstEvents = Channel<VehicleLiveEventBatch>(Channel.UNLIMITED)
+            val firstCollector =
+                launch(start = CoroutineStart.UNDISPATCHED) {
+                    firstFeed.eventBatches.collect(firstEvents::send)
+                }
+            val feeds = mutableListOf<AutoCloseable>(firstFeed)
+            val firstPosition =
+                update(vehicleId = 1, latitude = 10.0, longitude = 10.0)
+                    .copy(recordedAt = Instant.EPOCH.plusSeconds(1))
+
+            try {
+                assertEquals(1, hub.indexedNearbyQueryGroupCount())
+                hub.publish(firstPosition)
+                assertEquals(
+                    VehicleLiveEventBatch.Changes(listOf(VehicleLiveEvent.Position(firstPosition))),
+                    withTimeout(TEST_AWAIT_TIMEOUT) { firstEvents.receive() },
+                )
+
+                val second = hub.openNearby(latitude = 10.0, longitude = 10.0, radiusKm = 1.0)
+                feeds.add(second)
+                assertEquals(listOf(firstPosition), second.snapshot)
+                assertEquals(1, hub.indexedNearbyQueryGroupCount())
+
+                val differentViewport = hub.openNearby(latitude = 10.1, longitude = 10.0, radiusKm = 1.0)
+                feeds.add(differentViewport)
+                assertTrue(differentViewport.snapshot.isEmpty())
+                val differentRadius = hub.openNearby(latitude = 10.0, longitude = 10.0, radiusKm = 2.0)
+                feeds.add(differentRadius)
+                assertEquals(3, hub.indexedNearbyQueryGroupCount())
+
+                val latestPosition =
+                    firstPosition.copy(
+                        recordedAt = Instant.EPOCH.plusSeconds(2),
+                        idempotencyKey = UUID.randomUUID(),
+                    )
+                hub.publish(latestPosition)
+
+                assertEquals(
+                    VehicleLiveEventBatch.Changes(listOf(VehicleLiveEvent.Position(latestPosition))),
+                    withTimeout(TEST_AWAIT_TIMEOUT) { firstEvents.receive() },
+                )
+                assertEquals(
+                    VehicleLiveEventBatch.Changes(listOf(VehicleLiveEvent.Position(latestPosition))),
+                    withTimeout(TEST_AWAIT_TIMEOUT) { second.eventBatches.first() },
+                )
+
+                differentViewport.close()
+                differentRadius.close()
+                assertEquals(1, hub.indexedNearbyQueryGroupCount())
+                firstFeed.close()
+                firstCollector.join()
+                assertEquals(0, hub.indexedNearbyQueryGroupCount())
+            } finally {
+                feeds.forEach(AutoCloseable::close)
+                firstCollector.cancelAndJoin()
+            }
+        }
+
+    @Test
+    fun `one slow identical-viewport subscriber resyncs without affecting its peer`() =
+        runBlocking {
+            val hub = InMemoryVehicleLocationHub(FakeCellIndexer())
+            val slowFeed = hub.openNearby(latitude = 10.0, longitude = 10.0, radiusKm = 1.0)
+            val fastFeed = hub.openNearby(latitude = 10.0, longitude = 10.0, radiusKm = 1.0)
+            val fastEvents = Channel<VehicleLiveEventBatch>(Channel.UNLIMITED)
+            val fastCollector =
+                launch(start = CoroutineStart.UNDISPATCHED) {
+                    fastFeed.eventBatches.collect(fastEvents::send)
+                }
+
+            try {
+                val updates =
+                    (1L..(MAX_PENDING_VEHICLE_STATES_PER_SUBSCRIBER + 1).toLong()).map { vehicleId ->
+                        update(vehicleId = vehicleId, latitude = 10.0, longitude = 10.0)
+                    }
+                updates.forEach { update ->
+                    hub.publish(update)
+                    val receivedBatch = withTimeout(TEST_AWAIT_TIMEOUT) { fastEvents.receive() }
+                    val batch = assertIs<VehicleLiveEventBatch.Changes>(receivedBatch)
+                    assertEquals(listOf(VehicleLiveEvent.Position(update)), batch.events)
+                }
+
+                val resync = withTimeout(TEST_AWAIT_TIMEOUT) { slowFeed.eventBatches.first() }
+                assertEquals(VehicleLiveEventBatch.ResyncRequired, resync)
+                assertEquals(1, hub.indexedNearbyQueryGroupCount())
+
+                val nextUpdate = update(vehicleId = (updates.size + 1).toLong(), latitude = 10.0, longitude = 10.0)
+                hub.publish(nextUpdate)
+                val nextBatch = withTimeout(TEST_AWAIT_TIMEOUT) { fastEvents.receive() }
+                assertEquals(
+                    VehicleLiveEventBatch.Changes(listOf(VehicleLiveEvent.Position(nextUpdate))),
+                    nextBatch,
+                )
+            } finally {
+                slowFeed.close()
+                fastFeed.close()
+                fastCollector.cancelAndJoin()
+            }
+
+            assertEquals(0, hub.indexedNearbyQueryGroupCount())
+        }
+
+    @Test
+    fun `identical viewport snapshots are reused until shared visibility changes`() {
+        val hub = InMemoryVehicleLocationHub(FakeCellIndexer())
+        val initialPosition =
+            update(vehicleId = 1, latitude = 10.0, longitude = 10.0)
+                .copy(recordedAt = Instant.EPOCH.plusSeconds(1))
+        val feeds = mutableListOf<AutoCloseable>()
+
+        try {
+            hub.publish(initialPosition)
+            val first = hub.openNearby(latitude = 10.0, longitude = 10.0, radiusKm = 1.0)
+            feeds.add(first)
+            val second = hub.openNearby(latitude = 10.0, longitude = 10.0, radiusKm = 1.0)
+            feeds.add(second)
+
+            assertSame(first.snapshot, second.snapshot)
+
+            val latestPosition =
+                initialPosition.copy(
+                    recordedAt = initialPosition.recordedAt.plusSeconds(1),
+                    idempotencyKey = UUID.randomUUID(),
+                )
+            hub.publish(latestPosition)
+            val updated = hub.openNearby(latitude = 10.0, longitude = 10.0, radiusKm = 1.0)
+            feeds.add(updated)
+
+            assertNotSame(first.snapshot, updated.snapshot)
+            assertEquals(listOf(initialPosition), first.snapshot)
+            assertEquals(listOf(latestPosition), updated.snapshot)
+
+            hub.markOffline(vehicleId = 1)
+            val offline = hub.openNearby(latitude = 10.0, longitude = 10.0, radiusKm = 1.0)
+            feeds.add(offline)
+
+            assertNotSame(updated.snapshot, offline.snapshot)
+            assertTrue(offline.snapshot.isEmpty())
+            assertEquals(listOf(latestPosition), updated.snapshot)
+        } finally {
+            feeds.forEach(AutoCloseable::close)
+        }
+    }
+
+    @Test
+    fun `nearby feed batches pending latest changes without losing offline state`() =
+        runBlocking {
+            val hub = InMemoryVehicleLocationHub(FakeCellIndexer())
+            val feed = hub.openNearby(latitude = 10.0, longitude = 10.0, radiusKm = 1.0)
+            val firstVehiclePosition =
+                update(vehicleId = 1, latitude = 10.0, longitude = 10.0)
+                    .copy(recordedAt = Instant.EPOCH.plusSeconds(1))
+            val secondVehiclePosition =
+                update(vehicleId = 2, latitude = 10.0, longitude = 10.0)
+                    .copy(recordedAt = Instant.EPOCH.plusSeconds(1))
+            val latestFirstVehiclePosition =
+                firstVehiclePosition.copy(
+                    recordedAt = Instant.EPOCH.plusSeconds(2),
+                    idempotencyKey = UUID.randomUUID(),
+                )
+
+            try {
+                hub.publish(firstVehiclePosition)
+                hub.publish(secondVehiclePosition)
+                hub.publish(latestFirstVehiclePosition)
+                hub.markOffline(secondVehiclePosition.vehicleId)
+
+                val batch = assertIs<VehicleLiveEventBatch.Changes>(feed.eventBatches.firstWithTimeout())
+                assertEquals(
+                    listOf(
+                        VehicleLiveEvent.Position(latestFirstVehiclePosition),
+                        VehicleLiveEvent.Offline(secondVehiclePosition.vehicleId),
+                    ),
+                    batch.events,
+                )
+            } finally {
+                feed.close()
+            }
+        }
+
+    @Test
+    fun `a relayed copy of a snapshot position is not emitted twice`() =
+        runBlocking {
+            val hub = InMemoryVehicleLocationHub(FakeCellIndexer())
+            val snapshotPosition = update(vehicleId = 1, latitude = 10.0, longitude = 10.0)
+            hub.publish(snapshotPosition)
+            val feed = hub.openNearby(latitude = 10.0, longitude = 10.0, radiusKm = 1.0)
+
+            try {
+                val nextBatch =
+                    async(start = CoroutineStart.UNDISPATCHED) {
+                        feed.eventBatches.first()
+                    }
+
+                hub.publish(snapshotPosition)
+                yield()
+                assertFalse(nextBatch.isCompleted, "the current snapshot already contains this update")
+
+                val nextPosition =
+                    snapshotPosition.copy(
+                        recordedAt = snapshotPosition.recordedAt.plusSeconds(1),
+                        idempotencyKey = UUID.randomUUID(),
+                    )
+                hub.publish(nextPosition)
+
+                assertEquals(
+                    VehicleLiveEventBatch.Changes(listOf(VehicleLiveEvent.Position(nextPosition))),
+                    withTimeout(TEST_AWAIT_TIMEOUT) { nextBatch.await() },
+                )
+            } finally {
+                feed.close()
+            }
         }
 
     @Test
@@ -644,7 +1188,7 @@ class InMemoryVehicleLocationHubTest {
             val hub = InMemoryVehicleLocationHub(FakeCellIndexer())
             hub.publish(update(vehicleId = 1, latitude = 10.0, longitude = 10.0))
             val feed = hub.openNearby(latitude = 10.0, longitude = 10.0, radiusKm = 1.0)
-            assertEquals(listOf(1), feed.snapshot.map { it.vehicleId })
+            assertEquals(listOf(1L), feed.snapshot.map { it.vehicleId })
 
             // The consumer is stalled (a slow socket, a starved CPU) while vehicle 1 drives away and
             // far more updates than any fixed buffer holds arrive for vehicle 2.
@@ -653,16 +1197,17 @@ class InMemoryVehicleLocationHubTest {
 
             val mapAfterStall =
                 withTimeout(TEST_AWAIT_TIMEOUT) {
-                    feed.events.take(STALLED_BURST_DISTINCT_VEHICLES).toList()
+                    feed.individualEvents().take(STALLED_BURST_DISTINCT_VEHICLES).toList()
                 }.fold(feed.snapshot.associateBy { it.vehicleId }.keys) { onMap, event ->
                     when (event) {
                         is VehicleLiveEvent.Position -> onMap + event.update.vehicleId
                         is VehicleLiveEvent.Offline -> onMap - event.vehicleId
+                        VehicleLiveEvent.ResyncRequired -> error("stalled consumer must not overflow in this test")
                     }
                 }
             feed.close()
 
-            assertEquals(setOf(2), mapAfterStall, "vehicle 1 left, so the stalled consumer must not keep showing it")
+            assertEquals(setOf(2L), mapAfterStall, "vehicle 1 left, so the stalled consumer must not keep showing it")
         }
 }
 

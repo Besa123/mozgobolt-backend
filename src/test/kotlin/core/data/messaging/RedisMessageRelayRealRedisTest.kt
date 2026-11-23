@@ -7,9 +7,13 @@ package com.mozgobolt.core.data.messaging
 import com.mozgobolt.core.data.redis.REDIS_COMPATIBLE_SERVERS
 import com.mozgobolt.core.data.redis.withRedisCompatibleServer
 import com.mozgobolt.core.skipIfNoDocker
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.async
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import kotlin.test.BeforeTest
@@ -96,6 +100,47 @@ class RedisMessageRelayRealRedisTest {
                     } finally {
                         instanceA.stop()
                         instanceB.stop()
+                    }
+                }
+            }
+        }
+
+    @Test
+    fun `a backpressured relay subscriber does not silently drop buffered messages`() =
+        runBlocking {
+            for (server in REDIS_COMPATIBLE_SERVERS) {
+                withRedisCompatibleServer(server) { _, uri ->
+                    val publisher = RedisMessageRelay(uri)
+                    val subscriber = RedisMessageRelay(uri)
+                    publisher.start()
+                    subscriber.start()
+
+                    val allowConsumer = CompletableDeferred<Unit>()
+                    val received = Channel<String>(Channel.UNLIMITED)
+                    val collector =
+                        launch(start = CoroutineStart.UNDISPATCHED) {
+                            subscriber.subscribe("slow-channel").collect { message ->
+                                allowConsumer.await()
+                                received.send(message)
+                            }
+                        }
+
+                    try {
+                        subscriber.awaitSubscription("slow-channel")
+                        val expected = (0 until 256).map(Int::toString)
+                        expected.forEach { publisher.publish("slow-channel", it) }
+                        allowConsumer.complete(Unit)
+
+                        val actual =
+                            withTimeout(15.seconds) {
+                                List(expected.size) { received.receive() }
+                            }
+                        assertEquals(expected, actual, server.name)
+                    } finally {
+                        allowConsumer.complete(Unit)
+                        collector.cancelAndJoin()
+                        publisher.stop()
+                        subscriber.stop()
                     }
                 }
             }

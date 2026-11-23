@@ -4,6 +4,7 @@
 
 package com.mozgobolt.feature.user.data.repository
 
+import com.mozgobolt.core.database.PostgresDatabaseClock
 import com.mozgobolt.feature.user.data.database.EmailVerificationTokensTable
 import com.mozgobolt.feature.user.data.database.PasswordResetTokensTable
 import com.mozgobolt.feature.user.data.database.UserEmailOutboxTable
@@ -23,6 +24,7 @@ import org.jetbrains.exposed.v1.core.less
 import org.jetbrains.exposed.v1.core.lessEq
 import org.jetbrains.exposed.v1.core.or
 import org.jetbrains.exposed.v1.core.plus
+import org.jetbrains.exposed.v1.core.vendors.ForUpdateOption
 import org.jetbrains.exposed.v1.jdbc.deleteWhere
 import org.jetbrains.exposed.v1.jdbc.insertIgnore
 import org.jetbrains.exposed.v1.jdbc.select
@@ -34,14 +36,16 @@ import java.util.UUID
 class UserEmailOutboxRepositoryI(
     private val tokenCipher: EmailTokenCipher,
 ) : UserEmailOutboxRepository {
+    override suspend fun currentDatabaseTime(): Instant = PostgresDatabaseClock.now()
+
     override suspend fun enqueue(
-        userId: Int,
+        userId: Long,
         type: UserEmailType,
         tokenHash: String,
         rawToken: String,
         expiresAt: Instant,
     ) {
-        val now = Instant.now()
+        val now = currentDatabaseTime()
         val encryptedToken =
             tokenCipher.encrypt(
                 rawToken,
@@ -61,7 +65,7 @@ class UserEmailOutboxRepositoryI(
     }
 
     override suspend fun cancelPending(
-        userId: Int,
+        userId: Long,
         type: UserEmailType,
     ) {
         UserEmailOutboxTable.deleteWhere {
@@ -96,7 +100,12 @@ class UserEmailOutboxRepositoryI(
                     UserEmailOutboxTable.nextAttemptAt to SortOrder.ASC,
                     UserEmailOutboxTable.id to SortOrder.ASC,
                 ).limit(limit)
-                .forUpdate()
+                .forUpdate(
+                    ForUpdateOption.PostgreSQL.ForUpdate(
+                        mode = ForUpdateOption.PostgreSQL.MODE.SKIP_LOCKED,
+                        UserEmailOutboxTable,
+                    ),
+                )
                 .toList()
 
         return buildList {
@@ -234,7 +243,7 @@ class UserEmailOutboxRepositoryI(
         } > 0
 
     private fun isTokenCurrent(
-        userId: Int,
+        userId: Long,
         type: UserEmailType,
         tokenHash: String,
         now: Instant,

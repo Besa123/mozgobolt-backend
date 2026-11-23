@@ -8,6 +8,9 @@ import com.mozgobolt.core.database.TransactionalRunner
 import com.mozgobolt.core.domain.AppResult
 import com.mozgobolt.core.domain.media.ImageSanitizer
 import com.mozgobolt.core.domain.media.ImageStorage
+import com.mozgobolt.core.domain.pagination.IdKeysetCursor
+import com.mozgobolt.core.domain.pagination.MAX_ALLOWED_PAGE_SIZE
+import com.mozgobolt.core.domain.pagination.PageResult
 import com.mozgobolt.core.domain.security.VirusScanResult
 import com.mozgobolt.core.domain.security.VirusScanner
 import com.mozgobolt.core.utility.functions.runSuspendCatching
@@ -23,42 +26,23 @@ import com.mozgobolt.feature.vehicle.domain.VehicleRepository
 import com.mozgobolt.feature.vehicle.domain.VehicleService
 import com.mozgobolt.feature.vehicle.domain.model.Vehicle
 import com.mozgobolt.feature.vehicle.domain.model.VehicleError
+import com.mozgobolt.feature.vehicle.domain.model.VehiclePicture
+import com.mozgobolt.feature.vehicle.domain.model.VehicleUpdate
 import com.mozgobolt.feature.vehicleAssignment.domain.VehicleAssignmentService
 import com.mozgobolt.feature.vehicleAssignment.domain.model.VehicleAssignment
+import com.mozgobolt.feature.vehicleTracking.domain.VehicleLocationHub
 import io.github.oshai.kotlinlogging.KotlinLogging
+import java.nio.file.Path
 import java.util.UUID
 
 private val logger = KotlinLogging.logger {}
 
 private fun pictureStorageKey(
-    vehicleId: Int,
+    vehicleId: Long,
     version: UUID,
 ) = "vehicles/$vehicleId/$version"
 
-private fun pictureRoute(vehicleId: Int) = "/vehicles/$vehicleId/picture"
-
-private data class PictureUpdate(
-    val url: String?,
-    val storageKey: String?,
-    val storageKeyToDelete: String?,
-)
-
-private fun Vehicle.pictureUpdate(
-    pictureUrl: String?,
-    clearPictureUrl: Boolean,
-): PictureUpdate {
-    val hasChanged = clearPictureUrl || (pictureUrl != null && pictureUrl != this.pictureUrl)
-    return PictureUpdate(
-        url =
-            when {
-                clearPictureUrl -> null
-                pictureUrl != null -> pictureUrl
-                else -> this.pictureUrl
-            },
-        storageKey = pictureStorageKey.takeUnless { hasChanged },
-        storageKeyToDelete = pictureStorageKey.takeIf { hasChanged },
-    )
-}
+private fun pictureRoute(vehicleId: Long) = "/api/v1/vehicles/$vehicleId/picture"
 
 @Suppress("LongParameterList")
 class VehicleServiceI(
@@ -71,11 +55,22 @@ class VehicleServiceI(
     private val virusScanner: VirusScanner,
     private val imageStorage: ImageStorage,
     private val tx: TransactionalRunner,
+    private val vehicleLocationHub: VehicleLocationHub? = null,
 ) : VehicleService {
+    private val patchUpdater =
+        VehiclePatchUpdater(
+            vehicleRepository = vehicleRepository,
+            membershipRepository = membershipRepository,
+            syncService = syncService,
+            imageStorage = imageStorage,
+            tx = tx,
+            requireAdminAccess = ::requireAdminAccess,
+        )
+
     @Suppress("ReturnCount")
     override suspend fun createVehicle(
-        adminUserId: Int,
-        companyId: Int,
+        adminUserId: Long,
+        companyId: Long,
         label: String,
         licensePlate: String,
         pictureUrl: String?,
@@ -95,101 +90,50 @@ class VehicleServiceI(
                     licensePlate = trimmedPlate,
                     pictureUrl = pictureUrl,
                 ) ?: return@transactional AppResult.Error(VehicleError.LICENSE_PLATE_TAKEN)
-            syncService.recordChange(
-                userId = adminUserId,
-                entityType = SyncEntityType.VEHICLE,
-                entityId = vehicle.id,
-                operation = SyncOperation.UPSERT,
+            syncService.recordChanges(
+                SyncChange.forUsers(
+                    userIds = membershipRepository.findUserIdsForCompany(companyId),
+                    entityType = SyncEntityType.VEHICLE,
+                    entityId = vehicle.id,
+                    operation = SyncOperation.UPSERT,
+                ),
             )
 
             AppResult.Success(vehicle)
         }
     }
 
-    @Suppress("ReturnCount")
     override suspend fun updateVehicle(
-        adminUserId: Int,
-        companyId: Int,
-        vehicleId: Int,
-        licensePlate: String,
-        pictureUrl: String?,
-        clearPictureUrl: Boolean,
-    ): AppResult<Vehicle, VehicleError> {
-        val trimmedPlate = licensePlate.trim()
-
-        val (result, pictureKeyToDelete) =
-            tx.transactional {
-                val existing =
-                    findEditableVehicle(adminUserId, companyId, vehicleId).fold(
-                        onSuccess = { it },
-                        onError = { return@transactional AppResult.Error(it) to null },
-                    )
-
-                // The company lock acquired by requireAdminAccess serializes service-level plate
-                // updates and creates within this fleet; the unique index remains the final guard.
-                if (trimmedPlate != existing.licensePlate && isPlateTaken(companyId, vehicleId, trimmedPlate)) {
-                    return@transactional AppResult.Error(VehicleError.LICENSE_PLATE_TAKEN) to null
-                }
-
-                val pictureUpdate = existing.pictureUpdate(pictureUrl, clearPictureUrl)
-                val updated =
-                    vehicleRepository.updateDetails(
-                        vehicleId = vehicleId,
-                        licensePlate = trimmedPlate,
-                        pictureUrl = pictureUpdate.url,
-                        pictureStorageKey = pictureUpdate.storageKey,
-                    ) ?: return@transactional AppResult.Error(VehicleError.VEHICLE_NOT_FOUND) to null
-                syncService.recordChange(
-                    userId = adminUserId,
-                    entityType = SyncEntityType.VEHICLE,
-                    entityId = vehicleId,
-                    operation = SyncOperation.UPSERT,
-                )
-
-                AppResult.Success(updated) to pictureUpdate.storageKeyToDelete
-            }
-
-        if (result is AppResult.Success) {
-            pictureKeyToDelete?.let { imageStorage.deleteBestEffort(listOf(it)) }
-        }
-        return result
-    }
-
-    private suspend fun findEditableVehicle(
-        adminUserId: Int,
-        companyId: Int,
-        vehicleId: Int,
-    ): AppResult<Vehicle, VehicleError> {
-        requireAdminAccess(adminUserId, companyId)?.let { return AppResult.Error(it) }
-        val existing =
-            vehicleRepository.findByIdForUpdate(vehicleId)
-                ?: return AppResult.Error(VehicleError.VEHICLE_NOT_FOUND)
-
-        return if (existing.companyId == companyId && existing.archivedAt == null) {
-            AppResult.Success(existing)
-        } else {
-            AppResult.Error(VehicleError.VEHICLE_NOT_FOUND)
-        }
-    }
-
-    private suspend fun isPlateTaken(
-        companyId: Int,
-        vehicleId: Int,
-        licensePlate: String,
-    ): Boolean = vehicleRepository.findByCompanyAndPlate(companyId, licensePlate)?.run { id != vehicleId } == true
+        adminUserId: Long,
+        companyId: Long,
+        vehicleId: Long,
+        update: VehicleUpdate,
+        expectedVersion: Long,
+    ): AppResult<Vehicle, VehicleError> =
+        patchUpdater.update(
+            adminUserId = adminUserId,
+            companyId = companyId,
+            vehicleId = vehicleId,
+            update = update,
+            expectedVersion = expectedVersion,
+        )
 
     override suspend fun listCompanyVehicles(
-        userId: Int,
-        companyId: Int,
-    ): AppResult<List<Vehicle>, VehicleError> =
-        tx.transactional {
+        userId: Long,
+        companyId: Long,
+        maxPageSize: Int,
+        cursor: IdKeysetCursor?,
+    ): AppResult<PageResult<Vehicle>, VehicleError> {
+        val boundedLimit = maxPageSize.coerceIn(1, MAX_ALLOWED_PAGE_SIZE)
+        return tx.transactional {
             membershipRepository.find(companyId, userId)
                 ?: return@transactional AppResult.Error(VehicleError.NOT_A_MEMBER)
 
-            AppResult.Success(vehicleRepository.findAllByCompany(companyId))
+            AppResult.Success(vehicleRepository.findPageByCompany(companyId, boundedLimit, cursor))
         }
+    }
 
-    override suspend fun findVehicle(vehicleId: Int): AppResult<Vehicle, VehicleError> =
+    override suspend fun findVehicle(vehicleId: Long): AppResult<Vehicle, VehicleError> =
         tx.transactional {
             val vehicle = vehicleRepository.findById(vehicleId)
             if (vehicle == null || vehicle.archivedAt != null) {
@@ -199,11 +143,31 @@ class VehicleServiceI(
             }
         }
 
+    override suspend fun findVehicleForViewer(
+        viewerUserId: Long,
+        vehicleId: Long,
+    ): AppResult<Vehicle, VehicleError> =
+        tx.transactional {
+            val vehicle = vehicleRepository.findById(vehicleId)
+            if (vehicle == null || vehicle.archivedAt != null) {
+                return@transactional AppResult.Error(VehicleError.VEHICLE_NOT_FOUND)
+            }
+            val isCompanyMember = membershipRepository.find(vehicle.companyId, viewerUserId) != null
+            val isPubliclyLive =
+                vehicleLocationHub?.lastKnownLocation(vehicleId)?.sharesLocationWithCustomers == true ||
+                    vehicleAssignmentService.findActiveForVehicle(vehicleId)?.sharesLocationWithCustomers == true
+            if (isCompanyMember || isPubliclyLive) {
+                AppResult.Success(vehicle)
+            } else {
+                AppResult.Error(VehicleError.VEHICLE_NOT_FOUND)
+            }
+        }
+
     @Suppress("ReturnCount")
     override suspend fun archiveVehicle(
-        adminUserId: Int,
-        companyId: Int,
-        vehicleId: Int,
+        adminUserId: Long,
+        companyId: Long,
+        vehicleId: Long,
     ): AppResult<Unit, VehicleError> {
         val (result, endedAssignment) =
             tx.transactional {
@@ -235,21 +199,22 @@ class VehicleServiceI(
                 check(vehicleRepository.archive(vehicleId)) {
                     "Vehicle archive failed after the company row was locked"
                 }
+                val memberUserIds = membershipRepository.findUserIdsForCompany(companyId)
                 val syncChanges =
                     buildList {
                         endedAssignment?.let { assignment ->
-                            add(
-                                SyncChange(
-                                    userId = assignment.vendorUserId,
+                            addAll(
+                                SyncChange.forUsers(
+                                    userIds = memberUserIds + assignment.vendorUserId,
                                     entityType = SyncEntityType.VEHICLE_ASSIGNMENT,
                                     entityId = assignment.id,
                                     operation = SyncOperation.UPSERT,
                                 ),
                             )
                         }
-                        add(
-                            SyncChange(
-                                userId = adminUserId,
+                        addAll(
+                            SyncChange.forUsers(
+                                userIds = memberUserIds,
                                 entityType = SyncEntityType.VEHICLE,
                                 entityId = vehicleId,
                                 operation = SyncOperation.UPSERT,
@@ -272,8 +237,8 @@ class VehicleServiceI(
     }
 
     private suspend fun endActiveAssignmentBeforeArchive(
-        vehicleId: Int,
-        companyId: Int,
+        vehicleId: Long,
+        companyId: Long,
     ): AppResult<VehicleAssignment?, VehicleError> {
         val activeAssignment =
             vehicleAssignmentService.findActiveForVehicle(vehicleId)
@@ -293,18 +258,18 @@ class VehicleServiceI(
 
     @Suppress("ReturnCount")
     override suspend fun uploadVehiclePicture(
-        adminUserId: Int,
-        companyId: Int,
-        vehicleId: Int,
-        rawBytes: ByteArray,
+        adminUserId: Long,
+        companyId: Long,
+        vehicleId: Long,
+        file: Path,
     ): AppResult<Vehicle, VehicleError> {
         val precheckError = tx.transactional { checkCanUploadPicture(adminUserId, companyId, vehicleId) }
         precheckError?.let { return AppResult.Error(it) }
 
-        virusScanner.scan(rawBytes).toVehicleErrorOrNull()?.let { return AppResult.Error(it) }
+        virusScanner.scan(file).toVehicleErrorOrNull()?.let { return AppResult.Error(it) }
 
         val sanitized =
-            when (val result = imageSanitizer.sanitize(rawBytes)) {
+            when (val result = imageSanitizer.sanitize(file)) {
                 is AppResult.Error -> return AppResult.Error(VehicleError.INVALID_IMAGE)
                 is AppResult.Success -> result.data
             }
@@ -330,11 +295,13 @@ class VehicleServiceI(
                             pictureUrl = pictureRoute(vehicleId),
                             pictureStorageKey = newStorageKey,
                         ) ?: return@transactional AppResult.Error(VehicleError.VEHICLE_NOT_FOUND) to null
-                    syncService.recordChange(
-                        userId = adminUserId,
-                        entityType = SyncEntityType.VEHICLE,
-                        entityId = vehicleId,
-                        operation = SyncOperation.UPSERT,
+                    syncService.recordChanges(
+                        SyncChange.forUsers(
+                            userIds = membershipRepository.findUserIdsForCompany(companyId),
+                            entityType = SyncEntityType.VEHICLE,
+                            entityId = vehicleId,
+                            operation = SyncOperation.UPSERT,
+                        ),
                     )
 
                     AppResult.Success(updated) to previousStorageKey
@@ -361,7 +328,7 @@ class VehicleServiceI(
     }
 
     private suspend fun deletePictureKeyIfUnreferenced(
-        vehicleId: Int,
+        vehicleId: Long,
         storageKey: String,
     ) {
         val currentStorageKeyResult =
@@ -380,8 +347,32 @@ class VehicleServiceI(
         if (currentStorageKey != storageKey) imageStorage.deleteBestEffort(listOf(storageKey))
     }
 
-    override suspend fun getVehiclePicture(vehicleId: Int): AppResult<ByteArray, VehicleError> =
-        findVehicle(vehicleId).foldSuspend(
+    override suspend fun getVehiclePicture(vehicleId: Long): AppResult<ByteArray, VehicleError> =
+        readPictureForVehicle(findVehicle(vehicleId), vehicleId)
+
+    override suspend fun getVehiclePictureForViewer(
+        viewerUserId: Long,
+        vehicleId: Long,
+    ): AppResult<VehiclePicture, VehicleError> =
+        findVehicleForViewer(viewerUserId, vehicleId).foldSuspend(
+            onSuccess = { vehicle ->
+                val bytes =
+                    if (vehicle.pictureUrl == pictureRoute(vehicleId)) {
+                        vehicle.pictureStorageKey?.let { imageStorage.read(it) }
+                    } else {
+                        null
+                    }
+                bytes?.let { AppResult.Success(VehiclePicture(bytes = it, version = vehicle.version)) }
+                    ?: AppResult.Error(VehicleError.VEHICLE_NOT_FOUND)
+            },
+            onError = { error -> AppResult.Error(error) },
+        )
+
+    private suspend fun readPictureForVehicle(
+        vehicleResult: AppResult<Vehicle, VehicleError>,
+        vehicleId: Long,
+    ): AppResult<ByteArray, VehicleError> =
+        vehicleResult.foldSuspend(
             onSuccess = { vehicle ->
                 val bytes =
                     if (vehicle.pictureUrl == pictureRoute(vehicleId)) {
@@ -395,9 +386,9 @@ class VehicleServiceI(
         )
 
     private suspend fun checkCanUploadPicture(
-        adminUserId: Int,
-        companyId: Int,
-        vehicleId: Int,
+        adminUserId: Long,
+        companyId: Long,
+        vehicleId: Long,
     ): VehicleError? {
         requireAdminAccess(adminUserId, companyId)?.let { return it }
 
@@ -406,8 +397,8 @@ class VehicleServiceI(
     }
 
     private suspend fun requireAdminAccess(
-        adminUserId: Int,
-        companyId: Int,
+        adminUserId: Long,
+        companyId: Long,
     ): VehicleError? {
         if (companyRepository.findByIdForUpdate(companyId) == null) return VehicleError.NOT_A_MEMBER
 

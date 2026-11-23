@@ -1,0 +1,281 @@
+/*
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+package com.mozgobolt.feature.vehicleTracking.service
+
+import com.mozgobolt.core.skipIfNoDocker
+import com.mozgobolt.core.utility.ApplicationBackgroundScope
+import com.mozgobolt.feature.vehicleTracking.data.database.VehicleLocationHistoryOutboxTable
+import com.mozgobolt.feature.vehicleTracking.data.database.VehicleLocationsTable
+import com.mozgobolt.feature.vehicleTracking.data.repository.PostgresVehicleLocationPartitionManager
+import com.mozgobolt.feature.vehicleTracking.data.repository.VehicleLocationHistoryOutboxRepositoryI
+import com.mozgobolt.feature.vehicleTracking.domain.VehicleLocationHistoryOutboxPoint
+import com.mozgobolt.feature.vehicleTracking.domain.VehicleLocationHistoryOutboxRepository
+import com.mozgobolt.feature.vehicleTracking.domain.VehicleLocationRepository
+import com.mozgobolt.feature.vehicleTracking.domain.model.CellId
+import com.mozgobolt.feature.vehicleTracking.domain.model.VehicleLocationUpdate
+import com.mozgobolt.feature.vehicleTracking.withRealVehicleTrackingDatabase
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.withTimeout
+import org.jetbrains.exposed.v1.core.and
+import org.jetbrains.exposed.v1.core.eq
+import org.jetbrains.exposed.v1.core.isNotNull
+import org.jetbrains.exposed.v1.jdbc.selectAll
+import org.jetbrains.exposed.v1.jdbc.update
+import java.sql.SQLException
+import java.time.Instant
+import kotlin.test.Test
+import kotlin.test.assertEquals
+import kotlin.test.assertFalse
+import kotlin.test.assertTrue
+import kotlin.time.Duration.Companion.seconds
+
+class VehicleLocationHistoryOutboxRealDatabaseTest {
+    private class PauseAfterClaimRepository(
+        private val delegate: VehicleLocationHistoryOutboxRepository,
+        private val claimed: CompletableDeferred<Unit>,
+        private val continueProcessing: CompletableDeferred<Unit>,
+    ) : VehicleLocationHistoryOutboxRepository by delegate {
+        override suspend fun claimBatch(
+            now: Instant,
+            limit: Int,
+        ): List<VehicleLocationHistoryOutboxPoint> {
+            val points = delegate.claimBatch(now, limit)
+            if (points.isNotEmpty()) {
+                claimed.complete(Unit)
+                continueProcessing.await()
+            }
+            return points
+        }
+    }
+
+    private class RejectOneSequenceRepository(
+        private val delegate: VehicleLocationRepository,
+        private val rejectedSequence: Long,
+    ) : VehicleLocationRepository by delegate {
+        override suspend fun insertAllForCurrentReferences(updates: List<VehicleLocationUpdate>): Int {
+            if (updates.any { it.locationSequence == rejectedSequence }) {
+                throw SQLException("simulated row constraint failure", "23514")
+            }
+            return delegate.insertAllForCurrentReferences(updates)
+        }
+    }
+
+    @Test
+    fun `large staged bursts are persisted in bounded batches with no points left in the outbox`() {
+        skipIfNoDocker()
+
+        withRealVehicleTrackingDatabase { harness ->
+            val vehicleId = harness.seedVehicle()
+            val startedAt = Instant.now().minusSeconds(10)
+            val assignmentId = harness.seedActiveAssignment(vehicleId, startedAt)
+            val updates = updates(vehicleId, assignmentId, startedAt, pointCount = 1_200)
+            val outbox = harness.historyOutboxRepository
+            val worker =
+                VehicleLocationHistoryOutboxWorker(
+                    outbox = outbox,
+                    repository = harness.locationRepository,
+                    tx = harness.tx,
+                    backgroundScope = ApplicationBackgroundScope(),
+                    batchSize = 400,
+                )
+
+            harness.tx.transactional { outbox.enqueue(updates) }
+
+            assertEquals(400, worker.processBatchOnce())
+            assertEquals(400, worker.processBatchOnce())
+            assertEquals(400, worker.processBatchOnce())
+            assertEquals(null, worker.processBatchOnce())
+            assertEquals(1_200L, harness.countLocations())
+            assertEquals(
+                0L,
+                harness.tx.transactional { VehicleLocationHistoryOutboxTable.selectAll().count() },
+            )
+        }
+    }
+
+    @Test
+    fun `multiple app workers skip rows locked by another instance`() {
+        skipIfNoDocker()
+
+        withRealVehicleTrackingDatabase { harness ->
+            val vehicleId = harness.seedVehicle()
+            val startedAt = Instant.now().minusSeconds(10)
+            val assignmentId = harness.seedActiveAssignment(vehicleId, startedAt)
+            val updates = updates(vehicleId, assignmentId, startedAt, pointCount = 2)
+            val outbox = harness.historyOutboxRepository
+            harness.tx.transactional { outbox.enqueue(updates) }
+
+            coroutineScope {
+                val claimed = CompletableDeferred<Unit>()
+                val continueFirstWorker = CompletableDeferred<Unit>()
+                val firstWorker =
+                    VehicleLocationHistoryOutboxWorker(
+                        outbox =
+                            PauseAfterClaimRepository(
+                                outbox,
+                                claimed,
+                                continueFirstWorker,
+                            ),
+                        repository = harness.locationRepository,
+                        tx = harness.tx,
+                        backgroundScope = ApplicationBackgroundScope(),
+                        batchSize = 1,
+                    )
+                val secondWorker =
+                    VehicleLocationHistoryOutboxWorker(
+                        outbox = outbox,
+                        repository = harness.locationRepository,
+                        tx = harness.tx,
+                        backgroundScope = ApplicationBackgroundScope(),
+                        batchSize = 1,
+                    )
+
+                val firstResult = async(Dispatchers.Default) { firstWorker.processBatchOnce() }
+                try {
+                    withTimeout(5.seconds) { claimed.await() }
+                    assertEquals(1, secondWorker.processBatchOnce())
+                } finally {
+                    continueFirstWorker.complete(Unit)
+                }
+                assertEquals(1, firstResult.await())
+            }
+
+            assertEquals(2L, harness.countLocations())
+            assertEquals(
+                0L,
+                harness.tx.transactional { VehicleLocationHistoryOutboxTable.selectAll().count() },
+            )
+        }
+    }
+
+    @Test
+    fun `a permanent point failure is isolated while valid siblings are committed`() {
+        skipIfNoDocker()
+
+        withRealVehicleTrackingDatabase { harness ->
+            val vehicleId = harness.seedVehicle()
+            val startedAt = Instant.now().minusSeconds(10)
+            val assignmentId = harness.seedActiveAssignment(vehicleId, startedAt)
+            val updates = updates(vehicleId, assignmentId, startedAt, pointCount = 3)
+            val outbox = harness.historyOutboxRepository
+            harness.tx.transactional { outbox.enqueue(updates) }
+            val worker =
+                VehicleLocationHistoryOutboxWorker(
+                    outbox = outbox,
+                    repository = RejectOneSequenceRepository(harness.locationRepository, rejectedSequence = 2),
+                    tx = harness.tx,
+                    backgroundScope = ApplicationBackgroundScope(),
+                    batchSize = 3,
+                )
+
+            assertEquals(3, worker.processBatchOnce())
+
+            val persistedSequences =
+                harness.tx.transactional {
+                    VehicleLocationsTable
+                        .selectAll()
+                        .where { VehicleLocationsTable.assignmentId eq assignmentId }
+                        .map { it[VehicleLocationsTable.locationSequence] }
+                        .toSet()
+                }
+            assertEquals(setOf(1L, 3L), persistedSequences)
+            val retainedFailure =
+                harness.tx.transactional {
+                    VehicleLocationHistoryOutboxTable
+                        .selectAll()
+                        .where {
+                            (VehicleLocationHistoryOutboxTable.assignmentId eq assignmentId) and
+                                (VehicleLocationHistoryOutboxTable.locationSequence eq 2L)
+                        }.singleOrNull()
+                }
+            assertTrue(retainedFailure != null)
+            assertTrue(retainedFailure[VehicleLocationHistoryOutboxTable.failedAt] != null)
+            assertFalse(
+                harness.tx.transactional { outbox.claimBatch(outbox.currentDatabaseTime(), limit = 3).isNotEmpty() },
+                "permanently failed points stay inspectable but are not claimed again",
+            )
+        }
+    }
+
+    @Test
+    fun `missing partition 23514 triggers automatic partition provisioning and succeeds on retry in PostgreSQL`() {
+        skipIfNoDocker()
+
+        withRealVehicleTrackingDatabase { harness ->
+            val vehicleId = harness.seedVehicle()
+            val futureReceivedAt = Instant.now().plusSeconds(60L * 60 * 24 * 60)
+            val assignmentId = harness.seedActiveAssignment(vehicleId, futureReceivedAt.minusSeconds(10))
+            val partitionManager = PostgresVehicleLocationPartitionManager(harness.dataSource)
+            val worker =
+                VehicleLocationHistoryOutboxWorker(
+                    outbox = harness.historyOutboxRepository,
+                    repository = harness.locationRepository,
+                    tx = harness.tx,
+                    backgroundScope = ApplicationBackgroundScope(),
+                    partitionManager = partitionManager,
+                )
+            val point =
+                VehicleLocationUpdate(
+                    vehicleId = vehicleId,
+                    vendorUserId = 1L,
+                    latitude = 47.4979,
+                    longitude = 19.0402,
+                    recordedAt = futureReceivedAt,
+                    receivedAt = futureReceivedAt,
+                    cellId = CellId("test-cell"),
+                    sharesLocationWithCustomers = true,
+                    assignmentId = assignmentId,
+                    locationSequence = 1L,
+                )
+
+            harness.tx.transactional { harness.historyOutboxRepository.enqueue(listOf(point)) }
+
+            assertEquals(1, worker.processBatchOnce())
+            val failedCount =
+                harness.tx.transactional {
+                    VehicleLocationHistoryOutboxTable
+                        .selectAll()
+                        .where { VehicleLocationHistoryOutboxTable.failedAt.isNotNull() }
+                        .count()
+                }
+            assertEquals(0L, failedCount, "missing partition must not permanently fail the outbox row")
+
+            harness.tx.transactional {
+                VehicleLocationHistoryOutboxTable.update {
+                    it[nextAttemptAt] = Instant.EPOCH
+                }
+            }
+            assertEquals(1, worker.processBatchOnce())
+            assertEquals(1L, harness.countLocations())
+            assertEquals(
+                0L,
+                harness.tx.transactional { VehicleLocationHistoryOutboxTable.selectAll().count() },
+            )
+        }
+    }
+
+    private fun updates(
+        vehicleId: Long,
+        assignmentId: Long,
+        recordedAt: Instant,
+        pointCount: Int,
+    ) = List(pointCount) { index ->
+        VehicleLocationUpdate(
+            vehicleId = vehicleId,
+            vendorUserId = 1,
+            latitude = 47.4979 + index * 0.000001,
+            longitude = 19.0402,
+            recordedAt = recordedAt.plusMillis(index.toLong()),
+            cellId = CellId("test-cell"),
+            sharesLocationWithCustomers = true,
+            assignmentId = assignmentId,
+            locationSequence = index + 1L,
+            receivedAt = recordedAt.plusMillis(index.toLong()),
+        )
+    }
+}

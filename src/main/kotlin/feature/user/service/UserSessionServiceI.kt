@@ -7,6 +7,7 @@ package com.mozgobolt.feature.user.service
 import com.mozgobolt.core.database.TransactionalRunner
 import com.mozgobolt.core.domain.AppResult
 import com.mozgobolt.core.domain.security.PasswordService
+import com.mozgobolt.feature.sync.domain.SyncService
 import com.mozgobolt.feature.user.domain.UserRepository
 import com.mozgobolt.feature.user.domain.UserSessionService
 import com.mozgobolt.feature.user.domain.model.AccountDeletionError
@@ -18,34 +19,39 @@ class UserSessionServiceI(
     private val userRepository: UserRepository,
     private val passwordService: PasswordService,
     private val vehicleAssignmentSessionTerminator: VehicleAssignmentSessionTerminator,
+    private val accountDeletionSyncChangePlanner: AccountDeletionSyncChangePlanner,
+    private val syncService: SyncService,
     private val tx: TransactionalRunner,
+    private val revocationBus: SessionRevocationBus? = null,
 ) : UserSessionService {
     override suspend fun logoutUser(
-        userId: Int,
+        userId: Long,
         familyId: String,
     ) {
         val endedAssignment =
             tx.transactional {
                 userRepository.findUserByIdForUpdate(userId) ?: return@transactional null
                 userRepository.revokeTokenFamily(familyId)
-                vehicleAssignmentSessionTerminator.endActiveAssignmentForVendor(userId)
+                vehicleAssignmentSessionTerminator.endActiveAssignmentForSession(userId, familyId)
             }
+        revocationBus?.notifyFamilyRevoked(userId, familyId)
         endedAssignment?.let { vehicleAssignmentSessionTerminator.notifyEndedAssignments(listOf(it)) }
     }
 
-    override suspend fun logoutAllSessions(userId: Int) {
+    override suspend fun logoutAllSessions(userId: Long) {
         val endedAssignment =
             tx.transactional {
                 userRepository.findUserByIdForUpdate(userId) ?: return@transactional null
                 userRepository.revokeAllTokensForUser(userId)
                 vehicleAssignmentSessionTerminator.endActiveAssignmentForVendor(userId)
             }
+        revocationBus?.notifyUserRevoked(userId)
         endedAssignment?.let { vehicleAssignmentSessionTerminator.notifyEndedAssignments(listOf(it)) }
     }
 
     @Suppress("ReturnCount")
     override suspend fun deleteAccount(
-        userId: Int,
+        userId: Long,
         currentPassword: String,
     ): AppResult<Unit, AccountDeletionError> {
         val user =
@@ -70,10 +76,13 @@ class UserSessionServiceI(
                     // after this snapshot. Deletion cascades the assignment; clear its live-map
                     // entry only after the account transaction commits.
                     val activeAssignment = vehicleAssignmentSessionTerminator.findActiveForVendor(userId)
+                    val syncChanges = accountDeletionSyncChangePlanner(userId)
                     userRepository.revokeAllTokensForUser(userId)
                     if (!userRepository.deleteUser(userId)) {
                         return@transactional AppResult.Error(AccountDeletionError.USER_NOT_FOUND) to null
                     }
+                    // The deleted user's sync rows cascade; preserve tombstones for surviving company members.
+                    if (syncChanges.isNotEmpty()) syncService.recordChanges(syncChanges)
 
                     AppResult.Success(Unit) to activeAssignment
                 }
@@ -86,6 +95,7 @@ class UserSessionServiceI(
 
         val (result, activeAssignment) = outcome
         if (result is AppResult.Success) {
+            revocationBus?.notifyUserRevoked(userId)
             activeAssignment?.let {
                 vehicleAssignmentSessionTerminator.notifyEndedAssignments(listOf(it))
             }

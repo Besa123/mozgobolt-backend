@@ -18,13 +18,12 @@ import kotlinx.serialization.Serializable
  * recommends testing nearby sizes. Database resources, storage behavior, replica count, and server
  * connection limits are deployment-specific, so the pool size stays configurable.
  *
- * Password hashing and image processing default to half the available CPU cores. Both run on
- * [Dispatchers.Default], the same pool that serves request handling, telemetry, and live-map fan-out,
- * so letting them use every core starves those paths: a 150-login burst on 14 cores raised telemetry
- * p99 from 0.47 s to 3.9 s and live-delivery p95 from 56 ms to 3.0 s in the live workload test
- * (`load-tests/README.md`), while login latency barely changed with half the concurrency. Each current
- * Argon2 operation uses about 64 MiB, and image processing and hashing can overlap, so tune both against
- * memory as well.
+ * Password hashing is memory-heavy and shares [Dispatchers.Default] with request handling, telemetry,
+ * and live-map fan-out. A local mixed auth/live workload reduced live tail latency and peak RSS with
+ * hash concurrency 2 versus the previous half-core default, while login p95 increased by about 0.5 s;
+ * password hashing therefore defaults to at most 2 and remains configurable. Image processing keeps
+ * the half-core default: a separate local 4K-image test showed higher isolated throughput at that
+ * concurrency. These are starting points, not deployment guarantees, and both workloads can overlap.
  *
  * @see <a href="https://github.com/brettwooldridge/HikariCP/wiki/About-Pool-Sizing">HikariCP pool sizing</a>
  */
@@ -32,8 +31,8 @@ import kotlinx.serialization.Serializable
 data class RuntimeCapacityConfig(
     /** Maximum simultaneous Hikari connections for this backend process. */
     val databasePoolSize: Int = DEFAULT_DATABASE_POOL_SIZE,
-    /** Maximum simultaneous password-hashing operations for this backend process. */
-    val passwordHashConcurrency: Int = DEFAULT_CPU_BOUND_CONCURRENCY,
+    /** Maximum simultaneous password-hashing operations; bounded by default to protect live request work. */
+    val passwordHashConcurrency: Int = DEFAULT_PASSWORD_HASH_CONCURRENCY,
     /** Maximum simultaneous CPU-bound image-processing operations for this backend process. */
     val imageProcessingConcurrency: Int = DEFAULT_CPU_BOUND_CONCURRENCY,
 ) {
@@ -41,6 +40,10 @@ data class RuntimeCapacityConfig(
     companion object {
         /** HikariCP's default maximum pool size. */
         const val DEFAULT_DATABASE_POOL_SIZE = 10
+
+        /** Hashing default capped at two to bound Argon2 memory use and leave CPU for live requests. */
+        val DEFAULT_PASSWORD_HASH_CONCURRENCY: Int
+            get() = (Runtime.getRuntime().availableProcessors() / 2).coerceIn(1, 2)
 
         /** Half the cores, leaving the other half of [Dispatchers.Default] for latency-sensitive work. */
         val DEFAULT_CPU_BOUND_CONCURRENCY: Int get() = (Runtime.getRuntime().availableProcessors() / 2).coerceAtLeast(1)

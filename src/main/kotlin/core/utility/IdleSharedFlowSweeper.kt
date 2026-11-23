@@ -11,10 +11,8 @@ import kotlinx.coroutines.CoroutineName
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
-import java.util.concurrent.ConcurrentHashMap
 import kotlin.time.Duration
 import kotlin.time.Duration.Companion.minutes
 
@@ -25,38 +23,20 @@ private val logger = KotlinLogging.logger {}
 // a single long-running process's lifetime rather than only at restart.
 internal val DEFAULT_SWEEP_INTERVAL = 15.minutes
 
-/**
- * Periodically reclaims entries from a `ConcurrentHashMap` of per-key broadcast
- * [MutableSharedFlow]s (e.g. `InMemoryVehiclePingHub.flowsByVendorUserId`) once nobody is
- * subscribed to them anymore, so the map doesn't hold one entry forever per distinct key ever
- * seen (a vendor id, ...).
- * An optional [additionalSweep] can reclaim related in-memory state on the same application-owned
- * maintenance loop.
- *
- * Safe specifically because every flow this sweeps is constructed with `replay = 0` in its owning
- * hub — a subscriber only ever sees emissions from after it attaches, so a flow with zero current
- * subscribers holds nothing anyone would miss by being evicted and lazily recreated (via the
- * owning hub's own `computeIfAbsent`) the next time something subscribes to that key again.
- *
- * The eviction is a single [ConcurrentHashMap.compute] call per key, not a separate
- * check-then-remove: `compute`/`computeIfAbsent` on the same key are documented to be atomic and
- * mutually exclusive per key, so this can never race a concurrent subscriber's own
- * `computeIfAbsent` for that key. Either the subscriber's `computeIfAbsent` runs first, attaches,
- * and this sweep's `compute` then sees a non-zero `subscriptionCount` and keeps the flow — or this
- * sweep's `compute` runs first, sees zero subscribers, and evicts, in which case the subscriber's
- * subsequent `computeIfAbsent` finds the key absent and creates (and attaches to) a fresh flow
- * instead. Either ordering is safe; there is no interleaving where a subscriber ends up attached
- * to a flow that then silently vanishes from the map out from under it. Do not "simplify" this
- * into a plain read-then-remove — that reintroduces exactly this race.
- */
-class IdleSharedFlowSweeper<K : Any, T>(
-    private val flows: ConcurrentHashMap<K, MutableSharedFlow<T>>,
+/** Runs an owner-provided, atomic sweep of idle shared-flow state on an application-owned loop. */
+class IdleSharedFlowSweeper(
     private val backgroundScope: ApplicationBackgroundScope,
+    private val sweep: () -> Unit,
     private val sweepInterval: Duration = DEFAULT_SWEEP_INTERVAL,
-    private val additionalSweep: () -> Unit = {},
     private val dispatcher: CoroutineDispatcher = Dispatchers.Default,
 ) {
     private var job: Job? = null
+
+    init {
+        require(sweepInterval.isFinite() && sweepInterval > Duration.ZERO) {
+            "Shared-flow sweep interval must be finite and positive"
+        }
+    }
 
     /** Starts periodic cleanup if it is not already running. */
     @Synchronized
@@ -84,9 +64,6 @@ class IdleSharedFlowSweeper<K : Any, T>(
     }
 
     internal fun sweepOnce() {
-        flows.keys.toList().forEach { key ->
-            flows.compute(key) { _, flow -> flow?.takeIf { it.subscriptionCount.value > 0 } }
-        }
-        additionalSweep()
+        sweep()
     }
 }

@@ -42,7 +42,7 @@ internal class Truck(
             routeRadiusKm: Double,
             seed: Long,
         ): Truck {
-            val random = Random(seed xor vendor.vehicleId.toLong())
+            val random = Random(seed xor vendor.vehicleId)
             val route = TruckRoute.loopAround(region.center, routeRadiusKm, random)
             return Truck(
                 vendor = vendor,
@@ -54,15 +54,22 @@ internal class Truck(
     }
 }
 
-/** A device uploads one batch every [interval], each holding [pointsPerBatch] evenly spaced GPS samples. */
+/**
+ * A device uploads [batchesPerInterval] batches per [interval], each holding [pointsPerBatch] evenly spaced samples.
+ */
 internal data class TelemetrySchedule(
     val interval: Duration,
     val pointsPerBatch: Int,
     val synchronizeTrucks: Boolean = false,
+    val batchesPerInterval: Int = 1,
 ) {
+    val requestInterval: Duration
+        get() = interval / batchesPerInterval
+
     init {
         require(pointsPerBatch >= 1) { "pointsPerBatch must be positive" }
-        require(interval / pointsPerBatch >= MIN_SAMPLE_SPACING) {
+        require(batchesPerInterval >= 1) { "batchesPerInterval must be positive" }
+        require(requestInterval / pointsPerBatch >= MIN_SAMPLE_SPACING) {
             "Samples must be at least $MIN_SAMPLE_SPACING apart so millisecond timestamps stay strictly increasing"
         }
     }
@@ -83,8 +90,8 @@ internal data class TelemetrySchedule(
         require(startOffset >= Duration.ZERO) { "startOffset must not be negative" }
         require(runDuration >= Duration.ZERO) { "runDuration must not be negative" }
         val remaining = runDuration - startOffset
-        if (remaining < interval) return 0
-        return (remaining.inWholeNanoseconds / interval.inWholeNanoseconds).toInt()
+        if (remaining < requestInterval) return 0
+        return (remaining.inWholeNanoseconds / requestInterval.inWholeNanoseconds).toInt()
     }
 
     private companion object {
@@ -101,11 +108,15 @@ private data class TelemetryBatch(
 /** The simulated fleet: every truck uploads on its own fixed-rate schedule, staggered across one interval. */
 internal class Fleet(
     val trucks: List<Truck>,
-    private val api: LiveApi,
+    private val apis: List<LiveApi>,
     private val sink: ObservationSink,
     private val schedule: TelemetrySchedule,
     private val runId: String,
 ) {
+    init {
+        require(apis.isNotEmpty()) { "A telemetry fleet needs at least one app node" }
+    }
+
     /**
      * Every truck reports its starting position once, concurrently, so live maps have vehicles to show.
      * Returns the HTTP statuses.
@@ -150,15 +161,15 @@ internal class Fleet(
         startOffset: Duration,
         startedAt: Instant,
     ): Flow<TelemetryBatch> =
-        fixedRate(period = schedule.interval, firstDue = startOffset + schedule.interval).map { tick ->
-            val batchEnd = startOffset + schedule.interval * (tick.index + 1)
-            val sampleSpacing = schedule.interval / schedule.pointsPerBatch
+        fixedRate(period = schedule.requestInterval, firstDue = startOffset + schedule.requestInterval).map { tick ->
+            val batchEnd = startOffset + schedule.requestInterval * (tick.index + 1)
+            val sampleSpacing = schedule.requestInterval / schedule.pointsPerBatch
             TelemetryBatch(
                 sequence = tick.index + 1,
                 lateness = tick.lateness,
                 points =
                     List(schedule.pointsPerBatch) { sample ->
-                        val offset = batchEnd - schedule.interval + sampleSpacing * (sample + 1)
+                        val offset = batchEnd - schedule.requestInterval + sampleSpacing * (sample + 1)
                         telemetryPoint(
                             positionAt(offset),
                             startedAt.plus(offset.toJavaDuration()).truncatedTo(ChronoUnit.MILLIS),
@@ -171,6 +182,7 @@ internal class Fleet(
         sequence: Int,
         points: List<TelemetryPoint>,
     ): Int {
+        val api = apis[sequence % apis.size]
         sink.record(Observation.TelemetrySent(vendor.vehicleId, points, TimeSource.Monotonic.markNow()))
         val status =
             api.postTelemetry(

@@ -11,4 +11,5 @@ enum class SyncEntityType {
     VEHICLE_ASSIGNMENT,
     COMPANY_FAVORITE,
     USER_SAVED_LOCATION,
+    USER_PROFILE,
 }

@@ -7,27 +7,37 @@ package com.mozgobolt.feature.user.routing
 import com.mozgobolt.core.data.idempotency.IdempotencyStore
 import com.mozgobolt.core.data.idempotency.IdempotentResult
 import com.mozgobolt.core.data.idempotency.idempotent
+import com.mozgobolt.core.data.idempotency.idempotentPrepared
 import com.mozgobolt.core.data.idempotency.idempotentResult
+import com.mozgobolt.core.domain.AppResult
 import com.mozgobolt.core.modules.plugin.AUTH_LIMIT
 import com.mozgobolt.core.modules.plugin.BodyLimit
 import com.mozgobolt.core.modules.plugin.RequestTimeout
 import com.mozgobolt.core.modules.plugin.limitedPost
 import com.mozgobolt.core.modules.plugin.validatedPatch
 import com.mozgobolt.core.modules.plugin.validatedPost
-import com.mozgobolt.core.routing.dto.response.ErrorResponse
+import com.mozgobolt.core.routing.dto.response.idempotentProblem
+import com.mozgobolt.core.routing.dto.response.respondProblem
+import com.mozgobolt.core.routing.matchesIfNoneMatch
+import com.mozgobolt.core.routing.requireIfMatchVersionOrRespond
+import com.mozgobolt.core.routing.respondNotModifiedWithEtag
+import com.mozgobolt.core.routing.setVersionEtag
 import com.mozgobolt.core.utility.functions.currentTokenFamilyIdOrNull
 import com.mozgobolt.core.utility.functions.currentUserIdOrNull
 import com.mozgobolt.core.utility.functions.protectedApi
 import com.mozgobolt.core.utility.functions.publicRateLimitedApi
 import com.mozgobolt.core.utility.functions.respondUnauthorized
+import com.mozgobolt.feature.user.domain.PreparedAccountOperations
 import com.mozgobolt.feature.user.domain.UserService
 import com.mozgobolt.feature.user.domain.UserSessionService
 import com.mozgobolt.feature.user.domain.model.AccountDeletionError
 import com.mozgobolt.feature.user.domain.model.ContactInfoError
 import com.mozgobolt.feature.user.domain.model.LoginError
 import com.mozgobolt.feature.user.domain.model.PasswordResetError
+import com.mozgobolt.feature.user.domain.model.PreparedRegistrationContactInfo
 import com.mozgobolt.feature.user.domain.model.RefreshError
 import com.mozgobolt.feature.user.domain.model.RegisterError
+import com.mozgobolt.feature.user.domain.model.UserRegistrationInput
 import com.mozgobolt.feature.user.domain.model.UserRole
 import com.mozgobolt.feature.user.domain.model.VerifyEmailError
 import com.mozgobolt.feature.user.routing.dto.request.DeleteAccountRequestDto
@@ -38,7 +48,8 @@ import com.mozgobolt.feature.user.routing.dto.request.PasswordResetValidateReque
 import com.mozgobolt.feature.user.routing.dto.request.RefreshRequestDto
 import com.mozgobolt.feature.user.routing.dto.request.UpdateContactInfoRequestDto
 import com.mozgobolt.feature.user.routing.dto.request.UserCreationRequestDto
-import com.mozgobolt.feature.user.routing.dto.request.toDomain
+import com.mozgobolt.feature.user.routing.dto.request.VerifyEmailRequestDto
+import com.mozgobolt.feature.user.routing.dto.request.toDomainPatch
 import com.mozgobolt.feature.user.routing.dto.response.MessageResponseDto
 import com.mozgobolt.feature.user.routing.dto.response.PasswordResetValidateResponseDto
 import com.mozgobolt.feature.user.routing.dto.response.SignInResponseDto
@@ -47,7 +58,6 @@ import com.mozgobolt.feature.user.routing.dto.response.toResponseDto
 import io.ktor.http.HttpHeaders
 import io.ktor.http.HttpStatusCode
 import io.ktor.server.response.respond
-import io.ktor.server.response.respondRedirect
 import io.ktor.server.routing.Route
 import io.ktor.server.routing.get
 import io.ktor.server.routing.route
@@ -58,8 +68,9 @@ fun Route.authRoutes(
     userService: UserService,
     userSessionService: UserSessionService,
     idempotencyStore: IdempotencyStore,
+    preparedAccountOperations: PreparedAccountOperations,
 ) {
-    authPublicRoutes(userService, idempotencyStore)
+    authPublicRoutes(userService, idempotencyStore, preparedAccountOperations)
     authProtectedRoutes(userService, userSessionService, idempotencyStore)
 }
 
@@ -67,21 +78,36 @@ fun Route.authRoutes(
 private fun Route.authPublicRoutes(
     userService: UserService,
     idempotencyStore: IdempotencyStore,
+    preparedAccountOperations: PreparedAccountOperations,
 ) {
     publicRateLimitedApi(limitName = AUTH_LIMIT) {
         route("/auth") {
             validatedPost<UserCreationRequestDto>("/register", BodyLimit.TINY, RequestTimeout.FAST) { request ->
-                idempotent(idempotencyStore, requestFingerprint = Json.encodeToString(request)) {
+                idempotentPrepared(
+                    idempotencyStore,
+                    requestFingerprint = Json.encodeToString(request),
+                    prepare = {
+                        preparedAccountOperations.prepareUserRegistration(
+                            UserRegistrationInput(
+                                password = request.password,
+                                email = request.email,
+                                name = request.name,
+                                role = UserRole.valueOf(request.role),
+                                contactInfo =
+                                    PreparedRegistrationContactInfo(
+                                        phoneNumber = request.phoneNumber,
+                                        whatsappNumber = request.whatsappNumber,
+                                        viberNumber = request.viberNumber,
+                                        messengerUsername = request.messengerUsername,
+                                    ),
+                            ),
+                        )
+                    },
+                ) { preparedRegistration ->
                     val registrationResult =
-                        userService.createUser(
-                            password = request.password,
-                            email = request.email,
-                            name = request.name,
-                            role = UserRole.valueOf(request.role),
-                            phoneNumber = request.phoneNumber,
-                            whatsappNumber = request.whatsappNumber,
-                            viberNumber = request.viberNumber,
-                            messengerUsername = request.messengerUsername,
+                        preparedRegistration.foldSuspend(
+                            onSuccess = preparedAccountOperations::completeUserRegistration,
+                            onError = { AppResult.Error(it) },
                         )
                     registrationResult.fold(
                         onError = { registerError ->
@@ -95,13 +121,19 @@ private fun Route.authPublicRoutes(
                                     RegisterError.INVALID_PHONE_NUMBER -> HttpStatusCode.BadRequest
                                     RegisterError.INVALID_MESSENGER_USERNAME -> HttpStatusCode.BadRequest
                                 }
-                            idempotentResult(
-                                status,
-                                ErrorResponse(error = registerError.name),
+                            idempotentProblem(
+                                statusCode = status,
+                                code = registerError.name,
                                 shouldCacheResponse = registerError != RegisterError.PASSWORD_CHECK_UNAVAILABLE,
                             )
                         },
-                        onSuccess = { IdempotentResult(HttpStatusCode.Created, "") },
+                        onSuccess = {
+                            IdempotentResult(
+                                statusCode = HttpStatusCode.Created,
+                                body = "",
+                                responseHeaders = mapOf(HttpHeaders.Location to "/api/v1/auth/me"),
+                            )
+                        },
                     )
                 }
             }
@@ -124,15 +156,13 @@ private fun Route.authPublicRoutes(
                     },
                     onError = { error ->
                         when (error) {
-                            LoginError.ACCOUNT_LOCKED -> {
-                                call.respond(
-                                    HttpStatusCode.TooManyRequests,
-                                    ErrorResponse(error = "ACCOUNT_LOCKED"),
+                            LoginError.ACCOUNT_LOCKED,
+                            LoginError.INVALID_CREDENTIALS,
+                            -> {
+                                call.respondProblem(
+                                    status = HttpStatusCode.Unauthorized,
+                                    code = LoginError.INVALID_CREDENTIALS.name,
                                 )
-                            }
-
-                            LoginError.INVALID_CREDENTIALS -> {
-                                call.respond(HttpStatusCode.Unauthorized, ErrorResponse(error = error.name))
                             }
                         }
                     },
@@ -154,36 +184,30 @@ private fun Route.authPublicRoutes(
                     onError = { error ->
                         when (error) {
                             RefreshError.TOKEN_REUSE_DETECTED -> {
-                                call.respond(
-                                    HttpStatusCode.Unauthorized,
-                                    ErrorResponse(error = "TOKEN_REUSE_DETECTED"),
+                                call.respondProblem(
+                                    status = HttpStatusCode.Unauthorized,
+                                    code = "TOKEN_REUSE_DETECTED",
                                 )
                             }
 
                             RefreshError.INVALID_CREDENTIALS -> {
-                                call.respond(HttpStatusCode.Unauthorized, ErrorResponse(error = error.name))
+                                call.respondProblem(
+                                    status = HttpStatusCode.Unauthorized,
+                                    code = error.name,
+                                )
                             }
                         }
                     },
                 )
             }
 
-            get("/verify-email") {
-                val token =
-                    call.parameters["token"]
-                        ?: return@get call.respond(HttpStatusCode.BadRequest, ErrorResponse(error = "MISSING_TOKEN"))
-
-                val isBrowserNavigation =
-                    call.request.headers[HttpHeaders.Accept]
-                        ?.contains("text/html", ignoreCase = true) == true
-                userService.verifyEmail(token).fold(
-                    onSuccess = {
-                        if (isBrowserNavigation) {
-                            call.respondRedirect("/")
-                        } else {
-                            call.respond(HttpStatusCode.OK)
-                        }
-                    },
+            validatedPost<VerifyEmailRequestDto>(
+                "/verify-email",
+                BodyLimit.SMALL,
+                RequestTimeout.FAST,
+            ) { request ->
+                userService.verifyEmail(request.token).fold(
+                    onSuccess = { call.respond(HttpStatusCode.NoContent) },
                     onError = { error ->
                         val status =
                             when (error) {
@@ -191,11 +215,7 @@ private fun Route.authPublicRoutes(
                                 VerifyEmailError.EXPIRED_TOKEN -> HttpStatusCode.Gone
                                 VerifyEmailError.ALREADY_VERIFIED -> HttpStatusCode.Conflict
                             }
-                        if (isBrowserNavigation) {
-                            call.respondRedirect("/")
-                        } else {
-                            call.respond(status, ErrorResponse(error = error.name))
-                        }
+                        call.respondProblem(status = status, code = error.name)
                     },
                 )
             }
@@ -223,10 +243,10 @@ private fun Route.authPublicRoutes(
                 RequestTimeout.FAST,
             ) { request ->
                 userService.validatePasswordResetToken(request.token).fold(
-                    onSuccess = { email ->
+                    onSuccess = {
                         call.respond(
                             HttpStatusCode.OK,
-                            PasswordResetValidateResponseDto(valid = true, email = email),
+                            PasswordResetValidateResponseDto(valid = true),
                         )
                     },
                     onError = { error ->
@@ -236,7 +256,7 @@ private fun Route.authPublicRoutes(
                             } else {
                                 HttpStatusCode.BadRequest
                             }
-                        call.respond(status, ErrorResponse(error = error.name))
+                        call.respondProblem(status = status, code = error.name)
                     },
                 )
             }
@@ -246,11 +266,17 @@ private fun Route.authPublicRoutes(
                 BodyLimit.SMALL,
                 RequestTimeout.FAST,
             ) { request ->
-                idempotent(
+                idempotentPrepared(
                     idempotencyStore,
                     requestFingerprint = "password-reset-confirm:${Json.encodeToString(request)}",
-                ) {
-                    userService.confirmPasswordReset(request.token, request.newPassword).fold(
+                    prepare = { preparedAccountOperations.preparePasswordReset(request.token, request.newPassword) },
+                ) { preparedReset ->
+                    val resetResult =
+                        preparedReset.foldSuspend(
+                            onSuccess = preparedAccountOperations::completePasswordReset,
+                            onError = { AppResult.Error(it) },
+                        )
+                    resetResult.fold(
                         onSuccess = {
                             idempotentResult(
                                 HttpStatusCode.OK,
@@ -272,9 +298,9 @@ private fun Route.authPublicRoutes(
                                     PasswordResetError.USER_NOT_FOUND,
                                     -> HttpStatusCode.BadRequest
                                 }
-                            idempotentResult(
-                                status,
-                                ErrorResponse(error = error.name),
+                            idempotentProblem(
+                                statusCode = status,
+                                code = error.name,
                                 shouldCacheResponse = error != PasswordResetError.PASSWORD_CHECK_UNAVAILABLE,
                             )
                         },
@@ -291,90 +317,113 @@ private fun Route.authProtectedRoutes(
     idempotencyStore: IdempotencyStore,
 ) {
     protectedApi {
-        validatedPatch<UpdateContactInfoRequestDto>(
-            "/users/me/contact-info",
-            BodyLimit.TINY,
-            RequestTimeout.FAST,
-        ) { request ->
-            val userId = call.currentUserIdOrNull() ?: return@validatedPatch call.respondUnauthorized()
+        anyAuthenticatedRole {
+            registerUpdateContactInfoRoute(userService)
 
-            userService.updateContactInfo(userId, request.toDomain()).fold(
-                onSuccess = { call.respond(HttpStatusCode.OK, it.toResponseDto()) },
-                onError = { error ->
-                    val status =
-                        when (error) {
-                            ContactInfoError.USER_NOT_FOUND -> HttpStatusCode.NotFound
+            route("/auth") {
+                get("/me") {
+                    val userId =
+                        call.currentUserIdOrNull()
+                            ?: return@get call.respondUnauthorized()
+                    val currentUser =
+                        userService.findCurrentUser(userId)
+                            ?: return@get call.respondProblem(
+                                status = HttpStatusCode.NotFound,
+                                code = "USER_NOT_FOUND",
+                            )
 
-                            ContactInfoError.INVALID_PHONE_NUMBER,
-                            ContactInfoError.INVALID_WHATSAPP_NUMBER,
-                            ContactInfoError.INVALID_VIBER_NUMBER,
-                            ContactInfoError.INVALID_MESSENGER_USERNAME,
-                            -> HttpStatusCode.BadRequest
-                        }
-                    call.respond(status, ErrorResponse(error = error.name))
-                },
-            )
-        }
+                    if (call.matchesIfNoneMatch(currentUser.version)) {
+                        call.respondNotModifiedWithEtag(currentUser.version)
+                    } else {
+                        call.setVersionEtag(currentUser.version)
+                        call.respond(HttpStatusCode.OK, currentUser.toCurrentUserResponseDto())
+                    }
+                }
 
-        route("/auth") {
-            get("/me") {
-                val userId =
-                    call.currentUserIdOrNull()
-                        ?: return@get call.respondUnauthorized()
-                val currentUser =
-                    userService.findCurrentUser(userId)
-                        ?: return@get call.respond(
-                            HttpStatusCode.NotFound,
-                            ErrorResponse(error = "USER_NOT_FOUND"),
+                registerAccountDeletionRoute(userSessionService)
+
+                limitedPost("/logout", limit = BodyLimit.TINY, timeout = RequestTimeout.FAST) {
+                    val userId =
+                        call.currentUserIdOrNull()
+                            ?: return@limitedPost call.respondUnauthorized()
+                    val familyId =
+                        call.currentTokenFamilyIdOrNull()
+                            ?: return@limitedPost call.respondUnauthorized()
+
+                    userSessionService.logoutUser(userId = userId, familyId = familyId)
+                    call.respond(HttpStatusCode.NoContent)
+                }
+
+                limitedPost("/logout-all", limit = BodyLimit.TINY, timeout = RequestTimeout.FAST) {
+                    val userId =
+                        call.currentUserIdOrNull()
+                            ?: return@limitedPost call.respondUnauthorized()
+
+                    userSessionService.logoutAllSessions(userId)
+                    call.respond(HttpStatusCode.NoContent)
+                }
+
+                limitedPost("/resend-verification", limit = BodyLimit.TINY, timeout = RequestTimeout.FAST) {
+                    val userId =
+                        call.currentUserIdOrNull()
+                            ?: return@limitedPost call.respondUnauthorized()
+
+                    idempotent(idempotencyStore, requestFingerprint = "resend-verification:$userId") {
+                        userService.resendVerificationEmail(userId).fold(
+                            onSuccess = { IdempotentResult(HttpStatusCode.NoContent, "") },
+                            onError = { error ->
+                                val status =
+                                    when (error) {
+                                        VerifyEmailError.ALREADY_VERIFIED -> HttpStatusCode.Conflict
+                                        VerifyEmailError.INVALID_TOKEN -> HttpStatusCode.Unauthorized
+                                        VerifyEmailError.EXPIRED_TOKEN -> HttpStatusCode.Gone
+                                    }
+                                idempotentProblem(statusCode = status, code = error.name)
+                            },
                         )
-
-                call.respond(HttpStatusCode.OK, currentUser.toCurrentUserResponseDto())
-            }
-
-            registerAccountDeletionRoute(userSessionService)
-
-            limitedPost("/logout", limit = BodyLimit.TINY, timeout = RequestTimeout.FAST) {
-                val userId =
-                    call.currentUserIdOrNull()
-                        ?: return@limitedPost call.respondUnauthorized()
-                val familyId =
-                    call.currentTokenFamilyIdOrNull()
-                        ?: return@limitedPost call.respondUnauthorized()
-
-                userSessionService.logoutUser(userId = userId, familyId = familyId)
-                call.respond(HttpStatusCode.OK)
-            }
-
-            limitedPost("/logout-all", limit = BodyLimit.TINY, timeout = RequestTimeout.FAST) {
-                val userId =
-                    call.currentUserIdOrNull()
-                        ?: return@limitedPost call.respondUnauthorized()
-
-                userSessionService.logoutAllSessions(userId)
-                call.respond(HttpStatusCode.OK)
-            }
-
-            limitedPost("/resend-verification", limit = BodyLimit.TINY, timeout = RequestTimeout.FAST) {
-                val userId =
-                    call.currentUserIdOrNull()
-                        ?: return@limitedPost call.respondUnauthorized()
-
-                idempotent(idempotencyStore, requestFingerprint = "resend-verification:$userId") {
-                    userService.resendVerificationEmail(userId).fold(
-                        onSuccess = { IdempotentResult(HttpStatusCode.OK, "") },
-                        onError = { error ->
-                            val status =
-                                when (error) {
-                                    VerifyEmailError.ALREADY_VERIFIED -> HttpStatusCode.Conflict
-                                    VerifyEmailError.INVALID_TOKEN -> HttpStatusCode.Unauthorized
-                                    VerifyEmailError.EXPIRED_TOKEN -> HttpStatusCode.Gone
-                                }
-                            idempotentResult(status, ErrorResponse(error = error.name))
-                        },
-                    )
+                    }
                 }
             }
         }
+    }
+}
+
+private fun Route.registerUpdateContactInfoRoute(userService: UserService) {
+    validatedPatch<UpdateContactInfoRequestDto>(
+        "/users/me/contact-info",
+        BodyLimit.TINY,
+        RequestTimeout.FAST,
+    ) { request ->
+        val userId = call.currentUserIdOrNull() ?: return@validatedPatch call.respondUnauthorized()
+        val expectedVersion = call.requireIfMatchVersionOrRespond() ?: return@validatedPatch
+
+        userService
+            .updateContactInfo(
+                userId = userId,
+                patch = request.toDomainPatch(),
+                expectedVersion = expectedVersion,
+            ).fold(
+            onSuccess = { updated ->
+                call.setVersionEtag(updated.version)
+                call.respond(HttpStatusCode.OK, updated.toResponseDto())
+            },
+            onError = { error ->
+                val status =
+                    when (error) {
+                        ContactInfoError.USER_NOT_FOUND -> HttpStatusCode.NotFound
+
+                        ContactInfoError.PRECONDITION_FAILED -> HttpStatusCode.PreconditionFailed
+
+                        ContactInfoError.INVALID_CONTACT_INFO,
+                        ContactInfoError.INVALID_PHONE_NUMBER,
+                        ContactInfoError.INVALID_WHATSAPP_NUMBER,
+                        ContactInfoError.INVALID_VIBER_NUMBER,
+                        ContactInfoError.INVALID_MESSENGER_USERNAME,
+                        -> HttpStatusCode.BadRequest
+                    }
+                call.respondProblem(status = status, code = error.name)
+            },
+        )
     }
 }
 
@@ -397,7 +446,7 @@ private fun Route.registerAccountDeletionRoute(userSessionService: UserSessionSe
                         AccountDeletionError.INVALID_CREDENTIALS -> HttpStatusCode.Unauthorized
                         AccountDeletionError.LAST_COMPANY_ADMIN -> HttpStatusCode.Conflict
                     }
-                call.respond(status, ErrorResponse(error = error.name))
+                call.respondProblem(status = status, code = error.name)
             },
         )
     }

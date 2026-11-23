@@ -5,20 +5,28 @@
 package com.mozgobolt.core.modules.plugin
 
 import com.mozgobolt.core.data.ratelimit.RateLimitStoreUnavailableException
-import com.mozgobolt.core.routing.dto.response.ErrorResponse
+import com.mozgobolt.core.domain.validation.ValidatedRequest
+import com.mozgobolt.core.domain.validation.ValidationCodes
+import com.mozgobolt.core.routing.dto.response.PROBLEM_RESPONSE_SENT_ATTRIBUTE
+import com.mozgobolt.core.routing.dto.response.ProblemFieldError
+import com.mozgobolt.core.routing.dto.response.respondInternalServerErrorProblem
+import com.mozgobolt.core.routing.dto.response.respondProblem
 import io.github.oshai.kotlinlogging.KotlinLogging
 import io.ktor.http.HttpHeaders
+import io.ktor.http.HttpMethod
 import io.ktor.http.HttpStatusCode
 import io.ktor.server.application.Application
 import io.ktor.server.application.ApplicationCall
 import io.ktor.server.application.install
 import io.ktor.server.plugins.BadRequestException
+import io.ktor.server.plugins.CannotTransformContentToTypeException
 import io.ktor.server.plugins.ContentTransformationException
 import io.ktor.server.plugins.PayloadTooLargeException
+import io.ktor.server.plugins.UnsupportedMediaTypeException
 import io.ktor.server.plugins.requestvalidation.RequestValidationException
 import io.ktor.server.plugins.statuspages.StatusPages
+import io.ktor.server.request.httpMethod
 import io.ktor.server.request.path
-import io.ktor.server.response.respond
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.TimeoutCancellationException
 
@@ -28,25 +36,77 @@ fun Application.configureStatusPages() {
     install(StatusPages) {
         status(HttpStatusCode.TooManyRequests) { call, status -> respondRateLimited(call, status) }
 
+        status(HttpStatusCode.MethodNotAllowed) { call, _ ->
+            val allowHeader = resolveAllowHeader(call)
+            if (allowHeader.isNotEmpty()) {
+                call.response.headers.append(HttpHeaders.Allow, allowHeader)
+            }
+            call.respondProblem(
+                status = HttpStatusCode.MethodNotAllowed,
+                code = "METHOD_NOT_ALLOWED",
+                detail = "HTTP method is not allowed for this resource",
+            )
+        }
+
+        status(HttpStatusCode.NotFound) { call, _ ->
+            val alreadyProblemJson =
+                call.attributes.getOrNull(PROBLEM_RESPONSE_SENT_ATTRIBUTE) == true ||
+                    call.response.headers[HttpHeaders.ContentType]?.startsWith("application/problem+json") == true
+            if (!alreadyProblemJson) {
+                call.respondProblem(
+                    status = HttpStatusCode.NotFound,
+                    code = "NOT_FOUND",
+                    detail = "The requested API resource was not found",
+                )
+            }
+        }
+
+        status(HttpStatusCode.NotAcceptable) { call, _ ->
+            call.respondProblem(
+                status = HttpStatusCode.NotAcceptable,
+                code = "NOT_ACCEPTABLE",
+                detail = "Requested media type is not supported",
+            )
+        }
+
         exception<RateLimitStoreUnavailableException> { call, _ ->
-            call.respond(
-                HttpStatusCode.ServiceUnavailable,
-                ErrorResponse(
-                    error = "RATE_LIMIT_STORE_UNAVAILABLE",
-                    message = "Rate limiting is temporarily unavailable",
-                ),
+            call.response.headers.append(HttpHeaders.RetryAfter, "5")
+            call.respondProblem(
+                status = HttpStatusCode.ServiceUnavailable,
+                code = "RATE_LIMIT_STORE_UNAVAILABLE",
+                detail = "Rate limiting is temporarily unavailable",
             )
         }
 
         exception<RequestValidationException> { call, cause ->
             logger.warn { "Request validation failed" }
-            call.respond(
-                HttpStatusCode.BadRequest,
-                ErrorResponse(
-                    error = "VALIDATION_FAILED",
-                    message = "Request validation failed",
-                    details = cause.reasons,
-                ),
+            val validatedIssues =
+                (cause.value as? ValidatedRequest)
+                    ?.validateIssues()
+                    .orEmpty()
+            val fieldErrors =
+                if (validatedIssues.isNotEmpty()) {
+                    validatedIssues.map { issue ->
+                        ProblemFieldError(
+                            pointer = issue.pointer,
+                            code = issue.code,
+                            detail = issue.detail,
+                        )
+                    }
+                } else {
+                    cause.reasons.map { reason ->
+                        ProblemFieldError(
+                            pointer = "",
+                            code = ValidationCodes.INVALID_VALUE,
+                            detail = reason,
+                        )
+                    }
+                }
+            call.respondProblem(
+                status = HttpStatusCode.BadRequest,
+                code = "VALIDATION_FAILED",
+                detail = "Request validation failed",
+                errors = fieldErrors,
             )
         }
 
@@ -55,12 +115,10 @@ fun Application.configureStatusPages() {
             val method = request.local.method.value
             val path = request.path()
             logger.warn { "Request timed out: $method $path" }
-            call.respond(
-                HttpStatusCode.GatewayTimeout,
-                ErrorResponse(
-                    error = "REQUEST_TIMEOUT",
-                    message = "The server took too long to process this request",
-                ),
+            call.respondProblem(
+                status = HttpStatusCode.GatewayTimeout,
+                code = "REQUEST_TIMEOUT",
+                detail = "The server took too long to process this request",
             )
         }
 
@@ -68,12 +126,20 @@ fun Application.configureStatusPages() {
             call.respondPayloadTooLarge()
         }
 
+        exception<UnsupportedMediaTypeException> { call, _ ->
+            respondUnsupportedMediaType(call)
+        }
+
+        exception<CannotTransformContentToTypeException> { call, _ ->
+            respondUnsupportedMediaType(call)
+        }
+
         exception<BadRequestException> { call, cause ->
             respondRequestBodyFailure(
                 call = call,
                 cause = cause,
-                error = "MALFORMED_REQUEST",
-                message = "The request could not be understood",
+                code = "MALFORMED_REQUEST",
+                detail = "The request could not be understood",
                 logMessage = "Bad request",
             )
         }
@@ -82,8 +148,8 @@ fun Application.configureStatusPages() {
             respondRequestBodyFailure(
                 call = call,
                 cause = cause,
-                error = "INVALID_BODY",
-                message = "The request body is missing or malformed",
+                code = "INVALID_BODY",
+                detail = "The request body is missing or malformed",
                 logMessage = "Invalid request body",
             )
         }
@@ -91,13 +157,7 @@ fun Application.configureStatusPages() {
         exception<Throwable> { call, cause ->
             if (cause is CancellationException) throw cause
             logger.error(cause) { "Unhandled exception" }
-            call.respond(
-                HttpStatusCode.InternalServerError,
-                ErrorResponse(
-                    error = "INTERNAL_SERVER_ERROR",
-                    message = "An unexpected error occurred",
-                ),
-            )
+            call.respondInternalServerErrorProblem()
         }
     }
 }
@@ -107,28 +167,54 @@ private suspend fun respondRateLimited(
     status: HttpStatusCode,
 ) {
     if (call.response.headers[HttpHeaders.RetryAfter] != null) {
-        call.respond(
-            status,
-            ErrorResponse(
-                error = "RATE_LIMITED",
-                message = "Too many requests; try again later",
-            ),
+        appendIetfRateLimitHeaders(call)
+        call.respondProblem(
+            status = status,
+            code = "RATE_LIMITED",
+            detail = "Too many requests; try again later",
         )
     }
+}
+
+private suspend fun respondUnsupportedMediaType(call: ApplicationCall) {
+    when (call.request.httpMethod) {
+        HttpMethod.Post -> {
+            val acceptPost =
+                if (call.request.path().endsWith("/picture")) {
+                    "multipart/form-data"
+                } else {
+                    "application/json"
+                }
+            call.response.headers.append("Accept-Post", acceptPost)
+        }
+
+        HttpMethod.Patch -> {
+            call.response.headers.append("Accept-Patch", "application/json, application/merge-patch+json")
+        }
+
+        else -> {
+            Unit
+        }
+    }
+    call.respondProblem(
+        status = HttpStatusCode.UnsupportedMediaType,
+        code = "UNSUPPORTED_MEDIA_TYPE",
+        detail = "Unsupported Content-Type header",
+    )
 }
 
 private suspend fun respondRequestBodyFailure(
     call: ApplicationCall,
     cause: Throwable,
-    error: String,
-    message: String,
+    code: String,
+    detail: String,
     logMessage: String,
 ) {
     if (cause.containsPayloadTooLarge()) {
         call.respondPayloadTooLarge()
     } else {
         logger.warn { logMessage }
-        call.respond(HttpStatusCode.BadRequest, ErrorResponse(error = error, message = message))
+        call.respondProblem(status = HttpStatusCode.BadRequest, code = code, detail = detail)
     }
 }
 

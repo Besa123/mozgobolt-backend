@@ -21,6 +21,8 @@ data class ExternalServiceResiliencePolicies(
     val s3: ResiliencePolicy,
     /** Resilience policy shared by push delivery. */
     val push: ResiliencePolicy,
+    /** Resilience policy shared by PubNub sync-hint delivery and access-token grants. */
+    val pubNub: ResiliencePolicy,
 ) {
     /** Factory methods for the application's default outbound-service policies. */
     companion object {
@@ -32,6 +34,7 @@ data class ExternalServiceResiliencePolicies(
                 clamAv = createClamAvResiliencePolicy(),
                 s3 = createS3ResiliencePolicy(),
                 push = createPushResiliencePolicy(),
+                pubNub = createPubNubResiliencePolicy(),
             )
     }
 }

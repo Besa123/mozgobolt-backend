@@ -72,6 +72,7 @@ class CompanyServiceMembershipRemovalTest {
             fx.service.joinCompany(2, created.inviteCode).fold(onSuccess = {}, onError = { fail("$it") })
             val vehicle = fx.vehicleRepository.seed(created.id)
             val activeAssignment = fx.assignmentRepository.seedActive(vehicle.id, vendorUserId = 2)
+            val syncCountBeforeRemoval = fx.syncService.recorded.size
 
             fx.service.removeMember(adminUserId = 1, companyId = created.id, targetUserId = 2).fold(
                 onSuccess = {},
@@ -79,14 +80,15 @@ class CompanyServiceMembershipRemovalTest {
             )
 
             assertNull(fx.assignmentRepository.findActiveForVendor(2))
-            val removalChanges = fx.syncService.recorded.takeLast(2)
-            assertEquals(
-                listOf(SyncEntityType.VEHICLE_ASSIGNMENT, SyncEntityType.COMPANY_MEMBERSHIP),
-                removalChanges.map { it.entityType },
-            )
-            assertEquals(listOf(2, 2), removalChanges.map { it.userId })
-            assertEquals(listOf(SyncOperation.UPSERT, SyncOperation.DELETE), removalChanges.map { it.operation })
-            assertEquals(activeAssignment.id, removalChanges.first().entityId)
+            val removalChanges = fx.syncService.recorded.drop(syncCountBeforeRemoval)
+            val assignmentChanges = removalChanges.filter { it.entityType == SyncEntityType.VEHICLE_ASSIGNMENT }
+            assertEquals(setOf(1L, 2L), assignmentChanges.map { it.userId }.toSet())
+            assertEquals(setOf(activeAssignment.id), assignmentChanges.map { it.entityId }.toSet())
+            assertTrue(assignmentChanges.all { it.operation == SyncOperation.UPSERT })
+            val membershipChanges = removalChanges.filter { it.entityType == SyncEntityType.COMPANY_MEMBERSHIP }
+            assertEquals(setOf(1L, 2L), membershipChanges.map { it.userId }.toSet())
+            assertEquals(setOf(created.id), membershipChanges.map { it.entityId }.toSet())
+            assertTrue(membershipChanges.all { it.operation == SyncOperation.DELETE })
             // Ending the assignment clears the live map; the caller batches its sync event with
             // the membership tombstone in the same transaction.
             assertEquals(listOf(vehicle.id), fx.locationHub.markedOffline)
@@ -195,12 +197,22 @@ class CompanyServiceMembershipRemovalTest {
             val created = fx.service.createCompany(1, "FamilyFrost").fold(onSuccess = { it }, onError = { fail("$it") })
             fx.service.joinCompany(2, created.inviteCode).fold(onSuccess = {}, onError = { fail("$it") })
             val vehicle = fx.vehicleRepository.seed(created.id)
-            fx.assignmentRepository.seedActive(vehicle.id, vendorUserId = 2)
+            val assignment = fx.assignmentRepository.seedActive(vehicle.id, vendorUserId = 2)
+            val syncCountBeforeLeave = fx.syncService.recorded.size
 
             fx.service.leaveCompany(userId = 2, companyId = created.id).fold(onSuccess = {}, onError = { fail("$it") })
 
             assertNull(fx.assignmentRepository.findActiveForVendor(2))
             assertEquals(listOf(vehicle.id), fx.locationHub.markedOffline)
+            val leaveChanges = fx.syncService.recorded.drop(syncCountBeforeLeave)
+            val assignmentChanges = leaveChanges.filter { it.entityType == SyncEntityType.VEHICLE_ASSIGNMENT }
+            assertEquals(setOf(1L, 2L), assignmentChanges.map { it.userId }.toSet())
+            assertEquals(setOf(assignment.id), assignmentChanges.map { it.entityId }.toSet())
+            assertTrue(assignmentChanges.all { it.operation == SyncOperation.UPSERT })
+            val membershipChanges = leaveChanges.filter { it.entityType == SyncEntityType.COMPANY_MEMBERSHIP }
+            assertEquals(setOf(1L, 2L), membershipChanges.map { it.userId }.toSet())
+            assertEquals(setOf(created.id), membershipChanges.map { it.entityId }.toSet())
+            assertTrue(membershipChanges.all { it.operation == SyncOperation.DELETE })
         }
     }
 }

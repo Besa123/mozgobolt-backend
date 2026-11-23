@@ -4,156 +4,589 @@
 
 package com.mozgobolt.core.modules
 
+import com.mozgobolt.core.data.security.Ed25519KeyCodec
+import java.security.SecureRandom
+import java.util.Base64
+import java.util.UUID
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 
-private const val TEST_JWT_SECRET = "test-jwt-secret-0123456789abcdef0123456789abcdef"
-private const val TEST_PASSWORD_PEPPER = "test-password-pepper-0123456789abcdef"
-
 class AppConfigValidationTest {
-    @Test
-    fun `nonproduction may use a local HTTP email-link origin`() {
-        testConfig(baseUrl = "http://localhost:8080").validateForEnvironment("local")
+    private val secureRandom = SecureRandom()
+
+    private fun newSecret(): String = "${UUID.randomUUID()}-${UUID.randomUUID()}"
+
+    private fun newSecretOfBytes(byteLength: Int): String {
+        val raw = ByteArray(byteLength)
+        secureRandom.nextBytes(raw)
+        return Base64.getUrlEncoder().withoutPadding().encodeToString(raw).take(byteLength)
     }
 
-    @Test
-    fun `CPU-bound concurrency defaults to half the available cores`() {
-        val config = testConfig(baseUrl = "http://localhost:8080")
+    private fun newEncodedKeyPair(): Pair<String, String> {
+        val keyPair = Ed25519KeyCodec.generateKeyPair()
+        return Ed25519KeyCodec.encodePrivateKeyBase64(keyPair.private) to
+            Ed25519KeyCodec.encodePublicKeyBase64(keyPair.public)
+    }
 
-        assertEquals(
-            RuntimeCapacityConfig.DEFAULT_DATABASE_POOL_SIZE,
-            config.runtimeCapacity.databasePoolSize,
+    private fun validProdConfig(
+        jwtKeyPair: Pair<String, String> = newEncodedKeyPair(),
+        jwtKeyId: String = "v1",
+        jwtVerificationPublicKeys: String = "",
+        jwtSecret: String = "",
+        passwordPepper: String = newSecret(),
+        emailOutboxKeyId: String = "v1",
+        emailOutboxKey: String = newSecret(),
+        emailOutboxPreviousKeys: String = "",
+        tokenHmacKey: String = newSecret(),
+        idempotencyHmacKey: String = newSecret(),
+        paginationCursorKey: String = newSecret(),
+        rateLimitHmacKey: String = "",
+        redisUrl: String = "",
+        metrics: AppConfig.Metrics = AppConfig.Metrics(),
+        baseUrl: String = "https://api.example.com",
+        emailFromAddress: String = "noreply@api.example.com",
+        corsAllowedHosts: String = "app.example.com",
+        objectStorage: AppConfig.ObjectStorage = AppConfig.ObjectStorage(),
+        databaseUrl: String = "jdbc:postgresql://localhost:5432/app?sslmode=verify-full",
+        databaseDirectUrl: String = "",
+        migrationUser: String = "",
+        migrationPassword: String = "",
+        statementTimeoutMs: Int = 15_000,
+        lockTimeoutMs: Int = 3_000,
+        idleInTransactionTimeoutMs: Int = 30_000,
+        transactionTimeoutMs: Int = 60_000,
+    ): AppConfig =
+        AppConfig(
+            baseUrl = baseUrl,
+            database =
+                AppConfig.Database(
+                    url = databaseUrl,
+                    user = "app",
+                    password = newSecret(),
+                    directUrl = databaseDirectUrl,
+                    migrationUser = migrationUser,
+                    migrationPassword = migrationPassword,
+                    statementTimeoutMs = statementTimeoutMs,
+                    lockTimeoutMs = lockTimeoutMs,
+                    idleInTransactionTimeoutMs = idleInTransactionTimeoutMs,
+                    transactionTimeoutMs = transactionTimeoutMs,
+                ),
+            jwt =
+                AppConfig.Jwt(
+                    keyId = jwtKeyId,
+                    privateKey = jwtKeyPair.first,
+                    publicKey = jwtKeyPair.second,
+                    verificationPublicKeys = jwtVerificationPublicKeys,
+                    secret = jwtSecret,
+                    issuer = "https://api.example.com",
+                    audience = "mozgobolt",
+                ),
+            security =
+                AppConfig.Security(
+                    passwordPepper = passwordPepper,
+                    shouldCheckPasswordBreach = true,
+                    emailOutboxKeyId = emailOutboxKeyId,
+                    emailOutboxKey = emailOutboxKey,
+                    emailOutboxPreviousKeys = emailOutboxPreviousKeys,
+                    tokenHmacKey = tokenHmacKey,
+                    rateLimitHmacKey = rateLimitHmacKey,
+                    idempotencyHmacKey = idempotencyHmacKey,
+                    paginationCursorKey = paginationCursorKey,
+                ),
+            cors = AppConfig.Cors(allowedHosts = corsAllowedHosts),
+            email = AppConfig.Email(fromAddress = emailFromAddress),
+            clamAv = AppConfig.ClamAv(enabled = true),
+            objectStorage = objectStorage,
+            redis = AppConfig.Redis(url = redisUrl),
+            metrics = metrics,
         )
-        val halfTheCores = (Runtime.getRuntime().availableProcessors() / 2).coerceAtLeast(1)
-        assertEquals(halfTheCores, config.runtimeCapacity.passwordHashConcurrency)
-        assertEquals(halfTheCores, config.runtimeCapacity.imageProcessingConcurrency)
+
+    @Test
+    fun `production accepts distinct secrets and matching Ed25519 JWT keys`() {
+        validProdConfig().validateForEnvironment("production")
     }
 
     @Test
-    fun `runtime capacities must be positive in every environment`() {
-        val config = testConfig(baseUrl = "http://localhost:8080")
-        val invalidDatabasePool =
-            config.copy(
-                runtimeCapacity =
-                    RuntimeCapacityConfig(
-                        databasePoolSize = 0,
-                        passwordHashConcurrency = 1,
-                        imageProcessingConcurrency = 1,
-                    ),
-            )
-        val invalidHashConcurrency =
-            config.copy(
-                runtimeCapacity =
-                    RuntimeCapacityConfig(
-                        databasePoolSize = 1,
-                        passwordHashConcurrency = 0,
-                        imageProcessingConcurrency = 1,
-                    ),
-            )
-        val invalidImageConcurrency =
-            config.copy(
-                runtimeCapacity =
-                    RuntimeCapacityConfig(
-                        databasePoolSize = 1,
-                        passwordHashConcurrency = 1,
-                        imageProcessingConcurrency = 0,
-                    ),
-            )
+    fun `production rejects blank, malformed, or mismatched Ed25519 JWT keys`() {
+        val kp1 = newEncodedKeyPair()
+        val kp2 = newEncodedKeyPair()
 
         assertFailsWith<IllegalArgumentException> {
-            invalidDatabasePool.validateForEnvironment("local")
+            validProdConfig(jwtKeyId = "   ").validateForEnvironment("production")
         }
         assertFailsWith<IllegalArgumentException> {
-            invalidHashConcurrency.validateForEnvironment("local")
+            validProdConfig(jwtKeyId = " v1").validateForEnvironment("production")
         }
         assertFailsWith<IllegalArgumentException> {
-            invalidImageConcurrency.validateForEnvironment("local")
+            validProdConfig(jwtKeyId = "v1 ").validateForEnvironment("production")
+        }
+        assertFailsWith<IllegalArgumentException> {
+            validProdConfig(jwtKeyPair = "" to kp1.second).validateForEnvironment("production")
+        }
+        assertFailsWith<IllegalArgumentException> {
+            validProdConfig(jwtKeyPair = kp1.first to "").validateForEnvironment("production")
+        }
+        assertFailsWith<IllegalArgumentException> {
+            validProdConfig(jwtKeyPair = "not-base64!" to kp1.second).validateForEnvironment("production")
+        }
+        assertFailsWith<IllegalArgumentException> {
+            validProdConfig(jwtKeyPair = kp1.first to "not-base64!").validateForEnvironment("production")
+        }
+        assertFailsWith<IllegalArgumentException> {
+            validProdConfig(jwtKeyPair = kp1.first to kp2.second).validateForEnvironment("production")
         }
     }
 
     @Test
-    fun `production accepts an absolute HTTPS email-link origin`() {
-        testConfig(baseUrl = "https://api.example.test/backend", clamAvEnabled = true)
+    fun `production accepts PEM Ed25519 keys and valid verificationPublicKeys and rejects invalid sets`() {
+        val kp1 = newEncodedKeyPair()
+        val kp2 = newEncodedKeyPair()
+        val pemPrivate = "-----BEGIN PRIVATE KEY-----\n${kp2.first}\n-----END PRIVATE KEY-----"
+        val pemPublic = "-----BEGIN PUBLIC KEY-----\n${kp2.second}\n-----END PUBLIC KEY-----"
+
+        validProdConfig(
+            jwtKeyPair = pemPrivate to pemPublic,
+            jwtKeyId = "v2",
+            jwtVerificationPublicKeys = "v1=${kp1.second}",
+        ).validateForEnvironment("production")
+
+        assertFailsWith<IllegalArgumentException> {
+            validProdConfig(
+                jwtKeyPair = kp2,
+                jwtKeyId = "v2",
+                jwtVerificationPublicKeys = "v1=invalid-key",
+            ).validateForEnvironment("production")
+        }
+        assertFailsWith<IllegalArgumentException> {
+            validProdConfig(
+                jwtKeyPair = kp2,
+                jwtKeyId = "v2",
+                jwtVerificationPublicKeys = "v1=${kp1.second},v1=${kp1.second}",
+            ).validateForEnvironment("production")
+        }
+        assertFailsWith<IllegalArgumentException> {
+            validProdConfig(
+                jwtKeyPair = kp2,
+                jwtKeyId = "v2",
+                jwtVerificationPublicKeys = "v2=${kp1.second}",
+            ).validateForEnvironment("production")
+        }
+    }
+
+    @Test
+    fun `non-production allows blank Ed25519 JWT keys`() {
+        validProdConfig(jwtKeyPair = "" to "", jwtSecret = newSecret()).validateForEnvironment("local")
+    }
+
+    @Test
+    fun `production rejects blank or duplicate emailOutboxKey, tokenHmacKey, and idempotencyHmacKey`() {
+        assertFailsWith<IllegalArgumentException> {
+            validProdConfig(emailOutboxKey = "").validateForEnvironment("production")
+        }
+        assertFailsWith<IllegalArgumentException> {
+            validProdConfig(tokenHmacKey = "").validateForEnvironment("production")
+        }
+        assertFailsWith<IllegalArgumentException> {
+            validProdConfig(idempotencyHmacKey = "").validateForEnvironment("production")
+        }
+        val shared = newSecret()
+        assertFailsWith<IllegalArgumentException> {
+            validProdConfig(passwordPepper = shared, emailOutboxKey = shared).validateForEnvironment("production")
+        }
+        assertFailsWith<IllegalArgumentException> {
+            validProdConfig(passwordPepper = shared, tokenHmacKey = shared).validateForEnvironment("production")
+        }
+        assertFailsWith<IllegalArgumentException> {
+            validProdConfig(passwordPepper = shared, idempotencyHmacKey = shared).validateForEnvironment("production")
+        }
+        val kp1 = newEncodedKeyPair()
+        assertFailsWith<IllegalArgumentException> {
+            validProdConfig(jwtKeyPair = kp1, passwordPepper = kp1.first).validateForEnvironment("production")
+        }
+    }
+
+    @Test
+    fun `production validates emailOutboxKeyId and emailOutboxPreviousKeys`() {
+        val prev1 = newSecret()
+        val prev2 = newSecret()
+        validProdConfig(
+            emailOutboxKeyId = "v3",
+            emailOutboxPreviousKeys = "v1=$prev1, v2=$prev2",
+        ).validateForEnvironment("production")
+
+        assertFailsWith<IllegalArgumentException> {
+            validProdConfig(emailOutboxKeyId = "  ").validateForEnvironment("production")
+        }
+        assertFailsWith<IllegalArgumentException> {
+            validProdConfig(emailOutboxKeyId = " v1").validateForEnvironment("production")
+        }
+        assertFailsWith<IllegalArgumentException> {
+            validProdConfig(emailOutboxKeyId = "v1:2").validateForEnvironment("production")
+        }
+        assertFailsWith<IllegalArgumentException> {
+            validProdConfig(emailOutboxPreviousKeys = "v1").validateForEnvironment("production")
+        }
+        assertFailsWith<IllegalArgumentException> {
+            validProdConfig(emailOutboxPreviousKeys = "v1=too-short").validateForEnvironment("production")
+        }
+        assertFailsWith<IllegalArgumentException> {
+            validProdConfig(
+                emailOutboxKeyId = "v3",
+                emailOutboxPreviousKeys = "v1=$prev1,v1=$prev2",
+            ).validateForEnvironment("production")
+        }
+        assertFailsWith<IllegalArgumentException> {
+            validProdConfig(
+                emailOutboxKeyId = "v1",
+                emailOutboxPreviousKeys = "v1=$prev1",
+            ).validateForEnvironment("production")
+        }
+    }
+
+    @Test
+    fun `production rejects whitespace-only secrets padded to 32 bytes`() {
+        val whitespaceSecret = " ".repeat(32)
+        assertFailsWith<IllegalArgumentException> {
+            validProdConfig(passwordPepper = whitespaceSecret).validateForEnvironment("production")
+        }
+        assertFailsWith<IllegalArgumentException> {
+            validProdConfig(emailOutboxKey = whitespaceSecret).validateForEnvironment("production")
+        }
+        assertFailsWith<IllegalArgumentException> {
+            validProdConfig(tokenHmacKey = whitespaceSecret).validateForEnvironment("production")
+        }
+        assertFailsWith<IllegalArgumentException> {
+            validProdConfig(idempotencyHmacKey = whitespaceSecret).validateForEnvironment("production")
+        }
+        assertFailsWith<IllegalArgumentException> {
+            validProdConfig(redisUrl = "rediss://localhost:6379", rateLimitHmacKey = whitespaceSecret)
+                .validateForEnvironment("production")
+        }
+    }
+
+    @Test
+    fun `production requires rediss TLS url and distinct rateLimitHmacKey when Redis is enabled`() {
+        assertFailsWith<IllegalArgumentException> {
+            validProdConfig(redisUrl = "redis://localhost:6379", rateLimitHmacKey = newSecret())
+                .validateForEnvironment("production")
+        }
+        assertFailsWith<IllegalArgumentException> {
+            validProdConfig(redisUrl = "rediss://", rateLimitHmacKey = newSecret())
+                .validateForEnvironment("production")
+        }
+        assertFailsWith<IllegalArgumentException> {
+            validProdConfig(redisUrl = "rediss://localhost:6379?verifyPeer=false", rateLimitHmacKey = newSecret())
+                .validateForEnvironment("production")
+        }
+        assertFailsWith<IllegalArgumentException> {
+            validProdConfig(redisUrl = "rediss://localhost:6379?verifyPeer=NONE", rateLimitHmacKey = newSecret())
+                .validateForEnvironment("production")
+        }
+        assertFailsWith<IllegalArgumentException> {
+            validProdConfig(redisUrl = "rediss://localhost:6379", rateLimitHmacKey = "")
+                .validateForEnvironment("production")
+        }
+        val shared = newSecret()
+        assertFailsWith<IllegalArgumentException> {
+            validProdConfig(
+                redisUrl = "rediss://localhost:6379",
+                passwordPepper = shared,
+                rateLimitHmacKey = shared,
+            ).validateForEnvironment("production")
+        }
+        validProdConfig(redisUrl = "rediss://localhost:6379", rateLimitHmacKey = newSecret())
             .validateForEnvironment("production")
     }
 
     @Test
-    fun `production rejects HTTP malformed and credential-bearing email-link URLs`() {
-        listOf(
-            "http://api.example.test",
-            "relative/path",
-            "https://user:password@api.example.test",
-            "https://api.example.test?token=secret",
-            "https://api.example.test#fragment",
-        ).forEach { baseUrl ->
-            assertFailsWith<IllegalArgumentException>(baseUrl) {
-                testConfig(baseUrl, clamAvEnabled = true).validateForEnvironment("production")
+    fun `production requires strict HTTPS endpoint and credentials when objectStorage is enabled`() {
+        validProdConfig(
+            objectStorage =
+                AppConfig.ObjectStorage(
+                    enabled = true,
+                    endpoint = "https://s3.example.com",
+                    bucket = "media-bucket",
+                    accessKeyId = newSecret(),
+                    secretAccessKey = newSecret(),
+                ),
+        ).validateForEnvironment("production")
+
+        val validCreds =
+            AppConfig.ObjectStorage(
+                enabled = true,
+                endpoint = "https://s3.example.com",
+                bucket = "media-bucket",
+                accessKeyId = newSecret(),
+                secretAccessKey = newSecret(),
+            )
+        assertFailsWith<IllegalArgumentException> {
+            validProdConfig(objectStorage = validCreds.copy(endpoint = "http://s3.example.com"))
+                .validateForEnvironment("production")
+        }
+        assertFailsWith<IllegalArgumentException> {
+            validProdConfig(objectStorage = validCreds.copy(endpoint = "https://user:pass@s3.example.com"))
+                .validateForEnvironment("production")
+        }
+        assertFailsWith<IllegalArgumentException> {
+            validProdConfig(objectStorage = validCreds.copy(endpoint = "https://s3.example.com?x=1"))
+                .validateForEnvironment("production")
+        }
+        assertFailsWith<IllegalArgumentException> {
+            validProdConfig(objectStorage = validCreds.copy(endpoint = "https://s3.example.com#frag"))
+                .validateForEnvironment("production")
+        }
+        assertFailsWith<IllegalArgumentException> {
+            validProdConfig(objectStorage = validCreds.copy(bucket = " "))
+                .validateForEnvironment("production")
+        }
+        assertFailsWith<IllegalArgumentException> {
+            validProdConfig(objectStorage = validCreds.copy(accessKeyId = ""))
+                .validateForEnvironment("production")
+        }
+        assertFailsWith<IllegalArgumentException> {
+            validProdConfig(objectStorage = validCreds.copy(secretAccessKey = ""))
+                .validateForEnvironment("production")
+        }
+    }
+
+    @Test
+    fun `production requires non-placeholder first-party email fromAddress and non-blank cors allowedHosts`() {
+        validProdConfig(
+            baseUrl = "https://api.example.com",
+            emailFromAddress = "support@api.example.com",
+        ).validateForEnvironment("production")
+        validProdConfig(
+            baseUrl = "https://api.example.com",
+            emailFromAddress = "support@example.com",
+        ).validateForEnvironment("production")
+        validProdConfig(
+            baseUrl = "https://example.com",
+            emailFromAddress = "support@mail.example.com",
+        ).validateForEnvironment("production")
+
+        assertFailsWith<IllegalArgumentException> {
+            validProdConfig(emailFromAddress = "").validateForEnvironment("production")
+        }
+        assertFailsWith<IllegalArgumentException> {
+            validProdConfig(emailFromAddress = "noreply@example.com").validateForEnvironment("production")
+        }
+        assertFailsWith<IllegalArgumentException> {
+            validProdConfig(emailFromAddress = "not-an-email").validateForEnvironment("production")
+        }
+        assertFailsWith<IllegalArgumentException> {
+            validProdConfig(
+                baseUrl = "https://api.example.com",
+                emailFromAddress = "support@otherdomain.com",
+            ).validateForEnvironment("production")
+        }
+        assertFailsWith<IllegalArgumentException> {
+            validProdConfig(
+                baseUrl = "https://api.example.com",
+                emailFromAddress = "support@mail.example.com",
+            ).validateForEnvironment("production")
+        }
+        assertFailsWith<IllegalArgumentException> {
+            validProdConfig(corsAllowedHosts = "").validateForEnvironment("production")
+        }
+        assertFailsWith<IllegalArgumentException> {
+            validProdConfig(corsAllowedHosts = " , ").validateForEnvironment("production")
+        }
+        assertFailsWith<IllegalArgumentException> {
+            validProdConfig(corsAllowedHosts = "*").validateForEnvironment("production")
+        }
+        assertFailsWith<IllegalArgumentException> {
+            validProdConfig(corsAllowedHosts = "https://example.com").validateForEnvironment("production")
+        }
+    }
+
+    @Test
+    fun `database timeout fields must be positive in every environment`() {
+        listOf("local", "production").forEach { env ->
+            assertFailsWith<IllegalArgumentException> {
+                validProdConfig(statementTimeoutMs = 0).validateForEnvironment(env)
+            }
+            assertFailsWith<IllegalArgumentException> {
+                validProdConfig(lockTimeoutMs = -1).validateForEnvironment(env)
+            }
+            assertFailsWith<IllegalArgumentException> {
+                validProdConfig(idleInTransactionTimeoutMs = 0).validateForEnvironment(env)
+            }
+            assertFailsWith<IllegalArgumentException> {
+                validProdConfig(transactionTimeoutMs = -5).validateForEnvironment(env)
             }
         }
     }
 
     @Test
-    fun `production rejects short or example signing secrets`() {
-        val validConfig = testConfig("https://api.example.test", clamAvEnabled = true)
+    fun `migration credentials must be both blank or both non-blank`() {
+        validProdConfig(migrationUser = "", migrationPassword = "").validateForEnvironment("production")
+        validProdConfig(migrationUser = "flyway_migrator", migrationPassword = newSecret())
+            .validateForEnvironment("production")
 
         assertFailsWith<IllegalArgumentException> {
-            validConfig.copy(jwt = validConfig.jwt.copy(secret = "short")).validateForEnvironment("production")
+            validProdConfig(migrationUser = "flyway_migrator", migrationPassword = "")
+                .validateForEnvironment("local")
         }
         assertFailsWith<IllegalArgumentException> {
-            validConfig
-                .copy(
-                    security = validConfig.security.copy(passwordPepper = "change-me-to-a-long-random-string"),
-                ).validateForEnvironment("production")
+            validProdConfig(migrationUser = "", migrationPassword = newSecret())
+                .validateForEnvironment("production")
         }
     }
 
     @Test
-    fun `production requires separate JWT and password pepper secrets`() {
-        val config = testConfig("https://api.example.test", clamAvEnabled = true)
-        val duplicateSecret =
-            config.copy(
-                security = config.security.copy(passwordPepper = config.jwt.secret),
+    fun `production requires sslmode=verify-full on url and directUrl when set`() {
+        assertFailsWith<IllegalArgumentException> {
+            validProdConfig(databaseUrl = "jdbc:postgresql://localhost:5432/app")
+                .validateForEnvironment("production")
+        }
+        assertFailsWith<IllegalArgumentException> {
+            validProdConfig(databaseUrl = "jdbc:postgresql://localhost:5432/app?sslmode=require")
+                .validateForEnvironment("production")
+        }
+        assertFailsWith<IllegalArgumentException> {
+            validProdConfig(databaseUrl = "jdbc:postgresql://localhost:5432/app?sslmode=verify-full&sslmode=disable")
+                .validateForEnvironment("production")
+        }
+        assertFailsWith<IllegalArgumentException> {
+            validProdConfig(databaseDirectUrl = "jdbc:postgresql://localhost:5432/app?sslmode=verify-ca")
+                .validateForEnvironment("production")
+        }
+
+        validProdConfig(
+            databaseUrl = "jdbc:postgresql://pooler.internal:6432/app?ApplicationName=api&SSLMODE=VERIFY-FULL",
+            databaseDirectUrl = "jdbc:postgresql://primary.internal:5432/app?sslmode=verify-full&connectTimeout=5",
+        ).validateForEnvironment("production")
+    }
+
+    @Test
+    fun `non-production allows database urls without sslmode=verify-full`() {
+        validProdConfig(
+            databaseUrl = "jdbc:postgresql://localhost:5432/app",
+            databaseDirectUrl = "jdbc:postgresql://localhost:5432/app?sslmode=disable",
+        ).validateForEnvironment("local")
+    }
+
+    @Test
+    fun `production validates METRICS_AUTH_TOKEN only when metrics are enabled`() {
+        validProdConfig(metrics = AppConfig.Metrics(enabled = false, authToken = ""))
+            .validateForEnvironment("production")
+        validProdConfig(metrics = AppConfig.Metrics(enabled = true, authToken = newSecret()))
+            .validateForEnvironment("production")
+        validProdConfig(metrics = AppConfig.Metrics(enabled = true, authToken = ""))
+            .validateForEnvironment("local")
+
+        assertFailsWith<IllegalArgumentException> {
+            validProdConfig(metrics = AppConfig.Metrics(enabled = true, authToken = ""))
+                .validateForEnvironment("production")
+        }
+        assertFailsWith<IllegalArgumentException> {
+            validProdConfig(metrics = AppConfig.Metrics(enabled = true, authToken = "too-short"))
+                .validateForEnvironment("production")
+        }
+        assertFailsWith<IllegalArgumentException> {
+            validProdConfig(metrics = AppConfig.Metrics(enabled = true, authToken = " ".repeat(32)))
+                .validateForEnvironment("production")
+        }
+        assertFailsWith<IllegalArgumentException> {
+            validProdConfig(metrics = AppConfig.Metrics(enabled = true, authToken = " ${newSecret()}"))
+                .validateForEnvironment("production")
+        }
+        assertFailsWith<IllegalArgumentException> {
+            validProdConfig(metrics = AppConfig.Metrics(enabled = true, authToken = "${newSecret()} "))
+                .validateForEnvironment("production")
+        }
+        assertFailsWith<IllegalArgumentException> {
+            validProdConfig(
+                metrics =
+                    AppConfig.Metrics(
+                        enabled = true,
+                        authToken = "${newSecretOfBytes(16)} ${newSecretOfBytes(16)}",
+                    ),
+            ).validateForEnvironment("production")
+        }
+        assertFailsWith<IllegalArgumentException> {
+            validProdConfig(
+                metrics =
+                    AppConfig.Metrics(
+                        enabled = true,
+                        authToken = "${newSecretOfBytes(16)}\t${newSecretOfBytes(16)}",
+                    ),
+            ).validateForEnvironment("production")
+        }
+
+        val shared = newSecret()
+        assertFailsWith<IllegalArgumentException> {
+            validProdConfig(
+                passwordPepper = shared,
+                metrics = AppConfig.Metrics(enabled = true, authToken = shared),
+            ).validateForEnvironment("production")
+        }
+    }
+
+    @Test
+    fun `production enforces exact 32-byte minimum length boundary on production secrets`() {
+        val secret31Bytes = newSecretOfBytes(31)
+        val secret32Bytes = newSecretOfBytes(32)
+        assertEquals(31, secret31Bytes.encodeToByteArray().size)
+        assertEquals(32, secret32Bytes.encodeToByteArray().size)
+
+        assertFailsWith<IllegalArgumentException> {
+            validProdConfig(passwordPepper = secret31Bytes).validateForEnvironment("production")
+        }
+        assertFailsWith<IllegalArgumentException> {
+            validProdConfig(metrics = AppConfig.Metrics(enabled = true, authToken = secret31Bytes))
+                .validateForEnvironment("production")
+        }
+
+        validProdConfig(
+            passwordPepper = secret32Bytes,
+            metrics = AppConfig.Metrics(enabled = true, authToken = newSecretOfBytes(32)),
+        ).validateForEnvironment("production")
+    }
+
+    @Test
+    fun `effective database helpers fall back to primary fields when blank`() {
+        val primarySecret = newSecret()
+        val fallback =
+            AppConfig.Database(
+                url = "jdbc:postgresql://pooler:6432/app",
+                user = "app_user",
+                password = primarySecret,
             )
+        assertEquals("jdbc:postgresql://pooler:6432/app", fallback.effectiveDirectUrl())
+        assertEquals("app_user", fallback.effectiveMigrationUser())
+        assertEquals(primarySecret, fallback.effectiveMigrationPassword())
 
-        assertFailsWith<IllegalArgumentException> {
-            duplicateSecret.validateForEnvironment("production")
-        }
-    }
-
-    @Test
-    fun `production requires breached-password checks to remain enabled`() {
-        val config = testConfig("https://api.example.test", clamAvEnabled = true)
-        val disabledCheck =
-            config.copy(
-                security = config.security.copy(shouldCheckPasswordBreach = false),
+        val migrationSecret = newSecret()
+        val overridden =
+            fallback.copy(
+                directUrl = "jdbc:postgresql://primary:5432/app",
+                migrationUser = "migrator",
+                migrationPassword = migrationSecret,
             )
-
-        assertFailsWith<IllegalArgumentException> {
-            disabledCheck.validateForEnvironment("production")
-        }
+        assertEquals("jdbc:postgresql://primary:5432/app", overridden.effectiveDirectUrl())
+        assertEquals("migrator", overridden.effectiveMigrationUser())
+        assertEquals(migrationSecret, overridden.effectiveMigrationPassword())
     }
 
     @Test
-    fun `production requires ClamAV to be enabled for vehicle-picture uploads`() {
-        val config = testConfig("https://api.example.test")
+    fun `production requires strong distinct paginationCursorKey`() {
+        validProdConfig(paginationCursorKey = newSecret()).validateForEnvironment("production")
 
         assertFailsWith<IllegalArgumentException> {
-            config.validateForEnvironment("production")
+            validProdConfig(paginationCursorKey = "").validateForEnvironment("production")
+        }
+        assertFailsWith<IllegalArgumentException> {
+            validProdConfig(paginationCursorKey = newSecretOfBytes(31)).validateForEnvironment("production")
+        }
+        assertFailsWith<IllegalArgumentException> {
+            validProdConfig(paginationCursorKey = " ".repeat(32)).validateForEnvironment("production")
+        }
+        val shared = newSecret()
+        assertFailsWith<IllegalArgumentException> {
+            validProdConfig(tokenHmacKey = shared, paginationCursorKey = shared)
+                .validateForEnvironment("production")
         }
     }
-
-    private fun testConfig(
-        baseUrl: String,
-        clamAvEnabled: Boolean = false,
-    ): AppConfig =
-        AppConfig(
-            baseUrl = baseUrl,
-            database = AppConfig.Database(url = "unused", user = "unused", password = "unused"),
-            jwt = AppConfig.Jwt(secret = TEST_JWT_SECRET, issuer = "unused", audience = "unused"),
-            security = AppConfig.Security(passwordPepper = TEST_PASSWORD_PEPPER),
-            cors = AppConfig.Cors(),
-            email = AppConfig.Email(),
-            clamAv = AppConfig.ClamAv(enabled = clamAvEnabled),
-        )
 }

@@ -12,7 +12,6 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
-import java.time.Clock
 import kotlin.time.Duration
 import kotlin.time.Duration.Companion.hours
 
@@ -22,9 +21,14 @@ private val DEFAULT_PURGE_CHECK_INTERVAL = 1.hours
 class IdempotencyRetentionPurger(
     private val store: IdempotencyStore,
     private val backgroundScope: ApplicationBackgroundScope,
-    private val clock: Clock = Clock.systemUTC(),
     private val checkInterval: Duration = DEFAULT_PURGE_CHECK_INTERVAL,
 ) {
+    init {
+        require(checkInterval.isFinite() && checkInterval > Duration.ZERO) {
+            "Idempotency purge check interval must be finite and positive"
+        }
+    }
+
     private var job: Job? = null
 
     @Synchronized
@@ -51,5 +55,5 @@ class IdempotencyRetentionPurger(
         job = null
     }
 
-    suspend fun purge(): Int = store.purgeExpiredRecords(clock.instant())
+    suspend fun purge(): Int = store.purgeExpiredRecords()
 }

@@ -20,20 +20,20 @@ class SyncServiceLimitTest {
         val requestedLimits = mutableListOf<Int>()
 
         override suspend fun record(
-            userId: Int,
+            userId: Long,
             entityType: SyncEntityType,
-            entityId: Int,
+            entityId: Long,
             operation: SyncOperation,
             originDeviceId: String?,
         ): SyncEvent = error("not exercised")
 
         override suspend fun findSince(
-            userId: Int,
+            userId: Long,
             cursor: Long,
             limit: Int,
         ): SyncPage {
             requestedLimits += limit
-            return SyncPage(events = emptyList(), nextCursor = cursor)
+            return SyncPage(events = emptyList(), nextCursor = cursor, hasMore = false)
         }
     }
 

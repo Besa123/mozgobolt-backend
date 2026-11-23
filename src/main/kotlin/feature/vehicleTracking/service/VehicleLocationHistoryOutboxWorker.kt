@@ -1,0 +1,327 @@
+/*
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+package com.mozgobolt.feature.vehicleTracking.service
+
+import com.mozgobolt.core.database.TransactionSavepointFailure
+import com.mozgobolt.core.database.TransactionalRunner
+import com.mozgobolt.core.utility.ApplicationBackgroundScope
+import com.mozgobolt.core.utility.functions.runSuspendCatching
+import com.mozgobolt.feature.vehicleTracking.domain.NoOpVehicleLocationPartitionManager
+import com.mozgobolt.feature.vehicleTracking.domain.NoOpVehicleTrackingMetrics
+import com.mozgobolt.feature.vehicleTracking.domain.PendingOutboxTimestamps
+import com.mozgobolt.feature.vehicleTracking.domain.VehicleLocationHistoryOutboxPoint
+import com.mozgobolt.feature.vehicleTracking.domain.VehicleLocationHistoryOutboxRepository
+import com.mozgobolt.feature.vehicleTracking.domain.VehicleLocationPartitionManager
+import com.mozgobolt.feature.vehicleTracking.domain.VehicleLocationRepository
+import com.mozgobolt.feature.vehicleTracking.domain.VehicleTrackingMetrics
+import io.github.oshai.kotlinlogging.KotlinLogging
+import kotlinx.coroutines.CoroutineName
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
+import org.jetbrains.exposed.v1.exceptions.ExposedSQLException
+import java.sql.SQLException
+import java.time.DayOfWeek
+import java.time.Instant
+import java.time.ZoneOffset
+import java.time.temporal.TemporalAdjusters
+import kotlin.time.Duration
+import kotlin.time.Duration.Companion.milliseconds
+import kotlin.time.Duration.Companion.seconds
+import kotlin.time.TimeSource
+import java.time.Duration as JavaDuration
+
+private val logger = KotlinLogging.logger {}
+private val DEFAULT_POLL_INTERVAL = 250.milliseconds
+private val DEFAULT_LAG_SAMPLE_INTERVAL = 15.seconds
+private const val DEFAULT_BATCH_SIZE = 1_000
+private const val MAX_RETRY_EXPONENT = 8
+private const val MAX_RETRY_DELAY_SECONDS = 300L
+private const val MAX_FAILURE_TYPE_LENGTH = 100
+private const val PG_CHECK_VIOLATION_SQL_STATE = "23514"
+private const val MISSING_PARTITION_ERROR_FRAGMENT = "no partition of relation"
+private const val MILLIS_PER_SECOND = 1_000.0
+
+/**
+ * Copies durable staged telemetry into `vehicle_locations`. Each claimed batch and its history
+ * writes share one PostgreSQL transaction; a process crash releases its row locks and leaves the
+ * outbox points available for another app instance.
+ */
+class VehicleLocationHistoryOutboxWorker(
+    private val outbox: VehicleLocationHistoryOutboxRepository,
+    private val repository: VehicleLocationRepository,
+    private val tx: TransactionalRunner,
+    private val backgroundScope: ApplicationBackgroundScope,
+    private val pollInterval: Duration = DEFAULT_POLL_INTERVAL,
+    private val batchSize: Int = DEFAULT_BATCH_SIZE,
+    private val metrics: VehicleTrackingMetrics = NoOpVehicleTrackingMetrics,
+    private val partitionManager: VehicleLocationPartitionManager = NoOpVehicleLocationPartitionManager,
+    private val lagSampleInterval: Duration = DEFAULT_LAG_SAMPLE_INTERVAL,
+) {
+    private data class FlushSummary(
+        val persistedPoints: Int = 0,
+        val skippedPoints: Int = 0,
+        val retryingPoints: Int = 0,
+        val failedPoints: Int = 0,
+        val missingPartitionAnchors: Set<Instant> = emptySet(),
+    ) {
+        operator fun plus(other: FlushSummary) =
+            FlushSummary(
+                persistedPoints = persistedPoints + other.persistedPoints,
+                skippedPoints = skippedPoints + other.skippedPoints,
+                retryingPoints = retryingPoints + other.retryingPoints,
+                failedPoints = failedPoints + other.failedPoints,
+                missingPartitionAnchors = missingPartitionAnchors + other.missingPartitionAnchors,
+            )
+    }
+
+    private data class FlushResult(
+        val claimedPoints: Int,
+        val summary: FlushSummary,
+        val elapsedNanos: Long,
+    )
+
+    private data class ClaimedBatch(
+        val pointCount: Int,
+        val summary: FlushSummary,
+    )
+
+    private var job: Job? = null
+    private val wakeups = Channel<Unit>(Channel.CONFLATED)
+    private var lastLagSampleAt: TimeSource.Monotonic.ValueTimeMark? = null
+
+    init {
+        require(pollInterval.isFinite() && pollInterval > Duration.ZERO) {
+            "History outbox poll interval must be finite and positive"
+        }
+        require(batchSize > 0) { "History outbox batch size must be positive" }
+        require(lagSampleInterval.isFinite() && !lagSampleInterval.isNegative()) {
+            "History outbox lag sample interval must be finite and non-negative"
+        }
+    }
+
+    @Synchronized
+    fun start() {
+        if (job?.isActive == true) return
+
+        job =
+            backgroundScope.launch(CoroutineName("vehicle-location-history-outbox-worker")) {
+                while (isActive) {
+                    runSuspendCatching { processBatchOnce() }
+                        .foldSuspend(
+                            onSuccess = { claimedPoints ->
+                                if (claimedPoints == null) awaitWork()
+                            },
+                            onError = { failure ->
+                                logger.warn {
+                                    "Vehicle location history outbox poll failed " +
+                                        "(${failure.javaClass.simpleName}); retrying"
+                                }
+                                awaitWork()
+                            },
+                        )
+                }
+            }
+    }
+
+    @Synchronized
+    fun stop() {
+        job?.cancel()
+        job = null
+    }
+
+    fun wake() {
+        wakeups.trySend(Unit)
+    }
+
+    internal suspend fun processBatchOnce(): Int? {
+        val startedAt = TimeSource.Monotonic.markNow()
+        val claimedBatch =
+            tx.transactional {
+                val now = outbox.currentDatabaseTime()
+                val points = outbox.claimBatch(now = now, limit = batchSize)
+                if (points.isEmpty()) {
+                    null
+                } else {
+                    ClaimedBatch(
+                        pointCount = points.size,
+                        summary = persistClaimedPoints(points, now),
+                    )
+                }
+            }
+        sampleOutboxLagIfDue()
+        if (claimedBatch == null) return null
+
+        val result =
+            FlushResult(
+                claimedPoints = claimedBatch.pointCount,
+                summary = claimedBatch.summary,
+                elapsedNanos = startedAt.elapsedNow().inWholeNanoseconds,
+            )
+        ensureMissingPartitionsOutsideTransaction(claimedBatch.summary.missingPartitionAnchors)
+        recordResult(result)
+        return result.claimedPoints
+    }
+
+    private suspend fun persistClaimedPoints(
+        points: List<VehicleLocationHistoryOutboxPoint>,
+        databaseNow: Instant,
+    ): FlushSummary {
+        val result =
+            runSuspendCatching {
+                tx.savepoint {
+                    repository.insertAllForCurrentReferences(points.map(VehicleLocationHistoryOutboxPoint::update))
+                }
+            }
+
+        return result.foldSuspend(
+            onSuccess = { skippedPoints ->
+                val deleted = outbox.deleteProcessed(points.map(VehicleLocationHistoryOutboxPoint::id))
+                check(deleted == points.size) { "Claimed history outbox points changed before completion" }
+                FlushSummary(persistedPoints = points.size - skippedPoints, skippedPoints = skippedPoints)
+            },
+            onError = { failure ->
+                if (failure is TransactionSavepointFailure) throw failure
+                if (failure !is SQLException && failure !is ExposedSQLException) throw failure
+
+                val failureType = failure.javaClass.simpleName.take(MAX_FAILURE_TYPE_LENGTH)
+                when {
+                    failure.isPermanentRowFailure() && points.size > 1 -> {
+                        val midpoint = points.size / 2
+                        persistClaimedPoints(points.subList(0, midpoint), databaseNow) +
+                            persistClaimedPoints(points.subList(midpoint, points.size), databaseNow)
+                    }
+
+                    failure.isPermanentRowFailure() -> {
+                        val failedPoint = points.single()
+                        check(outbox.markFailed(failedPoint.id, databaseNow, failureType)) {
+                            "Claimed history outbox point changed before it was marked failed"
+                        }
+                        FlushSummary(failedPoints = 1)
+                    }
+
+                    else -> {
+                        val maxAttemptCount = points.maxOf(VehicleLocationHistoryOutboxPoint::attemptCount)
+                        val nextAttemptAt = databaseNow.plusSeconds(retryDelaySeconds(maxAttemptCount))
+                        val scheduled =
+                            outbox.scheduleRetry(
+                                ids = points.map(VehicleLocationHistoryOutboxPoint::id),
+                                nextAttemptAt = nextAttemptAt,
+                                failureType = failureType,
+                            )
+                        check(scheduled == points.size) {
+                            "Claimed history outbox points changed before retry scheduling"
+                        }
+                        val missingAnchors =
+                            if (failure.isMissingPartitionFailure()) {
+                                points.map { point -> utcIsoWeekStart(point.update.receivedAt) }.toSet()
+                            } else {
+                                emptySet()
+                            }
+                        FlushSummary(
+                            retryingPoints = points.size,
+                            missingPartitionAnchors = missingAnchors,
+                        )
+                    }
+                }
+            },
+        )
+    }
+
+    private fun recordResult(result: FlushResult) {
+        metrics.recordHistoryBatchFlush(
+            persistedPoints = result.summary.persistedPoints,
+            elapsedNanos = result.elapsedNanos,
+        )
+        if (result.summary.retryingPoints > 0) metrics.recordHistoryBatchRetry()
+        if (result.summary.skippedPoints > 0) {
+            metrics.recordHistoryPointsSkipped(result.summary.skippedPoints)
+            logger.warn { "Skipped ${result.summary.skippedPoints} stale vehicle-location history point(s)" }
+        }
+        if (result.summary.failedPoints > 0) {
+            metrics.recordHistoryOutboxPointsFailed(result.summary.failedPoints)
+            logger.error { "Permanently failed to persist ${result.summary.failedPoints} vehicle-location point(s)" }
+        }
+    }
+
+    private fun retryDelaySeconds(attemptCount: Int): Long {
+        val exponent = attemptCount.coerceIn(0, MAX_RETRY_EXPONENT)
+        return (1L shl exponent).coerceAtMost(MAX_RETRY_DELAY_SECONDS)
+    }
+
+    private suspend fun awaitWork() {
+        withTimeoutOrNull(pollInterval) { wakeups.receive() }
+    }
+
+    private suspend fun ensureMissingPartitionsOutsideTransaction(anchors: Set<Instant>) {
+        if (anchors.isEmpty()) return
+        anchors.forEach { anchor ->
+            runSuspendCatching { partitionManager.ensurePartitions(anchor = anchor) }
+                .onError { failure ->
+                    logger.warn(failure) {
+                        "Failed to provision missing vehicle_locations partition for anchor $anchor"
+                    }
+                }
+        }
+    }
+
+    private fun utcIsoWeekStart(instant: Instant): Instant =
+        instant
+            .atZone(ZoneOffset.UTC)
+            .toLocalDate()
+            .with(TemporalAdjusters.previousOrSame(DayOfWeek.MONDAY))
+            .atStartOfDay(ZoneOffset.UTC)
+            .toInstant()
+
+    private fun Throwable.isMissingPartitionFailure(): Boolean =
+        generateSequence(this) { it.cause }
+            .filterIsInstance<SQLException>()
+            .any { sqlException ->
+                sqlException.sqlState == PG_CHECK_VIOLATION_SQL_STATE &&
+                    sqlException.message?.contains(MISSING_PARTITION_ERROR_FRAGMENT, ignoreCase = true) == true
+            }
+
+    private suspend fun sampleOutboxLagIfDue() {
+        val lastSample = lastLagSampleAt
+        if (lastSample != null && lastSample.elapsedNow() < lagSampleInterval) return
+        val (now, oldest) =
+            tx.transactional {
+                outbox.currentDatabaseTime() to outbox.findOldestPendingTimestamps()
+            }
+        lastLagSampleAt = TimeSource.Monotonic.markNow()
+        recordOutboxLag(now, oldest)
+    }
+
+    private fun recordOutboxLag(
+        now: Instant,
+        oldest: PendingOutboxTimestamps?,
+    ) {
+        if (oldest == null) {
+            metrics.updateHistoryOutboxLag(
+                processingLagSeconds = 0.0,
+                eventTimeLagSeconds = 0.0,
+            )
+            return
+        }
+        val processingLagSeconds =
+            JavaDuration.between(oldest.oldestCreatedAt, now).toMillis().coerceAtLeast(0L) / MILLIS_PER_SECOND
+        val eventTimeLagSeconds =
+            JavaDuration.between(oldest.oldestRecordedAt, now).toMillis().coerceAtLeast(0L) / MILLIS_PER_SECOND
+        metrics.updateHistoryOutboxLag(
+            processingLagSeconds = processingLagSeconds,
+            eventTimeLagSeconds = eventTimeLagSeconds,
+        )
+    }
+
+    private fun Throwable.isPermanentRowFailure(): Boolean =
+        !isMissingPartitionFailure() &&
+            generateSequence(this) { it.cause }
+                .filterIsInstance<SQLException>()
+                .any { sqlException ->
+                    sqlException.sqlState?.startsWith("22") == true || sqlException.sqlState?.startsWith("23") == true
+                }
+}

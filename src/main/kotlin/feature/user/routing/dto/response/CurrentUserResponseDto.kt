@@ -9,7 +9,7 @@ import kotlinx.serialization.Serializable
 
 @Serializable
 data class CurrentUserResponseDto(
-    val id: String,
+    val id: Long,
     val email: String,
     val name: String,
     val role: String,
@@ -19,7 +19,7 @@ data class CurrentUserResponseDto(
 
 fun CurrentUserProfile.toCurrentUserResponseDto() =
     CurrentUserResponseDto(
-        id = id.toString(),
+        id = id,
         email = email,
         name = name,
         role = role.name,

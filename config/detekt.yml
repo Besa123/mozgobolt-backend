@@ -219,7 +219,6 @@ coroutines:
   SuspendFunWithCoroutineScopeReceiver:
     active: true
     excludes:
-      - '**/feature/user/routing/RoleGuard.kt'
       - '**/test/**'
   SuspendFunWithFlowReturnType:
     active: true

@@ -7,42 +7,49 @@ package com.mozgobolt.feature.vehicleTracking.routing
 import com.mozgobolt.core.data.idempotency.IdempotencyStore
 import com.mozgobolt.core.data.idempotency.IdempotentResult
 import com.mozgobolt.core.data.idempotency.idempotent
-import com.mozgobolt.core.data.idempotency.idempotentResult
 import com.mozgobolt.core.domain.security.AccessTokenSessionValidator
 import com.mozgobolt.core.modules.plugin.BodyLimit
 import com.mozgobolt.core.modules.plugin.RequestTimeout
 import com.mozgobolt.core.modules.plugin.SSE_EVENT_RECONNECT
 import com.mozgobolt.core.modules.plugin.SSE_HEARTBEAT_PERIOD
+import com.mozgobolt.core.modules.plugin.SseConnectionLimiter
+import com.mozgobolt.core.modules.plugin.defaultSseRetryMillis
+import com.mozgobolt.core.modules.plugin.enforceSseConnectionLimit
 import com.mozgobolt.core.modules.plugin.runSseCollectionWithReconnectWarning
 import com.mozgobolt.core.modules.plugin.validatedPost
-import com.mozgobolt.core.routing.dto.response.ErrorResponse
+import com.mozgobolt.core.routing.dto.response.ProblemJson
+import com.mozgobolt.core.routing.dto.response.idempotentProblem
+import com.mozgobolt.core.routing.dto.response.problemDetails
 import com.mozgobolt.core.utility.functions.collectWhileAccessSessionActive
+import com.mozgobolt.core.utility.functions.currentJwtExpiresAtOrNull
 import com.mozgobolt.core.utility.functions.currentTokenFamilyIdOrNull
 import com.mozgobolt.core.utility.functions.currentUserIdOrNull
 import com.mozgobolt.core.utility.functions.protectedApi
-import com.mozgobolt.core.utility.functions.remainingJwtValidityOrNull
 import com.mozgobolt.core.utility.functions.respondUnauthorized
-import com.mozgobolt.feature.user.domain.model.UserRole
-import com.mozgobolt.feature.user.routing.requireRole
+import com.mozgobolt.feature.user.routing.buyerOnly
+import com.mozgobolt.feature.user.routing.requireVerifiedBuyerEmail
+import com.mozgobolt.feature.user.routing.vendorOnly
 import com.mozgobolt.feature.vehicleTracking.domain.NearbyLocationFeed
 import com.mozgobolt.feature.vehicleTracking.domain.VehicleLocationHub
 import com.mozgobolt.feature.vehicleTracking.domain.VehicleTrackingService
 import com.mozgobolt.feature.vehicleTracking.domain.model.TelemetryError
-import com.mozgobolt.feature.vehicleTracking.domain.model.TelemetryPoint
+import com.mozgobolt.feature.vehicleTracking.domain.model.VehicleLiveChange
 import com.mozgobolt.feature.vehicleTracking.domain.model.VehicleLiveEvent
+import com.mozgobolt.feature.vehicleTracking.domain.model.VehicleLiveEventBatch
 import com.mozgobolt.feature.vehicleTracking.domain.model.VehicleLocationUpdate
 import com.mozgobolt.feature.vehicleTracking.routing.dto.request.TelemetryBatchRequestDto
-import com.mozgobolt.feature.vehicleTracking.routing.dto.response.VehicleOfflineResponseDto
+import com.mozgobolt.feature.vehicleTracking.routing.dto.response.VehicleLocationBatchResponseDto
+import com.mozgobolt.feature.vehicleTracking.routing.dto.response.VehicleLocationResponseDto
 import com.mozgobolt.feature.vehicleTracking.routing.dto.response.toResponseDto
 import io.ktor.http.HttpStatusCode
-import io.ktor.server.application.ApplicationCallPipeline
-import io.ktor.server.response.respond
+import io.ktor.server.request.path
 import io.ktor.server.routing.Route
-import io.ktor.server.routing.intercept
 import io.ktor.server.routing.route
 import io.ktor.server.sse.heartbeat
 import io.ktor.server.sse.sse
 import io.ktor.sse.ServerSentEvent
+import kotlinx.coroutines.flow.onEach
+import kotlinx.coroutines.flow.takeWhile
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
@@ -51,8 +58,8 @@ import kotlin.time.Duration
 
 const val VEHICLE_TRACKING_LIVE_PATH = "/vehicle-tracking/live"
 
-private const val SSE_EVENT_LOCATION = "location"
-private const val SSE_EVENT_OFFLINE = "offline"
+private const val SSE_EVENT_SNAPSHOT = "snapshot"
+private const val SSE_EVENT_UPDATES = "updates"
 private const val SSE_EVENT_ERROR = "error"
 
 private const val QUERY_PARAM_SCOPE = "scope"
@@ -67,10 +74,21 @@ fun Route.vehicleTrackingRoutes(
     hub: VehicleLocationHub,
     accessTokenSessionValidator: AccessTokenSessionValidator,
     idempotencyStore: IdempotencyStore,
+    isUserEmailVerified: suspend (Long) -> Boolean,
+    sseLimiter: SseConnectionLimiter = SseConnectionLimiter(),
 ) {
     protectedApi {
-        vehicleTrackingTelemetryRoute(vehicleTrackingService, idempotencyStore)
-        vehicleTrackingLiveRoute(hub, accessTokenSessionValidator)
+        vendorOnly {
+            vehicleTrackingTelemetryRoute(vehicleTrackingService, idempotencyStore)
+        }
+        buyerOnly {
+            requireVerifiedBuyerEmail(
+                isUserEmailVerified = isUserEmailVerified,
+                message = "Verify your email address before subscribing to the live map",
+            ) {
+                vehicleTrackingLiveRoute(hub, accessTokenSessionValidator, sseLimiter)
+            }
+        }
     }
 }
 
@@ -83,23 +101,16 @@ private fun Route.vehicleTrackingTelemetryRoute(
         BodyLimit.MEDIUM,
         RequestTimeout.STANDARD,
     ) { request ->
-        if (!requireRole(UserRole.VENDOR)) return@validatedPost
         val userId = call.currentUserIdOrNull() ?: return@validatedPost call.respondUnauthorized()
+        val sessionFamilyId = call.currentTokenFamilyIdOrNull() ?: return@validatedPost call.respondUnauthorized()
 
-        val points =
-            request.points.map { point ->
-                TelemetryPoint(
-                    latitude = point.latitude,
-                    longitude = point.longitude,
-                    recordedAt = Instant.parse(point.recordedAt),
-                )
-            }
+        val points = request.points.map { it.toDomain() }
 
         idempotent(
             idempotencyStore,
-            requestFingerprint = "$userId:${Json.encodeToString(request)}",
+            requestFingerprint = "$userId:$sessionFamilyId:${Json.encodeToString(request)}",
         ) {
-            vehicleTrackingService.prepareTelemetry(userId, points).fold(
+            vehicleTrackingService.prepareTelemetry(userId, sessionFamilyId, points).fold(
                 onSuccess = { plan ->
                     IdempotentResult(
                         statusCode = HttpStatusCode.Accepted,
@@ -108,9 +119,9 @@ private fun Route.vehicleTrackingTelemetryRoute(
                     )
                 },
                 onError = { error ->
-                    idempotentResult(
+                    idempotentProblem(
                         statusCode = error.toHttpStatusCode(),
-                        body = ErrorResponse(error = error.name),
+                        code = error.name,
                         shouldCacheResponse = false,
                     )
                 },
@@ -119,29 +130,58 @@ private fun Route.vehicleTrackingTelemetryRoute(
     }
 }
 
-@Suppress("DEPRECATION") // Reject before the SSE handler commits a 200 response.
 private fun Route.vehicleTrackingLiveRoute(
     hub: VehicleLocationHub,
     accessTokenSessionValidator: AccessTokenSessionValidator,
+    sseLimiter: SseConnectionLimiter,
 ) {
     route(VEHICLE_TRACKING_LIVE_PATH) {
-        intercept(ApplicationCallPipeline.Call) {
-            if (!context.requireRole(UserRole.BUYER)) finish()
-        }
+        enforceSseConnectionLimit(sseLimiter)
 
         sse {
             val userId = call.currentUserIdOrNull() ?: return@sse
             val familyId = call.currentTokenFamilyIdOrNull() ?: return@sse
-            val remainingTokenValidity = call.remainingJwtValidityOrNull() ?: return@sse
-            if (remainingTokenValidity <= Duration.ZERO) return@sse
+            val accessTokenExpiresAt = call.currentJwtExpiresAtOrNull() ?: return@sse
+            val remainingTokenValidity =
+                accessTokenSessionValidator.remainingValidity(
+                    userId = userId,
+                    familyId = familyId,
+                    expiresAt = accessTokenExpiresAt,
+                ) ?: return@sse
 
-            suspend fun sendLocation(update: VehicleLocationUpdate) {
-                send(ServerSentEvent(data = Json.encodeToString(update.toResponseDto()), event = SSE_EVENT_LOCATION))
+            suspend fun sendSnapshot(updates: List<VehicleLocationUpdate>) {
+                val batch =
+                    VehicleLocationBatchResponseDto(
+                        positions = updates.map(VehicleLocationUpdate::toResponseDto),
+                        offlineVehicleIds = emptyList(),
+                    )
+                send(
+                    ServerSentEvent(
+                        data = Json.encodeToString(batch),
+                        event = SSE_EVENT_SNAPSHOT,
+                        retry = defaultSseRetryMillis(),
+                    ),
+                )
             }
 
-            suspend fun sendOffline(vehicleId: Int) {
-                val offline = VehicleOfflineResponseDto(vehicleId)
-                send(ServerSentEvent(data = Json.encodeToString(offline), event = SSE_EVENT_OFFLINE))
+            suspend fun sendUpdates(events: List<VehicleLiveChange>) {
+                if (events.isEmpty()) return
+
+                val positions = mutableListOf<VehicleLocationResponseDto>()
+                val offlineVehicleIds = mutableListOf<Long>()
+                events.forEach { event ->
+                    when (event) {
+                        is VehicleLiveEvent.Position -> positions += event.update.toResponseDto()
+                        is VehicleLiveEvent.Offline -> offlineVehicleIds += event.vehicleId
+                    }
+                }
+
+                val batch =
+                    VehicleLocationBatchResponseDto(
+                        positions = positions,
+                        offlineVehicleIds = offlineVehicleIds,
+                    )
+                send(ServerSentEvent(data = Json.encodeToString(batch), event = SSE_EVENT_UPDATES))
             }
 
             val liveRequest =
@@ -152,48 +192,50 @@ private fun Route.vehicleTrackingLiveRoute(
                     radiusKm = call.request.queryParameters[QUERY_PARAM_RADIUS_KM],
                 )
             if (liveRequest is LiveRequest.Invalid) {
-                val error = ErrorResponse(error = ERROR_CODE_INVALID_REQUEST, message = liveRequest.reason)
-                send(ServerSentEvent(event = SSE_EVENT_ERROR, data = Json.encodeToString(error)))
+                val problem =
+                    problemDetails(
+                        status = HttpStatusCode.BadRequest,
+                        code = ERROR_CODE_INVALID_REQUEST,
+                        detail = liveRequest.reason,
+                        instance = call.request.path(),
+                    )
+                send(ServerSentEvent(event = SSE_EVENT_ERROR, data = ProblemJson.encodeToString(problem)))
                 return@sse
             }
             val nearbyRequest = liveRequest as LiveRequest.Nearby
 
             val feed = hub.openNearby(nearbyRequest.latitude, nearbyRequest.longitude, nearbyRequest.radiusKm)
-            try {
+            feed.use { openedFeed ->
                 heartbeat { period = SSE_HEARTBEAT_PERIOD }
-                feed.snapshot.forEach { update -> sendLocation(update) }
+                sendSnapshot(openedFeed.snapshot)
 
                 collectVehicleTrackingLiveEvents(
-                    feed = feed,
-                    session = AccessTokenSession(userId, familyId),
+                    feed = openedFeed,
+                    session = AccessTokenSession(userId, familyId, accessTokenExpiresAt),
                     remainingTokenValidity = remainingTokenValidity,
                     accessTokenSessionValidator = accessTokenSessionValidator,
                     sink =
                         LiveEventSink(
                             sendReconnectEvent = { send(ServerSentEvent(event = SSE_EVENT_RECONNECT)) },
-                            sendLocation = ::sendLocation,
-                            sendOffline = ::sendOffline,
+                            sendUpdates = ::sendUpdates,
                         ),
                 )
-            } finally {
-                feed.close()
             }
         }
     }
 }
 
-/** Which user and JWT session family a live connection belongs to, for the revocation recheck. */
+/** Which user, token family, and expiry a live connection must revalidate. */
 private data class AccessTokenSession(
-    val userId: Int,
+    val userId: Long,
     val familyId: String,
+    val expiresAt: Instant,
 )
 
-/** The three ways this route's collection loop talks back to the client, bundled to keep the
- * surrounding function's parameter list from growing with every event kind this route emits. */
+/** The outbound SSE actions used by the live collection loop. */
 private data class LiveEventSink(
     val sendReconnectEvent: suspend () -> Unit,
-    val sendLocation: suspend (VehicleLocationUpdate) -> Unit,
-    val sendOffline: suspend (Int) -> Unit,
+    val sendUpdates: suspend (List<VehicleLiveChange>) -> Unit,
 )
 
 private suspend fun collectVehicleTrackingLiveEvents(
@@ -205,21 +247,31 @@ private suspend fun collectVehicleTrackingLiveEvents(
 ) {
     withTimeoutOrNull(remainingTokenValidity) {
         runSseCollectionWithReconnectWarning(remainingTokenValidity, sink.sendReconnectEvent) {
-            feed.events.collectWhileAccessSessionActive(
+            val outgoingBatches =
+                feed.eventBatches
+                    .onEach { batch -> sink.send(batch) }
+                    .takeWhile { batch -> batch !is VehicleLiveEventBatch.ResyncRequired }
+            // SSE writes run upstream; this collector keeps checking the token session.
+            outgoingBatches.collectWhileAccessSessionActive(
                 userId = session.userId,
                 familyId = session.familyId,
+                accessTokenExpiresAt = session.expiresAt,
                 validator = accessTokenSessionValidator,
-            ) { event ->
-                when (event) {
-                    is VehicleLiveEvent.Position -> sink.sendLocation(event.update)
-                    is VehicleLiveEvent.Offline -> sink.sendOffline(event.vehicleId)
-                }
-            }
+                action = {},
+            )
         }
+    }
+}
+
+private suspend fun LiveEventSink.send(batch: VehicleLiveEventBatch) {
+    when (batch) {
+        is VehicleLiveEventBatch.Changes -> sendUpdates(batch.events)
+        VehicleLiveEventBatch.ResyncRequired -> sendReconnectEvent()
     }
 }
 
 private fun TelemetryError.toHttpStatusCode() =
     when (this) {
         TelemetryError.NOT_LINKED_TO_VEHICLE -> HttpStatusCode.Conflict
+        TelemetryError.SHIFT_OWNED_BY_ANOTHER_SESSION -> HttpStatusCode.Conflict
     }

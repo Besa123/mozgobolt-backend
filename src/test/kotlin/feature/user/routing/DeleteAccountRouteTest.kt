@@ -73,7 +73,7 @@ class DeleteAccountRouteTest {
                 }
 
             assertEquals(HttpStatusCode.Conflict, response.status)
-            assertEquals("LAST_COMPANY_ADMIN", response.errorBody().error)
+            assertEquals("LAST_COMPANY_ADMIN", response.errorBody().code)
         }
 
     @Test

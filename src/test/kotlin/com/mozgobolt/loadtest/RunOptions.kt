@@ -141,10 +141,17 @@ internal data class RunOptions(
         require(truckInterval.isFinite() && truckInterval > Duration.ZERO) {
             "--truck-interval-seconds must be finite and positive"
         }
+        val intervalNanos = truckInterval.inWholeNanoseconds
+        require(intervalNanos > 0) { "--truck-interval-seconds is below the supported clock resolution" }
+        require(profile.batchesPerInterval > 0) {
+            "The profile must schedule at least one batch per truck interval"
+        }
         require(pointsPerBatch in 1..spec.maxPointsPerBatch) {
             "--points-per-batch must be between 1 and ${spec.maxPointsPerBatch}"
         }
-        require(truckInterval / pointsPerBatch >= MIN_SAMPLE_SPACING) {
+        val requestIntervalNanos = intervalNanos / profile.batchesPerInterval
+        val sampleCountPerInterval = pointsPerBatch.toLong() * profile.batchesPerInterval
+        require(intervalNanos / sampleCountPerInterval >= MIN_SAMPLE_SPACING.inWholeNanoseconds) {
             "Telemetry samples must be at least $MIN_SAMPLE_SPACING apart"
         }
         require(radiusKm > 0 && radiusKm <= spec.maxRadiusKm) {
@@ -155,10 +162,11 @@ internal data class RunOptions(
         }
 
         val durationNanos = duration.inWholeNanoseconds
-        val intervalNanos = truckInterval.inWholeNanoseconds
-        require(intervalNanos > 0) { "--truck-interval-seconds is below the supported clock resolution" }
-        val estimatedBatches = durationNanos / intervalNanos + 1
-        val estimatedPoints = trucks.toLong() * estimatedBatches * pointsPerBatch
+        val estimatedRequests = durationNanos / requestIntervalNanos + 1
+        val estimatedPoints =
+            trucks.toLong() *
+                estimatedRequests *
+                pointsPerBatch
         require(estimatedPoints <= MAX_TELEMETRY_POINTS_PER_RUN) {
             "This run would generate up to $estimatedPoints telemetry points; limit is $MAX_TELEMETRY_POINTS_PER_RUN"
         }

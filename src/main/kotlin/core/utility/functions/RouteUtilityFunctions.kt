@@ -11,7 +11,7 @@ import com.mozgobolt.core.domain.security.AuthConstants.CLAIM_TOKEN_FAMILY_ID
 import com.mozgobolt.core.domain.security.AuthConstants.PROTECT_ENDPOINT_JWT
 import com.mozgobolt.core.modules.plugin.API_LIMIT
 import com.mozgobolt.core.modules.plugin.AUTH_LIMIT
-import com.mozgobolt.core.routing.dto.response.ErrorResponse
+import com.mozgobolt.core.routing.dto.response.respondProblem
 import io.ktor.http.HttpStatusCode
 import io.ktor.server.application.ApplicationCall
 import io.ktor.server.auth.authenticate
@@ -20,10 +20,8 @@ import io.ktor.server.auth.principal
 import io.ktor.server.plugins.ratelimit.RateLimitName
 import io.ktor.server.plugins.ratelimit.rateLimit
 import io.ktor.server.request.header
-import io.ktor.server.response.respond
 import io.ktor.server.routing.Route
-import kotlin.time.Duration
-import kotlin.time.Duration.Companion.milliseconds
+import java.time.Instant
 
 /** HTTP header carrying the device installation identifier. */
 const val DEVICE_ID_HEADER = "X-Device-Id"
@@ -32,12 +30,12 @@ private const val MAX_DEVICE_ID_LENGTH = 300
 /** Responds with the project's standard machine-readable authentication error envelope. */
 @Suppress("SuspendFunWithCoroutineScopeReceiver")
 suspend fun ApplicationCall.respondUnauthorized() {
-    respond(HttpStatusCode.Unauthorized, ErrorResponse(error = "UNAUTHORIZED"))
+    respondProblem(status = HttpStatusCode.Unauthorized, code = "UNAUTHORIZED")
 }
 
 /** Returns the authenticated user's identifier from the JWT principal. */
-fun ApplicationCall.currentUserIdOrNull(): Int? =
-    principal<JWTPrincipal>()?.run { payload.getClaim(AuthConstants.CLAIM_USER_ID)?.asInt() }
+fun ApplicationCall.currentUserIdOrNull(): Long? =
+    principal<JWTPrincipal>()?.run { payload.getClaim(AuthConstants.CLAIM_USER_ID)?.asLong() }
 
 /** Returns the authenticated refresh-token family identifier, if present. */
 fun ApplicationCall.currentTokenFamilyIdOrNull(): String? =
@@ -45,21 +43,34 @@ fun ApplicationCall.currentTokenFamilyIdOrNull(): String? =
         payload.getClaim(CLAIM_TOKEN_FAMILY_ID).asString()?.takeIf(String::isNotBlank)
     }
 
+/** Returns the authenticated JWT's expiry, if present. */
+fun ApplicationCall.currentJwtExpiresAtOrNull(): Instant? = principal<JWTPrincipal>()?.expiresAt?.toInstant()
+
 /** Returns the authenticated user's role claim, if present. */
 fun ApplicationCall.currentUserRoleOrNull(): String? =
     principal<JWTPrincipal>()?.run { payload.getClaim(AuthConstants.CLAIM_USER_ROLE)?.asString() }
 
-/** Returns the remaining validity of the authenticated JWT, if it has an expiry. */
-fun ApplicationCall.remainingJwtValidityOrNull(): Duration? =
-    principal<JWTPrincipal>()?.run {
-        expiresAt?.run { (toInstant().toEpochMilli() - System.currentTimeMillis()).milliseconds }
-    }
+/** Result of parsing and validating the `X-Device-Id` request header. */
+sealed interface DeviceIdHeaderResult {
+    data class Valid(
+        val value: String?,
+    ) : DeviceIdHeaderResult
 
-/** Returns a trimmed, bounded device identifier from the request header. */
-fun ApplicationCall.currentDeviceIdOrNull(): String? =
-    request.header(DEVICE_ID_HEADER)?.run {
-        trim().take(MAX_DEVICE_ID_LENGTH).takeIf { it.isNotEmpty() }
+    data object Invalid : DeviceIdHeaderResult
+}
+
+/** Validates and normalizes an optional raw `X-Device-Id` header value. */
+fun parseDeviceIdValue(raw: String?): DeviceIdHeaderResult {
+    val trimmed = raw?.trim(' ', '\t').orEmpty()
+    return when {
+        trimmed.isEmpty() -> DeviceIdHeaderResult.Valid(null)
+        trimmed.length > MAX_DEVICE_ID_LENGTH || trimmed.any { it.isISOControl() } -> DeviceIdHeaderResult.Invalid
+        else -> DeviceIdHeaderResult.Valid(trimmed)
     }
+}
+
+/** Validates and normalizes the optional `X-Device-Id` header. */
+fun ApplicationCall.parseDeviceIdHeader(): DeviceIdHeaderResult = parseDeviceIdValue(request.header(DEVICE_ID_HEADER))
 
 /** Installs JWT authentication and the named API rate limit around [build]. */
 fun Route.protectedApi(

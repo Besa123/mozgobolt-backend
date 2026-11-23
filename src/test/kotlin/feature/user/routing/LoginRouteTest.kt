@@ -43,11 +43,11 @@ class LoginRouteTest {
             val response = postJson(AuthPaths.LOGIN, """{"email":"user@example.com","password":"wrong"}""")
 
             assertEquals(HttpStatusCode.Unauthorized, response.status)
-            assertEquals("INVALID_CREDENTIALS", response.errorBody().error)
+            assertEquals("INVALID_CREDENTIALS", response.errorBody().code)
         }
 
     @Test
-    fun `a locked account returns 429`() =
+    fun `a locked account returns uniform 401 INVALID_CREDENTIALS`() =
         testApplication {
             configureTestEnvironment()
             val userService = FakeUserService().apply { signInResult = AppResult.Error(LoginError.ACCOUNT_LOCKED) }
@@ -55,8 +55,8 @@ class LoginRouteTest {
 
             val response = postJson(AuthPaths.LOGIN, VALID_BODY)
 
-            assertEquals(HttpStatusCode.TooManyRequests, response.status)
-            assertEquals("ACCOUNT_LOCKED", response.errorBody().error)
+            assertEquals(HttpStatusCode.Unauthorized, response.status)
+            assertEquals("INVALID_CREDENTIALS", response.errorBody().code)
         }
 
     @Test
@@ -69,7 +69,7 @@ class LoginRouteTest {
             val response = postJson(AuthPaths.LOGIN, """{"email":"user@example.com","password":""}""")
 
             assertEquals(HttpStatusCode.BadRequest, response.status)
-            assertEquals("VALIDATION_FAILED", response.errorBody().error)
+            assertEquals("VALIDATION_FAILED", response.errorBody().code)
         }
 
     @Test

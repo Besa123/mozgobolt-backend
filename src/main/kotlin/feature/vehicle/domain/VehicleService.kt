@@ -5,35 +5,42 @@
 package com.mozgobolt.feature.vehicle.domain
 
 import com.mozgobolt.core.domain.AppResult
+import com.mozgobolt.core.domain.pagination.DEFAULT_MAX_PAGE_SIZE
+import com.mozgobolt.core.domain.pagination.IdKeysetCursor
+import com.mozgobolt.core.domain.pagination.PageResult
 import com.mozgobolt.feature.vehicle.domain.model.Vehicle
 import com.mozgobolt.feature.vehicle.domain.model.VehicleError
+import com.mozgobolt.feature.vehicle.domain.model.VehiclePicture
+import com.mozgobolt.feature.vehicle.domain.model.VehicleUpdate
+import java.nio.file.Path
 
 /** Vehicle-management use cases with company authorization enforced by the service layer. */
 interface VehicleService {
     /** Creates a vehicle for a company managed by the caller. */
     suspend fun createVehicle(
-        adminUserId: Int,
-        companyId: Int,
+        adminUserId: Long,
+        companyId: Long,
         label: String,
         licensePlate: String,
         pictureUrl: String? = null,
     ): AppResult<Vehicle, VehicleError>
 
-    /** Updates a vehicle's details and picture URL. */
+    /** Updates a vehicle's details and picture URL when its version matches [expectedVersion]. */
     suspend fun updateVehicle(
-        adminUserId: Int,
-        companyId: Int,
-        vehicleId: Int,
-        licensePlate: String,
-        pictureUrl: String?,
-        clearPictureUrl: Boolean = false,
+        adminUserId: Long,
+        companyId: Long,
+        vehicleId: Long,
+        update: VehicleUpdate,
+        expectedVersion: Long,
     ): AppResult<Vehicle, VehicleError>
 
-    /** Lists the vehicles belonging to a company visible to the caller. */
+    /** Lists a keyset-paginated slice of vehicles belonging to a company visible to the caller. */
     suspend fun listCompanyVehicles(
-        userId: Int,
-        companyId: Int,
-    ): AppResult<List<Vehicle>, VehicleError>
+        userId: Long,
+        companyId: Long,
+        maxPageSize: Int = DEFAULT_MAX_PAGE_SIZE,
+        cursor: IdKeysetCursor? = null,
+    ): AppResult<PageResult<Vehicle>, VehicleError>
 
     /**
      * Unlike [listCompanyVehicles], deliberately not membership-gated — any authenticated user
@@ -41,7 +48,16 @@ interface VehicleService {
      * company's own members. An archived vehicle is treated as not found, same as one belonging
      * to a different company.
      */
-    suspend fun findVehicle(vehicleId: Int): AppResult<Vehicle, VehicleError>
+    suspend fun findVehicle(vehicleId: Long): AppResult<Vehicle, VehicleError>
+
+    /**
+     * Viewer-scoped lookup: company members can always view their own company's non-archived
+     * vehicles; non-members can only view vehicles currently sharing their location publicly.
+     */
+    suspend fun findVehicleForViewer(
+        viewerUserId: Long,
+        vehicleId: Long,
+    ): AppResult<Vehicle, VehicleError> = findVehicle(vehicleId)
 
     /**
      * Soft-deletes (archives) a vehicle rather than removing its row — its driving history
@@ -51,24 +67,34 @@ interface VehicleService {
      * no-op success, not an error.
      */
     suspend fun archiveVehicle(
-        adminUserId: Int,
-        companyId: Int,
-        vehicleId: Int,
+        adminUserId: Long,
+        companyId: Long,
+        vehicleId: Long,
     ): AppResult<Unit, VehicleError>
 
     /**
-     * Scans, sanitizes (re-encodes to a bounded-size JPEG), and stores [rawBytes] under a
+     * Scans, sanitizes (re-encodes to a bounded-size JPEG), and stores [file] under a
      * versioned private key. The active key is committed with [Vehicle.pictureUrl] so failed or
      * concurrent uploads cannot overwrite the currently served image. Old objects are deleted
      * best-effort after commit.
      */
     suspend fun uploadVehiclePicture(
-        adminUserId: Int,
-        companyId: Int,
-        vehicleId: Int,
-        rawBytes: ByteArray,
+        adminUserId: Long,
+        companyId: Long,
+        vehicleId: Long,
+        file: Path,
     ): AppResult<Vehicle, VehicleError>
 
     /** The raw bytes behind [Vehicle.pictureUrl] when it points at this backend's own serving route. */
-    suspend fun getVehiclePicture(vehicleId: Int): AppResult<ByteArray, VehicleError>
+    suspend fun getVehiclePicture(vehicleId: Long): AppResult<ByteArray, VehicleError>
+
+    /** Viewer-scoped picture lookup matching [findVehicleForViewer] visibility rules. */
+    suspend fun getVehiclePictureForViewer(
+        viewerUserId: Long,
+        vehicleId: Long,
+    ): AppResult<VehiclePicture, VehicleError> =
+        getVehiclePicture(vehicleId).fold(
+            onSuccess = { bytes -> AppResult.Success(VehiclePicture(bytes = bytes, version = 1L)) },
+            onError = { error -> AppResult.Error(error) },
+        )
 }

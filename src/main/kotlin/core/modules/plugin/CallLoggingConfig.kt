@@ -38,7 +38,7 @@ fun Application.configureCallLogging() {
 
         mdc("userId") { call ->
             call.principal<JWTPrincipal>()?.let { principal ->
-                val userId = principal.payload.getClaim(CLAIM_USER_ID).asInt()
+                val userId = principal.payload.getClaim(CLAIM_USER_ID).asLong()
                 userId?.toString()
             }
         }

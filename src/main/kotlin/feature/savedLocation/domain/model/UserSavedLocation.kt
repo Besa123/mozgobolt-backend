@@ -7,8 +7,8 @@ package com.mozgobolt.feature.savedLocation.domain.model
 import java.time.Instant
 
 data class UserSavedLocation(
-    val id: Int,
-    val userId: Int,
+    val id: Long,
+    val userId: Long,
     val label: String,
     val latitude: Double,
     val longitude: Double,

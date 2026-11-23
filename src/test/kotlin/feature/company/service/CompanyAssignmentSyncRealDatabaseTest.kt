@@ -10,18 +10,25 @@ import com.mozgobolt.feature.company.data.repository.CompanyRepositoryI
 import com.mozgobolt.feature.company.domain.CompanyRepository
 import com.mozgobolt.feature.company.withRealCompanyDatabase
 import com.mozgobolt.feature.companyFavorite.data.repository.CompanyFavoriteRepositoryI
+import com.mozgobolt.feature.sync.data.repository.SyncRepositoryI
+import com.mozgobolt.feature.sync.domain.model.SyncChange
 import com.mozgobolt.feature.sync.domain.model.SyncEntityType
 import com.mozgobolt.feature.sync.domain.model.SyncOperation
 import com.mozgobolt.feature.sync.routing.FakeSyncService
+import com.mozgobolt.feature.sync.service.SyncServiceI
 import com.mozgobolt.feature.vehicle.data.repository.VehicleRepositoryI
 import com.mozgobolt.feature.vehicleAssignment.data.repository.VehicleAssignmentRepositoryI
+import com.mozgobolt.feature.vehicleAssignment.domain.model.VehicleAssignmentError
 import com.mozgobolt.feature.vehicleAssignment.service.VehicleAssignmentServiceI
+import com.mozgobolt.feature.vehicleAssignment.testSessionFamilyId
 import com.mozgobolt.feature.vehicleTracking.NoOpVehicleLocationHub
+import com.mozgobolt.feature.vehicleAssignment.link
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.withTimeoutOrNull
 import java.time.Instant
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.test.Test
@@ -30,10 +37,10 @@ import kotlin.test.assertNull
 
 class CompanyAssignmentSyncRealDatabaseTest {
     private data class AssignmentRaceSetup(
-        val companyToDeleteId: Int,
-        val oldVehicleId: Int,
-        val newVehicleId: Int,
-        val oldAssignmentId: Int,
+        val companyToDeleteId: Long,
+        val oldVehicleId: Long,
+        val newVehicleId: Long,
+        val oldAssignmentId: Long,
     )
 
     private data class AssignmentRaceServices(
@@ -95,7 +102,109 @@ class CompanyAssignmentSyncRealDatabaseTest {
                 harness.syncService.recorded.filter {
                     it.entityType == SyncEntityType.VEHICLE_ASSIGNMENT && it.operation == SyncOperation.DELETE
                 }
-            assertEquals(listOf(2 to assignmentId), assignmentDeleteEvents.map { it.userId to it.entityId })
+            assertEquals(listOf(2L to assignmentId), assignmentDeleteEvents.map { it.userId to it.entityId })
+        }
+    }
+
+    @Test
+    fun `company deletion records vehicle tombstones for active and archived vehicles`() {
+        skipIfNoDocker()
+
+        withRealCompanyDatabase { harness ->
+            val companyRepository = CompanyRepositoryI()
+            val vehicleRepository = VehicleRepositoryI()
+            val syncService =
+                SyncServiceI(
+                    syncRepository = SyncRepositoryI(),
+                    tx = harness.tx,
+                )
+            val assignmentService =
+                VehicleAssignmentServiceI(
+                    vehicleAssignmentRepository = VehicleAssignmentRepositoryI(),
+                    companyRepository = companyRepository,
+                    vehicleRepository = vehicleRepository,
+                    membershipRepository = harness.membershipRepository,
+                    syncService = syncService,
+                    hub = NoOpVehicleLocationHub(),
+                    tx = harness.tx,
+                )
+            val companyService =
+                CompanyServiceI(
+                    companyRepository = companyRepository,
+                    membershipRepository = harness.membershipRepository,
+                    companyFavoriteRepository = CompanyFavoriteRepositoryI(),
+                    vehicleRepository = vehicleRepository,
+                    vehicleAssignmentService = assignmentService,
+                    syncService = syncService,
+                    tx = harness.tx,
+                )
+            val company =
+                companyService.createCompany(creatorUserId = 1, name = "Vehicle Tombstone Company").fold(
+                    onSuccess = { it },
+                    onError = { error("setup failed: $it") },
+                )
+            companyService.joinCompany(userId = 2, inviteCode = company.inviteCode).fold(
+                onSuccess = {},
+                onError = { error("setup failed: $it") },
+            )
+            val (activeVehicleId, archivedVehicleId) =
+                harness.tx.transactional {
+                    val activeVehicle =
+                        checkNotNull(
+                            vehicleRepository.create(
+                                companyId = company.id,
+                                label = "Active vehicle",
+                                licensePlate = "SYNC-ACTIVE",
+                            ),
+                        )
+                    val archivedVehicle =
+                        checkNotNull(
+                            vehicleRepository.create(
+                                companyId = company.id,
+                                label = "Archived vehicle",
+                                licensePlate = "SYNC-ARCHIVED",
+                            ),
+                        )
+                    check(vehicleRepository.archive(archivedVehicle.id))
+                    syncService.recordChanges(
+                        listOf(activeVehicle.id, archivedVehicle.id).flatMap { vehicleId ->
+                            SyncChange.forUsers(
+                                userIds = listOf(1L, 2L),
+                                entityType = SyncEntityType.VEHICLE,
+                                entityId = vehicleId,
+                                operation = SyncOperation.UPSERT,
+                            )
+                        },
+                    )
+                    activeVehicle.id to archivedVehicle.id
+                }
+
+            companyService.deleteCompany(adminUserId = 1, companyId = company.id).fold(
+                onSuccess = {},
+                onError = { error("delete failed: $it") },
+            )
+
+            assertNull(harness.tx.transactional { vehicleRepository.findById(activeVehicleId) })
+            assertNull(harness.tx.transactional { vehicleRepository.findById(archivedVehicleId) })
+            val vehicleEvents =
+                listOf(1L, 2L).flatMap { userId ->
+                    syncService.changesSince(userId, cursor = 0, limit = null).events
+                        .filter { it.entityType == SyncEntityType.VEHICLE }
+                        .map { Triple(userId, it.entityId, it.operation) }
+                }
+            assertEquals(
+                setOf(
+                    Triple(1L, activeVehicleId, SyncOperation.UPSERT),
+                    Triple(1L, archivedVehicleId, SyncOperation.UPSERT),
+                    Triple(2L, activeVehicleId, SyncOperation.UPSERT),
+                    Triple(2L, archivedVehicleId, SyncOperation.UPSERT),
+                    Triple(1L, activeVehicleId, SyncOperation.DELETE),
+                    Triple(1L, archivedVehicleId, SyncOperation.DELETE),
+                    Triple(2L, activeVehicleId, SyncOperation.DELETE),
+                    Triple(2L, archivedVehicleId, SyncOperation.DELETE),
+                ),
+                vehicleEvents.toSet(),
+            )
         }
     }
 
@@ -124,18 +233,28 @@ class CompanyAssignmentSyncRealDatabaseTest {
                     }
                 withTimeout(5_000) { deleteLockAcquired.await() }
 
+                val link =
+                    async(Dispatchers.IO) {
+                        services.assignmentService.link(
+                            vendorUserId = 1,
+                            vehicleId = setup.newVehicleId,
+                            shareLocationWithCustomers = false,
+                            expectedCurrentAssignmentId = setup.oldAssignmentId,
+                        )
+                    }
                 try {
-                    val link =
-                        async(Dispatchers.IO) {
-                            services.assignmentService.link(vendorUserId = 1, vehicleId = setup.newVehicleId)
-                        }
-                    withTimeout(5_000) { link.await() }.fold(
-                        onSuccess = {},
-                        onError = { error("link to the surviving company failed: $it") },
+                    assertNull(
+                        withTimeoutOrNull(250) { link.await() },
+                        "link must wait for the old company lock before comparing its expected assignment",
                     )
                 } finally {
                     allowDeletionToContinue.complete(Unit)
                 }
+
+                withTimeout(5_000) { link.await() }.fold(
+                    onSuccess = { error("link must not replace an assignment deleted with its company") },
+                    onError = { assertEquals(VehicleAssignmentError.STALE_ASSIGNMENT, it) },
+                )
 
                 deletion.await().fold(onSuccess = {}, onError = { error("company delete failed: $it") })
             }
@@ -143,20 +262,15 @@ class CompanyAssignmentSyncRealDatabaseTest {
             val oldAssignmentOperations =
                 services.syncService.recorded
                     .filter {
-                        it.userId == 1 &&
+                        it.userId == 1L &&
                             it.entityType == SyncEntityType.VEHICLE_ASSIGNMENT &&
                             it.entityId == setup.oldAssignmentId
                     }.map { it.operation }
             assertEquals(
-                listOf(SyncOperation.UPSERT, SyncOperation.DELETE),
+                listOf(SyncOperation.DELETE),
                 oldAssignmentOperations,
             )
-            assertEquals(
-                setup.newVehicleId,
-                harness.tx.transactional {
-                    VehicleAssignmentRepositoryI().findActiveForVendor(1)?.vehicleId
-                },
-            )
+            assertNull(harness.tx.transactional { VehicleAssignmentRepositoryI().findActiveForVendor(1) })
             assertNull(harness.tx.transactional { VehicleRepositoryI().findById(setup.oldVehicleId) })
             assertEquals(
                 0L,
@@ -200,6 +314,8 @@ class CompanyAssignmentSyncRealDatabaseTest {
                         oldVehicle.id,
                         vendorUserId = 1,
                         startedAt = Instant.now(),
+                        locationSharingConsentedAt = null,
+                        sessionFamilyId = testSessionFamilyId(1),
                     ),
                 )
             AssignmentRaceSetup(companyToDelete.id, oldVehicle.id, newVehicle.id, assignment.id)
@@ -211,11 +327,12 @@ class CompanyAssignmentSyncRealDatabaseTest {
         companyRepository: BlockingCompanyRepository,
     ): AssignmentRaceServices {
         val syncService = FakeSyncService()
+        val vehicleRepository = VehicleRepositoryI()
         val assignmentService =
             VehicleAssignmentServiceI(
                 vehicleAssignmentRepository = VehicleAssignmentRepositoryI(),
                 companyRepository = companyRepository,
-                vehicleRepository = VehicleRepositoryI(),
+                vehicleRepository = vehicleRepository,
                 membershipRepository = harness.membershipRepository,
                 syncService = syncService,
                 hub = NoOpVehicleLocationHub(),
@@ -226,6 +343,7 @@ class CompanyAssignmentSyncRealDatabaseTest {
                 companyRepository = companyRepository,
                 membershipRepository = harness.membershipRepository,
                 companyFavoriteRepository = CompanyFavoriteRepositoryI(),
+                vehicleRepository = vehicleRepository,
                 vehicleAssignmentService = assignmentService,
                 syncService = syncService,
                 tx = harness.tx,
@@ -236,7 +354,7 @@ class CompanyAssignmentSyncRealDatabaseTest {
 
     private class BlockingCompanyRepository(
         private val delegate: com.mozgobolt.feature.company.domain.CompanyRepository,
-        private val blockedCompanyId: Int,
+        private val blockedCompanyId: Long,
         private val lockAcquired: CompletableDeferred<Unit>,
         private val releaseLock: CompletableDeferred<Unit>,
     ) : com.mozgobolt.feature.company.domain.CompanyRepository by delegate {
@@ -244,7 +362,7 @@ class CompanyAssignmentSyncRealDatabaseTest {
             java.util.concurrent.atomic
                 .AtomicBoolean(true)
 
-        override suspend fun findByIdForUpdate(companyId: Int) =
+        override suspend fun findByIdForUpdate(companyId: Long) =
             delegate.findByIdForUpdate(companyId).also { company ->
                 if (companyId == blockedCompanyId && firstLock.compareAndSet(true, false)) {
                     lockAcquired.complete(Unit)

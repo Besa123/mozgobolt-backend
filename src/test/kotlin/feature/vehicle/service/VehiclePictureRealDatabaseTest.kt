@@ -18,8 +18,7 @@ import com.mozgobolt.feature.company.data.repository.CompanyRepositoryI
 import com.mozgobolt.feature.company.domain.model.CompanyConstraints
 import com.mozgobolt.feature.company.domain.model.CompanyRole
 import com.mozgobolt.feature.sync.domain.SyncService
-import com.mozgobolt.feature.sync.domain.model.SyncEntityType
-import com.mozgobolt.feature.sync.domain.model.SyncOperation
+import com.mozgobolt.feature.sync.domain.model.SyncChange
 import com.mozgobolt.feature.sync.routing.FakeSyncService
 import com.mozgobolt.feature.vehicle.data.repository.VehicleRepositoryI
 import kotlinx.coroutines.CompletableDeferred
@@ -27,6 +26,8 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.withTimeout
+import java.nio.file.Files
+import java.nio.file.Path
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.test.Test
@@ -60,10 +61,10 @@ class VehiclePictureRealDatabaseTest {
     }
 
     private class PassThroughImageSanitizer : ImageSanitizer {
-        override suspend fun sanitize(rawBytes: ByteArray): AppResult<SanitizedImage, ImageSanitizationError> =
+        override suspend fun sanitize(file: Path): AppResult<SanitizedImage, ImageSanitizationError> =
             AppResult.Success(
                 SanitizedImage(
-                    bytes = rawBytes.copyOf(),
+                    bytes = Files.readAllBytes(file),
                     width = 1,
                     height = 1,
                     contentType = "image/jpeg",
@@ -72,13 +73,7 @@ class VehiclePictureRealDatabaseTest {
     }
 
     private class FailingPictureSyncService : SyncService by FakeSyncService() {
-        override suspend fun recordChange(
-            userId: Int,
-            entityType: SyncEntityType,
-            entityId: Int,
-            operation: SyncOperation,
-            originDeviceId: String?,
-        ) {
+        override suspend fun recordChanges(changes: List<SyncChange>) {
             error("simulated picture sync persistence failure")
         }
     }
@@ -115,11 +110,15 @@ class VehiclePictureRealDatabaseTest {
                 coroutineScope {
                     val first =
                         async(Dispatchers.IO) {
-                            service.uploadVehiclePicture(1, companyId, vehicleId, byteArrayOf(1))
+                            withTempUploadFile(byteArrayOf(1)) { file ->
+                                service.uploadVehiclePicture(1, companyId, vehicleId, file)
+                            }
                         }
                     val second =
                         async(Dispatchers.IO) {
-                            service.uploadVehiclePicture(1, companyId, vehicleId, byteArrayOf(2))
+                            withTempUploadFile(byteArrayOf(2)) { file ->
+                                service.uploadVehiclePicture(1, companyId, vehicleId, file)
+                            }
                         }
 
                     try {
@@ -183,7 +182,9 @@ class VehiclePictureRealDatabaseTest {
                     imageStorage = imageStorage,
                 )
             val firstUpload =
-                firstUploadService.uploadVehiclePicture(1, companyId, vehicleId, byteArrayOf(1)).fold(
+                withTempUploadFile(byteArrayOf(1)) { file ->
+                    firstUploadService.uploadVehiclePicture(1, companyId, vehicleId, file)
+                }.fold(
                     onSuccess = { it },
                     onError = { fail("initial picture upload failed: $it") },
                 )
@@ -199,7 +200,9 @@ class VehiclePictureRealDatabaseTest {
                 )
 
             assertFailsWith<IllegalStateException> {
-                failingUploadService.uploadVehiclePicture(1, companyId, vehicleId, byteArrayOf(2))
+                withTempUploadFile(byteArrayOf(2)) { file ->
+                    failingUploadService.uploadVehiclePicture(1, companyId, vehicleId, file)
+                }
             }
 
             val persistedVehicle = requireNotNull(tx.transactional { vehicleRepository.findById(vehicleId) })
@@ -221,7 +224,7 @@ class VehiclePictureRealDatabaseTest {
         membershipRepository: CompanyMembershipRepositoryI,
         vehicleRepository: VehicleRepositoryI,
         plate: String,
-    ): Pair<Int, Int> =
+    ): Pair<Long, Long> =
         tx.transactional {
             val company =
                 companyRepository.create(

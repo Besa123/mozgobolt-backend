@@ -30,7 +30,7 @@ private val oneOffAuthCallCounter = AtomicInteger(0)
 
 /** A freshly registered, logged-in throwaway account this suite owns end to end. */
 internal data class ProbeAccount(
-    val userId: Int,
+    val userId: Long,
     val email: String,
     val password: String,
     val accessToken: String,
@@ -112,7 +112,7 @@ internal class ProbeAccountFactory(
 }
 
 /** The app's own access tokens are JWTs carrying `userId` as an unsigned claim this suite can read back. */
-internal fun userIdFromAccessToken(token: String): Int {
+internal fun userIdFromAccessToken(token: String): Long {
     val payload =
         java.util.Base64
             .getUrlDecoder()
@@ -122,7 +122,7 @@ internal fun userIdFromAccessToken(token: String): Int {
         .jsonObject
         .getValue("userId")
         .jsonPrimitive.content
-        .toInt()
+        .toLong()
 }
 
 private fun String.padBase64(): String = this + "=".repeat((4 - length % 4) % 4)

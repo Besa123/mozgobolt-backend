@@ -4,6 +4,8 @@
 
 package com.mozgobolt.core.domain.security
 
+import java.nio.file.Path
+
 /** Result of scanning content for malware. */
 sealed interface VirusScanResult {
     /** The scanned content had no detected malware. */
@@ -21,6 +23,6 @@ sealed interface VirusScanResult {
 
 /** Scans uploaded content for malware before it is stored or served. */
 interface VirusScanner {
-    /** Scans [bytes] and returns the detection or availability result. */
-    suspend fun scan(bytes: ByteArray): VirusScanResult
+    /** Scans [file] and returns the detection or availability result. */
+    suspend fun scan(file: Path): VirusScanResult
 }

@@ -4,11 +4,12 @@
 
 package com.mozgobolt.feature.deviceInstallation.routing
 
+import com.mozgobolt.core.domain.AppResult
 import com.mozgobolt.core.modules.plugin.BodyLimit
 import com.mozgobolt.core.modules.plugin.RequestTimeout
 import com.mozgobolt.core.modules.plugin.limitedDelete
 import com.mozgobolt.core.modules.plugin.validatedPost
-import com.mozgobolt.core.routing.dto.response.ErrorResponse
+import com.mozgobolt.core.routing.dto.response.respondProblem
 import com.mozgobolt.core.utility.functions.currentUserIdOrNull
 import com.mozgobolt.core.utility.functions.protectedApi
 import com.mozgobolt.core.utility.functions.respondUnauthorized
@@ -16,55 +17,81 @@ import com.mozgobolt.feature.deviceInstallation.domain.DeviceInstallationService
 import com.mozgobolt.feature.deviceInstallation.domain.model.DeviceInstallationError
 import com.mozgobolt.feature.deviceInstallation.domain.model.DevicePlatform
 import com.mozgobolt.feature.deviceInstallation.routing.dto.request.RegisterDeviceInstallationRequestDto
+import com.mozgobolt.feature.deviceInstallation.routing.dto.request.UnregisterDeviceInstallationRequestDto
 import com.mozgobolt.feature.deviceInstallation.routing.dto.response.toResponseDto
+import com.mozgobolt.feature.user.routing.anyAuthenticatedRole
 import io.ktor.http.HttpStatusCode
+import io.ktor.server.application.ApplicationCall
 import io.ktor.server.response.respond
 import io.ktor.server.routing.Route
 
-private const val MISSING_INSTALLATION_ID = "MISSING_INSTALLATION_ID"
+private const val INVALID_DEVICE_INSTALLATION_ID = "INVALID_DEVICE_INSTALLATION_ID"
 
 /**
  * No role restriction beyond authentication — both buyers and vendors receive push
- * notifications (pings for vendors today; a favorited company's proximity alert for buyers once
- * that ships), so any authenticated user may register/unregister a device installation.
+ * notifications (vendor pings and buyer proximity alerts), so any authenticated user may
+ * register/unregister a device installation.
  */
 fun Route.deviceInstallationRoutes(deviceInstallationService: DeviceInstallationService) {
     protectedApi {
-        validatedPost<RegisterDeviceInstallationRequestDto>(
-            "/device-installations",
-            BodyLimit.TINY,
-            RequestTimeout.FAST,
-        ) { request ->
-            val userId = call.currentUserIdOrNull() ?: return@validatedPost call.respondUnauthorized()
+        anyAuthenticatedRole {
+            validatedPost<RegisterDeviceInstallationRequestDto>(
+                "/device-installations",
+                BodyLimit.TINY,
+                RequestTimeout.FAST,
+            ) { request ->
+                val userId = call.currentUserIdOrNull() ?: return@validatedPost call.respondUnauthorized()
 
-            val deviceInstallation =
-                deviceInstallationService.registerInstallation(
-                    userId = userId,
-                    installationId = request.installationId,
-                    platform = DevicePlatform.valueOf(request.platform),
-                )
-            call.respond(HttpStatusCode.OK, deviceInstallation.toResponseDto())
-        }
-
-        limitedDelete(
-            "/device-installations/{installationId}",
-            limit = BodyLimit.TINY,
-            timeout = RequestTimeout.FAST,
-        ) {
-            val userId = call.currentUserIdOrNull() ?: return@limitedDelete call.respondUnauthorized()
-            val installationId =
-                call.parameters["installationId"]
-                    ?: return@limitedDelete call.respond(
-                        HttpStatusCode.BadRequest,
-                        ErrorResponse(error = MISSING_INSTALLATION_ID),
+                val deviceInstallation =
+                    deviceInstallationService.registerInstallation(
+                        userId = userId,
+                        installationId = request.installationId,
+                        platform = DevicePlatform.valueOf(request.platform),
                     )
+                call.respond(HttpStatusCode.OK, deviceInstallation.toResponseDto())
+            }
 
-            deviceInstallationService.unregisterInstallation(userId, installationId).fold(
-                onSuccess = { call.respond(HttpStatusCode.NoContent) },
-                onError = { error -> call.respond(error.toHttpStatusCode(), ErrorResponse(error = error.name)) },
-            )
+            validatedPost<UnregisterDeviceInstallationRequestDto>(
+                "/device-installations/unregister",
+                BodyLimit.SMALL,
+                RequestTimeout.FAST,
+            ) { request ->
+                val userId = call.currentUserIdOrNull() ?: return@validatedPost call.respondUnauthorized()
+
+                respondUnregisterResult(
+                    call,
+                    deviceInstallationService.unregisterInstallation(userId, request.installationId),
+                )
+            }
+
+            limitedDelete(
+                "/device-installations/{id}",
+                limit = BodyLimit.TINY,
+                timeout = RequestTimeout.FAST,
+            ) {
+                val userId = call.currentUserIdOrNull() ?: return@limitedDelete call.respondUnauthorized()
+                val id = call.parameters["id"]?.toLongOrNull()
+                if (id == null || id <= 0L) {
+                    return@limitedDelete call.respondProblem(
+                        status = HttpStatusCode.BadRequest,
+                        code = INVALID_DEVICE_INSTALLATION_ID,
+                    )
+                }
+
+                respondUnregisterResult(call, deviceInstallationService.unregisterInstallationById(userId, id))
+            }
         }
     }
+}
+
+private suspend fun respondUnregisterResult(
+    call: ApplicationCall,
+    result: AppResult<Unit, DeviceInstallationError>,
+) {
+    result.fold(
+        onSuccess = { call.respond(HttpStatusCode.NoContent) },
+        onError = { error -> call.respondProblem(status = error.toHttpStatusCode(), code = error.name) },
+    )
 }
 
 private fun DeviceInstallationError.toHttpStatusCode() =

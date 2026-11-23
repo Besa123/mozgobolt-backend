@@ -10,6 +10,7 @@ import com.mozgobolt.core.domain.email.EmailService
 import com.mozgobolt.core.domain.media.ImageSanitizer
 import com.mozgobolt.core.domain.media.ImageStorage
 import com.mozgobolt.core.domain.messaging.MessageRelay
+import com.mozgobolt.core.domain.pagination.PaginationCursorCodec
 import com.mozgobolt.core.domain.push.PushNotificationSender
 import com.mozgobolt.core.domain.security.PasswordBreachChecker
 import com.mozgobolt.core.domain.security.PasswordService
@@ -82,6 +83,7 @@ class FeatureDependencyInjectionTest {
                 assertIs<EmailValidator>(dependencies.resolve<EmailValidator>())
                 assertIs<TokenManager>(dependencies.resolve<TokenManager>())
                 assertIs<JWTVerifier>(dependencies.resolve<JWTVerifier>())
+                assertIs<PaginationCursorCodec>(dependencies.resolve<PaginationCursorCodec>())
                 assertIs<EmailService>(dependencies.resolve<EmailService>())
                 assertIs<ImageStorage>(dependencies.resolve<ImageStorage>())
                 assertIs<ImageSanitizer>(dependencies.resolve<ImageSanitizer>())

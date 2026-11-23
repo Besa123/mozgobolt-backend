@@ -12,6 +12,7 @@ import io.ktor.server.routing.routing
 import io.ktor.server.testing.testApplication
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertNull
 
 class DefaultHeadersConfigTest {
     @Test
@@ -28,13 +29,13 @@ class DefaultHeadersConfigTest {
             assertEquals("DENY", response.headers["X-Frame-Options"])
             assertEquals("0", response.headers["X-XSS-Protection"])
             assertEquals("no-referrer", response.headers["Referrer-Policy"])
-            assertEquals("max-age=63072000; includeSubDomains; preload", response.headers["Strict-Transport-Security"])
+            assertNull(response.headers["Strict-Transport-Security"])
             assertEquals(
                 "default-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'",
                 response.headers["Content-Security-Policy"],
             )
             assertEquals("same-origin", response.headers["Cross-Origin-Opener-Policy"])
-            assertEquals("no-store", response.headers["Cache-Control"])
+            assertEquals("no-store, private", response.headers["Cache-Control"])
             assertEquals("none", response.headers["X-Permitted-Cross-Domain-Policies"])
         }
 

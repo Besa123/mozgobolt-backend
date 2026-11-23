@@ -4,6 +4,8 @@
 
 package com.mozgobolt.feature.user.service
 
+import com.mozgobolt.feature.sync.domain.model.SyncEntityType
+import com.mozgobolt.feature.sync.domain.model.SyncOperation
 import com.mozgobolt.feature.user.domain.model.UserRole
 import com.mozgobolt.feature.user.domain.model.VerifyEmailError
 import kotlinx.coroutines.runBlocking
@@ -35,6 +37,14 @@ class UserServiceVerifyEmailTest {
             result.fold(onSuccess = {}, onError = { fail("expected success but got $it") })
             val user = assertNotNull(harness.repository.findUser("user@example.com"))
             assertTrue(user.isEmailVerified)
+            assertTrue(
+                harness.syncService.recorded.any {
+                    it.userId == user.id &&
+                        it.entityType == SyncEntityType.USER_PROFILE &&
+                        it.entityId == user.id &&
+                        it.operation == SyncOperation.UPSERT
+                },
+            )
         }
     }
 
@@ -68,6 +78,31 @@ class UserServiceVerifyEmailTest {
             val result = harness.service.verifyEmail("expired-token")
 
             assertError(VerifyEmailError.EXPIRED_TOKEN, result)
+        }
+    }
+
+    @Test
+    fun `verification expiry uses database time when the application clock is behind`() {
+        runBlocking {
+            val harness = newHarness()
+            val user =
+                harness.repository.seedVerifiedUser(
+                    email = "user@example.com",
+                    password = "Str0ngPassphrase1",
+                    verified = false,
+                )
+            val expiresAt = Instant.now().plusSeconds(60)
+            harness.repository.databaseNow = expiresAt.plusMillis(1)
+            harness.repository.createVerificationToken(
+                user.id,
+                harness.tokenManager.hashTokenForStorage("database-expired-token"),
+                expiresAt,
+            )
+
+            val result = harness.service.verifyEmail("database-expired-token")
+
+            assertError(VerifyEmailError.EXPIRED_TOKEN, result)
+            assertFalse(assertNotNull(harness.repository.findUserById(user.id)).isEmailVerified)
         }
     }
 

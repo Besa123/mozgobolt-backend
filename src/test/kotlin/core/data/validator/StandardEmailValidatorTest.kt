@@ -4,6 +4,7 @@
 
 package com.mozgobolt.core.data.validator
 
+import java.util.Locale
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
@@ -87,5 +88,25 @@ class StandardEmailValidatorTest {
         malformedEmails.forEach { (email, description) ->
             assertFalse(validator.isValid(email), "expected '$email' ($description) to be rejected")
         }
+    }
+
+    @Test
+    fun `turkish default locale does not corrupt uppercase I during normalization or validation`() {
+        val previousLocale = Locale.getDefault()
+        try {
+            Locale.setDefault(Locale.forLanguageTag("tr-TR"))
+
+            assertEquals("info@example.com", validator.normalize("INFO@EXAMPLE.COM"))
+            assertTrue(validator.isValid("INFO@EXAMPLE.COM"))
+            assertFalse(validator.isValid("SOMEONE@0-MAIL.COM"))
+        } finally {
+            Locale.setDefault(previousLocale)
+        }
+    }
+
+    @Test
+    fun `rejects a massively oversized email cleanly before regex evaluation`() {
+        val oversizedLocalPart = "a".repeat(10_000)
+        assertFalse(validator.isValid("$oversizedLocalPart@example.com"))
     }
 }

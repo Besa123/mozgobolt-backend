@@ -20,13 +20,23 @@ import kotlin.time.Duration.Companion.minutes
 private val logger = KotlinLogging.logger {}
 private val DEFAULT_MAINTENANCE_INTERVAL = 1.minutes
 
-/** Reclaims expired in-memory assignment fences and stale live positions. */
+/** Reclaims stale in-memory live positions. Assignment fences follow durable assignment IDs. */
 class VehicleLocationHubMaintenanceSweeper(
     private val hub: InMemoryVehicleLocationHub,
     private val backgroundScope: ApplicationBackgroundScope,
     private val sweepInterval: Duration = DEFAULT_MAINTENANCE_INTERVAL,
     private val dispatcher: CoroutineDispatcher = Dispatchers.Default,
+    private val initialDelay: Duration = defaultPerHostJitter(sweepInterval / 2),
 ) {
+    init {
+        require(sweepInterval.isFinite() && sweepInterval > Duration.ZERO) {
+            "Vehicle location maintenance interval must be finite and positive"
+        }
+        require(initialDelay.isFinite() && initialDelay >= Duration.ZERO) {
+            "Initial delay must be finite and non-negative"
+        }
+    }
+
     private var job: Job? = null
 
     @Synchronized
@@ -35,10 +45,12 @@ class VehicleLocationHubMaintenanceSweeper(
 
         job =
             backgroundScope.launch(dispatcher + CoroutineName("vehicle-location-hub-maintenance")) {
+                if (initialDelay > Duration.ZERO) {
+                    delay(initialDelay)
+                }
                 while (isActive) {
                     delay(sweepInterval)
                     runSuspendCatching {
-                        hub.sweepExpiredAssignmentFences()
                         hub.sweepStaleLocations()
                     }.onError { failure ->
                         logger.error(failure) { "Failed to sweep vehicle-location hub state; retrying next interval" }

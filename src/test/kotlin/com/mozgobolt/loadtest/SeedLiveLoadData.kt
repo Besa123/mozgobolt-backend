@@ -10,6 +10,7 @@ import com.mozgobolt.core.database.DatabaseFactory
 import com.mozgobolt.core.database.ExposedTransactionalRunner
 import com.mozgobolt.core.domain.security.SecureTokenGenerator
 import com.mozgobolt.core.domain.security.TokenManager
+import com.mozgobolt.core.modules.AppConfig
 import com.mozgobolt.feature.company.data.repository.CompanyMembershipRepositoryI
 import com.mozgobolt.feature.company.data.repository.CompanyRepositoryI
 import com.mozgobolt.feature.company.domain.model.CompanyConstraints
@@ -38,16 +39,16 @@ private const val ACCOUNTS_OUTPUT_PATH_ENV = "LOAD_TEST_ACCOUNTS_OUTPUT"
 
 private data class SeededVendor(
     val account: SeededAccount,
-    val companyId: Int,
+    val companyId: Long,
     val regionIndex: Int,
 )
 
 private data class SeededAccount(
     val role: UserRole,
     val email: String,
-    val userId: Int,
+    val userId: Long,
     val accessToken: String,
-    val vehicleId: Int? = null,
+    val vehicleId: Long? = null,
     val regionIndex: Int,
     val home: GeoPoint? = null,
 )
@@ -63,11 +64,28 @@ fun main() =
     runBlocking {
         val databaseUrl = requiredEnvironment("LOAD_TEST_DB_URL")
         val pepper = requiredEnvironment("PASSWORD_PEPPER")
+        val privateKey = optionalEnvironment("JWT_PRIVATE_KEY")
         val tokenManager =
-            JwtTokenManager(
-                secret = requiredEnvironment("JWT_SECRET"),
-                issuer = requiredEnvironment("JWT_ISSUER"),
-                audience = requiredEnvironment("JWT_AUDIENCE"),
+            JwtTokenManager.fromConfig(
+                jwt =
+                    AppConfig.Jwt(
+                        keyId = optionalEnvironment("JWT_KEY_ID").ifBlank { "v1" },
+                        privateKey = privateKey,
+                        publicKey = optionalEnvironment("JWT_PUBLIC_KEY"),
+                        verificationPublicKeys = optionalEnvironment("JWT_VERIFICATION_PUBLIC_KEYS"),
+                        secret =
+                            if (privateKey.isBlank()) {
+                                requiredEnvironment("JWT_SECRET")
+                            } else {
+                                optionalEnvironment("JWT_SECRET")
+                            },
+                        issuer = requiredEnvironment("JWT_ISSUER"),
+                        audience = requiredEnvironment("JWT_AUDIENCE"),
+                    ),
+                tokenHashKey =
+                    optionalEnvironment("TOKEN_HMAC_KEY").ifBlank {
+                        "non-prod-token-hmac-v1:$pepper"
+                    },
             )
         val spec = WorkloadSpec.load()
         requireDisposableLocalDatabase(databaseUrl)
@@ -229,11 +247,11 @@ private suspend fun seedBuyers(
 }
 
 private fun zipfWeightedSampleWithoutReplacement(
-    candidates: List<Int>,
+    candidates: List<Long>,
     count: Int,
     skew: Double,
     random: Random,
-): List<Int> =
+): List<Long> =
     // Efraimidis-Spirakis: each candidate draws u^(1/weight) and the largest keys win, so earlier
     // (more popular) candidates are favoured by a Zipf law while the picks stay distinct.
     candidates
@@ -263,19 +281,27 @@ private suspend fun createVerifiedUser(
 ).also { users.markEmailVerified(it.id) }
 
 private suspend fun seedActiveSession(
-    userId: Int,
+    userId: Long,
     role: UserRole,
     tokenManager: TokenManager,
     users: UserRepositoryI,
 ): String {
     val familyId = UUID.randomUUID().toString()
-    val refreshToken = tokenManager.generateRefreshToken(userId)
+    val issuedAt = users.currentDatabaseTime()
+    val refreshToken = tokenManager.generateRefreshToken(userId = userId, issuedAt = issuedAt)
     users.saveRefreshToken(
         userId = userId,
-        token = tokenManager.hashTokenForStorage(refreshToken),
+        token = tokenManager.hashTokenForStorage(refreshToken.token),
         familyId = familyId,
+        tokenExpiresAt = refreshToken.expiresAt,
+        familyExpiresAt = refreshToken.expiresAt,
     )
-    return tokenManager.generateAccessToken(userId, role.name, familyId)
+    return tokenManager.generateAccessToken(
+        userId = userId,
+        role = role.name,
+        familyId = familyId,
+        issuedAt = issuedAt,
+    )
 }
 
 private fun writeAccounts(
@@ -315,6 +341,8 @@ private fun requireDisposableLocalDatabase(databaseUrl: String) {
         "Refusing to seed a database other than mozgobolt_loadtest: ${uri.path}"
     }
 }
+
+private fun optionalEnvironment(name: String): String = System.getenv(name)?.trim().orEmpty()
 
 private fun requiredEnvironment(name: String): String =
     checkNotNull(System.getenv(name)?.takeIf(String::isNotBlank)) {
