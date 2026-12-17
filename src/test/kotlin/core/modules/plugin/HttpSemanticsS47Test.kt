@@ -6,7 +6,6 @@ package com.mozgobolt.core.modules.plugin
 
 import com.mozgobolt.core.configureTestEnvironment
 import com.mozgobolt.core.data.ratelimit.RateLimitStoreUnavailableException
-import com.mozgobolt.core.domain.AppResult
 import com.mozgobolt.core.installTestModules
 import com.mozgobolt.core.routing.apiV1
 import com.mozgobolt.core.routing.dto.response.respondProblem
@@ -33,7 +32,6 @@ import io.ktor.http.ContentType
 import io.ktor.http.HttpHeaders
 import io.ktor.http.HttpStatusCode
 import io.ktor.http.contentType
-import io.ktor.server.application.Application
 import io.ktor.server.request.receive
 import io.ktor.server.response.respond
 import io.ktor.server.routing.get

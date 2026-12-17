@@ -24,7 +24,7 @@ data class User(
     val lockedUntil: Instant? = null,
     val isEmailVerified: Boolean = false,
     val version: Long = 1L,
-) {
-    /** A persisted lock remains active only while [lockedUntil] is after [now]. */
-    fun isLockedAt(now: Instant): Boolean = lockedUntil?.isAfter(now) == true
-}
+)
+
+/** A persisted lock remains active only while [User.lockedUntil] is after [now]. */
+fun User.isLockedAt(now: Instant): Boolean = lockedUntil?.isAfter(now) == true

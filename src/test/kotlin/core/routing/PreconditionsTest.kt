@@ -49,10 +49,10 @@ class PreconditionsTest {
                 listOf("\"v0\""),
                 listOf("\"v01\""),
                 listOf("\"1\""),
-                listOf("\"v1\", \"v2\""),
+                listOf(""" "v1", "v2" """.trim()),
                 listOf("\"v1\"", "\"v2\""),
                 listOf("\"v999999999999999999999999999\""),
-                listOf("\"v1\"\n"),
+                listOf(""" "v1" """.trim() + "\n"),
             )
         invalidValues.forEach { raw ->
             assertEquals(IfMatchParseResult.Invalid, parseIfMatchVersion(raw), "expected Invalid for $raw")
@@ -78,7 +78,7 @@ class PreconditionsTest {
             assertEquals(HttpStatusCode.PreconditionRequired, missing.status)
             assertEquals("PRECONDITION_REQUIRED", Json.decodeFromString<ProblemDetails>(missing.bodyAsText()).code)
 
-            listOf("W/\"v1\"", "*", "v1", "\"v1\", \"v2\"").forEach { badHeader ->
+            listOf("W/\"v1\"", "*", "v1", """ "v1", "v2" """.trim()).forEach { badHeader ->
                 val invalid = client.patch("/items") { header(HttpHeaders.IfMatch, badHeader) }
                 assertEquals(HttpStatusCode.PreconditionFailed, invalid.status)
                 assertEquals(
@@ -112,7 +112,7 @@ class PreconditionsTest {
                 }
             }
 
-            listOf("\"v2\"", "W/\"v2\"", "*", "\"v1\", W/\"v2\"").forEach { headerValue ->
+            listOf("\"v2\"", "W/\"v2\"", "*", """ "v1", W/"v2" """.trim()).forEach { headerValue ->
                 val notModified = client.get("/items") { header(HttpHeaders.IfNoneMatch, headerValue) }
                 assertEquals(HttpStatusCode.NotModified, notModified.status)
                 assertEquals("\"v2\"", notModified.headers[HttpHeaders.ETag])

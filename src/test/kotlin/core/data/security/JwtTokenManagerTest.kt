@@ -213,12 +213,18 @@ class JwtTokenManagerTest {
         assertEquals("v2", JWT.decode(v2Access).keyId)
         assertEquals(
             1L,
-            managerRotated.accessTokenVerifier.verify(v1Access).getClaim(AuthConstants.CLAIM_USER_ID).asLong(),
+            managerRotated.accessTokenVerifier
+                .verify(v1Access)
+                .getClaim(AuthConstants.CLAIM_USER_ID)
+                .asLong(),
         )
         assertEquals(1L, managerRotated.verifyAndGetUserIdFromRefreshToken(v1Refresh))
         assertEquals(
             2L,
-            managerRotated.accessTokenVerifier.verify(v2Access).getClaim(AuthConstants.CLAIM_USER_ID).asLong(),
+            managerRotated.accessTokenVerifier
+                .verify(v2Access)
+                .getClaim(AuthConstants.CLAIM_USER_ID)
+                .asLong(),
         )
         assertEquals(2L, managerRotated.verifyAndGetUserIdFromRefreshToken(v2Refresh))
 
@@ -227,7 +233,10 @@ class JwtTokenManagerTest {
         assertNull(managerV2Only.verifyAndGetUserIdFromRefreshToken(v1Refresh))
         assertEquals(
             2L,
-            managerV2Only.accessTokenVerifier.verify(v2Access).getClaim(AuthConstants.CLAIM_USER_ID).asLong(),
+            managerV2Only.accessTokenVerifier
+                .verify(v2Access)
+                .getClaim(AuthConstants.CLAIM_USER_ID)
+                .asLong(),
         )
         assertEquals(2L, managerV2Only.verifyAndGetUserIdFromRefreshToken(v2Refresh))
     }
@@ -527,7 +536,10 @@ class JwtTokenManagerTest {
 
         assertEquals(
             1L,
-            manager.accessTokenVerifier.verify(accessWithinExpLeeway).getClaim(AuthConstants.CLAIM_USER_ID).asLong(),
+            manager.accessTokenVerifier
+                .verify(accessWithinExpLeeway)
+                .getClaim(AuthConstants.CLAIM_USER_ID)
+                .asLong(),
         )
         assertFailsToVerifyAsAccessToken(manager, accessAtExactExpBoundary)
         assertFailsToVerifyAsAccessToken(manager, accessPastExpLeeway)
@@ -535,20 +547,32 @@ class JwtTokenManagerTest {
         assertNull(manager.verifyAndGetUserIdFromRefreshToken(refreshPastExpLeeway))
         assertEquals(
             1L,
-            manager.accessTokenVerifier.verify(accessWithinNbfLeeway).getClaim(AuthConstants.CLAIM_USER_ID).asLong(),
+            manager.accessTokenVerifier
+                .verify(accessWithinNbfLeeway)
+                .getClaim(AuthConstants.CLAIM_USER_ID)
+                .asLong(),
         )
         assertEquals(
             1L,
-            manager.accessTokenVerifier.verify(accessAtExactNbfBoundary).getClaim(AuthConstants.CLAIM_USER_ID).asLong(),
+            manager.accessTokenVerifier
+                .verify(accessAtExactNbfBoundary)
+                .getClaim(AuthConstants.CLAIM_USER_ID)
+                .asLong(),
         )
         assertFailsToVerifyAsAccessToken(manager, accessPastNbfLeeway)
         assertEquals(
             1L,
-            manager.accessTokenVerifier.verify(accessWithinIatLeeway).getClaim(AuthConstants.CLAIM_USER_ID).asLong(),
+            manager.accessTokenVerifier
+                .verify(accessWithinIatLeeway)
+                .getClaim(AuthConstants.CLAIM_USER_ID)
+                .asLong(),
         )
         assertEquals(
             1L,
-            manager.accessTokenVerifier.verify(accessAtExactIatBoundary).getClaim(AuthConstants.CLAIM_USER_ID).asLong(),
+            manager.accessTokenVerifier
+                .verify(accessAtExactIatBoundary)
+                .getClaim(AuthConstants.CLAIM_USER_ID)
+                .asLong(),
         )
         assertFailsToVerifyAsAccessToken(manager, accessPastIatLeeway)
         assertNull(manager.verifyAndGetUserIdFromRefreshToken(refreshPastIatLeeway))
@@ -665,7 +689,12 @@ class JwtTokenManagerTest {
         val pubB64 = Ed25519KeyCodec.encodePublicKeyBase64(kp1.public)
         val privPemBody = privB64.chunked(32).joinToString("""\n""")
         val privPem = """-----BEGIN PRIVATE KEY-----\n$privPemBody\n-----END PRIVATE KEY-----"""
-        val pubPem = "-----BEGIN PUBLIC KEY-----\n${pubB64.chunked(32).joinToString("\n")}\n-----END PUBLIC KEY-----"
+        val pubPem =
+            listOf(
+                "-----BEGIN PUBLIC KEY-----",
+                pubB64.chunked(32).joinToString("\n"),
+                "-----END PUBLIC KEY-----",
+            ).joinToString("\n")
 
         assertTrue(
             Ed25519KeyCodec.verifyKeyPairMatch(
@@ -724,12 +753,18 @@ class JwtTokenManagerTest {
 
         assertEquals(
             9L,
-            rotatedFromConfig.accessTokenVerifier.verify(v1Access).getClaim(AuthConstants.CLAIM_USER_ID).asLong(),
+            rotatedFromConfig.accessTokenVerifier
+                .verify(v1Access)
+                .getClaim(AuthConstants.CLAIM_USER_ID)
+                .asLong(),
         )
         assertEquals("v2", JWT.decode(v2Access).keyId)
         assertEquals(
             10L,
-            rotatedFromConfig.accessTokenVerifier.verify(v2Access).getClaim(AuthConstants.CLAIM_USER_ID).asLong(),
+            rotatedFromConfig.accessTokenVerifier
+                .verify(v2Access)
+                .getClaim(AuthConstants.CLAIM_USER_ID)
+                .asLong(),
         )
 
         val fallback =

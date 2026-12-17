@@ -8,10 +8,12 @@ import com.mozgobolt.core.modules.AppConfig
 import com.mozgobolt.core.skipIfNoDocker
 import com.mozgobolt.feature.company.data.database.CompaniesTable
 import com.mozgobolt.feature.health.routing.infrastructureRoutes
+import com.zaxxer.hikari.HikariDataSource
 import io.ktor.client.request.get
 import io.ktor.client.statement.bodyAsText
 import io.ktor.http.HttpStatusCode
 import io.ktor.serialization.kotlinx.json.json
+import io.ktor.server.application.Application
 import io.ktor.server.application.install
 import io.ktor.server.plugins.contentnegotiation.ContentNegotiation
 import io.ktor.server.routing.routing
@@ -85,96 +87,110 @@ class DatabaseFactoryRealDatabaseTest {
                     assertEquals("5", dataSource.dataSourceProperties.getProperty("connectTimeout"))
                     assertEquals("5", dataSource.dataSourceProperties.getProperty("cancelSignalTimeout"))
                     assertEquals("22", dataSource.dataSourceProperties.getProperty("socketTimeout"))
-
-                    DatabaseFactory
-                        .createHikariDataSource(
-                            config = dbConfig.copy(transactionTimeoutMs = 15_000),
-                            poolSize = 2,
-                            poolName = "Custom-Test-Pool",
-                        ).use { customPool ->
-                            assertEquals("Custom-Test-Pool", customPool.poolName)
-                            assertEquals(45_000L, customPool.leakDetectionThreshold)
-                        }
-
-                    val database = DatabaseFactory.createDatabase(dataSource, queryTimeoutSeconds = 12)
-                    val tx = ExposedTransactionalRunner(database)
-
-                    try {
-                        runBlocking {
-                            val settings =
-                                tx.transactional {
-                                    mapOf(
-                                        "statement_timeout" to showSetting("statement_timeout"),
-                                        "lock_timeout" to showSetting("lock_timeout"),
-                                        "idle_in_transaction_session_timeout" to
-                                            showSetting("idle_in_transaction_session_timeout"),
-                                        "transaction_timeout" to showSetting("transaction_timeout"),
-                                        "application_name" to showSetting("application_name"),
-                                    )
-                                }
-
-                            assertEquals("12345ms", settings["statement_timeout"])
-                            assertEquals("2345ms", settings["lock_timeout"])
-                            assertEquals("25678ms", settings["idle_in_transaction_session_timeout"])
-                            assertEquals("45678ms", settings["transaction_timeout"])
-                            assertEquals("mozgobolt-test", settings["application_name"])
-
-                            val clockSample =
-                                tx.transactional {
-                                    val first = PostgresDatabaseClock.now()
-                                    val second = PostgresDatabaseClock.now()
-                                    first to second
-                                }
-                            assertTrue(
-                                Duration.between(clockSample.first, Instant.now()).abs() < Duration.ofMinutes(1),
-                            )
-                            assertFalse(clockSample.second.isBefore(clockSample.first))
-
-                            val attemptsOnUniqueViolation = AtomicInteger(0)
-                            val inviteCode = "UNIQ0001"
-                            val companyId =
-                                tx.transactional {
-                                    CompaniesTable
-                                        .insertAndGetId { row ->
-                                            row[CompaniesTable.name] = "Original"
-                                            row[CompaniesTable.inviteCode] = inviteCode
-                                            row[CompaniesTable.createdAt] = PostgresDatabaseClock.now()
-                                        }.value
-                                }
-
-                            assertFailsWith<ExposedSQLException> {
-                                tx.transactional {
-                                    attemptsOnUniqueViolation.incrementAndGet()
-                                    CompaniesTable.insert { row ->
-                                        row[CompaniesTable.name] = "Duplicate"
-                                        row[CompaniesTable.inviteCode] = inviteCode
-                                        row[CompaniesTable.createdAt] = PostgresDatabaseClock.now()
-                                    }
-                                }
-                            }
-                            assertEquals(1, attemptsOnUniqueViolation.get())
-
-                            verifyLockTimeoutRetry(database, tx, companyId)
-                            verifyNestedRetryingBypass(database, tx, companyId)
-                            verifyDeadlockRetry(tx)
-                            verifyNestedTransactionSharing(database, tx)
-                        }
-
-                        testApplication {
-                            application {
-                                install(ContentNegotiation) { json() }
-                                routing { infrastructureRoutes(tx) }
-                            }
-
-                            val response = client.get("/ready")
-                            assertEquals(HttpStatusCode.OK, response.status)
-                            assertTrue(response.bodyAsText().contains("ready"))
-                        }
-                    } finally {
-                        TransactionManager.closeAndUnregister(database)
-                    }
+                    assertCustomPoolLeakDetection(dbConfig)
+                    verifyConfiguredRuntime(dataSource)
                 }
         }
+    }
+
+    private fun assertCustomPoolLeakDetection(dbConfig: AppConfig.Database) {
+        DatabaseFactory
+            .createHikariDataSource(
+                config = dbConfig.copy(transactionTimeoutMs = 15_000),
+                poolSize = 2,
+                poolName = "Custom-Test-Pool",
+            ).use { customPool ->
+                assertEquals("Custom-Test-Pool", customPool.poolName)
+                assertEquals(45_000L, customPool.leakDetectionThreshold)
+            }
+    }
+
+    private fun verifyConfiguredRuntime(dataSource: HikariDataSource) {
+        val database = DatabaseFactory.createDatabase(dataSource, queryTimeoutSeconds = 12)
+        val tx = ExposedTransactionalRunner(database)
+        try {
+            runBlocking { verifyTransactionSettingsAndRetries(database, tx) }
+            assertReadyEndpoint(tx)
+        } finally {
+            TransactionManager.closeAndUnregister(database)
+        }
+    }
+
+    private suspend fun verifyTransactionSettingsAndRetries(
+        database: Database,
+        tx: ExposedTransactionalRunner,
+    ) {
+        val settings =
+            tx.transactional {
+                mapOf(
+                    "statement_timeout" to showSetting("statement_timeout"),
+                    "lock_timeout" to showSetting("lock_timeout"),
+                    "idle_in_transaction_session_timeout" to
+                        showSetting("idle_in_transaction_session_timeout"),
+                    "transaction_timeout" to showSetting("transaction_timeout"),
+                    "application_name" to showSetting("application_name"),
+                )
+            }
+
+        assertEquals("12345ms", settings["statement_timeout"])
+        assertEquals("2345ms", settings["lock_timeout"])
+        assertEquals("25678ms", settings["idle_in_transaction_session_timeout"])
+        assertEquals("45678ms", settings["transaction_timeout"])
+        assertEquals("mozgobolt-test", settings["application_name"])
+
+        val clockSample =
+            tx.transactional {
+                val first = PostgresDatabaseClock.now()
+                val second = PostgresDatabaseClock.now()
+                first to second
+            }
+        assertTrue(
+            Duration.between(clockSample.first, Instant.now()).abs() < Duration.ofMinutes(1),
+        )
+        assertFalse(clockSample.second.isBefore(clockSample.first))
+
+        val attemptsOnUniqueViolation = AtomicInteger(0)
+        val inviteCode = "UNIQ0001"
+        val companyId =
+            tx.transactional {
+                CompaniesTable
+                    .insertAndGetId { row ->
+                        row[CompaniesTable.name] = "Original"
+                        row[CompaniesTable.inviteCode] = inviteCode
+                        row[CompaniesTable.createdAt] = PostgresDatabaseClock.now()
+                    }.value
+            }
+
+        assertFailsWith<ExposedSQLException> {
+            tx.transactional {
+                attemptsOnUniqueViolation.incrementAndGet()
+                CompaniesTable.insert { row ->
+                    row[CompaniesTable.name] = "Duplicate"
+                    row[CompaniesTable.inviteCode] = inviteCode
+                    row[CompaniesTable.createdAt] = PostgresDatabaseClock.now()
+                }
+            }
+        }
+        assertEquals(1, attemptsOnUniqueViolation.get())
+
+        verifyLockTimeoutRetry(database, tx, companyId)
+        verifyNestedRetryingBypass(database, tx, companyId)
+        verifyDeadlockRetry(tx)
+        verifyNestedTransactionSharing(database, tx)
+    }
+
+    private fun assertReadyEndpoint(tx: ExposedTransactionalRunner) {
+        testApplication {
+            application { registerReadyRoutes(tx) }
+            val response = client.get("/ready")
+            assertEquals(HttpStatusCode.OK, response.status)
+            assertTrue(response.bodyAsText().contains("ready"))
+        }
+    }
+
+    private fun Application.registerReadyRoutes(tx: ExposedTransactionalRunner) {
+        install(ContentNegotiation) { json() }
+        routing { infrastructureRoutes(tx) }
     }
 
     @Test
@@ -212,65 +228,76 @@ class DatabaseFactoryRealDatabaseTest {
                     poolSize = 1,
                     applicationName = "mozgobolt-set-local-test",
                 ).use { dataSource ->
-                    dataSource.connection.use { connection ->
-                        connection.autoCommit = true
-                        connection.createStatement().use { statement ->
-                            statement.execute("DISCARD ALL")
-                        }
-                        connection.autoCommit = false
-                    }
-
-                    val database = DatabaseFactory.createDatabase(dataSource, queryTimeoutSeconds = 10)
-                    val tx =
-                        ExposedTransactionalRunner(
-                            database = database,
-                            sessionTimeouts = runtimeConfig.toSessionTimeouts(),
-                        )
-
-                    try {
-                        runBlocking {
-                            val preResetStatementTimeout =
-                                suspendTransaction(db = database) {
-                                    val migrationCount =
-                                        checkNotNull(
-                                            TransactionManager.current().exec(
-                                                stmt = "SELECT COUNT(*) FROM flyway_schema_history",
-                                                explicitStatementType = StatementType.SELECT,
-                                            ) { rs ->
-                                                if (rs.next()) rs.getLong(1) else null
-                                            },
-                                        )
-                                    assertTrue(migrationCount >= 1L)
-                                    showSetting("statement_timeout")
-                                }
-                            assertEquals("0", preResetStatementTimeout)
-
-                            val expectedTimeouts =
-                                mapOf(
-                                    "statement_timeout" to "9876ms",
-                                    "lock_timeout" to "1234ms",
-                                    "idle_in_transaction_session_timeout" to "18765ms",
-                                    "transaction_timeout" to "34567ms",
-                                )
-
-                            assertEquals(expectedTimeouts, tx.transactional { readTimeoutSettings() })
-                            assertEquals(expectedTimeouts, tx.transactionalReadOnlySnapshot { readTimeoutSettings() })
-                            assertEquals(
-                                expectedTimeouts,
-                                tx.transactionalWithOutcome { TransactionOutcome.Commit(readTimeoutSettings()) },
-                            )
-
-                            val postTxStatementTimeout =
-                                suspendTransaction(db = database) {
-                                    showSetting("statement_timeout")
-                                }
-                            assertEquals("0", postTxStatementTimeout)
-                        }
-                    } finally {
-                        TransactionManager.closeAndUnregister(database)
-                    }
+                    verifyTimeoutsAfterDiscardAll(dataSource, runtimeConfig)
                 }
         }
+    }
+
+    private fun verifyTimeoutsAfterDiscardAll(
+        dataSource: HikariDataSource,
+        runtimeConfig: AppConfig.Database,
+    ) {
+        dataSource.connection.use { connection ->
+            connection.autoCommit = true
+            connection.createStatement().use { statement ->
+                statement.execute("DISCARD ALL")
+            }
+            connection.autoCommit = false
+        }
+
+        val database = DatabaseFactory.createDatabase(dataSource, queryTimeoutSeconds = 10)
+        val tx =
+            ExposedTransactionalRunner(
+                database = database,
+                sessionTimeouts = runtimeConfig.toSessionTimeouts(),
+            )
+        try {
+            runBlocking { verifyTimeoutsAfterDiscardAll(database, tx) }
+        } finally {
+            TransactionManager.closeAndUnregister(database)
+        }
+    }
+
+    private suspend fun verifyTimeoutsAfterDiscardAll(
+        database: Database,
+        tx: ExposedTransactionalRunner,
+    ) {
+        val preResetStatementTimeout =
+            suspendTransaction(db = database) {
+                val migrationCount =
+                    checkNotNull(
+                        TransactionManager.current().exec(
+                            stmt = "SELECT COUNT(*) FROM flyway_schema_history",
+                            explicitStatementType = StatementType.SELECT,
+                        ) { rs ->
+                            if (rs.next()) rs.getLong(1) else null
+                        },
+                    )
+                assertTrue(migrationCount >= 1L)
+                showSetting("statement_timeout")
+            }
+        assertEquals("0", preResetStatementTimeout)
+
+        val expectedTimeouts =
+            mapOf(
+                "statement_timeout" to "9876ms",
+                "lock_timeout" to "1234ms",
+                "idle_in_transaction_session_timeout" to "18765ms",
+                "transaction_timeout" to "34567ms",
+            )
+
+        assertEquals(expectedTimeouts, tx.transactional { readTimeoutSettings() })
+        assertEquals(expectedTimeouts, tx.transactionalReadOnlySnapshot { readTimeoutSettings() })
+        assertEquals(
+            expectedTimeouts,
+            tx.transactionalWithOutcome { TransactionOutcome.Commit(readTimeoutSettings()) },
+        )
+
+        val postTxStatementTimeout =
+            suspendTransaction(db = database) {
+                showSetting("statement_timeout")
+            }
+        assertEquals("0", postTxStatementTimeout)
     }
 
     private suspend fun verifyLockTimeoutRetry(

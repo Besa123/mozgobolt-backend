@@ -53,7 +53,7 @@ class InMemoryVehiclePingHub : VehiclePingHub {
         // nothing durable backs a ping, so a vendor who isn't connected right now simply misses
         // it (see VehiclePingHub's kdoc).
         synchronized(channelsLock) {
-            channels[vendorUserId]?.flow?.tryEmit(notification)
+            channels[vendorUserId]?.run { flow.tryEmit(notification) }
         }
     }
 

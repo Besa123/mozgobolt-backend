@@ -124,6 +124,7 @@ verify it.
   `idempotentProblem`, `application/problem+json`), never leak internals (stack traces, DB errors).
 - Secrets only from `AppConfig`/env vars — never hardcoded.
 - Rate limits via `protectedApi`/`publicRateLimitedApi`: global 150/min per trusted source IP, `AUTH_LIMIT` 5/min per
-  source IP, `API_LIMIT` 60/min per authenticated user (source-IP fallback), and `UPLOAD_LIMIT` 10/min per source IP.
+  source IP, `API_LIMIT` 60/min per authenticated user (source-IP fallback), and `UPLOAD_LIMIT` 10/min per authenticated
+  user (canonical source-IP fallback).
 - Refresh-token reuse invalidates the whole family — do not simplify to single-token revocation
   (`feature/user/service/UserServiceI.kt`).

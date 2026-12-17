@@ -23,6 +23,7 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.channels.BufferOverflow
+import kotlinx.coroutines.channels.ProducerScope
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.buffer
 import kotlinx.coroutines.flow.channelFlow
@@ -129,38 +130,60 @@ class RedisMessageRelay(
         val commands = connection.commands(RedisPubSubReactiveCommands.factory())
         val readiness = subscriptionReadiness.computeIfAbsent(channel) { CompletableDeferred() }
 
-        return channelFlow {
+        return channelFlow<String> {
+            val producer = this
             launch(start = CoroutineStart.UNDISPATCHED) {
-                try {
-                    commands
-                        .observeChannels()
-                        .asFlow()
-                        .filter { it.channel == channel }
-                        .map { it.message }
-                        .collect { send(it) }
-                } catch (failure: CancellationException) {
-                    throw failure
-                } catch (failure: RedisException) {
-                    readiness.completeExceptionally(failure)
-                    throw failure
-                }
+                forwardMessages(
+                    producer = producer,
+                    channel = channel,
+                    commands = commands,
+                    readiness = readiness,
+                )
             }
-
-            if (subscribedChannels.add(channel)) {
-                try {
-                    commands.subscribe(channel).awaitFirstOrNull()
-                    readiness.complete(Unit)
-                } catch (failure: CancellationException) {
-                    throw failure
-                } catch (failure: RedisException) {
-                    readiness.completeExceptionally(failure)
-                    throw failure
-                }
-            } else {
-                readiness.await()
-            }
+            ensureChannelSubscribed(channel, commands, readiness)
             awaitCancellation()
         }.buffer(capacity = RELAY_BUFFER_CAPACITY, onBufferOverflow = BufferOverflow.SUSPEND)
+    }
+
+    private suspend fun forwardMessages(
+        producer: ProducerScope<String>,
+        channel: String,
+        commands: RedisPubSubReactiveCommands<String, String>,
+        readiness: CompletableDeferred<Unit>,
+    ) {
+        try {
+            commands
+                .observeChannels()
+                .asFlow()
+                .filter { it.channel == channel }
+                .map { it.message }
+                .collect { producer.send(it) }
+        } catch (failure: CancellationException) {
+            throw failure
+        } catch (failure: RedisException) {
+            readiness.completeExceptionally(failure)
+            throw failure
+        }
+    }
+
+    private suspend fun ensureChannelSubscribed(
+        channel: String,
+        commands: RedisPubSubReactiveCommands<String, String>,
+        readiness: CompletableDeferred<Unit>,
+    ) {
+        if (!subscribedChannels.add(channel)) {
+            readiness.await()
+            return
+        }
+        try {
+            commands.subscribe(channel).awaitFirstOrNull()
+            readiness.complete(Unit)
+        } catch (failure: CancellationException) {
+            throw failure
+        } catch (failure: RedisException) {
+            readiness.completeExceptionally(failure)
+            throw failure
+        }
     }
 
     override suspend fun awaitSubscription(channel: String) {

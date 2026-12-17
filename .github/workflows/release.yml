@@ -1,0 +1,136 @@
+name: Release
+
+# Pillar 9 → playbook P0-4 (CD with Flyway preflight + digest-pinned releases). Builds the image
+# once, runs a Flyway-migration preflight against a throwaway PostgreSQL (the app runs Flyway on
+# startup and /ready only returns 200 once migrations complete), then pushes the image pinned by
+# digest. Deploy records the deployed digest as a rollback artifact; rollback redeploys the previous
+# known-good digest (never an incremental patch). The rollout command itself is deployment-target
+# specific (K8s/GitOps, ECS, VM) and is wired in the `deploy`/`rollback` steps.
+
+on:
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: Target environment
+        required: true
+        type: choice
+        options: [ staging, production ]
+  push:
+    tags: [ 'v*' ]
+
+permissions:
+  contents: read
+  packages: write
+
+env:
+  REGISTRY: ghcr.io
+  IMAGE_NAME: ${{ github.repository }}
+
+jobs:
+  build-and-preflight:
+    outputs:
+      release_digest: ${{ steps.push.outputs.digest }}
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:18-alpine
+        env:
+          POSTGRES_USER: mozgobolt
+          POSTGRES_PASSWORD: preflight-only
+          POSTGRES_DB: mozgobolt
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Log in to the container registry
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build image (no floating tag; digest is the release identity)
+        run: docker build --pull --tag "$REGISTRY/$IMAGE_NAME:ci" .
+
+      - name: Flyway preflight — run app, gate on migrations-complete readiness
+        run: |
+          docker run --detach --name preflight \
+            --add-host host.docker.internal:host-gateway \
+            --publish 127.0.0.1:18080:8080 \
+            --env ENVIRONMENT=test \
+            --env HOST=0.0.0.0 --env PORT=8080 \
+            --env APP_BASE_URL=http://127.0.0.1:18080 \
+            --env DB_URL=jdbc:postgresql://host.docker.internal:5432/mozgobolt \
+            --env DB_USER=mozgobolt --env DB_PASSWORD=preflight-only \
+            --env JWT_SECRET=preflight-only --env JWT_ISSUER=mozgobolt-ci \
+            --env JWT_AUDIENCE=mozgobolt-ci --env PASSWORD_PEPPER=preflight-only \
+            --env PASSWORD_BREACH_CHECK_ENABLED=false --env CLAMAV_ENABLED=false \
+            --env METRICS_ENABLED=false --env REDIS_URL= \
+            "$REGISTRY/$IMAGE_NAME:ci"
+          for attempt in $(seq 1 90); do
+            if curl --fail --silent http://127.0.0.1:18080/ready >/dev/null; then
+              echo "migrations complete + app ready"; exit 0
+            fi
+            if ! docker inspect --format='{{.State.Running}}' preflight | grep -q true; then
+              docker logs preflight; exit 1
+            fi
+            sleep 2
+          done
+          docker logs preflight; exit 1
+
+      - name: Teardown preflight
+        if: always()
+        run: |
+          if docker container inspect preflight >/dev/null 2>&1; then
+            docker stop --timeout 10 preflight || true
+            docker rm preflight || true
+          fi
+
+      - name: Push image pinned by digest
+        id: push
+        run: |
+          docker push "$REGISTRY/$IMAGE_NAME:ci"
+          DIGEST=$(docker inspect --format='{{index .RepoDigests 0}}' "$REGISTRY/$IMAGE_NAME:ci")
+          echo "digest=$DIGEST" >> "$GITHUB_OUTPUT"
+          echo "RELEASE_DIGEST=$DIGEST" >> "$GITHUB_ENV"
+
+      - name: Record release digest
+        run: echo "Release digest: ${{ steps.push.outputs.digest }}"
+
+  deploy:
+    needs: build-and-preflight
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    environment: ${{ inputs.environment }}
+    steps:
+      - name: Deploy by digest
+        # The rollout command is deployment-target-specific (K8s/GitOps, ECS, VM). Deploy the digest
+        # below — never a floating tag — after the preflight above gated on migrations-complete.
+        run: echo "Deploy ${{ needs.build-and-preflight.outputs.release_digest }} to ${{ inputs.environment }} (wire: kubectl/ecs deploy --image ${{ needs.build-and-preflight.outputs.release_digest }})"
+      - name: Record deployed digest (rollback reference)
+        run: echo "${{ needs.build-and-preflight.outputs.release_digest }}" > deployed-digest.txt
+      - name: Store deployed digest artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: deployed-digest-${{ inputs.environment }}
+          path: deployed-digest.txt
+          retention-days: 90
+
+  rollback:
+    needs: deploy
+    if: failure()
+    runs-on: ubuntu-latest
+    environment: ${{ inputs.environment }}
+    steps:
+      # Rollback = redeploy the previous known-good digest (the deployed-digest artifact from the
+      # prior successful deploy), never an incremental patch.
+      - name: Rollback to previous known-good digest
+        run: echo "Rollback ${{ inputs.environment }}: redeploy previous known-good digest (from the prior deployed-digest artifact / registry history)"

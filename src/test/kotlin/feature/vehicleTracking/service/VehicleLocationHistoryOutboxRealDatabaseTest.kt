@@ -9,7 +9,6 @@ import com.mozgobolt.core.utility.ApplicationBackgroundScope
 import com.mozgobolt.feature.vehicleTracking.data.database.VehicleLocationHistoryOutboxTable
 import com.mozgobolt.feature.vehicleTracking.data.database.VehicleLocationsTable
 import com.mozgobolt.feature.vehicleTracking.data.repository.PostgresVehicleLocationPartitionManager
-import com.mozgobolt.feature.vehicleTracking.data.repository.VehicleLocationHistoryOutboxRepositoryI
 import com.mozgobolt.feature.vehicleTracking.domain.VehicleLocationHistoryOutboxPoint
 import com.mozgobolt.feature.vehicleTracking.domain.VehicleLocationHistoryOutboxRepository
 import com.mozgobolt.feature.vehicleTracking.domain.VehicleLocationRepository

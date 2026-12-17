@@ -30,6 +30,7 @@ import kotlin.time.toJavaDuration
 private val logger = KotlinLogging.logger {}
 
 private const val STALE_ASSIGNMENT_BATCH_SIZE = 100
+private const val DEFAULT_MAX_BATCHES_PER_RUN = 20
 internal val STALE_ASSIGNMENT_INACTIVITY_WINDOW = 12.hours
 private val DEFAULT_CHECK_INTERVAL = 15.minutes
 
@@ -43,6 +44,7 @@ class VehicleAssignmentStaleSessionReaper(
     private val backgroundScope: ApplicationBackgroundScope,
     private val checkInterval: Duration = DEFAULT_CHECK_INTERVAL,
     private val inactivityWindow: Duration = STALE_ASSIGNMENT_INACTIVITY_WINDOW,
+    private val maxBatchesPerRun: Int = DEFAULT_MAX_BATCHES_PER_RUN,
 ) {
     init {
         require(checkInterval.isFinite() && checkInterval > Duration.ZERO) {
@@ -51,6 +53,7 @@ class VehicleAssignmentStaleSessionReaper(
         require(inactivityWindow.isFinite() && inactivityWindow > Duration.ZERO) {
             "Stale assignment inactivity window must be finite and positive"
         }
+        require(maxBatchesPerRun > 0) { "Stale assignment max batches per run must be positive" }
     }
 
     private var job: Job? = null
@@ -77,8 +80,30 @@ class VehicleAssignmentStaleSessionReaper(
         job = null
     }
 
+    private data class ReapBatch(
+        val scanned: Int,
+        val ended: List<VehicleAssignment>,
+    )
+
+    /**
+     * Drains stale assignments in bounded batches. Each batch is one transaction; a short batch
+     * means the backlog is exhausted for this tick. `SKIP LOCKED` in the repository prevents one
+     * instance holding a row from stalling another instance's whole batch.
+     */
     suspend fun expireStaleAssignments(): Int {
-        val endedAssignments =
+        var endedTotal = 0
+        var batches = 0
+        while (batches < maxBatchesPerRun) {
+            val batch = reapNextBatch()
+            endedTotal += batch.ended.size
+            batches++
+            if (batch.scanned < STALE_ASSIGNMENT_BATCH_SIZE) break
+        }
+        return endedTotal
+    }
+
+    private suspend fun reapNextBatch(): ReapBatch {
+        val batch =
             tx.transactional {
                 val staleCutoff =
                     vehicleAssignmentRepository
@@ -89,6 +114,9 @@ class VehicleAssignmentStaleSessionReaper(
                         cutoff = staleCutoff,
                         limit = STALE_ASSIGNMENT_BATCH_SIZE,
                     )
+                if (staleAssignments.isEmpty()) {
+                    return@transactional ReapBatch(scanned = 0, ended = emptyList())
+                }
                 val companyIdsByVehicleId =
                     vehicleRepository.findCompanyIdsByVehicleIds(staleAssignments.map { it.vehicleId }.toSet())
                 val memberUserIdsByCompanyId =
@@ -113,9 +141,9 @@ class VehicleAssignmentStaleSessionReaper(
                         )
                 }
                 syncService.recordChanges(syncChanges)
-                endedAssignments
+                ReapBatch(scanned = staleAssignments.size, ended = endedAssignments)
             }
-        endedAssignments.forEach { assignment -> hub.markOffline(assignment.vehicleId, assignment.id) }
-        return endedAssignments.size
+        batch.ended.forEach { assignment -> hub.markOffline(assignment.vehicleId, assignment.id) }
+        return batch
     }
 }

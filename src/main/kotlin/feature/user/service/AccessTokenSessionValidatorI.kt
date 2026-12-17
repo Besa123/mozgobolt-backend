@@ -27,12 +27,17 @@ private val logger = KotlinLogging.logger {}
 private const val SESSION_REVOCATION_CHANNEL = "mozgobolt:session-revocations:v1"
 
 sealed interface SessionRevocationEvent {
+    /** A revocation affecting every session of [userId]. */
     data class UserRevoked(
+        /** The user whose sessions were revoked. */
         val userId: Long,
     ) : SessionRevocationEvent
 
+    /** A revocation affecting one refresh-token family of [userId]. */
     data class FamilyRevoked(
+        /** The user whose sessions were revoked. */
         val userId: Long,
+        /** The refresh-token family that was revoked. */
         val familyId: String,
     ) : SessionRevocationEvent
 }
@@ -78,7 +83,8 @@ class SessionRevocationBus(
                     is SessionRevocationEvent.UserRevoked -> event.userId == userId
                     is SessionRevocationEvent.FamilyRevoked -> event.userId == userId && event.familyId == familyId
                 }
-            }.map {}
+            }
+            .map {}
 
     private suspend fun publishRemote(payload: String) {
         val relay = messageRelay ?: return

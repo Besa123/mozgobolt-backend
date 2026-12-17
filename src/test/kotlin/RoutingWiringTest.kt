@@ -32,9 +32,9 @@ import com.mozgobolt.feature.deviceInstallation.domain.model.DevicePlatform
 import com.mozgobolt.feature.savedLocation.domain.SavedLocationService
 import com.mozgobolt.feature.savedLocation.domain.model.SavedLocationError
 import com.mozgobolt.feature.savedLocation.domain.model.UserSavedLocation
-import com.mozgobolt.feature.sync.domain.SyncEventHub
 import com.mozgobolt.feature.sync.data.DisabledPubNubSyncService
 import com.mozgobolt.feature.sync.domain.PubNubSyncService
+import com.mozgobolt.feature.sync.domain.SyncEventHub
 import com.mozgobolt.feature.sync.domain.SyncService
 import com.mozgobolt.feature.sync.domain.model.SyncHint
 import com.mozgobolt.feature.sync.routing.FakeSyncService
@@ -73,6 +73,7 @@ import io.ktor.client.statement.bodyAsText
 import io.ktor.http.HttpMethod
 import io.ktor.http.HttpStatusCode
 import io.ktor.server.plugins.di.dependencies
+import io.ktor.server.testing.ApplicationTestBuilder
 import io.ktor.server.testing.testApplication
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.emptyFlow
@@ -88,33 +89,7 @@ class RoutingWiringTest {
     @Test
     fun `every feature's routes are actually registered on the real routing tree`() =
         testApplication {
-            configureTestEnvironment()
-            application {
-                installTestModules()
-                dependencies {
-                    val fakeUserService = FakeUserService()
-                    provide<UserService> { fakeUserService }
-                    provide<PreparedAccountOperations> { fakeUserService }
-                    provide<UserSessionService> { FakeUserSessionService() }
-                    provide<SyncService> { FakeSyncService() }
-                    provide<SyncEventHub> { FakeSyncEventHub() }
-                    provide<PubNubSyncService> { DisabledPubNubSyncService() }
-                    provide<CompanyService> { FakeCompanyService() }
-                    provide<CompanyFavoriteService> { FakeCompanyFavoriteService() }
-                    provide<SavedLocationService> { FakeSavedLocationService() }
-                    provide<VehicleService> { FakeVehicleService() }
-                    provide<VehicleAssignmentService> { FakeVehicleAssignmentService() }
-                    provide<VehicleLocationHub> { InMemoryVehicleLocationHub(H3CellIndexer()) }
-                    provide<VehicleTrackingService> { FakeVehicleTrackingService() }
-                    provide<VehiclePingService> { FakeVehiclePingService() }
-                    provide<VehiclePingHub> { InMemoryVehiclePingHub() }
-                    provide<DeviceInstallationService> { FakeDeviceInstallationService() }
-                    provide<IdempotencyStore> { FakeIdempotencyStore() }
-                    provide<PaginationCursorCodec> { testPaginationCursorCodec() }
-                    provide<TransactionalRunner> { FakeTransactionalRunner() }
-                }
-                configureRouting()
-            }
+            configureWiredTestApplication()
 
             val protectedGetPaths =
                 listOf(
@@ -215,6 +190,36 @@ class RoutingWiringTest {
             assertEquals(HttpStatusCode.NotFound, unknownApiRoute.status)
             assertEquals(true, unknownApiRoute.bodyAsText().contains("NOT_FOUND"))
         }
+}
+
+internal fun ApplicationTestBuilder.configureWiredTestApplication() {
+    configureTestEnvironment()
+    application {
+        installTestModules()
+        dependencies {
+            val fakeUserService = FakeUserService()
+            provide<UserService> { fakeUserService }
+            provide<PreparedAccountOperations> { fakeUserService }
+            provide<UserSessionService> { FakeUserSessionService() }
+            provide<SyncService> { FakeSyncService() }
+            provide<SyncEventHub> { FakeSyncEventHub() }
+            provide<PubNubSyncService> { DisabledPubNubSyncService() }
+            provide<CompanyService> { FakeCompanyService() }
+            provide<CompanyFavoriteService> { FakeCompanyFavoriteService() }
+            provide<SavedLocationService> { FakeSavedLocationService() }
+            provide<VehicleService> { FakeVehicleService() }
+            provide<VehicleAssignmentService> { FakeVehicleAssignmentService() }
+            provide<VehicleLocationHub> { InMemoryVehicleLocationHub(H3CellIndexer()) }
+            provide<VehicleTrackingService> { FakeVehicleTrackingService() }
+            provide<VehiclePingService> { FakeVehiclePingService() }
+            provide<VehiclePingHub> { InMemoryVehiclePingHub() }
+            provide<DeviceInstallationService> { FakeDeviceInstallationService() }
+            provide<IdempotencyStore> { FakeIdempotencyStore() }
+            provide<PaginationCursorCodec> { testPaginationCursorCodec() }
+            provide<TransactionalRunner> { FakeTransactionalRunner() }
+        }
+        configureRouting()
+    }
 }
 
 private val OPENAPI_HTTP_METHODS =

@@ -225,13 +225,13 @@ private class VehicleLocationRelayPublisher(
     private suspend fun publish(publication: RelayPublication) {
         runSuspendCatching {
             relay.publish(VEHICLE_LOCATION_CHANNEL, Json.encodeToString(publication.message.toV1()))
-        }.onError {
-            logger.warn(it) { "Failed to relay ${publication.failureContext}; other instances may miss it" }
+        }.onError { failure ->
+            logger.warn(failure) { "Failed to relay ${publication.failureContext}; other instances may miss it" }
         }
         runSuspendCatching {
             relay.publish(VEHICLE_LOCATION_CHANNEL_V2, Json.encodeToString(publication.message))
-        }.onError {
-            logger.warn(it) {
+        }.onError { failure ->
+            logger.warn(failure) {
                 "Failed to relay versioned ${publication.failureContext}; other instances may miss it"
             }
         }

@@ -19,8 +19,8 @@ import com.mozgobolt.feature.sync.routing.FakeSyncService
 import com.mozgobolt.feature.vehicle.data.repository.VehicleRepositoryI
 import com.mozgobolt.feature.vehicle.domain.VehicleRepository
 import com.mozgobolt.feature.vehicleAssignment.data.repository.VehicleAssignmentRepositoryI
-import com.mozgobolt.feature.vehicleAssignment.service.VehicleAssignmentServiceI
 import com.mozgobolt.feature.vehicleAssignment.link
+import com.mozgobolt.feature.vehicleAssignment.service.VehicleAssignmentServiceI
 import com.mozgobolt.feature.vehiclePing.data.repository.VehiclePingRepositoryI
 import com.mozgobolt.feature.vehiclePing.domain.model.PingError
 import com.mozgobolt.feature.vehiclePing.domain.model.VehiclePing

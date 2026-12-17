@@ -178,8 +178,7 @@ class VehiclePingServiceITest {
         override suspend fun findActiveDetailsForVendor(
             vendorUserId: Long,
             sessionFamilyId: String?,
-        ): ActiveVehicleAssignment? =
-            error("not exercised by this test")
+        ): ActiveVehicleAssignment? = error("not exercised by this test")
 
         override suspend fun findActiveForVehicle(vehicleId: Long): VehicleAssignment? = activeByVehicleId[vehicleId]
     }

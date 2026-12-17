@@ -23,18 +23,18 @@ internal class PendingVehicleLocationEvents {
     private val wakeUp = Channel<Unit>(Channel.CONFLATED)
 
     @Volatile
-    private var resyncRequired = false
+    private var isResyncRequired = false
 
     fun offer(event: VehicleLiveChange) {
         val shouldWakeUp =
             synchronized(latestByVehicle) {
-                if (resyncRequired) return@synchronized false
+                if (isResyncRequired) return@synchronized false
 
                 val vehicleId = event.vehicleId
                 val isNewVehicle = vehicleId !in latestByVehicle
                 if (isNewVehicle && latestByVehicle.size >= MAX_PENDING_VEHICLE_STATES_PER_SUBSCRIBER) {
                     latestByVehicle.clear()
-                    resyncRequired = true
+                    isResyncRequired = true
                 } else {
                     latestByVehicle.remove(vehicleId)
                     latestByVehicle[vehicleId] = event
@@ -44,7 +44,7 @@ internal class PendingVehicleLocationEvents {
         if (shouldWakeUp) wakeUp.trySend(Unit)
     }
 
-    fun requiresResync(): Boolean = resyncRequired
+    fun requiresResync(): Boolean = isResyncRequired
 
     fun close(): Boolean = wakeUp.close()
 

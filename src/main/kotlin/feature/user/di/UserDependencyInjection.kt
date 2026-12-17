@@ -34,9 +34,8 @@ import com.mozgobolt.feature.vehicleAssignment.domain.VehicleAssignmentRepositor
 import com.mozgobolt.feature.vehicleAssignment.domain.VehicleAssignmentSessionTerminator
 import io.github.oshai.kotlinlogging.KotlinLogging
 import io.ktor.server.application.Application
+import io.ktor.server.plugins.di.DependencyRegistry
 import io.ktor.server.plugins.di.dependencies
-import io.ktor.server.plugins.di.provide
-import io.ktor.server.plugins.di.resolve
 import kotlinx.coroutines.launch
 
 private val logger = KotlinLogging.logger {}
@@ -45,110 +44,130 @@ private const val PRODUCTION_ENVIRONMENT = "production"
 fun Application.configureAuthDependencyInjection() {
     val env = environment.config.propertyOrNull("ktor.environment")?.getString() ?: "local"
     dependencies {
-        provide<UserRepository> { UserRepositoryI() }
-        provide<SessionRevocationBus> { SessionRevocationBus(resolve()) }
-        provide<AccessTokenSessionValidator> {
-            AccessTokenSessionValidatorI(
-                userRepository = resolve<UserRepository>(),
-                tx = resolve<TransactionalRunner>(),
-                revocationBus = resolve<SessionRevocationBus>(),
-            )
-        }
-        provide<EmailTokenCipher> {
-            val security = resolve<AppConfig>().security
-            val configured = security.emailOutboxKey.takeIf(String::isNotBlank)
-            val keyMaterial =
-                when {
-                    configured != null -> {
-                        configured
-                    }
+        registerSessionValidatorDependencies()
+        registerEmailCipherDependency(env = env)
+        registerAccountOutboxDependencies()
+    }
+}
 
-                    env == PRODUCTION_ENVIRONMENT -> {
-                        error("EMAIL_OUTBOX_KEY must be configured in production")
-                    }
+private fun DependencyRegistry.registerSessionValidatorDependencies() {
+    provide<UserRepository> { UserRepositoryI() }
+    provide<SessionRevocationBus> { SessionRevocationBus(resolve()) }
+    provide<AccessTokenSessionValidator> {
+        AccessTokenSessionValidatorI(
+            userRepository = resolve<UserRepository>(),
+            tx = resolve<TransactionalRunner>(),
+            revocationBus = resolve<SessionRevocationBus>(),
+        )
+    }
+}
 
-                    else -> {
-                        logger.warn {
-                            "EMAIL_OUTBOX_KEY is not set; using a deterministic non-production key"
-                        }
-                        "non-prod-email-outbox-v1:${security.passwordPepper}"
-                    }
+private fun DependencyRegistry.registerEmailCipherDependency(env: String) {
+    provide<EmailTokenCipher> {
+        val security = resolve<AppConfig>().security
+        val configured = security.emailOutboxKey.takeIf(String::isNotBlank)
+        val keyMaterial =
+            when {
+                configured != null -> {
+                    configured
                 }
-            val activeKeyId = security.emailOutboxKeyId
-            val previousKeys = security.parsedEmailOutboxPreviousKeys()
-            val conflicting = previousKeys[activeKeyId]
-            require(conflicting == null || conflicting == keyMaterial) {
-                "EMAIL_OUTBOX_PREVIOUS_KEYS entry for '$activeKeyId' conflicts with EMAIL_OUTBOX_KEY"
+
+                env == PRODUCTION_ENVIRONMENT -> {
+                    error("EMAIL_OUTBOX_KEY must be configured in production")
+                }
+
+                else -> {
+                    logger.warn {
+                        "EMAIL_OUTBOX_KEY is not set; using a deterministic non-production key"
+                    }
+                    "non-prod-email-outbox-v1:${security.passwordPepper}"
+                }
             }
-            UserEmailTokenCipherI(
-                activeKeyId = activeKeyId,
-                activeKeyMaterial = keyMaterial,
-                decryptionKeys = previousKeys + (activeKeyId to keyMaterial),
-            )
+        val activeKeyId = security.emailOutboxKeyId
+        val previousKeys = security.parsedEmailOutboxPreviousKeys()
+        val conflicting = previousKeys[activeKeyId]
+        require(conflicting == null || conflicting == keyMaterial) {
+            "EMAIL_OUTBOX_PREVIOUS_KEYS entry for '$activeKeyId' conflicts with EMAIL_OUTBOX_KEY"
         }
-        provide<UserEmailOutboxRepository> { UserEmailOutboxRepositoryI(resolve<EmailTokenCipher>()) }
-        provide<PreparedAccountOperations> {
-            PreparedAccountOperationsI(
-                userRepository = resolve<UserRepository>(),
-                passwordService = resolve(),
-                tokenManager = resolve(),
-                passwordValidator = resolve(),
-                emailValidator = resolve(),
-                emailOutboxRepository = resolve(),
-                appConfig = resolve<AppConfig>(),
-                tx = resolve<TransactionalRunner>(),
-                revocationBus = resolve<SessionRevocationBus>(),
+        UserEmailTokenCipherI(
+            activeKeyId = activeKeyId,
+            activeKeyMaterial = keyMaterial,
+            decryptionKeys = previousKeys + (activeKeyId to keyMaterial),
+        )
+    }
+}
+
+private fun DependencyRegistry.registerAccountOutboxDependencies() {
+    registerOutboxWorkers()
+    registerAccountServices()
+}
+
+private fun DependencyRegistry.registerOutboxWorkers() {
+    provide<UserEmailOutboxRepository> { UserEmailOutboxRepositoryI(resolve<EmailTokenCipher>()) }
+    provide<UserEmailOutboxWorker> {
+        UserEmailOutboxWorker(
+            repository = resolve<UserEmailOutboxRepository>(),
+            tokenCipher = resolve<EmailTokenCipher>(),
+            emailService = resolve<EmailService>(),
+            tx = resolve<TransactionalRunner>(),
+            backgroundScope = resolve<ApplicationBackgroundScope>(),
+        )
+    }
+    provide<UserSecurityDataRetentionPurger> {
+        UserSecurityDataRetentionPurger(
+            userRepository = resolve<UserRepository>(),
+            emailOutboxRepository = resolve<UserEmailOutboxRepository>(),
+            tx = resolve<TransactionalRunner>(),
+            backgroundScope = resolve<ApplicationBackgroundScope>(),
+        )
+    }
+}
+
+private fun DependencyRegistry.registerAccountServices() {
+    provide<PreparedAccountOperations> {
+        PreparedAccountOperationsI(
+            userRepository = resolve<UserRepository>(),
+            passwordService = resolve(),
+            tokenManager = resolve(),
+            passwordValidator = resolve(),
+            emailValidator = resolve(),
+            emailOutboxRepository = resolve(),
+            appConfig = resolve<AppConfig>(),
+            tx = resolve<TransactionalRunner>(),
+            revocationBus = resolve<SessionRevocationBus>(),
+        )
+    }
+    provide<UserSessionService> {
+        val accountDeletionSyncChangePlanner =
+            AccountDeletionSyncChangePlannerI(
+                membershipRepository = resolve<CompanyMembershipRepository>(),
+                vehicleAssignmentRepository = resolve<VehicleAssignmentRepository>(),
+                vehicleRepository = resolve<VehicleRepository>(),
             )
-        }
-        provide<UserSessionService> {
-            val accountDeletionSyncChangePlanner =
-                AccountDeletionSyncChangePlannerI(
-                    membershipRepository = resolve<CompanyMembershipRepository>(),
-                    vehicleAssignmentRepository = resolve<VehicleAssignmentRepository>(),
-                    vehicleRepository = resolve<VehicleRepository>(),
-                )
-            UserSessionServiceI(
-                userRepository = resolve<UserRepository>(),
-                passwordService = resolve(),
-                vehicleAssignmentSessionTerminator = resolve<VehicleAssignmentSessionTerminator>(),
-                accountDeletionSyncChangePlanner = accountDeletionSyncChangePlanner::plan,
-                syncService = resolve(),
-                tx = resolve<TransactionalRunner>(),
-                revocationBus = resolve<SessionRevocationBus>(),
-            )
-        }
-        provide<UserEmailOutboxWorker> {
-            UserEmailOutboxWorker(
-                repository = resolve<UserEmailOutboxRepository>(),
-                tokenCipher = resolve<EmailTokenCipher>(),
-                emailService = resolve<EmailService>(),
-                tx = resolve<TransactionalRunner>(),
-                backgroundScope = resolve<ApplicationBackgroundScope>(),
-            )
-        }
-        provide<UserSecurityDataRetentionPurger> {
-            UserSecurityDataRetentionPurger(
-                userRepository = resolve<UserRepository>(),
-                emailOutboxRepository = resolve<UserEmailOutboxRepository>(),
-                tx = resolve<TransactionalRunner>(),
-                backgroundScope = resolve<ApplicationBackgroundScope>(),
-            )
-        }
-        provide<UserService> {
-            UserServiceI(
-                userRepository = resolve<UserRepository>(),
-                passwordService = resolve(),
-                tokenManager = resolve(),
-                passwordValidator = resolve(),
-                emailValidator = resolve(),
-                emailOutboxRepository = resolve(),
-                appConfig = resolve<AppConfig>(),
-                syncService = resolve<SyncService>(),
-                tx = resolve<TransactionalRunner>(),
-                revocationBus = resolve<SessionRevocationBus>(),
-                preparedAccountOperations = resolve(),
-            )
-        }
+        UserSessionServiceI(
+            userRepository = resolve<UserRepository>(),
+            passwordService = resolve(),
+            vehicleAssignmentSessionTerminator = resolve<VehicleAssignmentSessionTerminator>(),
+            accountDeletionSyncChangePlanner = accountDeletionSyncChangePlanner::plan,
+            syncService = resolve(),
+            tx = resolve<TransactionalRunner>(),
+            revocationBus = resolve<SessionRevocationBus>(),
+        )
+    }
+    provide<UserService> {
+        UserServiceI(
+            userRepository = resolve<UserRepository>(),
+            passwordService = resolve(),
+            tokenManager = resolve(),
+            passwordValidator = resolve(),
+            emailValidator = resolve(),
+            emailOutboxRepository = resolve(),
+            appConfig = resolve<AppConfig>(),
+            syncService = resolve<SyncService>(),
+            tx = resolve<TransactionalRunner>(),
+            revocationBus = resolve<SessionRevocationBus>(),
+            preparedAccountOperations = resolve(),
+        )
     }
 }
 

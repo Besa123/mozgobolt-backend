@@ -21,15 +21,15 @@ internal class SphericalPoint private constructor(
     internal val latitude: Double,
     internal val longitude: Double,
 ) {
+    internal val isFinite: Boolean
+        get() = x.isFinite() && y.isFinite() && z.isFinite()
+
     internal fun squaredChordDistance(other: SphericalPoint): Double {
         val dx = x - other.x
         val dy = y - other.y
         val dz = z - other.z
         return dx * dx + dy * dy + dz * dz
     }
-
-    internal val isFinite: Boolean
-        get() = x.isFinite() && y.isFinite() && z.isFinite()
 
     companion object {
         internal fun fromDegrees(
@@ -67,11 +67,17 @@ internal class SphericalRadius(
     private val boundaryTolerance = maxOf(1e-24, maximumChordDistanceSquared * 1e-10)
 
     fun contains(point: SphericalPoint): Boolean {
-        if (radiusKm.isNaN() || radiusKm < 0.0 || !center.isFinite || !point.isFinite) return false
+        if (radiusKm.isNaN() || radiusKm < 0.0) return false
+        if (!center.isFinite || !point.isFinite) return false
         if (radiusKm >= PI * EARTH_RADIUS_KM) return true
         val distanceDifference = center.squaredChordDistance(point) - maximumChordDistanceSquared
         if (abs(distanceDifference) <= boundaryTolerance) {
-            return haversineKm(center.latitude, center.longitude, point.latitude, point.longitude) <= radiusKm
+            return haversineKm(
+                lat1 = center.latitude,
+                lon1 = center.longitude,
+                lat2 = point.latitude,
+                lon2 = point.longitude,
+            ) <= radiusKm
         }
         return distanceDifference < 0.0
     }

@@ -95,10 +95,17 @@ class JavaImageSanitizer(
             }
 
         return when {
-            width <= 0 || height <= 0 -> AppResult.Error(ImageSanitizationError.CORRUPT)
-            width.toLong() * height.toLong() > config.maxImagePixelCount ->
+            width <= 0 || height <= 0 -> {
+                AppResult.Error(ImageSanitizationError.CORRUPT)
+            }
+
+            width.toLong() * height.toLong() > config.maxImagePixelCount -> {
                 AppResult.Error(ImageSanitizationError.DIMENSIONS_TOO_LARGE)
-            else -> readSubsampled(reader, width, height)
+            }
+
+            else -> {
+                readSubsampled(reader, width, height)
+            }
         }
     }
 

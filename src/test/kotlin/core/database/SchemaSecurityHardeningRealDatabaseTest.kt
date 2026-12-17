@@ -52,14 +52,14 @@ private const val PARAM_FAMILY_EXPIRES_AT = 4
 private val PREPARED_NAME_REGEX = Regex("^[A-Za-z0-9_]+$")
 private val ACTIVE_TOKEN_FAMILY_EXPIRY_SQL =
     """
-        SELECT family_expires_at
-        FROM refresh_tokens
-        WHERE user_id = ?
-          AND family_id = ?
-          AND is_revoked = FALSE
-          AND expires_at > ?
-          AND family_expires_at > ?
-        LIMIT 1
+    SELECT family_expires_at
+    FROM refresh_tokens
+    WHERE user_id = ?
+      AND family_id = ?
+      AND is_revoked = FALSE
+      AND expires_at > ?
+      AND family_expires_at > ?
+    LIMIT 1
     """.trimIndent()
 
 private data class ConstraintMetadata(
@@ -118,15 +118,15 @@ class SchemaSecurityHardeningRealDatabaseTest {
                 tx.transactional {
                     queryRows(
                         """
-                            SELECT
-                                idx.indisvalid,
-                                idx.indisready,
-                                pg_get_expr(idx.indpred, idx.indrelid),
-                                pg_get_indexdef(idx.indexrelid)
-                            FROM pg_index AS idx
-                            INNER JOIN pg_class AS cls ON cls.oid = idx.indexrelid
-                            WHERE cls.relnamespace = 'public'::regnamespace
-                              AND cls.relname = 'refresh_tokens_active_user_family_idx'
+                        SELECT
+                            idx.indisvalid,
+                            idx.indisready,
+                            pg_get_expr(idx.indpred, idx.indrelid),
+                            pg_get_indexdef(idx.indexrelid)
+                        FROM pg_index AS idx
+                        INNER JOIN pg_class AS cls ON cls.oid = idx.indexrelid
+                        WHERE cls.relnamespace = 'public'::regnamespace
+                          AND cls.relname = 'refresh_tokens_active_user_family_idx'
                         """.trimIndent(),
                     ) { rs ->
                         PartialIndexMetadata(
@@ -200,10 +200,10 @@ class SchemaSecurityHardeningRealDatabaseTest {
         val applied =
             queryRows(
                 """
-                    SELECT version, success
-                    FROM flyway_schema_history
-                    WHERE version IS NOT NULL
-                    ORDER BY installed_rank
+                SELECT version, success
+                FROM flyway_schema_history
+                WHERE version IS NOT NULL
+                ORDER BY installed_rank
                 """.trimIndent(),
             ) { rs ->
                 rs.getString(1) to rs.getBoolean(2)
@@ -218,11 +218,11 @@ class SchemaSecurityHardeningRealDatabaseTest {
         val legacyCount =
             queryLong(
                 """
-                    SELECT COUNT(*)
-                    FROM information_schema.columns
-                    WHERE table_schema = 'public'
-                      AND table_name <> 'flyway_schema_history'
-                      AND data_type IN ('character varying', 'timestamp without time zone')
+                SELECT COUNT(*)
+                FROM information_schema.columns
+                WHERE table_schema = 'public'
+                  AND table_name <> 'flyway_schema_history'
+                  AND data_type IN ('character varying', 'timestamp without time zone')
                 """.trimIndent(),
             )
         assertEquals(0L, legacyCount, "No VARCHAR or naive TIMESTAMP columns may exist in public")
@@ -277,21 +277,21 @@ class SchemaSecurityHardeningRealDatabaseTest {
         val actualConstraints =
             queryRows(
                 """
-                    SELECT c.relname, con.conname, con.convalidated, con.conenforced
-                    FROM pg_constraint AS con
-                    INNER JOIN pg_class AS c ON c.oid = con.conrelid
-                    WHERE c.relnamespace = 'public'::regnamespace
-                      AND con.contype = 'c'
-                      AND con.conname IN (
-                          'users_role_check',
-                          'users_failed_login_attempts_nonnegative_check',
-                          'user_email_outbox_email_type_check',
-                          'user_email_outbox_attempt_count_nonnegative_check',
-                          'device_installations_platform_check',
-                          'refresh_tokens_family_expires_at_check',
-                          'password_reset_tokens_used_at_check'
-                      )
-                    ORDER BY c.relname, con.conname
+                SELECT c.relname, con.conname, con.convalidated, con.conenforced
+                FROM pg_constraint AS con
+                INNER JOIN pg_class AS c ON c.oid = con.conrelid
+                WHERE c.relnamespace = 'public'::regnamespace
+                  AND con.contype = 'c'
+                  AND con.conname IN (
+                      'users_role_check',
+                      'users_failed_login_attempts_nonnegative_check',
+                      'user_email_outbox_email_type_check',
+                      'user_email_outbox_attempt_count_nonnegative_check',
+                      'device_installations_platform_check',
+                      'refresh_tokens_family_expires_at_check',
+                      'password_reset_tokens_used_at_check'
+                  )
+                ORDER BY c.relname, con.conname
                 """.trimIndent(),
             ) { rs ->
                 ConstraintMetadata(
@@ -309,8 +309,8 @@ class SchemaSecurityHardeningRealDatabaseTest {
             tx = tx,
             sql =
                 """
-                    INSERT INTO users (email, "name", password_hash, "role")
-                    VALUES (?, 'Invalid Role User', ?, 'ADMIN')
+                INSERT INTO users (email, "name", password_hash, "role")
+                VALUES (?, 'Invalid Role User', ?, 'ADMIN')
                 """.trimIndent(),
             expectedConstraint = "users_role_check",
             args =
@@ -323,8 +323,8 @@ class SchemaSecurityHardeningRealDatabaseTest {
             tx = tx,
             sql =
                 """
-                    INSERT INTO users (email, "name", password_hash, "role", failed_login_attempts)
-                    VALUES (?, 'Negative Attempts User', ?, 'BUYER', -1)
+                INSERT INTO users (email, "name", password_hash, "role", failed_login_attempts)
+                VALUES (?, 'Negative Attempts User', ?, 'BUYER', -1)
                 """.trimIndent(),
             expectedConstraint = "users_failed_login_attempts_nonnegative_check",
             args =
@@ -340,11 +340,11 @@ class SchemaSecurityHardeningRealDatabaseTest {
             tx = tx,
             sql =
                 """
-                    INSERT INTO user_email_outbox (
-                        user_id, expires_at, created_at, next_attempt_at,
-                        email_type, token_hash, encrypted_token
-                    )
-                    VALUES (1, now() + INTERVAL '1 hour', now(), now(), 'MARKETING', ?, ?)
+                INSERT INTO user_email_outbox (
+                    user_id, expires_at, created_at, next_attempt_at,
+                    email_type, token_hash, encrypted_token
+                )
+                VALUES (1, now() + INTERVAL '1 hour', now(), now(), 'MARKETING', ?, ?)
                 """.trimIndent(),
             expectedConstraint = "user_email_outbox_email_type_check",
             args =
@@ -357,11 +357,11 @@ class SchemaSecurityHardeningRealDatabaseTest {
             tx = tx,
             sql =
                 """
-                    INSERT INTO user_email_outbox (
-                        user_id, expires_at, created_at, next_attempt_at,
-                        attempt_count, email_type, token_hash, encrypted_token
-                    )
-                    VALUES (1, now() + INTERVAL '1 hour', now(), now(), -1, 'VERIFICATION', ?, ?)
+                INSERT INTO user_email_outbox (
+                    user_id, expires_at, created_at, next_attempt_at,
+                    attempt_count, email_type, token_hash, encrypted_token
+                )
+                VALUES (1, now() + INTERVAL '1 hour', now(), now(), -1, 'VERIFICATION', ?, ?)
                 """.trimIndent(),
             expectedConstraint = "user_email_outbox_attempt_count_nonnegative_check",
             args =
@@ -377,10 +377,10 @@ class SchemaSecurityHardeningRealDatabaseTest {
             tx = tx,
             sql =
                 """
-                    INSERT INTO device_installations (
-                        user_id, created_at, updated_at, installation_id, installation_id_hash, platform
-                    )
-                    VALUES (1, now(), now(), ?, ?, 'WEB')
+                INSERT INTO device_installations (
+                    user_id, created_at, updated_at, installation_id, installation_id_hash, platform
+                )
+                VALUES (1, now(), now(), ?, ?, 'WEB')
                 """.trimIndent(),
             expectedConstraint = "device_installations_platform_check",
             args =
@@ -411,10 +411,10 @@ class SchemaSecurityHardeningRealDatabaseTest {
             tx = tx,
             sql =
                 """
-                    INSERT INTO refresh_tokens (
-                        user_id, created_at, expires_at, family_expires_at, token, family_id
-                    )
-                    VALUES (1, now(), now() + INTERVAL '2 hours', now() + INTERVAL '1 hour', ?, ?)
+                INSERT INTO refresh_tokens (
+                    user_id, created_at, expires_at, family_expires_at, token, family_id
+                )
+                VALUES (1, now(), now() + INTERVAL '2 hours', now() + INTERVAL '1 hour', ?, ?)
                 """.trimIndent(),
             expectedConstraint = "refresh_tokens_family_expires_at_check",
             args =
@@ -597,12 +597,12 @@ class SchemaSecurityHardeningRealDatabaseTest {
     private fun findPreparedStatementName(connection: Connection): String {
         val query =
             """
-                SELECT name
-                FROM pg_prepared_statements
-                WHERE statement LIKE '%refresh_tokens%'
-                  AND statement LIKE '%is_revoked = FALSE%'
-                ORDER BY prepare_time DESC
-                LIMIT 1
+            SELECT name
+            FROM pg_prepared_statements
+            WHERE statement LIKE '%refresh_tokens%'
+              AND statement LIKE '%is_revoked = FALSE%'
+            ORDER BY prepare_time DESC
+            LIMIT 1
             """.trimIndent()
         connection.createStatement().use { stmt ->
             stmt.executeQuery(query).use { rs ->
@@ -649,9 +649,9 @@ class SchemaSecurityHardeningRealDatabaseTest {
     ) {
         val query =
             """
-                SELECT generic_plans
-                FROM pg_prepared_statements
-                WHERE name = ?
+            SELECT generic_plans
+            FROM pg_prepared_statements
+            WHERE name = ?
             """.trimIndent()
         connection.prepareStatement(query).use { stmt ->
             stmt.setString(1, preparedStatementName)
@@ -670,10 +670,10 @@ class SchemaSecurityHardeningRealDatabaseTest {
             tx = tx,
             sql =
                 """
-                    INSERT INTO password_reset_tokens (
-                        user_id, expires_at, used_at, created_at, used, token
-                    )
-                    VALUES (1, now() + INTERVAL '1 hour', now(), now(), FALSE, ?)
+                INSERT INTO password_reset_tokens (
+                    user_id, expires_at, used_at, created_at, used, token
+                )
+                VALUES (1, now() + INTERVAL '1 hour', now(), now(), FALSE, ?)
                 """.trimIndent(),
             expectedConstraint = "password_reset_tokens_used_at_check",
             args = listOf(VarCharColumnType() to randomLowerHex(HASH_BYTE_LENGTH)),

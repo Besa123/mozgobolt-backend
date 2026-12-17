@@ -15,7 +15,6 @@ import kotlin.random.Random
 private const val HTTP_OK = 200
 private const val HTTP_UNAUTHORIZED = 401
 private const val HTTP_NOT_FOUND = 404
-private const val HTTP_TOO_MANY_REQUESTS = 429
 private const val HTTP_UNPROCESSABLE_ENTITY = 422
 private const val HTTP_CREATED = 201
 
@@ -170,11 +169,25 @@ private suspend fun securityTxtEndpointProbe(api: ProbeApi): ProbeOutcome =
 
         val statusFailure = "expected 200 OK, got HTTP ${response.status}: ${response.body.take(100)}"
         when {
-            response.status != HTTP_OK -> fail(statusFailure)
-            !isUtf8PlainText -> fail("expected text/plain; charset=UTF-8 Content-Type, got '$rawContentType'")
-            !hasRequiredFields -> fail("missing required RFC 9116 Contact:/Expires: fields in body")
-            nosniffHeader != "nosniff" -> fail("expected X-Content-Type-Options: nosniff, got '$nosniffHeader'")
-            else -> pass()
+            response.status != HTTP_OK -> {
+                fail(statusFailure)
+            }
+
+            !isUtf8PlainText -> {
+                fail("expected text/plain; charset=UTF-8 Content-Type, got '${rawContentType ?: "<missing>"}'")
+            }
+
+            !hasRequiredFields -> {
+                fail("missing required RFC 9116 Contact:/Expires: fields in body")
+            }
+
+            nosniffHeader != "nosniff" -> {
+                fail("expected X-Content-Type-Options: nosniff, got '${nosniffHeader ?: "<missing>"}'")
+            }
+
+            else -> {
+                pass()
+            }
         }
     }
 

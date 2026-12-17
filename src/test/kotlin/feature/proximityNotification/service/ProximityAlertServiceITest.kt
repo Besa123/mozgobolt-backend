@@ -320,18 +320,20 @@ class ProximityAlertServiceITest {
                 return false
             }
 
-            val transactionIdentity = activeTransactionIdentity ?: return false
-            if (!sequenceFence.matches(batch, transactionIdentity)) return false
-
+            val transactionIdentity = activeTransactionIdentity
+            val update = sequenceFence.pendingSequenceUpdate()
             val latestReservedSequence =
                 latestReservedSequenceByAssignment[batch.assignmentId] ?: batch.latestReservedLocationSequence
-            if (latestReservedSequence != batch.latestReservedLocationSequence) return false
-
-            val update = sequenceFence.pendingSequenceUpdate() ?: return true
             val lastProcessedSequence = lastProcessedSequenceByAssignment[batch.assignmentId] ?: 0L
-            if (lastProcessedSequence != update.expectedSequence) return false
-            lastProcessedSequenceByAssignment[batch.assignmentId] = update.highestSuccessfulSequence
-            return true
+            val sequenceAccepted =
+                transactionIdentity != null &&
+                    sequenceFence.matches(batch, transactionIdentity) &&
+                    latestReservedSequence == batch.latestReservedLocationSequence &&
+                    (update == null || lastProcessedSequence == update.expectedSequence)
+            if (sequenceAccepted && update != null) {
+                lastProcessedSequenceByAssignment[batch.assignmentId] = update.highestSuccessfulSequence
+            }
+            return sequenceAccepted
         }
 
         override suspend fun markOutside(
@@ -377,21 +379,33 @@ class ProximityAlertServiceITest {
             val chunkFence =
                 (sequenceFence as? ProximityChunkSequenceFence)
                     ?.takeIf { it.matches(batch, transactionIdentity) }
-            if (chunkFence != null) {
-                if (!chunkFence.canProcess(point)) return SequenceFenceReservation.Stale
-                if (chunkFence.requiresInitialSequenceFence && !advanceSequenceIfCurrent(batch, point)) {
-                    return SequenceFenceReservation.Stale
-                }
-                return SequenceFenceReservation.Accepted(chunkFence)
-            }
-
             val pointFence =
                 (sequenceFence as? ProximityPointSequenceFence)
                     ?.takeIf { it.matches(batch, point, transactionIdentity) }
-            if (pointFence != null) return SequenceFenceReservation.Accepted(pointFence)
-            if (!advanceSequenceIfCurrent(batch, point)) return SequenceFenceReservation.Stale
+            return when {
+                chunkFence != null -> {
+                    val canAdvance =
+                        chunkFence.canProcess(point) &&
+                            (!chunkFence.isInitialSequenceFenceRequired || advanceSequenceIfCurrent(batch, point))
+                    if (canAdvance) {
+                        SequenceFenceReservation.Accepted(chunkFence)
+                    } else {
+                        SequenceFenceReservation.Stale
+                    }
+                }
 
-            return SequenceFenceReservation.Accepted(ProximityPointSequenceFence(batch, point, transactionIdentity))
+                pointFence != null -> {
+                    SequenceFenceReservation.Accepted(pointFence)
+                }
+
+                advanceSequenceIfCurrent(batch, point) -> {
+                    SequenceFenceReservation.Accepted(ProximityPointSequenceFence(batch, point, transactionIdentity))
+                }
+
+                else -> {
+                    SequenceFenceReservation.Stale
+                }
+            }
         }
 
         private fun advanceSequenceIfCurrent(

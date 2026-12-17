@@ -253,12 +253,14 @@ class VehicleRoutesTest {
                 routing {
                     apiV1 {
                         vehicleRoutes(
-                            service,
-                            FakeVehicleAssignmentService(),
-                            FakeUserService(),
-                            FakeIdempotencyStore(),
-                            isUserEmailVerified = { true },
-                            paginationCursorCodec = testPaginationCursorCodec(),
+                            VehicleRouteDependencies(
+                                service,
+                                FakeVehicleAssignmentService(),
+                                FakeUserService(),
+                                FakeIdempotencyStore(),
+                                isUserEmailVerified = { true },
+                                paginationCursorCodec = testPaginationCursorCodec(),
+                            ),
                         )
                     }
                 }
@@ -297,12 +299,14 @@ class VehicleRoutesTest {
                 routing {
                     apiV1 {
                         vehicleRoutes(
-                            service,
-                            FakeVehicleAssignmentService(),
-                            FakeUserService(),
-                            FakeIdempotencyStore(),
-                            isUserEmailVerified = { true },
-                            paginationCursorCodec = testPaginationCursorCodec(),
+                            VehicleRouteDependencies(
+                                service,
+                                FakeVehicleAssignmentService(),
+                                FakeUserService(),
+                                FakeIdempotencyStore(),
+                                isUserEmailVerified = { true },
+                                paginationCursorCodec = testPaginationCursorCodec(),
+                            ),
                         )
                     }
                 }
@@ -327,12 +331,14 @@ class VehicleRoutesTest {
                 routing {
                     apiV1 {
                         vehicleRoutes(
-                            service,
-                            FakeVehicleAssignmentService(),
-                            FakeUserService(),
-                            FakeIdempotencyStore(),
-                            isUserEmailVerified = { true },
-                            paginationCursorCodec = testPaginationCursorCodec(),
+                            VehicleRouteDependencies(
+                                service,
+                                FakeVehicleAssignmentService(),
+                                FakeUserService(),
+                                FakeIdempotencyStore(),
+                                isUserEmailVerified = { true },
+                                paginationCursorCodec = testPaginationCursorCodec(),
+                            ),
                         )
                     }
                 }
@@ -384,12 +390,14 @@ class VehicleRoutesTest {
                 routing {
                     apiV1 {
                         vehicleRoutes(
-                            service,
-                            assignments,
-                            users,
-                            FakeIdempotencyStore(),
-                            isUserEmailVerified = { true },
-                            paginationCursorCodec = testPaginationCursorCodec(),
+                            VehicleRouteDependencies(
+                                service,
+                                assignments,
+                                users,
+                                FakeIdempotencyStore(),
+                                isUserEmailVerified = { true },
+                                paginationCursorCodec = testPaginationCursorCodec(),
+                            ),
                         )
                     }
                 }
@@ -414,12 +422,14 @@ class VehicleRoutesTest {
                 routing {
                     apiV1 {
                         vehicleRoutes(
-                            FakeVehicleService(),
-                            FakeVehicleAssignmentService(),
-                            FakeUserService(),
-                            FakeIdempotencyStore(),
-                            isUserEmailVerified = { true },
-                            paginationCursorCodec = testPaginationCursorCodec(),
+                            VehicleRouteDependencies(
+                                FakeVehicleService(),
+                                FakeVehicleAssignmentService(),
+                                FakeUserService(),
+                                FakeIdempotencyStore(),
+                                isUserEmailVerified = { true },
+                                paginationCursorCodec = testPaginationCursorCodec(),
+                            ),
                         )
                     }
                 }
@@ -441,12 +451,14 @@ class VehicleRoutesTest {
                 routing {
                     apiV1 {
                         vehicleRoutes(
-                            service,
-                            FakeVehicleAssignmentService(),
-                            FakeUserService(),
-                            FakeIdempotencyStore(),
-                            isUserEmailVerified = { true },
-                            paginationCursorCodec = testPaginationCursorCodec(),
+                            VehicleRouteDependencies(
+                                service,
+                                FakeVehicleAssignmentService(),
+                                FakeUserService(),
+                                FakeIdempotencyStore(),
+                                isUserEmailVerified = { true },
+                                paginationCursorCodec = testPaginationCursorCodec(),
+                            ),
                         )
                     }
                 }
@@ -468,12 +480,14 @@ class VehicleRoutesTest {
                 routing {
                     apiV1 {
                         vehicleRoutes(
-                            service,
-                            FakeVehicleAssignmentService(),
-                            FakeUserService(),
-                            FakeIdempotencyStore(),
-                            isUserEmailVerified = { true },
-                            paginationCursorCodec = testPaginationCursorCodec(),
+                            VehicleRouteDependencies(
+                                service,
+                                FakeVehicleAssignmentService(),
+                                FakeUserService(),
+                                FakeIdempotencyStore(),
+                                isUserEmailVerified = { true },
+                                paginationCursorCodec = testPaginationCursorCodec(),
+                            ),
                         )
                     }
                 }
@@ -497,12 +511,14 @@ class VehicleRoutesTest {
                 routing {
                     apiV1 {
                         vehicleRoutes(
-                            service,
-                            FakeVehicleAssignmentService(),
-                            FakeUserService(),
-                            FakeIdempotencyStore(),
-                            isUserEmailVerified = { true },
-                            paginationCursorCodec = testPaginationCursorCodec(),
+                            VehicleRouteDependencies(
+                                service,
+                                FakeVehicleAssignmentService(),
+                                FakeUserService(),
+                                FakeIdempotencyStore(),
+                                isUserEmailVerified = { true },
+                                paginationCursorCodec = testPaginationCursorCodec(),
+                            ),
                         )
                     }
                 }
@@ -523,12 +539,14 @@ class VehicleRoutesTest {
                 routing {
                     apiV1 {
                         vehicleRoutes(
-                            FakeVehicleService(),
-                            FakeVehicleAssignmentService(),
-                            FakeUserService(),
-                            FakeIdempotencyStore(),
-                            isUserEmailVerified = { true },
-                            paginationCursorCodec = testPaginationCursorCodec(),
+                            VehicleRouteDependencies(
+                                FakeVehicleService(),
+                                FakeVehicleAssignmentService(),
+                                FakeUserService(),
+                                FakeIdempotencyStore(),
+                                isUserEmailVerified = { true },
+                                paginationCursorCodec = testPaginationCursorCodec(),
+                            ),
                         )
                     }
                 }
@@ -549,12 +567,14 @@ class VehicleRoutesTest {
                 routing {
                     apiV1 {
                         vehicleRoutes(
-                            service,
-                            FakeVehicleAssignmentService(),
-                            FakeUserService(),
-                            FakeIdempotencyStore(),
-                            isUserEmailVerified = { true },
-                            paginationCursorCodec = testPaginationCursorCodec(),
+                            VehicleRouteDependencies(
+                                service,
+                                FakeVehicleAssignmentService(),
+                                FakeUserService(),
+                                FakeIdempotencyStore(),
+                                isUserEmailVerified = { true },
+                                paginationCursorCodec = testPaginationCursorCodec(),
+                            ),
                         )
                     }
                 }
@@ -580,12 +600,14 @@ class VehicleRoutesTest {
                 routing {
                     apiV1 {
                         vehicleRoutes(
-                            service,
-                            FakeVehicleAssignmentService(),
-                            FakeUserService(),
-                            FakeIdempotencyStore(),
-                            isUserEmailVerified = { true },
-                            paginationCursorCodec = testPaginationCursorCodec(),
+                            VehicleRouteDependencies(
+                                service,
+                                FakeVehicleAssignmentService(),
+                                FakeUserService(),
+                                FakeIdempotencyStore(),
+                                isUserEmailVerified = { true },
+                                paginationCursorCodec = testPaginationCursorCodec(),
+                            ),
                         )
                     }
                 }
@@ -608,12 +630,14 @@ class VehicleRoutesTest {
                 routing {
                     apiV1 {
                         vehicleRoutes(
-                            service,
-                            FakeVehicleAssignmentService(),
-                            FakeUserService(),
-                            FakeIdempotencyStore(),
-                            isUserEmailVerified = { true },
-                            paginationCursorCodec = testPaginationCursorCodec(),
+                            VehicleRouteDependencies(
+                                service,
+                                FakeVehicleAssignmentService(),
+                                FakeUserService(),
+                                FakeIdempotencyStore(),
+                                isUserEmailVerified = { true },
+                                paginationCursorCodec = testPaginationCursorCodec(),
+                            ),
                         )
                     }
                 }
@@ -636,12 +660,14 @@ class VehicleRoutesTest {
                 routing {
                     apiV1 {
                         vehicleRoutes(
-                            service,
-                            FakeVehicleAssignmentService(),
-                            FakeUserService(),
-                            FakeIdempotencyStore(),
-                            isUserEmailVerified = { true },
-                            paginationCursorCodec = testPaginationCursorCodec(),
+                            VehicleRouteDependencies(
+                                service,
+                                FakeVehicleAssignmentService(),
+                                FakeUserService(),
+                                FakeIdempotencyStore(),
+                                isUserEmailVerified = { true },
+                                paginationCursorCodec = testPaginationCursorCodec(),
+                            ),
                         )
                     }
                 }
@@ -666,12 +692,14 @@ class VehicleRoutesTest {
                 routing {
                     apiV1 {
                         vehicleRoutes(
-                            service,
-                            FakeVehicleAssignmentService(),
-                            FakeUserService(),
-                            FakeIdempotencyStore(),
-                            isUserEmailVerified = { true },
-                            paginationCursorCodec = testPaginationCursorCodec(),
+                            VehicleRouteDependencies(
+                                service,
+                                FakeVehicleAssignmentService(),
+                                FakeUserService(),
+                                FakeIdempotencyStore(),
+                                isUserEmailVerified = { true },
+                                paginationCursorCodec = testPaginationCursorCodec(),
+                            ),
                         )
                     }
                 }
@@ -707,12 +735,14 @@ class VehicleRoutesTest {
                 routing {
                     apiV1 {
                         vehicleRoutes(
-                            FakeVehicleService(),
-                            FakeVehicleAssignmentService(),
-                            FakeUserService(),
-                            FakeIdempotencyStore(),
-                            isUserEmailVerified = { true },
-                            paginationCursorCodec = testPaginationCursorCodec(),
+                            VehicleRouteDependencies(
+                                FakeVehicleService(),
+                                FakeVehicleAssignmentService(),
+                                FakeUserService(),
+                                FakeIdempotencyStore(),
+                                isUserEmailVerified = { true },
+                                paginationCursorCodec = testPaginationCursorCodec(),
+                            ),
                         )
                     }
                 }
@@ -734,12 +764,14 @@ class VehicleRoutesTest {
                 routing {
                     apiV1 {
                         vehicleRoutes(
-                            service,
-                            FakeVehicleAssignmentService(),
-                            FakeUserService(),
-                            FakeIdempotencyStore(),
-                            isUserEmailVerified = { false },
-                            paginationCursorCodec = testPaginationCursorCodec(),
+                            VehicleRouteDependencies(
+                                service,
+                                FakeVehicleAssignmentService(),
+                                FakeUserService(),
+                                FakeIdempotencyStore(),
+                                isUserEmailVerified = { false },
+                                paginationCursorCodec = testPaginationCursorCodec(),
+                            ),
                         )
                     }
                 }
@@ -785,12 +817,14 @@ class VehicleRoutesTest {
                 routing {
                     apiV1 {
                         vehicleRoutes(
-                            service,
-                            FakeVehicleAssignmentService(),
-                            FakeUserService(),
-                            FakeIdempotencyStore(),
-                            isUserEmailVerified = { userId -> userId == 1L },
-                            paginationCursorCodec = testPaginationCursorCodec(),
+                            VehicleRouteDependencies(
+                                service,
+                                FakeVehicleAssignmentService(),
+                                FakeUserService(),
+                                FakeIdempotencyStore(),
+                                isUserEmailVerified = { userId -> userId == 1L },
+                                paginationCursorCodec = testPaginationCursorCodec(),
+                            ),
                         )
                     }
                 }
@@ -829,15 +863,17 @@ class VehicleRoutesTest {
                 routing {
                     apiV1 {
                         vehicleRoutes(
-                            service,
-                            FakeVehicleAssignmentService(),
-                            FakeUserService(),
-                            FakeIdempotencyStore(),
-                            isUserEmailVerified = {
-                                emailCheckCalls++
-                                false
-                            },
-                            paginationCursorCodec = testPaginationCursorCodec(),
+                            VehicleRouteDependencies(
+                                service,
+                                FakeVehicleAssignmentService(),
+                                FakeUserService(),
+                                FakeIdempotencyStore(),
+                                isUserEmailVerified = {
+                                    emailCheckCalls++
+                                    false
+                                },
+                                paginationCursorCodec = testPaginationCursorCodec(),
+                            ),
                         )
                     }
                 }
@@ -865,15 +901,17 @@ class VehicleRoutesTest {
                 routing {
                     apiV1 {
                         vehicleRoutes(
-                            service,
-                            FakeVehicleAssignmentService(),
-                            FakeUserService(),
-                            FakeIdempotencyStore(),
-                            isUserEmailVerified = {
-                                emailCheckCalls++
-                                false
-                            },
-                            paginationCursorCodec = testPaginationCursorCodec(),
+                            VehicleRouteDependencies(
+                                service,
+                                FakeVehicleAssignmentService(),
+                                FakeUserService(),
+                                FakeIdempotencyStore(),
+                                isUserEmailVerified = {
+                                    emailCheckCalls++
+                                    false
+                                },
+                                paginationCursorCodec = testPaginationCursorCodec(),
+                            ),
                         )
                     }
                 }
@@ -897,15 +935,17 @@ class VehicleRoutesTest {
                 routing {
                     apiV1 {
                         vehicleRoutes(
-                            service,
-                            FakeVehicleAssignmentService(),
-                            FakeUserService(),
-                            FakeIdempotencyStore(),
-                            isUserEmailVerified = {
-                                emailCheckCalls++
-                                false
-                            },
-                            paginationCursorCodec = testPaginationCursorCodec(),
+                            VehicleRouteDependencies(
+                                service,
+                                FakeVehicleAssignmentService(),
+                                FakeUserService(),
+                                FakeIdempotencyStore(),
+                                isUserEmailVerified = {
+                                    emailCheckCalls++
+                                    false
+                                },
+                                paginationCursorCodec = testPaginationCursorCodec(),
+                            ),
                         )
                     }
                 }
@@ -934,12 +974,14 @@ class VehicleRoutesTest {
                 routing {
                     apiV1 {
                         vehicleRoutes(
-                            service,
-                            FakeVehicleAssignmentService(),
-                            FakeUserService(),
-                            FakeIdempotencyStore(),
-                            isUserEmailVerified = { true },
-                            paginationCursorCodec = testPaginationCursorCodec(),
+                            VehicleRouteDependencies(
+                                service,
+                                FakeVehicleAssignmentService(),
+                                FakeUserService(),
+                                FakeIdempotencyStore(),
+                                isUserEmailVerified = { true },
+                                paginationCursorCodec = testPaginationCursorCodec(),
+                            ),
                         )
                     }
                 }
@@ -985,12 +1027,14 @@ class VehicleRoutesTest {
                 routing {
                     apiV1 {
                         vehicleRoutes(
-                            service,
-                            FakeVehicleAssignmentService(),
-                            FakeUserService(),
-                            FakeIdempotencyStore(),
-                            isUserEmailVerified = { true },
-                            paginationCursorCodec = testPaginationCursorCodec(),
+                            VehicleRouteDependencies(
+                                service,
+                                FakeVehicleAssignmentService(),
+                                FakeUserService(),
+                                FakeIdempotencyStore(),
+                                isUserEmailVerified = { true },
+                                paginationCursorCodec = testPaginationCursorCodec(),
+                            ),
                         )
                     }
                 }
@@ -1064,12 +1108,14 @@ class VehicleRoutesAdditionalTest {
                 routing {
                     apiV1 {
                         vehicleRoutes(
-                            service,
-                            VehicleRoutesTest.FakeVehicleAssignmentService(),
-                            FakeUserService(),
-                            FakeIdempotencyStore(),
-                            isUserEmailVerified = { true },
-                            paginationCursorCodec = testPaginationCursorCodec(),
+                            VehicleRouteDependencies(
+                                service,
+                                VehicleRoutesTest.FakeVehicleAssignmentService(),
+                                FakeUserService(),
+                                FakeIdempotencyStore(),
+                                isUserEmailVerified = { true },
+                                paginationCursorCodec = testPaginationCursorCodec(),
+                            ),
                         )
                     }
                 }
@@ -1109,12 +1155,14 @@ class VehicleRoutesAdditionalTest {
                 routing {
                     apiV1 {
                         vehicleRoutes(
-                            service,
-                            VehicleRoutesTest.FakeVehicleAssignmentService(),
-                            FakeUserService(),
-                            FakeIdempotencyStore(),
-                            isUserEmailVerified = { true },
-                            paginationCursorCodec = testPaginationCursorCodec(),
+                            VehicleRouteDependencies(
+                                service,
+                                VehicleRoutesTest.FakeVehicleAssignmentService(),
+                                FakeUserService(),
+                                FakeIdempotencyStore(),
+                                isUserEmailVerified = { true },
+                                paginationCursorCodec = testPaginationCursorCodec(),
+                            ),
                         )
                     }
                 }
@@ -1157,12 +1205,14 @@ class VehicleRoutesAdditionalTest {
                 routing {
                     apiV1 {
                         vehicleRoutes(
-                            service,
-                            VehicleRoutesTest.FakeVehicleAssignmentService(),
-                            FakeUserService(),
-                            FakeIdempotencyStore(),
-                            isUserEmailVerified = { true },
-                            paginationCursorCodec = testPaginationCursorCodec(),
+                            VehicleRouteDependencies(
+                                service,
+                                VehicleRoutesTest.FakeVehicleAssignmentService(),
+                                FakeUserService(),
+                                FakeIdempotencyStore(),
+                                isUserEmailVerified = { true },
+                                paginationCursorCodec = testPaginationCursorCodec(),
+                            ),
                         )
                     }
                 }
@@ -1204,12 +1254,14 @@ class VehicleRoutesAdditionalTest {
                 routing {
                     apiV1 {
                         vehicleRoutes(
-                            service,
-                            VehicleRoutesTest.FakeVehicleAssignmentService(),
-                            FakeUserService(),
-                            FakeIdempotencyStore(),
-                            isUserEmailVerified = { true },
-                            paginationCursorCodec = testPaginationCursorCodec(),
+                            VehicleRouteDependencies(
+                                service,
+                                VehicleRoutesTest.FakeVehicleAssignmentService(),
+                                FakeUserService(),
+                                FakeIdempotencyStore(),
+                                isUserEmailVerified = { true },
+                                paginationCursorCodec = testPaginationCursorCodec(),
+                            ),
                         )
                     }
                 }
@@ -1269,12 +1321,14 @@ class VehicleRoutesAdditionalTest {
                 routing {
                     apiV1 {
                         vehicleRoutes(
-                            service,
-                            assignments,
-                            users,
-                            FakeIdempotencyStore(),
-                            isUserEmailVerified = { true },
-                            paginationCursorCodec = testPaginationCursorCodec(),
+                            VehicleRouteDependencies(
+                                service,
+                                assignments,
+                                users,
+                                FakeIdempotencyStore(),
+                                isUserEmailVerified = { true },
+                                paginationCursorCodec = testPaginationCursorCodec(),
+                            ),
                         )
                     }
                 }
@@ -1347,12 +1401,14 @@ class VehicleRoutesAdditionalTest {
                 routing {
                     apiV1 {
                         vehicleRoutes(
-                            service,
-                            assignments,
-                            users,
-                            FakeIdempotencyStore(),
-                            isUserEmailVerified = { true },
-                            paginationCursorCodec = testPaginationCursorCodec(),
+                            VehicleRouteDependencies(
+                                service,
+                                assignments,
+                                users,
+                                FakeIdempotencyStore(),
+                                isUserEmailVerified = { true },
+                                paginationCursorCodec = testPaginationCursorCodec(),
+                            ),
                         )
                     }
                 }
@@ -1402,12 +1458,14 @@ class VehicleRoutesAdditionalTest {
                 routing {
                     apiV1 {
                         vehicleRoutes(
-                            service,
-                            assignments,
-                            users,
-                            FakeIdempotencyStore(),
-                            isUserEmailVerified = { true },
-                            paginationCursorCodec = testPaginationCursorCodec(),
+                            VehicleRouteDependencies(
+                                service,
+                                assignments,
+                                users,
+                                FakeIdempotencyStore(),
+                                isUserEmailVerified = { true },
+                                paginationCursorCodec = testPaginationCursorCodec(),
+                            ),
                         )
                     }
                 }
@@ -1443,12 +1501,14 @@ class VehicleRoutesAdditionalTest {
                 routing {
                     apiV1 {
                         vehicleRoutes(
-                            service,
-                            assignments,
-                            users,
-                            FakeIdempotencyStore(),
-                            isUserEmailVerified = { true },
-                            paginationCursorCodec = testPaginationCursorCodec(),
+                            VehicleRouteDependencies(
+                                service,
+                                assignments,
+                                users,
+                                FakeIdempotencyStore(),
+                                isUserEmailVerified = { true },
+                                paginationCursorCodec = testPaginationCursorCodec(),
+                            ),
                         )
                     }
                 }
@@ -1490,12 +1550,14 @@ class VehicleRoutesAdditionalTest {
                 routing {
                     apiV1 {
                         vehicleRoutes(
-                            service,
-                            assignments,
-                            users,
-                            FakeIdempotencyStore(),
-                            isUserEmailVerified = { true },
-                            paginationCursorCodec = codec,
+                            VehicleRouteDependencies(
+                                service,
+                                assignments,
+                                users,
+                                FakeIdempotencyStore(),
+                                isUserEmailVerified = { true },
+                                paginationCursorCodec = codec,
+                            ),
                         )
                     }
                 }
@@ -1531,12 +1593,14 @@ class VehicleRoutesAdditionalTest {
                 routing {
                     apiV1 {
                         vehicleRoutes(
-                            service,
-                            VehicleRoutesTest.FakeVehicleAssignmentService(),
-                            FakeUserService(),
-                            FakeIdempotencyStore(),
-                            isUserEmailVerified = { true },
-                            paginationCursorCodec = testPaginationCursorCodec(),
+                            VehicleRouteDependencies(
+                                service,
+                                VehicleRoutesTest.FakeVehicleAssignmentService(),
+                                FakeUserService(),
+                                FakeIdempotencyStore(),
+                                isUserEmailVerified = { true },
+                                paginationCursorCodec = testPaginationCursorCodec(),
+                            ),
                         )
                     }
                 }
@@ -1573,12 +1637,14 @@ class VehicleRoutesAdditionalTest {
                 routing {
                     apiV1 {
                         vehicleRoutes(
-                            service,
-                            VehicleRoutesTest.FakeVehicleAssignmentService(),
-                            FakeUserService(),
-                            FakeIdempotencyStore(),
-                            isUserEmailVerified = { true },
-                            paginationCursorCodec = testPaginationCursorCodec(),
+                            VehicleRouteDependencies(
+                                service,
+                                VehicleRoutesTest.FakeVehicleAssignmentService(),
+                                FakeUserService(),
+                                FakeIdempotencyStore(),
+                                isUserEmailVerified = { true },
+                                paginationCursorCodec = testPaginationCursorCodec(),
+                            ),
                         )
                     }
                 }
@@ -1624,12 +1690,14 @@ class VehicleRoutesAdditionalTest {
                 routing {
                     apiV1 {
                         vehicleRoutes(
-                            service,
-                            VehicleRoutesTest.FakeVehicleAssignmentService(),
-                            FakeUserService(),
-                            FakeIdempotencyStore(),
-                            isUserEmailVerified = { true },
-                            paginationCursorCodec = testPaginationCursorCodec(),
+                            VehicleRouteDependencies(
+                                service,
+                                VehicleRoutesTest.FakeVehicleAssignmentService(),
+                                FakeUserService(),
+                                FakeIdempotencyStore(),
+                                isUserEmailVerified = { true },
+                                paginationCursorCodec = testPaginationCursorCodec(),
+                            ),
                         )
                     }
                 }

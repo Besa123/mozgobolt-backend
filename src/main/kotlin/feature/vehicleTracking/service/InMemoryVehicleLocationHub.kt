@@ -64,9 +64,12 @@ class InMemoryVehicleLocationHub(
     private val snapshotReconciler = InMemoryVehicleLocationSnapshotReconciler(this)
 
     private fun VehicleLocationUpdate.isOlderThan(previous: VehicleLocationUpdate?): Boolean {
-        if (previous == null || previous.assignmentId != assignmentId) return false
+        val sameAssignmentPrevious = previous?.takeIf { it.assignmentId == assignmentId } ?: return false
+        return hasSequenceBefore(sameAssignmentPrevious)
+    }
 
-        return when {
+    private fun VehicleLocationUpdate.hasSequenceBefore(previous: VehicleLocationUpdate): Boolean =
+        when {
             previous.locationSequence > 0 && locationSequence == 0L -> {
                 true
             }
@@ -84,7 +87,6 @@ class InMemoryVehicleLocationHub(
                 recordedAt.isBefore(previous.recordedAt)
             }
         }
-    }
 
     private fun VehicleLocationUpdate.sameTelemetryAs(previous: VehicleLocationUpdate): Boolean =
         idempotencyKey == previous.idempotencyKey &&
@@ -198,10 +200,7 @@ class InMemoryVehicleLocationHub(
 
         assignmentId?.let {
             val lastLocationSequence =
-                fence
-                    ?.takeIf { it.assignmentId == assignmentId }
-                    ?.lastLocationSequence
-                    ?: 0L
+                fence?.lastLocationSequenceFor(assignmentId) ?: 0L
             assignmentFences[update.vehicleId] =
                 AssignmentFence(
                     assignmentId = it,
@@ -218,7 +217,9 @@ class InMemoryVehicleLocationHub(
     fun reconcileSnapshot(
         snapshot: VehicleLocationStateSnapshot,
         snapshotStartedAtNanos: Long,
-    ) = snapshotReconciler.reconcile(snapshot, snapshotStartedAtNanos)
+    ) {
+        snapshotReconciler.reconcile(snapshot, snapshotStartedAtNanos)
+    }
 
     private fun removeLocationLocked(
         vehicleId: Long,
@@ -255,18 +256,15 @@ class InMemoryVehicleLocationHub(
                 isEnded = true,
                 updatedAtNanos = System.nanoTime(),
                 sharesLocationWithCustomers = sharesLocationWithCustomers,
-                lastLocationSequence =
-                    fence
-                        ?.takeIf { it.assignmentId == assignmentId }
-                        ?.lastLocationSequence
-                        ?: latest.locationSequence,
+                lastLocationSequence = fence?.lastLocationSequenceFor(assignmentId) ?: latest.locationSequence,
             )
     }
 
     override fun markOffline(vehicleId: Long) {
         synchronized(stateLock) {
             if (assignmentFences[vehicleId] != null) return@synchronized
-            if (latestByVehicleId[vehicleId]?.update?.assignmentId != null) return@synchronized
+            val hasActiveAssignment = latestByVehicleId[vehicleId]?.run { update.assignmentId != null } == true
+            if (hasActiveAssignment) return@synchronized
             removeLocationLocked(vehicleId, assignmentId = null)
         }
     }
@@ -281,7 +279,7 @@ class InMemoryVehicleLocationHub(
             if (fence != null && assignmentId < fence.assignmentId) return@synchronized false
 
             val latestLocation = latestByVehicleId[vehicleId]
-            val latestAssignmentId = latestLocation?.update?.assignmentId
+            val latestAssignmentId = latestLocation?.run { update.assignmentId }
             if (latestAssignmentId != null && latestAssignmentId > assignmentId) {
                 assignmentFences[vehicleId] =
                     AssignmentFence(
@@ -291,10 +289,7 @@ class InMemoryVehicleLocationHub(
                         sharesLocationWithCustomers = latestLocation.update.sharesLocationWithCustomers,
                         lastLocationSequence =
                             maxOf(
-                                fence
-                                    ?.takeIf { it.assignmentId == latestAssignmentId }
-                                    ?.lastLocationSequence
-                                    ?: 0L,
+                                fence?.lastLocationSequenceFor(latestAssignmentId) ?: 0L,
                                 latestLocation.update.locationSequence,
                             ),
                     )
@@ -411,15 +406,20 @@ class InMemoryVehicleLocationHub(
         val vehicleIds = publiclyVisibleVehicleIdsByCell[cell] ?: return
         for (vehicleId in vehicleIds) {
             val location = latestByVehicleId[vehicleId] ?: continue
-            val update = location.update
-            if (
-                update.sharesLocationWithCustomers &&
-                update.cellId == cell &&
-                radius.contains(location.sphericalPoint)
-            ) {
-                candidates.add(update)
+            if (isNearbyCandidate(cell = cell, radius = radius, location = location)) {
+                candidates.add(location.update)
             }
         }
+    }
+
+    private fun isNearbyCandidate(
+        cell: CellId,
+        radius: SphericalRadius,
+        location: PublishedLocation,
+    ): Boolean {
+        val update = location.update
+        if (!update.sharesLocationWithCustomers || update.cellId != cell) return false
+        return radius.contains(location.sphericalPoint)
     }
 
     internal fun removePubliclyVisibleVehicleLocked(update: VehicleLocationUpdate): Boolean {

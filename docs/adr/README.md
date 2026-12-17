@@ -23,3 +23,4 @@ not claim to reproduce the original decision history.
 - [0009 — Container image and local Compose stack](0009-containerized-runtime-and-local-compose.md)
 - [0010 — UTC policy for timezone-less timestamp storage](0010-utc-policy-for-timestamp-storage.md) (superseded by [0011](0011-timestamptz-for-instant-storage.md))
 - [0011 — TIMESTAMPTZ and InstantTimestamptzColumnType for instant storage](0011-timestamptz-for-instant-storage.md)
+- [0012 — Delivery, release and supply-chain strategy](0012-delivery-release-and-supply-chain.md)

@@ -44,7 +44,7 @@ fun ApplicationCall.currentTokenFamilyIdOrNull(): String? =
     }
 
 /** Returns the authenticated JWT's expiry, if present. */
-fun ApplicationCall.currentJwtExpiresAtOrNull(): Instant? = principal<JWTPrincipal>()?.expiresAt?.toInstant()
+fun ApplicationCall.currentJwtExpiresAtOrNull(): Instant? = principal<JWTPrincipal>()?.run { expiresAt?.toInstant() }
 
 /** Returns the authenticated user's role claim, if present. */
 fun ApplicationCall.currentUserRoleOrNull(): String? =
@@ -52,10 +52,13 @@ fun ApplicationCall.currentUserRoleOrNull(): String? =
 
 /** Result of parsing and validating the `X-Device-Id` request header. */
 sealed interface DeviceIdHeaderResult {
+    /** The optional `X-Device-Id` header was absent or valid; [value] is the normalized value. */
     data class Valid(
+        /** The normalized device identifier, or `null` when the header was absent. */
         val value: String?,
     ) : DeviceIdHeaderResult
 
+    /** The header was present but malformed (too long or contains control characters). */
     data object Invalid : DeviceIdHeaderResult
 }
 

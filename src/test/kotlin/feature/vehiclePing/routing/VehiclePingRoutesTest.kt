@@ -13,6 +13,7 @@ import com.mozgobolt.core.data.idempotency.IDEMPOTENCY_KEY_HEADER
 import com.mozgobolt.core.data.security.JwtTokenManager
 import com.mozgobolt.core.domain.AppResult
 import com.mozgobolt.core.installTestModules
+import com.mozgobolt.core.modules.plugin.SSE_VALUE_CACHE_CONTROL
 import com.mozgobolt.core.modules.plugin.SseConnectionLimiter
 import com.mozgobolt.core.routing.apiV1
 import com.mozgobolt.core.routing.dto.response.ProblemDetails
@@ -549,11 +550,9 @@ class VehiclePingRoutesTest {
 
             assertEquals(HttpStatusCode.OK, vendorResponse.status)
             assertEquals(listOf("no"), vendorResponse.headers.getAll("X-Accel-Buffering"))
-            assertTrue(
-                vendorResponse.headers
-                    .getAll("Cache-Control")
-                    .orEmpty()
-                    .any { it.contains("no-cache, no-transform") },
+            assertEquals(
+                listOf(SSE_VALUE_CACHE_CONTROL),
+                vendorResponse.headers.getAll("Cache-Control"),
             )
             val vendorEvents = vendorResponse.bodyAsText()
             assertTrue(vendorEvents.contains("ping"))

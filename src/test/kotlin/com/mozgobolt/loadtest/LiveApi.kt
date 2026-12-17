@@ -11,7 +11,6 @@ import com.mozgobolt.feature.vehicleTracking.domain.model.TelemetryPoint
 import com.mozgobolt.feature.vehicleTracking.routing.dto.request.TelemetryBatchRequestDto
 import com.mozgobolt.feature.vehicleTracking.routing.dto.request.TelemetryPointDto
 import com.mozgobolt.feature.vehicleTracking.routing.dto.response.VehicleLocationBatchResponseDto
-import com.mozgobolt.feature.vehicleTracking.routing.dto.response.VehicleLocationResponseDto
 import io.ktor.client.HttpClient
 import io.ktor.client.engine.cio.CIO
 import io.ktor.client.plugins.HttpTimeout
@@ -146,7 +145,7 @@ internal class LiveApi(
                 },
             ) {
                 emit(LiveFeedEvent.Connected(started.elapsedNow()))
-                incoming.collect { event -> event.toLiveFeedEvents().forEach { emit(it) } }
+                incoming.collect { event -> event.toWireFeedEvents().forEach { emit(it) } }
             }
         }.catch { failure ->
             emit(
@@ -193,7 +192,7 @@ private fun List<TelemetryPoint>.toRequestDto() =
         points = map { TelemetryPointDto(it.latitude, it.longitude, it.recordedAt.toString()) },
     )
 
-private fun ServerSentEvent.toLiveFeedEvents(): List<LiveFeedEvent> =
+private fun ServerSentEvent.toWireFeedEvents(): List<LiveFeedEvent> =
     runCatching {
         when (event) {
             EVENT_SNAPSHOT -> {

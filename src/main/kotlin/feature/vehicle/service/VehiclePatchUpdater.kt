@@ -95,22 +95,22 @@ internal class VehiclePatchUpdater(
     ): Pair<AppResult<Vehicle, VehicleError>, String?> {
         val nextLicensePlate = validatedPlate.applyNonNullTo(existing.licensePlate)
         val pictureUpdate = existing.pictureUpdate(pictureUrl)
-        val plateTaken =
+        val isPlateTaken =
             nextLicensePlate != existing.licensePlate &&
                 vehicleRepository.findByCompanyAndPlate(companyId, nextLicensePlate)?.run { id != existing.id } == true
         val failure =
             when {
                 existing.version != expectedVersion -> VehicleError.PRECONDITION_FAILED
-                plateTaken -> VehicleError.LICENSE_PLATE_TAKEN
+                isPlateTaken -> VehicleError.LICENSE_PLATE_TAKEN
                 else -> null
             }
         if (failure != null) return AppResult.Error<VehicleError>(failure) to null
 
-        val plateUnchanged = existing.licensePlate == nextLicensePlate
-        val pictureUnchanged =
+        val isPlateUnchanged = existing.licensePlate == nextLicensePlate
+        val isPictureUnchanged =
             existing.pictureUrl == pictureUpdate.url &&
                 existing.pictureStorageKey == pictureUpdate.storageKey
-        if (plateUnchanged && pictureUnchanged) {
+        if (isPlateUnchanged && isPictureUnchanged) {
             return AppResult.Success(existing) to null
         }
 

@@ -43,3 +43,75 @@ This checklist covers infrastructure, reverse-proxy, TLS, OS kernel, Valkey, and
   - `mozgobolt.vehicle_tracking.history.outbox.processing.lag.seconds` (writer/DB stall)
   - `mozgobolt.vehicle_tracking.history.outbox.event.time.lag.seconds` (end-to-end telemetry freshness / mobile backlog)
 - **Relay Drops & Partition Health:** Alert on sustained `mozgobolt.vehicle_tracking.relay.publish.dropped` increases and verify scheduled ISO-week partition pre-provisioning (`VehicleLocationRetentionPurger`) stays ahead of live writes.
+
+## 6. Application Timeout, SSE Header & Client-Identity Pairing
+
+- **SSE `Cache-Control` and buffering:** Every `GET .../live` SSE route uses the shared `sseWithConventions` helper so
+  it owns exactly one `Cache-Control: no-store, private, no-cache, no-transform` value (the default API denial
+  composed with SSE no-cache/no-transform), set before the response is sent. Non-SSE responses keep exactly
+  `no-store, private`. Do not add another `Cache-Control` at the proxy, keep `X-Accel-Buffering: no` single-valued,
+  and keep the proxy read/idle timeouts and buffering settings from section 1.
+- **Ktor Netty response write timeout:** `ktor.deployment.responseWriteTimeoutSeconds` is explicitly `10` and can be
+  overridden with `NETTY_RESPONSE_WRITE_TIMEOUT_SECONDS`. `requestReadTimeoutSeconds` is deliberately not set globally
+  because it would terminate idle SSE streams. Ktor 3.6.1 applies `WriteTimeoutHandler` to HTTP/1.1 pipelines, not
+  HTTP/2-ALPN, so edge/LB timeouts remain required for HTTP/2. Coordinate any change with the SSE-safe proxy idle
+  settings in section 1.
+- **Valkey / Redis (Lettuce) timeouts:** `RedisMessageRelay` uses a 5 s connect timeout and a 5 s command timeout,
+  waits up to 10 s for a Pub/Sub subscription acknowledgement (`awaitSubscription`), and enables TCP keepalive with
+  30 s idle, 10 s interval, and 3 probes. `TCP_USER_TIMEOUT` is 30 s only when the native epoll/io_uring transport is
+  available; the NIO fallback leaves it disabled. Keep host/NAT idle timers above these keepalive and command bounds.
+  Valkey Pub/Sub remains volatile; reconnect plus the state reconciler remain the recovery path.
+- **ClamAV timeout:** `app.clamAv.timeoutMs` binds from `CLAMAV_TIMEOUT_MS`, defaults to `5000`, and must be in
+  `1..2147483647` (`Int.MAX_VALUE`; invalid values fail startup validation before the socket-timeout cast). The value
+  bounds the ClamAV socket connect/read timeout and the overall Resilience4j scan deadline/cancellation; timeouts still
+  fail closed to `Unavailable`. Ensure proxy/NAT idle timeouts do not close a scan earlier than this configured bound.
+- **Client identity, proxying and CGNAT:** Trusted forwarded addresses are canonicalized before matching and before
+  storing the forwarded client origin: IPv4-mapped IPv6 (`::ffff:a.b.c.d`, including expanded forms) becomes native
+  canonical IPv4. Mapped trusted CIDRs such as `::ffff:10.0.0.0/104` canonicalize to IPv4 `/8` (raw prefixes
+  `96..128` subtract 96; mapped prefixes below `/96` are ignored; exact mapped entries become `/32`). Non-mapped IPv6
+  and hostname matching/extraction keep their existing behavior (non-mapped forwarded client text is returned as
+  sent), and the right-to-left trusted-chain walk still ignores left-side spoofing. Configure both native and mapped
+  forms in `app.security.trustedProxies` wherever the front proxy can emit them.
+- **Rate-limit identity under CGNAT:** Keys are type-prefixed (`ip:` / `user:`). The global limit (150/min) and
+  `AUTH_LIMIT` (5/min) remain per canonical source IP. `API_LIMIT` (60/min) and `UPLOAD_LIMIT` (10/min) key by
+  authenticated user ID when a JWT principal exists and fall back to the canonical source IP only when unauthenticated.
+  Source-IP keys canonicalize all IP literals, so compressed and expanded spellings of one native IPv6 address share a
+  bucket, as do IPv4-mapped IPv6 and its dotted IPv4 form.
+  Authenticated users behind the same CGNAT address therefore do not consume each other's API/upload budget, while
+  global and unauthenticated limits are still shared per public IP. Do not treat source IP as authenticated identity;
+  only a trusted, right-to-left sanitized XFF chain is honored.
+
+## 7. Segment 5 — Outbox, Sync & Background Worker Operations
+
+- **At-least-once, never exactly-once:** `user_email_outbox`, `sync_hint_outbox` and
+  `vehicle_location_history_outbox` deliver asynchronously after the business transaction commits.
+  A crash after the external effect but before the acknowledgement can repeat email/history work;
+  sync `changed` hints are advisory and clients reconcile with the authoritative `GET /api/v1/sync`
+  cursor. Do not add a second client-side retry loop on top of an outbox worker (see ADR 0005
+  amendment); outbox workers own full-jitter retries, and sync-hint push uses the single-attempt
+  `sendPushOnce` path.
+- **Terminal-failure alerting (quarantine):** Alert on any row with `failed_at IS NOT NULL` in
+  `user_email_outbox`, `sync_hint_outbox` or `vehicle_location_history_outbox`, and on the
+  `mozgobolt.vehicle_tracking.telemetry.history.outbox.points.failed` counter. Email rows are
+  quarantined after 12 transient attempts (or immediately on permanent provider failure); sync
+  hints after 8 attempts; history rows keep their permanent-row quarantine and automatic retry for
+  missing partitions. Inspect, fix the cause, and only then replay/purge by the documented
+  retention runbook — terminal rows are excluded from claiming and lag.
+- **Due backlog and lease expiry:** Watch the bounded `(next_attempt_at, id)` partial indexes for
+  sustained pending age; the history worker already exposes processing-time and event-time lag
+  gauges. Lease deadlines use PostgreSQL `clock_timestamp()`, so keep DB hosts NTP-synchronized and
+  do not compare `lease_until` with application-host clocks. `lease_until <= now` makes a stuck
+  claim reclaimable; a `last_failure_type` that keeps growing with the same `attempt_count`
+  usually means a provider/config problem rather than a missing worker.
+- **Multi-instance safety:** All three outbox workers claim with `FOR UPDATE SKIP LOCKED` inside
+  one transaction; any number of Ktor instances may run them. The stale-session reaper now also
+  selects with `SKIP LOCKED`, drains at most 20 × 100 assignments per tick and relies on the
+  conditional `ended_at IS NULL` update as its CAS. Retention purgers remain idempotent set-based
+  deletes and run on every instance by design — overlapping cron work is expected and safe; do
+  not add leader-election infrastructure without measured contention.
+- **LISTEN/NOTIFY is only a wake-up:** `SyncHintOutboxWorker` also polls every 5 s and SSE
+  subscribers re-read the durable cursor. `PostgresNotifyListener` needs the direct PostgreSQL
+  connection (`effectiveDirectUrl`, `LISTEN` on a session); a transaction-pooling PgBouncer URL
+  would drop the subscription — keep it off the pooler and let reconnects rebuild it. Never point
+  `GET /api/v1/sync` at a lagging read replica: cursor progress assumes primary commit order and
+  the per-user advisory lock held through commit.

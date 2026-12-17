@@ -12,7 +12,6 @@ import com.mozgobolt.feature.vehicleTracking.domain.model.CellId
 import com.mozgobolt.feature.vehicleTracking.domain.model.VehicleLiveChange
 import com.mozgobolt.feature.vehicleTracking.domain.model.VehicleLiveEvent
 import com.mozgobolt.feature.vehicleTracking.domain.model.VehicleLocationUpdate
-import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.onCompletion
 
 /**
@@ -64,11 +63,10 @@ internal class NearbySubscriberRegistry(
             }
     }
 
-    private class Subscriber(
+    private data class Subscriber(
         val group: SubscriberGroup,
-    ) {
-        val pending = PendingVehicleLocationEvents()
-    }
+        val pending: PendingVehicleLocationEvents = PendingVehicleLocationEvents(),
+    )
 
     private val groupsByQuery = HashMap<NearbyQuery, SubscriberGroup>()
     private val groupsByCell = HashMap<CellId, MutableSet<SubscriberGroup>>()
@@ -87,7 +85,7 @@ internal class NearbySubscriberRegistry(
         val query = NearbyQuery(latitude, longitude, radiusKm)
         val group =
             groupsByQuery[query]
-                ?: createGroup(query, latitude, longitude, radiusKm, cells, snapshotProvider())
+                ?: createGroup(query = query, cells = cells, snapshot = snapshotProvider())
         val snapshot = group.snapshot()
         val subscriber = Subscriber(group)
         group.subscribers.add(subscriber)
@@ -99,16 +97,13 @@ internal class NearbySubscriberRegistry(
 
     private fun createGroup(
         query: NearbyQuery,
-        latitude: Double,
-        longitude: Double,
-        radiusKm: Double,
         cells: Set<CellId>,
         snapshot: List<VehicleLocationUpdate>,
     ): SubscriberGroup {
         val group =
             SubscriberGroup(
                 query = query,
-                radius = SphericalRadius(latitude, longitude, radiusKm),
+                radius = SphericalRadius(query.latitude, query.longitude, query.radiusKm),
                 cells = cells,
                 initialLocations = snapshot,
             )
@@ -125,10 +120,11 @@ internal class NearbySubscriberRegistry(
         val event = VehicleLiveEvent.Position(update)
         val currentCellGroups = groupsByCell[update.cellId].orEmpty()
         val previousCellGroups =
-            previousCell
-                ?.takeIf { it != update.cellId }
-                ?.let(groupsByCell::get)
-                .orEmpty()
+            if (previousCell == null || previousCell == update.cellId) {
+                emptySet()
+            } else {
+                groupsByCell[previousCell].orEmpty()
+            }
         var candidates = 0
 
         currentCellGroups.forEach { group ->

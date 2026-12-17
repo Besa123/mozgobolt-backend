@@ -132,12 +132,20 @@ class RedisRelayVehicleLocationHubTest {
             val v1Payload = relay.published.single { it.channel == VEHICLE_LOCATION_CHANNEL }.message
             assertEquals(
                 LEGACY_BATCH_SERIAL_NAME,
-                Json.parseToJsonElement(v1Payload).jsonObject["type"]?.jsonPrimitive?.content,
+                Json
+                    .parseToJsonElement(v1Payload)
+                    .jsonObject["type"]
+                    ?.jsonPrimitive
+                    ?.content,
             )
             val legacyMessage = relay.published.single { it.channel == VEHICLE_LOCATION_CHANNEL }.message
             assertEquals(
                 LEGACY_BATCH_SERIAL_NAME,
-                Json.parseToJsonElement(legacyMessage).jsonObject["type"]?.jsonPrimitive?.content,
+                Json
+                    .parseToJsonElement(legacyMessage)
+                    .jsonObject["type"]
+                    ?.jsonPrimitive
+                    ?.content,
             )
         }
 
@@ -251,7 +259,9 @@ class RedisRelayVehicleLocationHubTest {
                                 .jsonObject["positions"]!!
                                 .jsonArray
                                 .map { position ->
-                                    position.jsonObject["vehicleId"]!!.jsonPrimitive.content.toLong()
+                                    position.jsonObject["vehicleId"]!!
+                                        .jsonPrimitive.content
+                                        .toLong()
                                 }
                         }
                 assertEquals((1L..(RELAY_PUBLISH_QUEUE_CAPACITY + 1).toLong()).toList(), relayedVehicleIds)
@@ -405,7 +415,11 @@ class RedisRelayVehicleLocationHubTest {
                     relay.published.last { it.channel == VEHICLE_LOCATION_CHANNEL }.message
                 assertEquals(
                     LEGACY_OFFLINE_SERIAL_NAME,
-                    Json.parseToJsonElement(v1OfflinePayload).jsonObject["type"]?.jsonPrimitive?.content,
+                    Json
+                        .parseToJsonElement(v1OfflinePayload)
+                        .jsonObject["type"]
+                        ?.jsonPrimitive
+                        ?.content,
                 )
                 awaitOffline(hubB, vehicleId = 42)
                 assertNull(hubB.lastKnownLocation(vehicleId = 42))
@@ -493,17 +507,17 @@ class RedisRelayVehicleLocationHubTest {
                 val assignmentId = checkNotNull(expected.assignmentId)
                 val legacyBatch =
                     """
-                        {"type":"$LEGACY_BATCH_SERIAL_NAME","positions":[{
-                            "vehicleId":${expected.vehicleId},
-                            "vendorUserId":${expected.vendorUserId},
-                            "latitude":${expected.latitude},
-                            "longitude":${expected.longitude},
-                            "recordedAt":"${expected.recordedAt}",
-                            "cellId":"${expected.cellId.value}",
-                            "assignmentId":$assignmentId,
-                            "sharesLocationWithCustomers":true,
-                            "idempotencyKey":"${expected.idempotencyKey}"
-                        }]}
+                    {"type":"$LEGACY_BATCH_SERIAL_NAME","positions":[{
+                        "vehicleId":${expected.vehicleId},
+                        "vendorUserId":${expected.vendorUserId},
+                        "latitude":${expected.latitude},
+                        "longitude":${expected.longitude},
+                        "recordedAt":"${expected.recordedAt}",
+                        "cellId":"${expected.cellId.value}",
+                        "assignmentId":$assignmentId,
+                        "sharesLocationWithCustomers":true,
+                        "idempotencyKey":"${expected.idempotencyKey}"
+                    }]}
                     """.trimIndent()
 
                 relay.publish(VEHICLE_LOCATION_CHANNEL, legacyBatch)
@@ -512,7 +526,7 @@ class RedisRelayVehicleLocationHubTest {
                 assertEquals(expected.copy(receivedAt = expected.recordedAt), actual)
                 val legacyOffline =
                     """
-                        {"type":"$LEGACY_OFFLINE_SERIAL_NAME","vehicleId":${expected.vehicleId},"assignmentId":$assignmentId}
+                    {"type":"$LEGACY_OFFLINE_SERIAL_NAME","vehicleId":${expected.vehicleId},"assignmentId":$assignmentId}
                     """.trimIndent()
                 relay.publish(
                     VEHICLE_LOCATION_CHANNEL,

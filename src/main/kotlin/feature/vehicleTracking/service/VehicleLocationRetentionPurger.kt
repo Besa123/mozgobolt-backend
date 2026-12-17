@@ -96,7 +96,7 @@ class VehicleLocationRetentionPurger(
             tx.transactional {
                 val now = outbox.currentDatabaseTime()
                 val cutoff = now.minus(retentionPeriod.toJavaDuration())
-                now to (repository.purgeOlderThan(cutoff) + outbox.purgeOlderThan(cutoff))
+                now to repository.purgeOlderThan(cutoff) + outbox.purgeOlderThan(cutoff)
             }
         val partitionCutoff = databaseNow.minus(partitionRetentionPeriod.toJavaDuration())
         partitionManager.dropExpiredPartitions(partitionCutoff)

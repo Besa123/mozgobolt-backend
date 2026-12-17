@@ -32,6 +32,7 @@ import com.mozgobolt.feature.user.domain.UserService
 import com.mozgobolt.feature.user.domain.UserSessionService
 import com.mozgobolt.feature.user.routing.authRoutes
 import com.mozgobolt.feature.vehicle.domain.VehicleService
+import com.mozgobolt.feature.vehicle.routing.VehicleRouteDependencies
 import com.mozgobolt.feature.vehicle.routing.vehicleRoutes
 import com.mozgobolt.feature.vehicleAssignment.domain.VehicleAssignmentService
 import com.mozgobolt.feature.vehicleAssignment.routing.vehicleAssignmentRoutes
@@ -47,6 +48,89 @@ import io.ktor.server.routing.routing
 
 /** Resolves feature services and registers the application's HTTP routes. */
 fun Application.configureRouting() {
+    val wiring = resolveRouteWiring()
+    val sseLimiter = SseConnectionLimiter()
+    val isUserEmailVerified: suspend (Long) -> Boolean = { userId ->
+        wiring.userService.findCurrentUser(userId)?.emailVerified == true
+    }
+
+    routing {
+        installGlobalRequestBodyLimit()
+        infrastructureRoutes(wiring.tx)
+
+        apiV1 {
+            authRoutes(
+                userService = wiring.userService,
+                userSessionService = wiring.userSessionService,
+                idempotencyStore = wiring.idempotencyStore,
+                preparedAccountOperations = wiring.preparedAccountOperations,
+            )
+            syncRoutes(
+                syncService = wiring.syncService,
+                syncEventHub = wiring.syncEventHub,
+                accessTokenSessionValidator = wiring.accessTokenSessionValidator,
+                pubNubSyncService = wiring.pubNubSyncService,
+                sseLimiter = sseLimiter,
+            )
+            companyRoutes(wiring.companyService, wiring.idempotencyStore, wiring.paginationCursorCodec)
+            companyFavoriteRoutes(wiring.companyFavoriteService, wiring.paginationCursorCodec)
+            savedLocationRoutes(wiring.savedLocationService, wiring.idempotencyStore, wiring.paginationCursorCodec)
+            vehicleRoutes(
+                VehicleRouteDependencies(
+                    vehicleService = wiring.vehicleService,
+                    vehicleAssignmentService = wiring.vehicleAssignmentService,
+                    userService = wiring.userService,
+                    idempotencyStore = wiring.idempotencyStore,
+                    isUserEmailVerified = isUserEmailVerified,
+                    paginationCursorCodec = wiring.paginationCursorCodec,
+                ),
+            )
+            vehicleAssignmentRoutes(wiring.vehicleAssignmentService)
+            vehicleTrackingRoutes(
+                vehicleTrackingService = wiring.vehicleTrackingService,
+                hub = wiring.vehicleLocationHub,
+                accessTokenSessionValidator = wiring.accessTokenSessionValidator,
+                idempotencyStore = wiring.idempotencyStore,
+                sseLimiter = sseLimiter,
+                isUserEmailVerified = isUserEmailVerified,
+            )
+            vehiclePingRoutes(
+                vehiclePingService = wiring.vehiclePingService,
+                hub = wiring.vehiclePingHub,
+                idempotencyStore = wiring.idempotencyStore,
+                accessTokenSessionValidator = wiring.accessTokenSessionValidator,
+                sseLimiter = sseLimiter,
+                isUserEmailVerified = isUserEmailVerified,
+            )
+            deviceInstallationRoutes(wiring.deviceInstallationService)
+        }
+    }
+}
+
+private data class RouteWiring(
+    val userService: UserService,
+    val userSessionService: UserSessionService,
+    val preparedAccountOperations: PreparedAccountOperations,
+    val syncService: SyncService,
+    val syncEventHub: SyncEventHub,
+    val pubNubSyncService: PubNubSyncService,
+    val companyService: CompanyService,
+    val companyFavoriteService: CompanyFavoriteService,
+    val savedLocationService: SavedLocationService,
+    val vehicleService: VehicleService,
+    val vehicleAssignmentService: VehicleAssignmentService,
+    val vehicleLocationHub: VehicleLocationHub,
+    val vehicleTrackingService: VehicleTrackingService,
+    val vehiclePingService: VehiclePingService,
+    val vehiclePingHub: VehiclePingHub,
+    val deviceInstallationService: DeviceInstallationService,
+    val idempotencyStore: IdempotencyStore,
+    val accessTokenSessionValidator: AccessTokenSessionValidator,
+    val paginationCursorCodec: PaginationCursorCodec,
+    val tx: TransactionalRunner,
+)
+
+private fun Application.resolveRouteWiring(): RouteWiring {
     val userService: UserService by dependencies
     val userSessionService: UserSessionService by dependencies
     val preparedAccountOperations: PreparedAccountOperations by dependencies
@@ -67,54 +151,26 @@ fun Application.configureRouting() {
     val accessTokenSessionValidator: AccessTokenSessionValidator by dependencies
     val paginationCursorCodec: PaginationCursorCodec by dependencies
     val tx: TransactionalRunner by dependencies
-
-    val sseLimiter = SseConnectionLimiter()
-    val isUserEmailVerified: suspend (Long) -> Boolean = { userId ->
-        userService.findCurrentUser(userId)?.emailVerified == true
-    }
-
-    routing {
-        installGlobalRequestBodyLimit()
-        infrastructureRoutes(tx)
-
-        apiV1 {
-            authRoutes(userService, userSessionService, idempotencyStore, preparedAccountOperations)
-            syncRoutes(
-                syncService = syncService,
-                syncEventHub = syncEventHub,
-                accessTokenSessionValidator = accessTokenSessionValidator,
-                pubNubSyncService = pubNubSyncService,
-                sseLimiter = sseLimiter,
-            )
-            companyRoutes(companyService, idempotencyStore, paginationCursorCodec)
-            companyFavoriteRoutes(companyFavoriteService, paginationCursorCodec)
-            savedLocationRoutes(savedLocationService, idempotencyStore, paginationCursorCodec)
-            vehicleRoutes(
-                vehicleService = vehicleService,
-                vehicleAssignmentService = vehicleAssignmentService,
-                userService = userService,
-                idempotencyStore = idempotencyStore,
-                isUserEmailVerified = isUserEmailVerified,
-                paginationCursorCodec = paginationCursorCodec,
-            )
-            vehicleAssignmentRoutes(vehicleAssignmentService)
-            vehicleTrackingRoutes(
-                vehicleTrackingService = vehicleTrackingService,
-                hub = vehicleLocationHub,
-                accessTokenSessionValidator = accessTokenSessionValidator,
-                idempotencyStore = idempotencyStore,
-                sseLimiter = sseLimiter,
-                isUserEmailVerified = isUserEmailVerified,
-            )
-            vehiclePingRoutes(
-                vehiclePingService = vehiclePingService,
-                hub = vehiclePingHub,
-                idempotencyStore = idempotencyStore,
-                accessTokenSessionValidator = accessTokenSessionValidator,
-                sseLimiter = sseLimiter,
-                isUserEmailVerified = isUserEmailVerified,
-            )
-            deviceInstallationRoutes(deviceInstallationService)
-        }
-    }
+    return RouteWiring(
+        userService = userService,
+        userSessionService = userSessionService,
+        preparedAccountOperations = preparedAccountOperations,
+        syncService = syncService,
+        syncEventHub = syncEventHub,
+        pubNubSyncService = pubNubSyncService,
+        companyService = companyService,
+        companyFavoriteService = companyFavoriteService,
+        savedLocationService = savedLocationService,
+        vehicleService = vehicleService,
+        vehicleAssignmentService = vehicleAssignmentService,
+        vehicleLocationHub = vehicleLocationHub,
+        vehicleTrackingService = vehicleTrackingService,
+        vehiclePingService = vehiclePingService,
+        vehiclePingHub = vehiclePingHub,
+        deviceInstallationService = deviceInstallationService,
+        idempotencyStore = idempotencyStore,
+        accessTokenSessionValidator = accessTokenSessionValidator,
+        paginationCursorCodec = paginationCursorCodec,
+        tx = tx,
+    )
 }

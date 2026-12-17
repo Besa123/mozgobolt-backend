@@ -17,8 +17,8 @@ import com.mozgobolt.feature.vehicleAssignment.data.repository.VehicleAssignment
 import com.mozgobolt.feature.vehicleAssignment.domain.VehicleAssignmentService
 import com.mozgobolt.feature.vehicleAssignment.domain.model.VehicleAssignment
 import com.mozgobolt.feature.vehicleAssignment.domain.model.VehicleAssignmentError
-import com.mozgobolt.feature.vehicleAssignment.service.VehicleAssignmentServiceI
 import com.mozgobolt.feature.vehicleAssignment.link
+import com.mozgobolt.feature.vehicleAssignment.service.VehicleAssignmentServiceI
 import com.mozgobolt.feature.vehicleTracking.NoOpVehicleLocationHub
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers

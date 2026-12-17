@@ -308,4 +308,169 @@ class RateLimitConfigTest {
             assertEquals(HttpStatusCode.TooManyRequests, firstIpStatuses.last())
             assertEquals(HttpStatusCode.OK, secondIpStatus)
         }
+
+    @Test
+    fun `UPLOAD_LIMIT keys authenticated uploads by user across source IPs`() =
+        testApplication {
+            configureTestEnvironment()
+            application {
+                installTestModules()
+                routing {
+                    protectedApi(limitName = UPLOAD_LIMIT) {
+                        routePost("/upload-limit-per-user-test") { call.respond(HttpStatusCode.OK) }
+                    }
+                }
+            }
+            val userAToken = testAccessTokenFor(userId = 1)
+            val userBToken = testAccessTokenFor(userId = 2)
+
+            val userAStatuses =
+                (1..11).map {
+                    client
+                        .post("/upload-limit-per-user-test") {
+                            bearerAuth(userAToken)
+                            header("X-Forwarded-For", "198.51.100.30, 127.0.0.1")
+                        }.status
+                }
+            val userAFromOtherIp =
+                client
+                    .post("/upload-limit-per-user-test") {
+                        bearerAuth(userAToken)
+                        header("X-Forwarded-For", "198.51.100.31, 127.0.0.1")
+                    }.status
+            val userBFromSameIp =
+                client
+                    .post("/upload-limit-per-user-test") {
+                        bearerAuth(userBToken)
+                        header("X-Forwarded-For", "198.51.100.30, 127.0.0.1")
+                    }.status
+
+            assertEquals(10, userAStatuses.count { it == HttpStatusCode.OK })
+            assertEquals(HttpStatusCode.TooManyRequests, userAStatuses.last())
+            assertEquals(HttpStatusCode.TooManyRequests, userAFromOtherIp)
+            assertEquals(HttpStatusCode.OK, userBFromSameIp)
+        }
+
+    @Test
+    fun `UPLOAD_LIMIT mapped and dotted source IP fallbacks share one bucket`() =
+        testApplication {
+            configureTestEnvironment()
+            application {
+                installTestModules()
+                routing {
+                    rateLimit(RateLimitName(UPLOAD_LIMIT)) {
+                        routePost("/upload-limit-mapped-ip-test") { call.respond(HttpStatusCode.OK) }
+                    }
+                }
+            }
+
+            val dottedStatuses =
+                (1..10).map {
+                    client
+                        .post("/upload-limit-mapped-ip-test") {
+                            header("X-Forwarded-For", "198.51.100.40, 127.0.0.1")
+                        }.status
+                }
+            val mappedStatus =
+                client
+                    .post("/upload-limit-mapped-ip-test") {
+                        header("X-Forwarded-For", "::ffff:198.51.100.40, 127.0.0.1")
+                    }.status
+
+            assertEquals(listOf(HttpStatusCode.OK), dottedStatuses.distinct())
+            assertEquals(HttpStatusCode.TooManyRequests, mappedStatus)
+        }
+
+    @Test
+    fun `API_LIMIT mapped and dotted source IP fallbacks share one bucket`() =
+        testApplication {
+            configureTestEnvironment()
+            application {
+                installTestModules()
+                routing {
+                    rateLimit(RateLimitName(API_LIMIT)) {
+                        get("/api-limit-mapped-ip-test") { call.respond(HttpStatusCode.OK) }
+                    }
+                }
+            }
+
+            val dottedStatuses =
+                (1..60).map {
+                    client
+                        .get("/api-limit-mapped-ip-test") {
+                            header("X-Forwarded-For", "198.51.100.41, 127.0.0.1")
+                        }.status
+                }
+            val mappedStatus =
+                client
+                    .get("/api-limit-mapped-ip-test") {
+                        header("X-Forwarded-For", "::ffff:198.51.100.41, 127.0.0.1")
+                    }.status
+
+            assertEquals(listOf(HttpStatusCode.OK), dottedStatuses.distinct())
+            assertEquals(HttpStatusCode.TooManyRequests, mappedStatus)
+        }
+
+    @Test
+    fun `AUTH_LIMIT mapped and dotted source IP fallbacks share one bucket`() =
+        testApplication {
+            configureTestEnvironment()
+            application {
+                installTestModules()
+                routing {
+                    publicRateLimitedApi {
+                        routePost("/auth-limit-mapped-ip-test") { call.respond(HttpStatusCode.OK) }
+                    }
+                }
+            }
+
+            val dottedStatuses =
+                (1..5).map {
+                    client
+                        .post("/auth-limit-mapped-ip-test") {
+                            header("X-Forwarded-For", "198.51.100.42, 127.0.0.1")
+                        }.status
+                }
+            val mappedStatus =
+                client
+                    .post("/auth-limit-mapped-ip-test") {
+                        header("X-Forwarded-For", "::ffff:198.51.100.42, 127.0.0.1")
+                    }.status
+
+            assertEquals(listOf(HttpStatusCode.OK), dottedStatuses.distinct())
+            assertEquals(HttpStatusCode.TooManyRequests, mappedStatus)
+        }
+
+    @Test
+    fun `AUTH_LIMIT native IPv6 compressed and expanded source IP fallbacks share one bucket`() =
+        testApplication {
+            configureTestEnvironment()
+            application {
+                installTestModules()
+                routing {
+                    publicRateLimitedApi {
+                        routePost("/auth-limit-ipv6-test") { call.respond(HttpStatusCode.OK) }
+                    }
+                }
+            }
+
+            val compressedStatuses =
+                (1..5).map {
+                    client
+                        .post("/auth-limit-ipv6-test") {
+                            header("X-Forwarded-For", "2001:db8::1, 127.0.0.1")
+                        }.status
+                }
+            val expandedStatus =
+                client
+                    .post("/auth-limit-ipv6-test") {
+                        header(
+                            "X-Forwarded-For",
+                            "2001:0db8:0000:0000:0000:0000:0000:0001, 127.0.0.1",
+                        )
+                    }.status
+
+            assertEquals(listOf(HttpStatusCode.OK), compressedStatuses.distinct())
+            assertEquals(HttpStatusCode.TooManyRequests, expandedStatus)
+        }
 }

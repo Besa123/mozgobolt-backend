@@ -34,8 +34,8 @@ import com.mozgobolt.feature.vehicle.service.FakeImageStorage
 import com.mozgobolt.feature.vehicle.service.FakeVirusScanner
 import com.mozgobolt.feature.vehicle.service.VehicleServiceI
 import com.mozgobolt.feature.vehicleAssignment.data.repository.VehicleAssignmentRepositoryI
-import com.mozgobolt.feature.vehicleAssignment.service.VehicleAssignmentServiceI
 import com.mozgobolt.feature.vehicleAssignment.link
+import com.mozgobolt.feature.vehicleAssignment.service.VehicleAssignmentServiceI
 import com.mozgobolt.feature.vehicleTracking.NoOpVehicleLocationHub
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
@@ -171,7 +171,7 @@ class SyncFanOutStressRealDatabaseTest {
                         .map { index ->
                             async(Dispatchers.IO) {
                                 when (index % 3) {
-                                    0 ->
+                                    0 -> {
                                         renameCompanyWithOptimisticRetry(
                                             tx = tx,
                                             companyRepository = companyRepository,
@@ -180,8 +180,9 @@ class SyncFanOutStressRealDatabaseTest {
                                             companyId = setup.companyId,
                                             newName = "Sync stress company $index",
                                         )
+                                    }
 
-                                    1 ->
+                                    1 -> {
                                         updateVehicleWithOptimisticRetry(
                                             tx = tx,
                                             vehicleRepository = vehicleRepository,
@@ -191,55 +192,60 @@ class SyncFanOutStressRealDatabaseTest {
                                             vehicleId = setup.vehicleId,
                                             licensePlate = "SYNC-${index.toString().padStart(3, '0')}",
                                         )
+                                    }
 
-                                    else ->
-                                        vehicleService.createVehicle(
-                                            adminUserId = setup.memberUserIds[index % 2],
-                                            companyId = setup.companyId,
-                                            label = "Added vehicle $index",
-                                            licensePlate = "NEW-${index.toString().padStart(3, '0')}",
-                                        ).fold(
-                                            onSuccess = {},
-                                            onError = { error -> fail("vehicle creation failed: $error") },
-                                        )
+                                    else -> {
+                                        vehicleService
+                                            .createVehicle(
+                                                adminUserId = setup.memberUserIds[index % 2],
+                                                companyId = setup.companyId,
+                                                label = "Added vehicle $index",
+                                                licensePlate = "NEW-${index.toString().padStart(3, '0')}",
+                                            ).fold(
+                                                onSuccess = {},
+                                                onError = { error -> fail("vehicle creation failed: $error") },
+                                            )
+                                    }
                                 }
                             }
-                        }
-                        .awaitAll()
+                        }.awaitAll()
                 }
             }
 
             val assignedVendorId = setup.memberUserIds[2]
-            assignmentService.link(
-                vendorUserId = assignedVendorId,
-                vehicleId = setup.vehicleId,
-                shareLocationWithCustomers = false,
-                expectedCurrentAssignmentId = null,
-            ).fold(
-                onSuccess = {},
-                onError = { fail("setup shift failed: $it") },
-            )
-            assignmentService.endActiveAssignment(
-                adminUserId = setup.memberUserIds.first(),
-                vehicleId = setup.vehicleId,
-            ).fold(
-                onSuccess = {},
-                onError = { fail("force-end failed: $it") },
-            )
+            assignmentService
+                .link(
+                    vendorUserId = assignedVendorId,
+                    vehicleId = setup.vehicleId,
+                    shareLocationWithCustomers = false,
+                    expectedCurrentAssignmentId = null,
+                ).fold(
+                    onSuccess = {},
+                    onError = { fail("setup shift failed: $it") },
+                )
+            assignmentService
+                .endActiveAssignment(
+                    adminUserId = setup.memberUserIds.first(),
+                    vehicleId = setup.vehicleId,
+                ).fold(
+                    onSuccess = {},
+                    onError = { fail("force-end failed: $it") },
+                )
 
             val deviceReads =
                 withTimeout(60.seconds) {
                     coroutineScope {
-                        setup.memberUserIds.flatMap { userId ->
-                            listOf(3, 5).map { pageSize ->
-                                async(Dispatchers.IO) {
-                                    DeviceCursorRead(
-                                        userId = userId,
-                                        events = pullAllPages(syncService, userId, pageSize),
-                                    )
+                        setup.memberUserIds
+                            .flatMap { userId ->
+                                listOf(3, 5).map { pageSize ->
+                                    async(Dispatchers.IO) {
+                                        DeviceCursorRead(
+                                            userId = userId,
+                                            events = pullAllPages(syncService, userId, pageSize),
+                                        )
+                                    }
                                 }
-                            }
-                        }.awaitAll()
+                            }.awaitAll()
                     }
                 }
 
@@ -271,7 +277,9 @@ class SyncFanOutStressRealDatabaseTest {
                 deviceReads
                     .groupBy(DeviceCursorRead::userId)
                     .mapValues { (_, reads) ->
-                        reads.first().events
+                        reads
+                            .first()
+                            .events
                             .map(SyncEvent::id)
                             .toSet()
                     }
@@ -323,19 +331,21 @@ class SyncFanOutStressRealDatabaseTest {
     ) {
         while (true) {
             val version = tx.transactional { companyRepository.findById(companyId)!!.version }
-            when (
-                val result =
-                    companyService.renameCompany(
-                        adminUserId = adminUserId,
-                        companyId = companyId,
-                        newName = newName,
-                        expectedVersion = version,
-                    )
-            ) {
-                is AppResult.Success -> return
+            val result =
+                companyService.renameCompany(
+                    adminUserId = adminUserId,
+                    companyId = companyId,
+                    newName = newName,
+                    expectedVersion = version,
+                )
+            when (result) {
+                is AppResult.Success -> {
+                    return
+                }
+
                 is AppResult.Error -> {
-                    if (result.errorType != CompanyError.PRECONDITION_FAILED) {
-                        fail("company rename failed: ${result.errorType}")
+                    check(result.errorType == CompanyError.PRECONDITION_FAILED) {
+                        "company rename failed: ${result.errorType}"
                     }
                 }
             }
@@ -353,20 +363,22 @@ class SyncFanOutStressRealDatabaseTest {
     ) {
         while (true) {
             val version = tx.transactional { vehicleRepository.findById(vehicleId)!!.version }
-            when (
-                val result =
-                    vehicleService.updateVehicle(
-                        adminUserId = adminUserId,
-                        companyId = companyId,
-                        vehicleId = vehicleId,
-                        update = VehicleUpdate(licensePlate = PatchField.Value(licensePlate)),
-                        expectedVersion = version,
-                    )
-            ) {
-                is AppResult.Success -> return
+            val result =
+                vehicleService.updateVehicle(
+                    adminUserId = adminUserId,
+                    companyId = companyId,
+                    vehicleId = vehicleId,
+                    update = VehicleUpdate(licensePlate = PatchField.Value(licensePlate)),
+                    expectedVersion = version,
+                )
+            when (result) {
+                is AppResult.Success -> {
+                    return
+                }
+
                 is AppResult.Error -> {
-                    if (result.errorType != VehicleError.PRECONDITION_FAILED) {
-                        fail("vehicle update failed: ${result.errorType}")
+                    check(result.errorType == VehicleError.PRECONDITION_FAILED) {
+                        "vehicle update failed: ${result.errorType}"
                     }
                 }
             }

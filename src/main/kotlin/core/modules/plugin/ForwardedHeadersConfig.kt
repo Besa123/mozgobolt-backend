@@ -14,12 +14,59 @@ import java.net.InetAddress
 private const val PRODUCTION_ENVIRONMENT = "production"
 private const val BITS_PER_BYTE = 8
 private const val FULL_BYTE_MASK = 0xFF
+private const val IPV4_BYTE_COUNT = 4
+private const val IPV6_BYTE_COUNT = 16
+private const val IPV4_MAPPED_PREFIX_BITS = 96
+private const val IPV4_MAPPED_PREFIX_BYTES = IPV4_MAPPED_PREFIX_BITS / BITS_PER_BYTE
+private const val IPV4_MAPPED_FLAG_OFFSET = IPV4_MAPPED_PREFIX_BYTES - 2
 private val DEFAULT_DEV_TRUSTED_PROXIES = setOf("127.0.0.1", "::1", "0:0:0:0:0:0:0:1", "localhost")
+
+/**
+ * Returns the canonical text for an IP literal, normalizing IPv4-mapped IPv6
+ * (`::ffff:a.b.c.d`, including expanded forms) to dotted IPv4. Returns null for hostnames.
+ */
+internal fun canonicalizeIpOrNull(raw: String): String? {
+    val addressBytes = parseIpBytesOrNull(raw) ?: return null
+    return InetAddress.getByAddress(addressBytes).hostAddress
+}
+
+private fun canonicalizeMappedIpv4OrOriginal(raw: String): String {
+    val addressBytes = parseIpBytesOrNull(raw) ?: return raw
+    val isMappedIpv4 = ':' in raw && addressBytes.size == IPV4_BYTE_COUNT
+    return if (isMappedIpv4) addressBytes.toDottedDecimal() else raw
+}
+
+private fun parseIpBytesOrNull(raw: String): ByteArray? {
+    val parsed = parseIpOrNull(raw) ?: return null
+    if (parsed.size == IPV6_BYTE_COUNT && parsed.isIpv4Mapped()) {
+        return parsed.copyOfRange(IPV4_MAPPED_PREFIX_BYTES, IPV6_BYTE_COUNT)
+    }
+    return parsed
+}
+
+private fun parseIpOrNull(raw: String): ByteArray? {
+    val cleaned = raw.trim().removePrefix("[").removeSuffix("]")
+    val hasNonHexLetter = cleaned.any { ch -> ch.isLetter() && ch.lowercaseChar() !in 'a'..'f' }
+    if (cleaned.isEmpty() || hasNonHexLetter) return null
+    return runCatching { InetAddress.getByName(cleaned).address }.getOrNull()
+}
+
+private fun ByteArray.isIpv4Mapped(): Boolean {
+    if (size != IPV6_BYTE_COUNT) return false
+    val hasZeroPrefix = (0 until IPV4_MAPPED_FLAG_OFFSET).all { index -> this[index].toInt() == 0 }
+    val hasMappedFlag =
+        this[IPV4_MAPPED_FLAG_OFFSET].toInt() and FULL_BYTE_MASK == FULL_BYTE_MASK &&
+            this[IPV4_MAPPED_FLAG_OFFSET + 1].toInt() and FULL_BYTE_MASK == FULL_BYTE_MASK
+    return hasZeroPrefix && hasMappedFlag
+}
+
+private fun ByteArray.toDottedDecimal(): String =
+    joinToString(".") { byte -> (byte.toInt() and FULL_BYTE_MASK).toString() }
 
 internal class TrustedProxyMatcher(
     entries: Set<String>,
 ) {
-    private val hostnames = entries.filter { !it.contains('/') && parseIpOrNull(it) == null }.toSet()
+    private val hostnames = entries.filter { !it.contains('/') && parseIpBytesOrNull(it) == null }.toSet()
     private val cidrs =
         entries
             .mapNotNull { entry -> parseCidrOrExactIp(entry) }
@@ -30,8 +77,8 @@ internal class TrustedProxyMatcher(
         val candidate = rawHostOrIp.trim()
         if (candidate.isEmpty()) return false
         if (candidate in hostnames) return true
-        val addressBytes = parseIpOrNull(candidate) ?: return false
-        return cidrs.any { cidr -> cidr.matches(addressBytes) }
+        val addressBytes = parseIpBytesOrNull(candidate)
+        return addressBytes != null && cidrs.any { cidr -> cidr.matches(addressBytes) }
     }
 
     private class CidrBlock(
@@ -46,8 +93,8 @@ internal class TrustedProxyMatcher(
                 if (candidateBytes[index] != networkBytes[index]) return false
             }
             if (remainingBits > 0) {
-                val mask = FULL_BYTE_MASK shl (BITS_PER_BYTE - remainingBits)
-                if ((candidateBytes[fullBytes].toInt() and mask) != (networkBytes[fullBytes].toInt() and mask)) {
+                val mask = FULL_BYTE_MASK shl BITS_PER_BYTE - remainingBits
+                if (candidateBytes[fullBytes].toInt() and mask != networkBytes[fullBytes].toInt() and mask) {
                     return false
                 }
             }
@@ -56,26 +103,31 @@ internal class TrustedProxyMatcher(
     }
 
     private companion object {
-        private fun parseIpOrNull(raw: String): ByteArray? {
-            val cleaned = raw.trim().removePrefix("[").removeSuffix("]")
-            val hasNonHexLetter = cleaned.any { ch -> ch.isLetter() && ch.lowercaseChar() !in 'a'..'f' }
-            if (cleaned.isEmpty() || hasNonHexLetter) return null
-            return runCatching { InetAddress.getByName(cleaned).address }.getOrNull()
-        }
-
         private fun parseCidrOrExactIp(raw: String): CidrBlock? {
             val trimmed = raw.trim()
-            if (trimmed.isEmpty()) return null
             val parts = trimmed.split("/", limit = 2)
-            val ipBytes = parseIpOrNull(parts[0]) ?: return null
-            val maxPrefix = ipBytes.size * BITS_PER_BYTE
+            val ipBytes = parseIpBytesOrNull(parts[0]) ?: return null
+            val isMappedIpv6 = ':' in parts[0] && ipBytes.size == IPV4_BYTE_COUNT
+            val maxPrefix = if (isMappedIpv6) IPV6_BYTE_COUNT * BITS_PER_BYTE else ipBytes.size * BITS_PER_BYTE
+            val rawPrefix = if (parts.size == 2) parts[1] else null
             val prefix =
-                if (parts.size == 2) {
-                    parts[1].toIntOrNull()?.takeIf { it in 0..maxPrefix } ?: return null
-                } else {
-                    maxPrefix
-                }
+                normalizeMappedPrefix(rawPrefix = rawPrefix, maxPrefix = maxPrefix, isMappedIpv6 = isMappedIpv6)
+                    ?: return null
             return CidrBlock(ipBytes, prefix)
+        }
+
+        private fun normalizeMappedPrefix(
+            rawPrefix: String?,
+            maxPrefix: Int,
+            isMappedIpv6: Boolean,
+        ): Int? {
+            val requested = if (rawPrefix == null) maxPrefix else rawPrefix.toIntOrNull() ?: return null
+            if (requested !in 0..maxPrefix) return null
+            return if (isMappedIpv6) {
+                requested.takeIf { it >= IPV4_MAPPED_PREFIX_BITS }?.minus(IPV4_MAPPED_PREFIX_BITS)
+            } else {
+                requested
+            }
         }
     }
 }
@@ -131,8 +183,8 @@ internal fun extractClientIpFromXForwardedFor(
     for (index in chain.indices.reversed()) {
         val candidate = chain[index]
         if (!trustedProxies.matches(candidate)) {
-            return candidate
+            return canonicalizeMappedIpv4OrOriginal(candidate)
         }
     }
-    return chain.first()
+    return canonicalizeMappedIpv4OrOriginal(chain.first())
 }

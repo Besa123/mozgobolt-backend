@@ -7,6 +7,7 @@ package com.mozgobolt.feature.user.service
 import com.mozgobolt.core.data.email.PermanentEmailDeliveryException
 import com.mozgobolt.core.data.email.TransientEmailDeliveryException
 import com.mozgobolt.core.domain.email.EmailService
+import com.mozgobolt.core.resilience.outboxRetryDelayMillis
 import com.mozgobolt.core.utility.ApplicationBackgroundScope
 import com.mozgobolt.feature.user.data.security.UserEmailTokenCipherI
 import com.mozgobolt.feature.user.domain.EmailTokenCipher
@@ -331,6 +332,8 @@ private class RecordingEmailService : EmailService {
 }
 
 class UserEmailOutboxWorkerTest {
+    private val cipher = UserEmailTokenCipherI("worker-test-password-pepper")
+
     @Test
     fun `worker rejects invalid scheduling configuration`() {
         val repository = newRepository()
@@ -359,8 +362,6 @@ class UserEmailOutboxWorkerTest {
             newWorker(repository, emailService, clock, batchSize = 0)
         }
     }
-
-    private val cipher = UserEmailTokenCipherI("worker-test-password-pepper")
 
     @Test
     fun `worker decrypts and sends both email types then removes delivered messages`() =
@@ -610,7 +611,11 @@ class UserEmailOutboxWorkerTest {
                 "tampered-token",
                 START_TIME.plusSeconds(3600),
             )
-            val parts = repository.messages.single().encryptedToken.split(':')
+            val parts =
+                repository.messages
+                    .single()
+                    .encryptedToken
+                    .split(':')
             assertEquals(3, parts.size)
             val encryptedBytes = Base64.getUrlDecoder().decode(parts[2])
             encryptedBytes[encryptedBytes.lastIndex] = (encryptedBytes.last().toInt() xor 1).toByte()
@@ -713,6 +718,38 @@ class UserEmailOutboxWorkerTest {
         }
 
     @Test
+    fun `transient failures stop after maxAttempts and are quarantined`() =
+        kotlinx.coroutines.runBlocking {
+            val repository = newRepository()
+            repository.enqueue(
+                1,
+                UserEmailType.VERIFICATION,
+                "hash:exhausted",
+                "exhausted-token",
+                START_TIME.plusSeconds(7L * 24 * 60 * 60),
+            )
+            val clock = MutableClock(START_TIME)
+            val emailService = RecordingEmailService()
+            val worker = newWorker(repository, emailService, clock)
+
+            repeat(USER_EMAIL_OUTBOX_MAX_ATTEMPTS) {
+                emailService.failureToThrow = TransientEmailDeliveryException("provider unavailable")
+                worker.processAvailableOnce()
+                repository.messages.singleOrNull()?.let { message -> clock.current = message.nextAttemptAt }
+            }
+
+            assertEquals(USER_EMAIL_OUTBOX_MAX_ATTEMPTS, emailService.sendCallCount)
+            assertEquals(
+                "TransientEmailDeliveryException",
+                repository.messages.single().lastFailureType,
+            )
+            assertNotNull(repository.messages.single().failedAt)
+
+            worker.processAvailableOnce()
+            assertEquals(USER_EMAIL_OUTBOX_MAX_ATTEMPTS, emailService.sendCallCount)
+        }
+
+    @Test
     fun `worker start is idempotent and stop safely cancels polling`() =
         kotlinx.coroutines.runBlocking {
             val repository = newRepository()
@@ -765,6 +802,7 @@ class UserEmailOutboxWorkerTest {
             pollInterval = pollInterval,
             leaseDuration = leaseDuration,
             batchSize = batchSize,
+            retryDelayMillis = { attempt -> outboxRetryDelayMillis(attempt) { cap -> cap } },
         )
     }
 }

@@ -8,11 +8,11 @@
 ## 0. Active State & Auto-Resume Protocol *(Updated by Agent at Every Stage Transition)*
 
 ```text
-CURRENT_SEGMENT: Segment 4 — API Design, HTTP Semantics, Idempotency & OpenAPI 3.1 Governance
-CURRENT_STAGE: Stage 3 (Vertical Slice Execution — S4.1–S4.7 Complete & Pro-Reviewed; Next: S4.8)
-APPROVED_SLICES_REMAINING: S4.8, S4.9
-RECOMMENDED_MAIN_MODEL: Orchestrator (Neon + Hydrogen) or Gemini 4 Neon (Low)
-NEXT_ACTION: Execute S4.8 (Network/transport hardening: ::ffff: IPv4-mapped IPv6 canonicalization in ForwardedHeadersConfig + RateLimitConfig, UPLOAD_LIMIT user keying, Netty/Lettuce/ClamAV timeouts, SSE Cache-Control dedup, docs/network-and-realtime-ops-checklist.md updates) -> S4.9 (OpenAPI 3.1.0 + swagger-ui-dist@5 + OpenApiGovernanceTest + consolidated frontend handoff) -> Stage 6 closeout. Locked Q1–Q6: all implemented & reviewed (S4.1–S4.7). Note: Colima Docker Testcontainers verified green (pass DOCKER_HOST=unix:///Users/bamolnar/.colima/default/docker.sock TESTCONTAINERS_DOCKER_SOCKET_OVERRIDE=/var/run/docker.sock).
+CURRENT_SEGMENT: Static Quality Sweep — COMPLETE (Docker intentionally deferred by user)
+CURRENT_STAGE: Complete — Detekt + ktlint debt zero on a refreshed toolchain
+APPROVED_SLICES_REMAINING: None for the static sweep. Follow-ups needing a Docker host: run `./gradlew test`/`koverVerify` so the 253 Docker-gated Testcontainers tests execute; coverage floors stay unchanged (92 lines / 62 branches). Segment 6 remains blocked on Pillars 5–9 (`docs/backend-skills/ROADMAP.md` absent).
+RECOMMENDED_MAIN_MODEL: deepseek-v4-flash for routine verification; deepseek-v4-pro for review.
+NEXT_ACTION: Static gates are green on this host — `detektMain` 0, `detektTest` 0 (with tightened thresholds), `ktlintCheck` passes, `./gradlew test` = 1,692 tests / 0 failures / 0 errors / 253 skipped (Docker unavailable; never report those as passed), `dependencyUpdates` reports no newer stable direct dependency. Toolchain: Kotlin 2.5.0, Ktor 3.6.3, Gradle 9.9.4, ktlint plugin 15.0.1 (CLI 1.8.0), Sentry 8.69.0/plugin 6.29.0, Flyway 13.15.0, AWS SDK 2.61.2, ClamAV client 2.3.0, PostgreSQL JDBC 42.7.15, Micrometer 1.18.1, Logback 1.6.9, Resend 4.35.0, dotenv 6.6.0, libphonenumber 9.0.46, PubNub 14.2.2. `sentry.autoInstallation.enabled=false` fixes the ktlint lock-state error (the plugin was injecting SDK 8.64.0 into the `ktlint` configuration). ktlint's `chain-method-continuation` is disabled so detekt's `CascadingCallWrapping` owns chain wrapping. `gradle/verification-metadata.xml` contains the official `gradle-9.9.4-src.zip` SHA-256 so IDE Gradle sync can resolve Gradle distribution sources (the CLI build never requested them). Evaluated and rejected with reasons: detekt 2.0.0-alpha.8 (alpha; kotlin-security-scanner 0.3.0 targets detekt 1.23 API), structured-coroutines-detekt-rules 1.2.2 (reproducible StackOverflowError during `detektTest`), detekt-formatting (duplicates the ktlint plugin), detekt-rules-libraries/ruleauthors (library/rule-author rules, not an application). Tightened thresholds: CognitiveComplexMethod 20→15, CyclomaticComplexMethod 14→12, LongMethod 80→60, MethodOverloading 6→4. Kept documented exclusions (undocumented DTO/data types, Ktor-DSL false-positive UnreachableCode, detekt UnusedImports false positives, Ktlint-owned formatting, persistence DSL chain style) and only targeted suppressions for security-scanner/type-resolution false positives. No Detekt baseline and no kover floor changes.
 ```
 
 ### Automatic Handoff & Model-Switch Rules (Zero Manual Prompt Engineering)
@@ -180,8 +180,8 @@ code edits.
 | **Segment 1** | PostgreSQL 18 Schema, Storage, Pool & Exposed 1.6.2 | `[x]` Done (`V1` LOCKED) | `postgres-sql-and-query-craft` (10 refs), `postgres-internals-and-ops` (10 refs), `exposed` (8 refs) | `design-by-contract`, `testing-craft`, `safe-refactoring`, `self-review` | Low–Med *(IDs / timestamps)* |
 | **Segment 2** | Real-Time Geo Telemetry, PostGIS/H3 & Multi-Instance Fan-Out | `[x]` Done *(Testcontainers + `koverVerify` passed)* | `geospatial-telemetry-and-fanout` (3 refs), `network-and-transport-protocols` (4 refs), `distributed-correctness` (7 refs), `event-streaming-and-kafka` *(event-time/watermarks/sinks)* | `design-by-contract`, `code-craft`, `testing-craft`, `safe-refactoring`, `self-review` | Low / Additive *(SSE headers/`retry:`, optional `clientEventId`/`sequence`)* |
 | **Segment 3** | Security, Auth/Sessions, Privacy & Threat Modeling | `[x]` Done *(Testcontainers + `koverVerify` passed)* | `backend-security` (9 refs), `privacy-and-human-factors` (3 refs), `threat-modeling-and-assurance` (2 refs) | `design-by-contract`, `code-craft`, `testing-craft`, `safe-refactoring`, `self-review` | Med–High *(JWT/auth/uploads/roles/push)* |
-| **Segment 4** | API Design, HTTP Semantics, Idempotency & OpenAPI 3.1 | `[ ]` Next (Stage 1 Audit) | `api-and-protocol-design` (6 refs), `network-and-transport-protocols` *(HTTP/TLS/proxies)* | `design-by-contract`, `code-craft`, `testing-craft`, `safe-refactoring`, `self-review` | High *(RFC 9457, ETag, cursors, Idempotency)* |
-| **Segment 5** | Outboxes, Multi-Device Sync & Background Workers | `[ ]` Queued | `distributed-correctness` (7 refs), `event-streaming-and-kafka` *(outbox/CDC/DLQ/compat)*, `postgres-internals-and-ops` *(locks/MVCC)* | `design-by-contract`, `code-craft`, `testing-craft`, `safe-refactoring`, `self-review` | Low *(sync cursor/headers)* |
+| **Segment 4** | API Design, HTTP Semantics, Idempotency & OpenAPI 3.1 | `[x]` Done *(S4.1–S4.9 implemented & pro-reviewed; full non-Docker tests green; Docker/static-debt/kover gates blocked locally)* | `api-and-protocol-design` (6 refs), `network-and-transport-protocols` *(HTTP/TLS/proxies)* | `design-by-contract`, `code-craft`, `testing-craft`, `safe-refactoring`, `self-review` | High *(RFC 9457, ETag, cursors, Idempotency, OpenAPI 3.1)* |
+| **Segment 5** | Outboxes, Multi-Device Sync & Background Workers | `[x]` Done *(S5.1–S5.4; full non-Docker tests green; 253 Docker tests skipped; static gates pre-existing debt)* | `distributed-correctness` (7 refs), `event-streaming-and-kafka` (6 files), `postgres-internals-and-ops` *(locks/MVCC/vacuum refs)* | `design-by-contract`, `code-craft`, `testing-craft`, `safe-refactoring`, `self-review` | None *(no wire change)* |
 | **Segment 6** | Scaling, Observability/SRE, JVM Perf & Delivery | `[ ]` Blocked on Pillars 5–9 | Queued Pillars 5–9 in `docs/backend-skills/ROADMAP.md` | All craft skills | Low *(probes/headers)* |
 
 ---
@@ -243,7 +243,7 @@ code edits.
   - Paired positive/negative/cross-tenant authz tests, S3Mock + Postgres Testcontainers, `./gradlew check`, `./gradlew koverVerify`, `./gradlew runSecurityProbes`.
 
 ### Segment 4 — API Design, HTTP Semantics, Idempotency & OpenAPI 3.1 Governance
-- **Status:** `[ ]` Queued
+- **Status:** `[x]` Complete *(code + targeted/full non-Docker verification; 253 Docker-gated tests skipped on this host; repo-wide pre-existing Detekt/ktlint debt and Kover coverage shortfall block the literal `check`/`koverVerify` exit gates until Docker and lint debt are addressed)*
 - **Codebase Targets:**
   - `src/main/kotlin/core/data/idempotency/**`
   - `src/main/kotlin/core/modules/plugin/{StatusPagesConfig,ContentNegotiationConfig,RequestValidationConfig,SwaggerConfig}.kt`
@@ -259,7 +259,7 @@ code edits.
   - Concurrent idempotency race Testcontainers tests, HTTP contract tests, `./gradlew check`, `./gradlew koverVerify`.
 
 ### Segment 5 — Outboxes, Multi-Device Sync & Background Workers
-- **Status:** `[ ]` Queued
+- **Status:** `[x]` Complete *(S5.1–S5.4 implemented and unit-verified; 253 Docker-gated tests skipped on this Windows host; pre-existing Detekt/ktlint/Kover debt still blocks literal `check`/`koverVerify`)*
 - **Codebase Targets:**
   - `user_email_outbox`, `sync_hint_outbox`, `vehicle_location_history_outbox`
   - `src/main/kotlin/feature/sync/**`, `src/main/kotlin/feature/vehicleAssignment/service/VehicleAssignmentStaleSessionReaper.kt`, retention purgers, `src/main/kotlin/core/resilience/**`
@@ -302,6 +302,9 @@ complete, then compile into `docs/frontend-modernization-contract-handoff.md` at
 | **Segment 4** | Standardized all 8 empty-body action `POST` endpoints to `204 No Content` (empty body, no `Content-Type`), added `Location` headers on all 4 `201 Created` `POST` endpoints (`/api/v1/auth/me`, `/api/v1/companies/{id}`, `/api/v1/vehicles/{id}`, `/api/v1/saved-locations/{id}` — preserved across idempotent replays), and exposed `Location` in CORS `Access-Control-Expose-Headers`. | Breaking *(clients checking `200 OK` on the 8 action `POST`s must accept `204 No Content`)* | `POST /api/v1/auth/{register,verify-email,logout,logout-all,resend-verification}`, `POST /api/v1/companies`, `POST /api/v1/companies/{id}/members/{userId}/{promote,demote}`, `POST /api/v1/companies/{id}/vehicles`, `POST /api/v1/saved-locations`, `POST /api/v1/vehicles/{id}/{unlink,assignments/end-active}` | Implemented (S4.5) |
 | **Segment 4** | Changed `CurrentUserResponseDto.id` from `String` to `Long` (`int64`) and migrated both `PATCH` routes to 3-state `PatchField` (`Omitted` preserves, explicit `null` clears nullable fields or returns `400 VALIDATION_FAILED` on non-nullable `licensePlate` / visibility booleans, `Value` updates); removed `clearPictureUrl` from `PATCH /api/v1/companies/{companyId}/vehicles/{id}` in favor of `"pictureUrl": null`. | Breaking *(clients must parse `GET /api/v1/auth/me` `id` as `Long` and send `"pictureUrl": null` instead of `clearPictureUrl: true`)* | `GET /api/v1/auth/me`, `PATCH /api/v1/users/me/contact-info`, `PATCH /api/v1/companies/{companyId}/vehicles/{id}` | Implemented (S4.6) |
 | **Segment 4** | Hardened HTTP semantics & headers: `405 Method Not Allowed` + `Allow` header (replacing catch-all `404`), `415 Unsupported Media Type` + `Accept-Post`/`Accept-Patch`, `406 Not Acceptable`, strict JSON deserialization (`ignoreUnknownKeys = false`) + `application/merge-patch+json`, TLS 1.3 0-RTT `Early-Data: 1` -> `425 Too Early` on unsafe methods, RFC 9651 `RateLimit`/`RateLimit-Policy` + delta-seconds `Retry-After` on `429`/`503` (exposed in CORS), strict `X-Device-Id` validation (`400 INVALID_DEVICE_ID`), and `Cache-Control: private, no-cache` + strong `ETag` + `304 Not Modified` + `/api/v1/vehicles/{id}/picture` prefix on vehicle pictures. | Breaking / Additive *(clients must not send unknown JSON properties, must handle `405`/`415`/`406`/`425`, and use `/api/v1/vehicles/{id}/picture`)* | All HTTP routes, `GET /api/v1/sync/live`, `GET /api/v1/vehicles/{id}/picture`, `POST /api/v1/companies/{companyId}/vehicles/{id}/picture` | Implemented (S4.7) |
+| **Segment 4** | S4.8 network/transport hardening: SSE `Cache-Control` is now ONE combined value `no-store, private, no-cache, no-transform` on all 3 `/live` SSE routes (previously Ktor emitted `no-store` plus the appended `no-cache, no-transform`; the Segment 2 row's SSE `Cache-Control` value is superseded). `UPLOAD_LIMIT` now keys authenticated uploads by user ID across source IPs, falling back to the canonical source IP only when no principal exists (global and `AUTH_LIMIT` remain per canonical source IP). | Non-breaking / Low-breaking *(SSE cache header is one combined value; `UPLOAD_LIMIT` is 10/min per authenticated user across IPs rather than 10/min per source IP, so a user uploading from multiple IPs shares one budget while users sharing an IP no longer share an authenticated upload budget)* | `GET /api/v1/vehicle-tracking/live`, `GET /api/v1/vehicle-tracking/pings/live`, `GET /api/v1/sync/live` (all SSE headers/events), `POST /api/v1/companies/{companyId}/vehicles/{id}/picture` | Implemented (S4.8) |
+| **Segment 4** | S4.9 API governance: upgraded `/openapi.json` to OpenAPI 3.1.0 and reconciled the S4.1–S4.8 wire contract (RFC 9457 errors, locked 500 schema, 403 role/verification guards, idempotency, ETag/preconditions, pagination, PATCH three-state, HTTP semantics); pinned self-hosted Swagger UI 5.36.0 via WebJar with local assets and route-scoped CSP in non-production only; added `OpenApiGovernanceTest` runtime route-tree/spec parity and consolidated frontend handoff. The 3 `/live` SSE routes now register explicitly as `GET`; non-GET methods return `405 Method Not Allowed` with `Allow` instead of matching a method-less path route. | Non-breaking / Low-breaking *(SSE clients must use GET; non-GET now receives 405; Swagger UI is dev-only and self-hosted; the spec now reflects the already-shipped S4 contract)* | All operations in `/openapi.json`; non-production `/swagger-ui`, `/swagger-ui-init.js`, `/swagger-ui-assets/*`; `GET /api/v1/vehicle-tracking/live`, `GET /api/v1/vehicle-tracking/pings/live`, `GET /api/v1/sync/live` (non-GET -> 405) | Implemented (S4.9) |
+| **Segment 5** | Internal outbox/worker modernization only (S5.1–S5.2): outbox-owned full-jitter retries, email resilience policy retry-less with a 12-attempt outbox cap, outbox-originated push delivery uses single-attempt `sendOnce`/`sendPushOnce`, reaper uses `FOR UPDATE SKIP LOCKED` and drains bounded batches (≤20×100 per tick). | Non-breaking *(no DTO, route, SSE event or cursor change)* | None | Implemented (S5.1–S5.2) |
 
 ---
 
@@ -363,3 +366,89 @@ complete, then compile into `docs/frontend-modernization-contract-handoff.md` at
   1,331 passed, 0 failed, 0 errors; 242 Docker-gated Testcontainers tests skipped (Docker daemon
   stopped locally), blocking `koverVerify` and `runSecurityProbes`. Next: **Segment 4 Stage 1
   Read-Only Deep Audit** in a fresh session.
+- **2026-12-17 — Segment 4 Complete (S4.1–S4.9; Code + Non-Docker Verification; Docker/Static Gates
+  Blocked Locally):** Completed S4.8 network/transport hardening: canonicalized all IP literals
+  (including IPv4-mapped IPv6 and mapped CIDR prefixes) for trusted-proxy matching, forwarded client
+  extraction, and rate-limit fallback keys; made `UPLOAD_LIMIT` per authenticated user with canonical
+  IP fallback; made Netty response-write timeout explicit (no global request-read timeout because
+  SSE); upgraded `clamav-client` to 2.2.0 with socket timeout wiring and `CLAMAV_TIMEOUT_MS` bounds;
+  verified existing Lettuce timeouts; and added a local `sseWithConventions` helper (Ktor parity)
+  that emits ONE combined `Cache-Control: no-store, private, no-cache, no-transform` and registers
+  the 3 live SSE routes as explicit GET. Updated the ops checklist and `CLAUDE.md` rate-limit wording.
+  Completed S4.9 API governance: upgraded `openapi/documentation.json` to OpenAPI 3.1.0 (51 paths/57
+  operations; RFC 9457 `ProblemDetails`; locked six-field 500 schema; reconciled idempotency, ETag,
+  pagination, PATCH three-state, 204/201/Location, 403 guards, HTTP semantics and telemetry fields);
+  pinned and self-hosted `swagger-ui-dist` 5.36.0 via WebJar with local assets, external init script,
+  route-scoped CSP and production 404s; added `OpenApiGovernanceTest` (runtime route-tree/spec
+  parity, `$ref`/parameter/500/error-media/banned-construct gates), extracted the reusable wired
+  test-app fixture, and authored the consolidated `docs/frontend-modernization-contract-handoff.md`
+  (all 19 pre-S4.9 ledger rows + legacy security handoff reconciliation). Resolved all S4.8/S4.9
+  reviewer REQUIRED findings (docs/ledger, SSE helper/Cache-Control, GET method selector, picture
+  Content-Disposition pattern, ping/telemetry 403 docs). Updated stale S4.7 415 tests and fixed new
+  ktlint issues; dependency lockfile + verification metadata regenerated for clamav-client 2.2.0 and
+  swagger-ui-dist 5.36.0. Final full `./gradlew test`: **1,684 tests, 0 failures, 0 errors, 253
+  Docker-gated tests skipped** (Docker unavailable on this Windows host). `./gradlew koverVerify`
+  fails coverage (lines 71.92% vs 92, branches 58.85% vs 62) with Docker tests skipped; `./gradlew
+  check --continue` additionally fails pre-existing repo-wide Detekt (135 main / 65 test weighted
+  issues) and ktlint violations in untouched files. S4.8/S4.9 new/changed files have no remaining
+  slice-introduced static findings. Next: **Segment 5 Stage 1 Read-Only Deep Audit** in a fresh
+  session; re-run `check`/`koverVerify` and Docker-gated tests when Docker is available and address
+  existing static debt separately.
+- **2026-12-17 — Segment 5 Complete (S5.1–S5.4; Code + Non-Docker Verification; Docker/Static Gates
+  Blocked Locally):** Completed the Segment 5 audit artifact
+  `docs/segment-5-outbox-sync-audit.md` (full 16-reference coverage matrix for
+  distributed-correctness, event-streaming-and-kafka and PostgreSQL lock/MVCC/vacuum references;
+  all read in full, broker-only Kafka gates recorded N/A). Confirmed existing safety invariants:
+  one-transaction mutation + sync event + hint outbox (`SyncServiceI.recordChanges`),
+  `FOR UPDATE SKIP LOCKED` claims with fresh-UUID `lease_token` conditional completion and
+  PostgreSQL `clock_timestamp()` lease deadlines, single-transaction history outbox, per-user
+  advisory xact lock held through commit for commit-ordered sync cursors, and lossy
+  NOTIFY/SSE hints backed by durable cursor pull. Fixed findings: (S5.1) introduced shared
+  `core/resilience/OutboxBackoff.kt` full-jitter exponential backoff (1 s→300 s cap) and wired it
+  into all three outbox workers with injectable retry-delay providers; removed the nested
+  Resilience4j retry from the email profile (outbox is the single retry layer) and added the
+  email outbox 12-attempt quarantine cap; added `PushNotificationSender.sendOnce` /
+  `DeviceInstallationService.sendPushOnce` and routed `FcmSyncHintTransport` through it so only
+  outbox-originated push skips the inner retry while request-path push keeps its policy (ADR 0005
+  amended). (S5.2) changed the stale-session reaper repository query to
+  `FOR UPDATE SKIP LOCKED`, added a bounded multi-batch drain (default 20 batches × 100 rows) and
+  updated the Docker-gated interleaving test to assert the lookup now skips the locked row instead
+  of blocking. (S5.3/S5.4) updated ADR 0005, the network/realtime ops checklist with a Segment 5
+  quarantine/backlog/multi-instance/LISTEN section, and this plan; added
+  `docs/segment-5-outbox-sync-audit.md`. Frontend contract impact: NONE. Full `./gradlew test`:
+  **1,692 tests, 0 failures, 0 errors, 253 Docker-gated tests skipped** (Docker CLI not installed);
+  detektMain+detektTest still fail on pre-existing debt (134 main / 65 test weighted issues; no
+  new issue from this segment's final diff); `ktlintCheck` is blocked before linting by the
+  pre-existing `io.sentry:sentry-bom:8.64.0` lock-state resolution error; `koverVerify` fails
+  with Docker tests skipped (71.96% lines vs 92, 58.98% branches vs 62). Next: re-run Docker-gated
+  tests and `check`/`koverVerify` on a Docker host; Segment 6 remains blocked on Pillars 5–9.
+  Independent read-only reviewer verdict: APPROVE with no CRITICAL/REQUIRED findings; all 3 NITs
+  fixed before handoff (log wording, attempt-index comment, default-sampler bounds test).
+- **2026-12-17 — Static Quality Sweep Complete (Detekt + ktlint green; Docker still unavailable):**
+  Unblocked `ktlintCheck` by disabling Sentry Gradle auto-installation (it injected bundled
+  `sentry-logback:8.64.0` into the `ktlint` configuration, conflicting with the locked 8.65.0
+  catalog dependency). Ran `ktlintFormat` over the previously unlinted tree (54 files, formatting
+  only) and fixed the remaining `backing-property-naming` finding. Applied all newer stable
+  dependency releases reported by `dependencyUpdates` (Kotlin 2.5.0, Ktor 3.6.3, Gradle 9.9.4,
+  ktlint plugin 15.0.1, Sentry 8.69.0 / plugin 6.29.0, Flyway 13.15.0, AWS SDK 2.61.2, ClamAV
+  2.3.0, PostgreSQL JDBC 42.7.15, Micrometer 1.18.1, Logback 1.6.9, Resend 4.35.0, dotenv 6.6.0,
+  libphonenumber 9.0.46, PubNub 14.2.2) with regenerated `gradle.lockfile` +
+  `gradle/verification-metadata.xml`; final `dependencyUpdates` is clean. Resolved every
+  `detektMain`/`detektTest` finding (134 main + 65 test originally; including ktlint-format
+  interactions) with real refactors: renamed boolean properties, made data classes immutable,
+  extracted cohesive helpers/parameter objects, split over-wide interfaces (`VehicleAssignment`
+  query/command, `VehicleTrackingMetrics` telemetry/proximity/live-map), extracted route/DI
+  registration helpers, removed dead code/redundant modifiers, and used targeted, commented
+  suppressions only for security-scanner/type-resolution false positives. Disabled detekt
+  `MultilineRawStringIndentation` (documented conflict with ktlint's StringTemplateIndent) and
+  ktlint `chain-method-continuation` (documented conflict with detekt `CascadingCallWrapping`).
+  Evaluated and rejected detekt 2.0.0-alpha.8 (alpha; scanner plugin targets 1.23 API),
+  structured-coroutines-detekt-rules 1.2.2 (StackOverflowError in `detektTest`),
+  detekt-formatting (duplicate of ktlint), and libraries/ruleauthors rulesets (not applicable).
+  Tightened thresholds: CognitiveComplexMethod 20→15, CyclomaticComplexMethod 14→12, LongMethod
+  80→60, MethodOverloading 6→4; documented exclusions retained for undocumented DTO/data types,
+  Ktor-DSL UnreachableCode false positives, detekt UnusedImports false positives, ktlint-owned
+  formatting, and persistence-DSL chain style. Verification: `./gradlew test ktlintCheck
+  detektMain detektTest` succeeds — **1,692 tests, 0 failures, 0 errors, 253 Docker-gated skipped**,
+  detektMain=0, detektTest=0. `koverVerify` remains unmet because of the 253 skipped Docker tests
+  (floors unchanged). Frontend contract impact: NONE.

@@ -92,6 +92,12 @@ kover {
 sentry {
     val sentryAuthToken = readLocalSecret("SENTRY_AUTH_TOKEN")
     includeSourceContext.set(!sentryAuthToken.isNullOrBlank())
+    // We pin sentry-logback ourselves via the version catalog. Auto-installation would inject the
+    // plugin's bundled SDK into every configuration that has Logback on its classpath (including
+    // the `ktlint` tool configuration), which fights dependency locking and downgrades the SDK.
+    autoInstallation {
+        enabled.set(false)
+    }
     org.set("molnar-balazs")
     projectName.set("mozgobolt-backend")
     authToken.set(sentryAuthToken)
@@ -211,6 +217,7 @@ dependencies {
     implementation(libs.pubnub.kotlin)
     implementation(libs.lettuce.core)
     implementation(libs.kotlinx.coroutines.reactive)
+    implementation(libs.swagger.ui.dist)
 
     detektPlugins(libs.kotlin.security.scanner.core)
 

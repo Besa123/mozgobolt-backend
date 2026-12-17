@@ -9,8 +9,8 @@ import com.mozgobolt.core.domain.push.PUSH_DATA_KEY_TYPE
 import com.mozgobolt.core.domain.push.PushEventType
 import com.mozgobolt.feature.deviceInstallation.domain.DeviceInstallationService
 import com.mozgobolt.feature.sync.domain.SyncHintTransport
-import com.mozgobolt.feature.sync.domain.model.SyncHintDeliveryTarget
 import com.mozgobolt.feature.sync.domain.model.SyncHint
+import com.mozgobolt.feature.sync.domain.model.SyncHintDeliveryTarget
 
 class FcmSyncHintTransport(
     private val deviceInstallationService: DeviceInstallationService,
@@ -21,7 +21,7 @@ class FcmSyncHintTransport(
         userId: Long,
         hint: SyncHint,
     ) {
-        deviceInstallationService.sendPush(
+        deviceInstallationService.sendPushOnce(
             userId = userId,
             data =
                 mapOf(

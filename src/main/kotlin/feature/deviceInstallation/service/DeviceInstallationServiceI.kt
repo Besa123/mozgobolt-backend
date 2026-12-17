@@ -72,9 +72,24 @@ class DeviceInstallationServiceI(
         userId: Long,
         data: Map<String, String>,
     ) {
+        sendPush(userId, data, singleAttempt = false)
+    }
+
+    override suspend fun sendPushOnce(
+        userId: Long,
+        data: Map<String, String>,
+    ) {
+        sendPush(userId, data, singleAttempt = true)
+    }
+
+    private suspend fun sendPush(
+        userId: Long,
+        data: Map<String, String>,
+        singleAttempt: Boolean,
+    ) {
         var failedInstallationCount = 0
         installationPages(userId).collect { page ->
-            failedInstallationCount += sendPage(page, data)
+            failedInstallationCount += sendPage(page, data, singleAttempt)
         }
         if (failedInstallationCount > 0) {
             throw DeviceInstallationDeliveryException(failedInstallationCount)
@@ -120,10 +135,11 @@ class DeviceInstallationServiceI(
     private suspend fun sendPage(
         page: List<DeviceInstallation>,
         data: Map<String, String>,
+        singleAttempt: Boolean,
     ): Int =
         coroutineScope {
             page
-                .map { installation -> async { sendInstallation(installation, data) } }
+                .map { installation -> async { sendInstallation(installation, data, singleAttempt) } }
                 .awaitAll()
                 .count { it }
         }
@@ -131,11 +147,16 @@ class DeviceInstallationServiceI(
     private suspend fun sendInstallation(
         installation: DeviceInstallation,
         data: Map<String, String>,
+        singleAttempt: Boolean,
     ): Boolean =
         when (
             val result =
                 runSuspendCatching {
-                    pushNotificationSender.send(installation.installationId, data)
+                    if (singleAttempt) {
+                        pushNotificationSender.sendOnce(installation.installationId, data)
+                    } else {
+                        pushNotificationSender.send(installation.installationId, data)
+                    }
                 }
         ) {
             is AppResult.Success -> {

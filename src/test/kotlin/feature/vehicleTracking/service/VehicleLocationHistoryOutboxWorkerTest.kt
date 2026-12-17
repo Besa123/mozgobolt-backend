@@ -33,9 +33,9 @@ class VehicleLocationHistoryOutboxWorkerTest {
     private data class PendingPoint(
         val id: Long,
         val update: VehicleLocationUpdate,
-        var attemptCount: Int,
-        var nextAttemptAt: Instant,
-        var failed: Boolean = false,
+        val attemptCount: Int,
+        val nextAttemptAt: Instant,
+        val failed: Boolean = false,
     )
 
     private class FakeHistoryOutbox : VehicleLocationHistoryOutboxRepository {
@@ -73,30 +73,31 @@ class VehicleLocationHistoryOutboxWorkerTest {
                     .toList()
             }
 
-        override suspend fun deleteProcessed(ids: Collection<Long>): Int {
-            return synchronized(lock) {
+        override suspend fun deleteProcessed(ids: Collection<Long>): Int =
+            synchronized(lock) {
                 val idSet = ids.toSet()
                 val before = pending.size
                 pending.removeAll { it.id in idSet }
                 before - pending.size
             }
-        }
 
         override suspend fun scheduleRetry(
             ids: Collection<Long>,
             nextAttemptAt: Instant,
             failureType: String,
-        ): Int {
-            return synchronized(lock) {
+        ): Int =
+            synchronized(lock) {
                 val idSet = ids.toSet()
-                val matching = pending.filter { it.id in idSet }
-                matching.forEach {
-                    it.attemptCount++
-                    it.nextAttemptAt = nextAttemptAt
+                val matching = pending.withIndex().filter { it.value.id in idSet }
+                matching.forEach { (index, point) ->
+                    pending[index] =
+                        point.copy(
+                            attemptCount = point.attemptCount + 1,
+                            nextAttemptAt = nextAttemptAt,
+                        )
                 }
                 matching.size
             }
-        }
 
         override suspend fun markFailed(
             id: Long,
@@ -104,12 +105,13 @@ class VehicleLocationHistoryOutboxWorkerTest {
             failureType: String,
         ): Boolean =
             synchronized(lock) {
-                pending
-                    .singleOrNull { it.id == id }
-                    ?.let {
-                        it.failed = true
-                        true
-                    } ?: false
+                val index = pending.indexOfFirst { it.id == id }
+                if (index < 0) {
+                    false
+                } else {
+                    pending[index] = pending[index].copy(failed = true)
+                    true
+                }
             }
 
         override suspend fun purgeOlderThan(cutoff: Instant): Int = error("not exercised by this test")
@@ -133,7 +135,9 @@ class VehicleLocationHistoryOutboxWorkerTest {
 
         fun resetRetryScheduleForTest() =
             synchronized(lock) {
-                pending.forEach { it.nextAttemptAt = Instant.EPOCH }
+                for (index in pending.indices) {
+                    pending[index] = pending[index].copy(nextAttemptAt = Instant.EPOCH)
+                }
             }
     }
 

@@ -5,13 +5,15 @@
 package com.mozgobolt.core.modules.plugin
 
 import io.ktor.client.request.get
+import io.ktor.client.request.post
 import io.ktor.http.HttpHeaders
 import io.ktor.http.HttpStatusCode
 import io.ktor.server.application.install
 import io.ktor.server.response.respondText
 import io.ktor.server.routing.get
+import io.ktor.server.routing.route
+import io.ktor.server.routing.routing
 import io.ktor.server.sse.SSE
-import io.ktor.server.sse.sse
 import io.ktor.server.testing.testApplication
 import io.ktor.sse.ServerSentEvent
 import kotlinx.coroutines.Dispatchers
@@ -156,14 +158,19 @@ class SseConventionsTest {
     @Test
     fun `configureSseResponseHeaders sets X-Accel-Buffering and Cache-Control only on SSE responses`() =
         testApplication {
-            install(SSE)
-            routing {
-                configureSseResponseHeaders()
-                sse("/live") {
-                    send(ServerSentEvent(data = "ok"))
-                }
-                get("/limited") {
-                    call.respondText("too many", status = HttpStatusCode.TooManyRequests)
+            application {
+                configureDefaultHeaders()
+                install(SSE)
+                this.routing {
+                    configureSseResponseHeaders()
+                    route("/live") {
+                        sseWithConventions {
+                            send(ServerSentEvent(data = "ok"))
+                        }
+                    }
+                    get("/limited") {
+                        call.respondText("too many", status = HttpStatusCode.TooManyRequests)
+                    }
                 }
             }
 
@@ -173,22 +180,40 @@ class SseConventionsTest {
                 listOf(SSE_VALUE_ACCEL_BUFFERING),
                 sseResponse.headers.getAll(SSE_HEADER_ACCEL_BUFFERING),
             )
-            assertTrue(
-                sseResponse.headers
-                    .getAll(HttpHeaders.CacheControl)
-                    .orEmpty()
-                    .any { it.contains(SSE_VALUE_CACHE_CONTROL) },
+            assertEquals(
+                listOf(SSE_VALUE_CACHE_CONTROL),
+                sseResponse.headers.getAll(HttpHeaders.CacheControl),
             )
 
             val limitedResponse = client.get("/limited")
             assertEquals(HttpStatusCode.TooManyRequests, limitedResponse.status)
             assertNull(limitedResponse.headers[SSE_HEADER_ACCEL_BUFFERING])
-            assertTrue(
-                limitedResponse.headers
-                    .getAll(HttpHeaders.CacheControl)
-                    .orEmpty()
-                    .none { it.contains(SSE_VALUE_CACHE_CONTROL) },
+            assertEquals(
+                listOf(DEFAULT_CACHE_CONTROL),
+                limitedResponse.headers.getAll(HttpHeaders.CacheControl),
             )
+        }
+
+    @Test
+    fun `sseWithConventions registers its route as GET and rejects POST with 405`() =
+        testApplication {
+            application {
+                install(SSE)
+                configureStatusPages()
+                this.routing {
+                    route("/live") {
+                        sseWithConventions {
+                            send(ServerSentEvent(data = "ok"))
+                        }
+                    }
+                }
+            }
+
+            val getResponse = client.get("/live")
+            val postResponse = client.post("/live")
+
+            assertEquals(HttpStatusCode.OK, getResponse.status)
+            assertEquals(HttpStatusCode.MethodNotAllowed, postResponse.status)
         }
 
     @Test

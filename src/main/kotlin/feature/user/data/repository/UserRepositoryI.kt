@@ -152,9 +152,9 @@ class UserRepositoryI : UserRepository {
                 .singleOrNull()
                 ?: return TokenValidationResult.NotFound
 
-        val tokenAndFamilyAreUnexpired =
+        val isTokenAndFamilyUnexpired =
             tokenRow.expiresAt.isAfter(now) && tokenRow.familyExpiresAt.isAfter(now)
-        if (!tokenAndFamilyAreUnexpired) {
+        if (!isTokenAndFamilyUnexpired) {
             return TokenValidationResult.NotFound
         }
 

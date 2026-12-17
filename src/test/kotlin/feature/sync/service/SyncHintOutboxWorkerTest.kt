@@ -6,6 +6,7 @@ package com.mozgobolt.feature.sync.service
 
 import com.mozgobolt.core.database.TransactionOutcome
 import com.mozgobolt.core.database.TransactionalRunner
+import com.mozgobolt.core.resilience.outboxRetryDelayMillis
 import com.mozgobolt.core.utility.ApplicationBackgroundScope
 import com.mozgobolt.feature.sync.domain.SyncHintOutboxRepository
 import com.mozgobolt.feature.sync.domain.SyncHintTransport
@@ -21,9 +22,9 @@ import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertNull
-import kotlin.time.Duration as KotlinDuration
 import kotlin.time.Duration.Companion.minutes
 import kotlin.time.Duration.Companion.seconds
+import kotlin.time.Duration as KotlinDuration
 
 class SyncHintOutboxWorkerTest {
     private val databaseNow = Instant.parse("2030-01-02T03:04:05Z")
@@ -167,6 +168,7 @@ class SyncHintOutboxWorkerTest {
         pollInterval: KotlinDuration = 5.seconds,
         leaseDuration: KotlinDuration = 5.minutes,
         batchSize: Int = 32,
+        retryDelayMillis: (Int) -> Long = { attempt -> outboxRetryDelayMillis(attempt) { cap -> cap } },
     ) = SyncHintOutboxWorker(
         repository = repository,
         tx = DirectTransactionalRunner(),
@@ -175,6 +177,7 @@ class SyncHintOutboxWorkerTest {
         pollInterval = pollInterval,
         leaseDuration = leaseDuration,
         batchSize = batchSize,
+        retryDelayMillis = retryDelayMillis,
     )
 
     @Test
@@ -221,6 +224,7 @@ class SyncHintOutboxWorkerTest {
                     tx = DirectTransactionalRunner(),
                     transports = listOf(RecordingTransport(IOException("provider unavailable"))),
                     backgroundScope = ApplicationBackgroundScope(),
+                    retryDelayMillis = { attempt -> outboxRetryDelayMillis(attempt) { cap -> cap } },
                 )
 
             assertEquals(1, worker.processAvailableOnce())
@@ -254,6 +258,7 @@ class SyncHintOutboxWorkerTest {
                     tx = DirectTransactionalRunner(),
                     transports = listOf(RecordingTransport()),
                     backgroundScope = ApplicationBackgroundScope(),
+                    retryDelayMillis = { attempt -> outboxRetryDelayMillis(attempt) { cap -> cap } },
                 )
 
             successfulWorker.processAvailableOnce()
@@ -271,6 +276,7 @@ class SyncHintOutboxWorkerTest {
                     tx = DirectTransactionalRunner(),
                     transports = listOf(RecordingTransport(IOException("provider unavailable"))),
                     backgroundScope = ApplicationBackgroundScope(),
+                    retryDelayMillis = { attempt -> outboxRetryDelayMillis(attempt) { cap -> cap } },
                 )
 
             terminalWorker.processAvailableOnce()

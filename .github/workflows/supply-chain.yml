@@ -1,0 +1,86 @@
+name: Supply Chain
+
+# Pillar 9 → playbook P1-19 (SBOM + dependency/container scanning) and P0-4 (digest-pinned
+# artifact provenance). Generates an SBOM, scans dependencies (OSV) and the built image (Trivy),
+# and uploads the results so new critical/high findings or a missing report block merge.
+
+on:
+  push:
+    branches: [ master ]
+  pull_request:
+    branches: [ master ]
+  schedule:
+    - cron: '41 3 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  security-events: write
+
+jobs:
+  sbom-and-scan:
+    # P1-19 baseline policy: this is a pre-launch repo with a CLEAN baseline (no legacy exemptions).
+    # OSV-Scanner exits 1 on ANY dependency finding (fail-closed); Trivy exits 1 on CRITICAL,HIGH.
+    # An accepted risk is recorded with an expiry in `.trivyignore` / the OSV ignore config rather than
+    # silently downgrading the gate. GitHub code scanning additionally tracks new-vs-existing alerts per
+    # branch via the security-events API (branch protection "block on new alerts").
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v6
+
+      - name: Build application image
+        run: docker build --pull --tag mozgobolt:scan .
+
+      - name: Generate SBOM and attest provenance
+        uses: anchore/sbom-action@v0
+        with:
+          image: mozgobolt:scan
+          format: cyclonedx-json
+          artifact-name: mozgobolt-sbom.cdx.json
+
+      - name: Upload SBOM artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: sbom
+          path: ./mozgobolt-sbom.cdx.json
+          retention-days: 30
+
+      - name: Scan dependencies with OSV-Scanner (fail-closed on any finding)
+        # OSV-Scanner v2 exits 1 when any vulnerability is found and 0 when clean, so this step
+        # blocks merge on any dependency finding (stricter than the critical/high requirement).
+        run: |
+          docker run --rm --volume "$GITHUB_WORKSPACE:/src" ghcr.io/google/osv-scanner:latest \
+            --format sarif --output /src/osv-results.sarif -r /src
+
+      - name: Upload OSV-Scanner results to code scanning
+        uses: github/codeql-action/upload-sarif@v4
+        if: always()
+        with:
+          sarif_file: osv-results.sarif
+          category: osv
+
+      - name: Scan container image with Trivy
+        uses: aquasecurity/trivy-action@0.28.0
+        with:
+          image-ref: mozgobolt:scan
+          format: sarif
+          output: trivy-results.sarif
+          exit-code: "1"
+          severity: CRITICAL,HIGH
+
+      - name: Upload Trivy results to code scanning
+        uses: github/codeql-action/upload-sarif@v4
+        if: always()
+        with:
+          sarif_file: trivy-results.sarif
+          category: trivy

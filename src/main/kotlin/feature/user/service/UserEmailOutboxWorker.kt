@@ -7,6 +7,7 @@ package com.mozgobolt.feature.user.service
 import com.mozgobolt.core.data.email.PermanentEmailDeliveryException
 import com.mozgobolt.core.database.TransactionalRunner
 import com.mozgobolt.core.domain.email.EmailService
+import com.mozgobolt.core.resilience.outboxRetryDelayMillis
 import com.mozgobolt.core.utility.ApplicationBackgroundScope
 import com.mozgobolt.core.utility.functions.runSuspendCatching
 import com.mozgobolt.feature.user.domain.EmailTokenCipher
@@ -40,6 +41,8 @@ class UserEmailOutboxWorker(
     private val pollInterval: Duration = 2.seconds,
     private val leaseDuration: Duration = 5.minutes,
     private val batchSize: Int = 20,
+    private val retryDelayMillis: (Int) -> Long = { attempt -> outboxRetryDelayMillis(attempt) },
+    private val maxAttempts: Int = USER_EMAIL_OUTBOX_MAX_ATTEMPTS,
 ) {
     init {
         require(pollInterval.isFinite() && pollInterval > Duration.ZERO) {
@@ -49,6 +52,7 @@ class UserEmailOutboxWorker(
             "Email outbox lease duration must be finite and positive"
         }
         require(batchSize > 0) { "Email outbox batch size must be positive" }
+        require(maxAttempts > 0) { "Email outbox max attempts must be positive" }
     }
 
     private var job: Job? = null
@@ -92,62 +96,69 @@ class UserEmailOutboxWorker(
     }
 
     private suspend fun deliver(delivery: UserEmailOutboxDelivery) {
-        val isCurrent =
-            tx.transactional {
-                val now = repository.currentDatabaseTime()
-                repository.isCurrent(delivery.id, delivery.leaseToken, now)
-            }
-        if (!isCurrent) return
-
-        val token =
-            try {
-                tokenCipher.decrypt(
-                    ciphertext = delivery.encryptedToken,
-                    context =
-                        userEmailOutboxEncryptionContext(
-                            delivery.userId,
-                            delivery.type,
-                            delivery.tokenHash,
-                        ),
-                )
-            } catch (failure: GeneralSecurityException) {
-                failPermanently(delivery, failure)
-                null
-            } catch (failure: IllegalArgumentException) {
-                failPermanently(delivery, failure)
-                null
-            } ?: return
-
-        val failure =
-            runSuspendCatching {
-                when (delivery.type) {
-                    UserEmailType.VERIFICATION -> emailService.sendVerificationEmail(delivery.recipientEmail, token)
-                    UserEmailType.PASSWORD_RESET -> emailService.sendPasswordResetEmail(delivery.recipientEmail, token)
-                }
-            }.errorOrNull()
-
+        if (!isLeaseCurrent(delivery)) return
+        val token = decryptTokenOrNull(delivery) ?: return
+        val failure = runSuspendCatching { sendEmail(delivery, token) }.errorOrNull()
         if (failure == null) {
-            val wasMarkedDelivered = tx.transactional { repository.markDelivered(delivery.id, delivery.leaseToken) }
-            if (!wasMarkedDelivered) {
-                logger.warn {
-                    "Email outbox lease was lost after delivery " +
-                        "(messageId=${delivery.id}, userId=${delivery.userId}, type=${delivery.type})"
-                }
-            } else {
-                logger.info {
-                    "Email outbox delivery succeeded " +
-                        "(messageId=${delivery.id}, userId=${delivery.userId}, type=${delivery.type})"
-                }
-            }
+            markDelivered(delivery)
             return
         }
 
         if (failure !is Exception) throw failure
-
-        if (failure is PermanentEmailDeliveryException) {
+        if (failure is PermanentEmailDeliveryException || delivery.attemptCount >= maxAttempts) {
             failPermanently(delivery, failure)
         } else {
             scheduleRetry(delivery, failure)
+        }
+    }
+
+    private suspend fun isLeaseCurrent(delivery: UserEmailOutboxDelivery): Boolean =
+        tx.transactional {
+            val now = repository.currentDatabaseTime()
+            repository.isCurrent(delivery.id, delivery.leaseToken, now)
+        }
+
+    private suspend fun decryptTokenOrNull(delivery: UserEmailOutboxDelivery): String? =
+        try {
+            tokenCipher.decrypt(
+                ciphertext = delivery.encryptedToken,
+                context =
+                    userEmailOutboxEncryptionContext(
+                        delivery.userId,
+                        delivery.type,
+                        delivery.tokenHash,
+                    ),
+            )
+        } catch (failure: GeneralSecurityException) {
+            failPermanently(delivery, failure)
+            null
+        } catch (failure: IllegalArgumentException) {
+            failPermanently(delivery, failure)
+            null
+        }
+
+    private suspend fun sendEmail(
+        delivery: UserEmailOutboxDelivery,
+        token: String,
+    ) {
+        when (delivery.type) {
+            UserEmailType.VERIFICATION -> emailService.sendVerificationEmail(delivery.recipientEmail, token)
+            UserEmailType.PASSWORD_RESET -> emailService.sendPasswordResetEmail(delivery.recipientEmail, token)
+        }
+    }
+
+    private suspend fun markDelivered(delivery: UserEmailOutboxDelivery) {
+        val wasMarkedDelivered = tx.transactional { repository.markDelivered(delivery.id, delivery.leaseToken) }
+        if (!wasMarkedDelivered) {
+            logger.warn {
+                "Email outbox lease was lost after delivery " +
+                    "(messageId=${delivery.id}, userId=${delivery.userId}, type=${delivery.type})"
+            }
+        } else {
+            logger.info {
+                "Email outbox delivery succeeded " +
+                    "(messageId=${delivery.id}, userId=${delivery.userId}, type=${delivery.type})"
+            }
         }
     }
 
@@ -155,12 +166,12 @@ class UserEmailOutboxWorker(
         delivery: UserEmailOutboxDelivery,
         failure: Throwable,
     ) {
-        val retryWasScheduled =
+        val wasRetryScheduled =
             tx.transactional {
                 val nextAttemptAt =
-                    repository.currentDatabaseTime().plusSeconds(retryDelaySeconds(delivery.attemptCount))
-                val retryWouldStartAfterExpiration = nextAttemptAt.isAfter(delivery.expiresAt)
-                if (retryWouldStartAfterExpiration) {
+                    repository.currentDatabaseTime().plusMillis(retryDelayMillis(delivery.attemptCount))
+                val isRetryStartBeyondExpiration = nextAttemptAt.isAfter(delivery.expiresAt)
+                if (isRetryStartBeyondExpiration) {
                     repository.discard(delivery.id, delivery.leaseToken)
                     false
                 } else {
@@ -173,7 +184,7 @@ class UserEmailOutboxWorker(
                 }
             }
 
-        if (retryWasScheduled) {
+        if (wasRetryScheduled) {
             logger.warn {
                 "Email outbox delivery will retry " +
                     "(messageId=${delivery.id}, userId=${delivery.userId}, " +
@@ -205,14 +216,10 @@ class UserEmailOutboxWorker(
         }
     }
 
-    private fun retryDelaySeconds(attemptCount: Int): Long {
-        val exponent = (attemptCount - 1).coerceIn(0, MAX_RETRY_EXPONENT)
-        return (1L shl exponent).coerceAtMost(MAX_RETRY_DELAY_SECONDS)
-    }
-
     private companion object {
         const val MAX_FAILURE_TYPE_LENGTH = 100
-        const val MAX_RETRY_EXPONENT = 9
-        const val MAX_RETRY_DELAY_SECONDS = 300L
     }
 }
+
+/** Transient email delivery failures stop after this many durable outbox attempts. */
+internal const val USER_EMAIL_OUTBOX_MAX_ATTEMPTS = 12

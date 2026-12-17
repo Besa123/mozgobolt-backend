@@ -170,6 +170,9 @@ fun AppConfig.validateForEnvironment(environment: String) {
     require(runtimeCapacity.imageProcessingConcurrency > 0) {
         "IMAGE_PROCESSING_CONCURRENCY must be greater than zero"
     }
+    require(clamAv.timeoutMs in 1L..Int.MAX_VALUE.toLong()) {
+        "CLAMAV_TIMEOUT_MS must be between 1 and ${Int.MAX_VALUE} milliseconds"
+    }
     database.validateTimeoutsAndMigrationCredentials()
 
     if (pubNub.enabled) {
@@ -210,6 +213,8 @@ fun AppConfig.validateForEnvironment(environment: String) {
 private object ProductionConfigValidator {
     private val emailValidator = StandardEmailValidator()
 
+    // False positive: these require blocks build validation error messages, not SQL.
+    @Suppress("SqlInjection")
     fun validateSecurity(
         security: AppConfig.Security,
         jwt: AppConfig.Jwt,
@@ -317,6 +322,8 @@ private object ProductionConfigValidator {
         }
     }
 
+    // False positive: these require blocks build validation error messages, not SQL.
+    @Suppress("SqlInjection")
     fun validateEmail(
         email: AppConfig.Email,
         baseHost: String,
@@ -440,33 +447,3 @@ private fun String.isProductionSecret(): Boolean =
     isNotBlank() &&
         this != EXAMPLE_SECRET_PLACEHOLDER &&
         trim().encodeToByteArray().size >= MIN_PRODUCTION_SECRET_BYTES
-
-fun AppConfig.Database.effectiveDirectUrl(): String = directUrl.ifBlank { url }
-
-fun AppConfig.Database.effectiveMigrationUser(): String = migrationUser.ifBlank { user }
-
-fun AppConfig.Database.effectiveMigrationPassword(): String = migrationPassword.ifBlank { password }
-
-fun AppConfig.Cors.hosts(): List<String> =
-    allowedHosts
-        .split(",")
-        .map { it.trim() }
-        .filter { it.isNotBlank() }
-
-fun AppConfig.Security.parsedEmailOutboxPreviousKeys(): Map<String, String> {
-    if (emailOutboxPreviousKeys.isBlank()) return emptyMap()
-    val keys = linkedMapOf<String, String>()
-    for (rawEntry in emailOutboxPreviousKeys.split(',')) {
-        val entry = rawEntry.trim()
-        require(entry.isNotBlank()) { "EMAIL_OUTBOX_PREVIOUS_KEYS entry must not be blank" }
-        val separatorIndex = entry.indexOf('=')
-        require(separatorIndex > 0) { "Invalid EMAIL_OUTBOX_PREVIOUS_KEYS entry; expected kid=secret" }
-        val kid = entry.substring(0, separatorIndex).trim()
-        val secret = entry.substring(separatorIndex + 1).trim()
-        require(kid.isNotBlank() && ':' !in kid) { "Invalid EMAIL_OUTBOX_PREVIOUS_KEYS key ID '$kid'" }
-        require(secret.isNotBlank()) { "EMAIL_OUTBOX_PREVIOUS_KEYS secret for '$kid' must not be blank" }
-        require(kid !in keys) { "Duplicate EMAIL_OUTBOX_PREVIOUS_KEYS key ID '$kid'" }
-        keys[kid] = secret
-    }
-    return keys.toMap()
-}

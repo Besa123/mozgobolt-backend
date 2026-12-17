@@ -35,7 +35,7 @@ class DefaultHeadersConfigTest {
                 response.headers["Content-Security-Policy"],
             )
             assertEquals("same-origin", response.headers["Cross-Origin-Opener-Policy"])
-            assertEquals("no-store, private", response.headers["Cache-Control"])
+            assertEquals(listOf(DEFAULT_CACHE_CONTROL), response.headers.getAll("Cache-Control"))
             assertEquals("none", response.headers["X-Permitted-Cross-Domain-Policies"])
         }
 

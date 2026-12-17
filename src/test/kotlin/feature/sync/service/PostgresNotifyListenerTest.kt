@@ -196,29 +196,7 @@ class PostgresNotifyListenerTest {
             try {
                 val hints =
                     runBlocking {
-                        withTimeout(15.seconds) {
-                            coroutineScope {
-                                val devices = List(16) { async { hub.subscribe(1).first() } }
-                                while (hub.activeSubscriberCountForUser(1) != devices.size) {
-                                    delay(10.milliseconds)
-                                }
-                                val event =
-                                    tx.transactional {
-                                        SyncRepositoryI().record(
-                                            userId = 1,
-                                            entityType = SyncEntityType.COMPANY,
-                                            entityId = 42,
-                                            operation = SyncOperation.UPSERT,
-                                            originDeviceId = "another-device",
-                                        )
-                                    }
-                                while (devices.any { it.isActive }) {
-                                    fireNotify(postgres, "1:${event.id}:another-device")
-                                    if (devices.any { it.isActive }) delay(50.milliseconds)
-                                }
-                                devices.awaitAll()
-                            }
-                        }
+                        awaitHintsForAllDevices(postgres, tx, hub)
                     }
 
                 assertEquals(16, hints.size)
@@ -257,46 +235,82 @@ class PostgresNotifyListenerTest {
             listeners.forEach(PostgresNotifyListener::start)
 
             try {
-                runBlocking {
-                    withTimeout(10.seconds) {
-                        while (!nodeAHub.listenerReady.isCompleted || !nodeBHub.listenerReady.isCompleted) {
-                            fireNotify(postgres, "1:$LISTENER_READY_EVENT_ID:listener-ready")
-                            if (!nodeAHub.listenerReady.isCompleted || !nodeBHub.listenerReady.isCompleted) {
-                                delay(20.milliseconds)
-                            }
-                        }
-                    }
-
-                    val nodeADevice = async { nodeAHub.subscribe(1).first() }
-                    val nodeBDevice = async { nodeBHub.subscribe(1).first() }
-                    withTimeout(5.seconds) {
-                        while (nodeAHub.activeSubscriberCountForUser(1) != 1 ||
-                            nodeBHub.activeSubscriberCountForUser(1) != 1
-                        ) {
-                            delay(10.milliseconds)
-                        }
-                    }
-
-                    val event =
-                        tx.transactional {
-                            SyncRepositoryI().record(
-                                userId = 1,
-                                entityType = SyncEntityType.COMPANY,
-                                entityId = 42,
-                                operation = SyncOperation.UPSERT,
-                                originDeviceId = "publisher-device",
-                            )
-                        }
-                    val nodeHints = withTimeout(5.seconds) { awaitAll(nodeADevice, nodeBDevice) }
-
-                    assertEquals(listOf(event.id, event.id), nodeHints.map(SyncHint::eventId))
-                    assertTrue(nodeHints.all { it.originDeviceId == "publisher-device" })
-                }
+                runBlocking { verifyCrossInstanceForwarding(postgres, tx, nodeAHub, nodeBHub) }
             } finally {
                 listeners.forEach(PostgresNotifyListener::stop)
                 runBlocking { backgroundScope.cancelAndJoin() }
             }
         }
+    }
+
+    private suspend fun awaitHintsForAllDevices(
+        postgres: PostgreSQLContainer,
+        tx: TransactionalRunner,
+        hub: InMemorySyncEventHub,
+    ): List<SyncHint> =
+        withTimeout(15.seconds) {
+            coroutineScope {
+                val devices = List(16) { async { hub.subscribe(1).first() } }
+                while (hub.activeSubscriberCountForUser(1) != devices.size) {
+                    delay(10.milliseconds)
+                }
+                val event =
+                    tx.transactional {
+                        SyncRepositoryI().record(
+                            userId = 1,
+                            entityType = SyncEntityType.COMPANY,
+                            entityId = 42,
+                            operation = SyncOperation.UPSERT,
+                            originDeviceId = "another-device",
+                        )
+                    }
+                while (devices.any { it.isActive }) {
+                    fireNotify(postgres, "1:${event.id}:another-device")
+                    if (devices.any { it.isActive }) delay(50.milliseconds)
+                }
+                devices.awaitAll()
+            }
+        }
+
+    private suspend fun verifyCrossInstanceForwarding(
+        postgres: PostgreSQLContainer,
+        tx: TransactionalRunner,
+        nodeAHub: ReadinessSignalSyncEventHub,
+        nodeBHub: ReadinessSignalSyncEventHub,
+    ) = coroutineScope {
+        withTimeout(10.seconds) {
+            while (!nodeAHub.listenerReady.isCompleted || !nodeBHub.listenerReady.isCompleted) {
+                fireNotify(postgres, "1:$LISTENER_READY_EVENT_ID:listener-ready")
+                if (!nodeAHub.listenerReady.isCompleted || !nodeBHub.listenerReady.isCompleted) {
+                    delay(20.milliseconds)
+                }
+            }
+        }
+
+        val nodeADevice = async { nodeAHub.subscribe(1).first() }
+        val nodeBDevice = async { nodeBHub.subscribe(1).first() }
+        withTimeout(5.seconds) {
+            while (nodeAHub.activeSubscriberCountForUser(1) != 1 ||
+                nodeBHub.activeSubscriberCountForUser(1) != 1
+            ) {
+                delay(10.milliseconds)
+            }
+        }
+
+        val event =
+            tx.transactional {
+                SyncRepositoryI().record(
+                    userId = 1,
+                    entityType = SyncEntityType.COMPANY,
+                    entityId = 42,
+                    operation = SyncOperation.UPSERT,
+                    originDeviceId = "publisher-device",
+                )
+            }
+        val nodeHints = withTimeout(5.seconds) { awaitAll(nodeADevice, nodeBDevice) }
+
+        assertEquals(listOf(event.id, event.id), nodeHints.map(SyncHint::eventId))
+        assertTrue(nodeHints.all { it.originDeviceId == "publisher-device" })
     }
 
     @Test

@@ -20,6 +20,7 @@ sealed interface PatchField<out T : Any> {
     /**
      * Indicates the field was provided with a concrete [value].
      *
+     * @param T The concrete field value type.
      * @property value The supplied non-null field value.
      */
     data class Value<out T : Any>(

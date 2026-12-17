@@ -95,7 +95,8 @@ internal class FakeVehicleRepository : VehicleRepository {
         expectedVersion: Long,
     ): Vehicle? {
         val existing = vehiclesById[vehicleId] ?: return null
-        if (existing.companyId != companyId || existing.archivedAt != null || existing.version != expectedVersion) {
+        val notInEditableState = existing.companyId != companyId || existing.archivedAt != null
+        if (notInEditableState || existing.version != expectedVersion) {
             return null
         }
         val updated =
@@ -262,8 +263,7 @@ internal class FakeVehicleAssignmentService : VehicleAssignmentService {
     override suspend fun findActiveDetailsForVendor(
         vendorUserId: Long,
         sessionFamilyId: String?,
-    ): ActiveVehicleAssignment? =
-        error("not exercised by this test")
+    ): ActiveVehicleAssignment? = error("not exercised by this test")
 
     override suspend fun findActiveForVehicle(vehicleId: Long): VehicleAssignment? =
         activeAssignment?.takeIf { it.vehicleId == vehicleId }

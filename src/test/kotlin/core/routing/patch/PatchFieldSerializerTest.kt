@@ -10,8 +10,6 @@ import com.mozgobolt.core.domain.patch.applyTo
 import com.mozgobolt.core.domain.patch.map
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.SerializationException
-import kotlinx.serialization.decodeFromString
-import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import kotlin.test.Test
 import kotlin.test.assertEquals

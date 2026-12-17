@@ -56,6 +56,36 @@ internal suspend fun authorizationProbes(
                 "HTTP ${installationResponse.status} ${installationResponse.body}"
         }
 
+    val fixture =
+        AuthorizationFixture(
+            vendorA = vendorA,
+            vendorB = vendorB,
+            buyerA = buyerA,
+            buyerB = buyerB,
+            buyerASavedLocationId = buyerASavedLocationId,
+            buyerAInstallationId = buyerAInstallationId,
+            buyerAInstallationRecordId = buyerAInstallationRecordId,
+        )
+    return functionLevelAndMembershipProbes(api, accounts, fixture) + objectLevelProbes(api, fixture)
+}
+
+private data class AuthorizationFixture(
+    val vendorA: VendorFixture,
+    val vendorB: VendorFixture,
+    val buyerA: ProbeAccount,
+    val buyerB: ProbeAccount,
+    val buyerASavedLocationId: Long,
+    val buyerAInstallationId: String,
+    val buyerAInstallationRecordId: Long,
+)
+
+private suspend fun functionLevelAndMembershipProbes(
+    api: ProbeApi,
+    accounts: ProbeAccountFactory,
+    fixture: AuthorizationFixture,
+): List<ProbeOutcome> {
+    val vendorA = fixture.vendorA
+    val buyerA = fixture.buyerA
     return listOf(
         functionLevelProbe(
             api,
@@ -135,6 +165,21 @@ internal suspend fun authorizationProbes(
                 fail("expected 403, got HTTP ${response.status} ${response.body}")
             }
         },
+    )
+}
+
+private suspend fun objectLevelProbes(
+    api: ProbeApi,
+    fixture: AuthorizationFixture,
+): List<ProbeOutcome> = vendorObjectLevelProbes(api, fixture) + buyerObjectLevelProbes(api, fixture)
+
+private suspend fun vendorObjectLevelProbes(
+    api: ProbeApi,
+    fixture: AuthorizationFixture,
+): List<ProbeOutcome> {
+    val vendorA = fixture.vendorA
+    val vendorB = fixture.vendorB
+    return listOf(
         probe(
             ProbeCategory.BROKEN_OBJECT_LEVEL_AUTHORIZATION,
             "a vendor cannot patch another company's vehicle",
@@ -186,6 +231,19 @@ internal suspend fun authorizationProbes(
                 fail("expected 403 or 404, got HTTP ${response.status} ${response.body}")
             }
         },
+    )
+}
+
+private suspend fun buyerObjectLevelProbes(
+    api: ProbeApi,
+    fixture: AuthorizationFixture,
+): List<ProbeOutcome> {
+    val buyerA = fixture.buyerA
+    val buyerB = fixture.buyerB
+    val buyerASavedLocationId = fixture.buyerASavedLocationId
+    val buyerAInstallationId = fixture.buyerAInstallationId
+    val buyerAInstallationRecordId = fixture.buyerAInstallationRecordId
+    return listOf(
         probe(
             ProbeCategory.BROKEN_OBJECT_LEVEL_AUTHORIZATION,
             "a buyer cannot delete another buyer's saved location",

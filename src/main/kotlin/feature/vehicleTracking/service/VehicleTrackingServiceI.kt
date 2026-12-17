@@ -66,55 +66,57 @@ class VehicleTrackingServiceI(
     private data class PlausibilityState(
         val previousPoint: VehicleLocationUpdate?,
         val acceptedPoint: VehicleLocationUpdate? = null,
-    ) {
-        fun consider(
-            assignment: VehicleAssignment,
-            vendorUserId: Long,
-            point: TelemetryPoint,
-            requestReceivedAt: Instant,
-            futureTimestampShift: Duration,
-            cellIndexer: CellIndexer,
-        ): PlausibilityState {
-            if (point.recordedAt.isBefore(assignment.startedAt)) {
-                logger.warn {
-                    "Dropping telemetry recorded before assignment start for vehicle ${assignment.vehicleId}"
-                }
-                return copy(acceptedPoint = null)
-            }
+    )
 
-            val effectiveRecordedAt =
-                if (point.recordedAt.isAfter(requestReceivedAt)) requestReceivedAt else point.recordedAt
-            val movementRecordedAt = point.recordedAt.plus(futureTimestampShift)
-            if (!GpsPlausibility.isPlausibleMovement(
-                    previous = previousPoint,
-                    candidateLatitude = point.latitude,
-                    candidateLongitude = point.longitude,
-                    candidateRecordedAt = movementRecordedAt,
-                    candidateReceivedAt = requestReceivedAt,
-                )
-            ) {
-                logger.warn { "Dropping an implausible GPS jump for vehicle ${assignment.vehicleId}" }
-                return copy(acceptedPoint = null)
+    private fun PlausibilityState.consider(
+        context: PlausibilityContext,
+        point: TelemetryPoint,
+        cellIndexer: CellIndexer,
+    ): PlausibilityState {
+        val assignment = context.assignment
+        if (point.recordedAt.isBefore(assignment.startedAt)) {
+            logger.warn {
+                "Dropping telemetry recorded before assignment start for vehicle ${assignment.vehicleId}"
             }
-
-            val acceptedPoint =
-                VehicleLocationUpdate(
-                    vehicleId = assignment.vehicleId,
-                    vendorUserId = vendorUserId,
-                    latitude = point.latitude,
-                    longitude = point.longitude,
-                    recordedAt = effectiveRecordedAt,
-                    receivedAt = requestReceivedAt,
-                    cellId = cellIndexer.cellFor(point.latitude, point.longitude),
-                    assignmentId = assignment.id,
-                    sharesLocationWithCustomers = assignment.sharesLocationWithCustomers,
-                    idempotencyKey = point.clientEventId ?: UUID.randomUUID(),
-                )
-            return PlausibilityState(
-                previousPoint = acceptedPoint.copy(recordedAt = movementRecordedAt),
-                acceptedPoint = acceptedPoint,
-            )
+            return copy(acceptedPoint = null)
         }
+
+        val effectiveRecordedAt =
+            if (point.recordedAt.isAfter(context.requestReceivedAt)) {
+                context.requestReceivedAt
+            } else {
+                point.recordedAt
+            }
+        val movementRecordedAt = point.recordedAt.plus(context.futureTimestampShift)
+        if (!GpsPlausibility.isPlausibleMovement(
+                previous = previousPoint,
+                candidateLatitude = point.latitude,
+                candidateLongitude = point.longitude,
+                candidateRecordedAt = movementRecordedAt,
+                candidateReceivedAt = context.requestReceivedAt,
+            )
+        ) {
+            logger.warn { "Dropping an implausible GPS jump for vehicle ${assignment.vehicleId}" }
+            return copy(acceptedPoint = null)
+        }
+
+        val acceptedPoint =
+            VehicleLocationUpdate(
+                vehicleId = assignment.vehicleId,
+                vendorUserId = context.vendorUserId,
+                latitude = point.latitude,
+                longitude = point.longitude,
+                recordedAt = effectiveRecordedAt,
+                receivedAt = context.requestReceivedAt,
+                cellId = cellIndexer.cellFor(point.latitude, point.longitude),
+                assignmentId = assignment.id,
+                sharesLocationWithCustomers = assignment.sharesLocationWithCustomers,
+                idempotencyKey = point.clientEventId ?: UUID.randomUUID(),
+            )
+        return PlausibilityState(
+            previousPoint = acceptedPoint.copy(recordedAt = movementRecordedAt),
+            acceptedPoint = acceptedPoint,
+        )
     }
 
     override suspend fun prepareTelemetry(
@@ -202,6 +204,7 @@ class VehicleTrackingServiceI(
         return AppResult.Success(TelemetryContext(assignment, companyId))
     }
 
+    @Suppress("SqlInjection")
     private fun buildPlausibleUpdates(
         assignment: VehicleAssignment,
         vendorUserId: Long,
@@ -282,14 +285,12 @@ class VehicleTrackingServiceI(
             .asSequence()
             .runningFold(PlausibilityState(previousPoint = initialPreviousPoint)) { state, point ->
                 state.consider(
-                    assignment = context.assignment,
-                    vendorUserId = context.vendorUserId,
+                    context = context,
                     point = point,
-                    requestReceivedAt = context.requestReceivedAt,
-                    futureTimestampShift = context.futureTimestampShift,
                     cellIndexer = cellIndexer,
                 )
-            }.drop(1)
+            }
+            .drop(1)
             .mapNotNull(PlausibilityState::acceptedPoint)
             .toList()
     }
@@ -332,7 +333,7 @@ class VehicleTrackingServiceI(
     private fun VehicleLocationUpdate.normalizeFutureEventTime(): VehicleLocationUpdate =
         if (recordedAt.isAfter(receivedAt)) copy(recordedAt = receivedAt) else this
 
-    override suspend fun publishTelemetry(plan: TelemetryDispatchPlan) =
+    override suspend fun publishTelemetry(plan: TelemetryDispatchPlan) {
         measureTelemetryStage(metrics::recordTelemetryPostCommit) {
             val publishedUpdates =
                 if (plan.liveUpdates.isNotEmpty()) {
@@ -370,6 +371,7 @@ class VehicleTrackingServiceI(
                 }
             }
         }
+    }
 
     private fun isOwnedByAnotherSession(
         currentAssignment: VehicleAssignment?,

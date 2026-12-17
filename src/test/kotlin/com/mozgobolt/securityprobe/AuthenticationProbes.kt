@@ -33,6 +33,12 @@ internal suspend fun authenticationProbes(
     baseUrl: String,
     accounts: ProbeAccountFactory,
 ): List<ProbeOutcome> =
+    basicAuthenticationProbes(api, accounts) + sessionRevocationProbes(api, sseHttp, baseUrl, accounts)
+
+private suspend fun basicAuthenticationProbes(
+    api: ProbeApi,
+    accounts: ProbeAccountFactory,
+): List<ProbeOutcome> =
     listOf(
         probe(
             ProbeCategory.BROKEN_AUTHENTICATION,
@@ -78,6 +84,15 @@ internal suspend fun authenticationProbes(
                 }
             if (stillRejected) pass() else fail("a token forged with a commonly guessed secret was accepted")
         },
+    )
+
+private suspend fun sessionRevocationProbes(
+    api: ProbeApi,
+    sseHttp: HttpClient,
+    baseUrl: String,
+    accounts: ProbeAccountFactory,
+): List<ProbeOutcome> =
+    listOf(
         probe(
             ProbeCategory.BROKEN_AUTHENTICATION,
             "refresh-token reuse revokes the whole token family, not just the reused token",

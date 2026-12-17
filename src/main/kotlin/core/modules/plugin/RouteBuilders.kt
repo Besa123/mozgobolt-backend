@@ -187,7 +187,7 @@ private class MultipartUploadState(
     private val limitBytes: Long,
     private val ioDispatcher: CoroutineDispatcher,
 ) {
-    private val _tempFiles = mutableListOf<Path>()
+    private val tempFiles = mutableListOf<Path>()
     var result: FilePartResult = FilePartResult.Missing
         private set
     private var totalRead = 0L
@@ -202,7 +202,7 @@ private class MultipartUploadState(
     }
 
     fun cleanupTempFiles() {
-        _tempFiles.forEach { file ->
+        tempFiles.forEach { file ->
             try {
                 Files.deleteIfExists(file)
             } catch (e: IOException) {
@@ -264,7 +264,7 @@ private class MultipartUploadState(
     private suspend fun createTrackedTempFile(): Path =
         withContext(ioDispatcher) {
             val file = createRestrictedTempFile()
-            _tempFiles.add(file)
+            tempFiles.add(file)
             file
         }
 

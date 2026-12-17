@@ -44,35 +44,7 @@ fun Route.savedLocationRoutes(
 ) {
     protectedApi {
         anyAuthenticatedRole {
-            validatedPost<CreateSavedLocationRequestDto>(
-                "/saved-locations",
-                BodyLimit.TINY,
-                RequestTimeout.STANDARD,
-            ) { request ->
-                val userId = call.currentUserIdOrNull() ?: return@validatedPost call.respondUnauthorized()
-
-                // A network retry re-sending the same "save this location" request must not create a
-                // second, identical saved location.
-                idempotent(
-                    idempotencyStore,
-                    requestFingerprint = "$userId:${Json.encodeToString(request)}",
-                    shouldRequireKey = true,
-                ) {
-                    val savedLocation =
-                        savedLocationService.createSavedLocation(
-                            userId = userId,
-                            label = request.label,
-                            latitude = request.latitude,
-                            longitude = request.longitude,
-                            radiusKm = request.radiusKm,
-                        )
-                    idempotentResult(
-                        statusCode = HttpStatusCode.Created,
-                        body = savedLocation.toResponseDto(),
-                        responseHeaders = mapOf(HttpHeaders.Location to "/api/v1/saved-locations/${savedLocation.id}"),
-                    )
-                }
-            }
+            registerCreateSavedLocationRoute(savedLocationService, idempotencyStore)
 
             get("/saved-locations") {
                 val userId = call.currentUserIdOrNull() ?: return@get call.respondUnauthorized()
@@ -115,6 +87,41 @@ fun Route.savedLocationRoutes(
                     onError = { error -> call.respondProblem(status = error.toHttpStatusCode(), code = error.name) },
                 )
             }
+        }
+    }
+}
+
+private fun Route.registerCreateSavedLocationRoute(
+    savedLocationService: SavedLocationService,
+    idempotencyStore: IdempotencyStore,
+) {
+    validatedPost<CreateSavedLocationRequestDto>(
+        "/saved-locations",
+        BodyLimit.TINY,
+        RequestTimeout.STANDARD,
+    ) { request ->
+        val userId = call.currentUserIdOrNull() ?: return@validatedPost call.respondUnauthorized()
+
+        // A network retry re-sending the same "save this location" request must not create a
+        // second, identical saved location.
+        idempotent(
+            idempotencyStore,
+            requestFingerprint = "$userId:${Json.encodeToString(request)}",
+            shouldRequireKey = true,
+        ) {
+            val savedLocation =
+                savedLocationService.createSavedLocation(
+                    userId = userId,
+                    label = request.label,
+                    latitude = request.latitude,
+                    longitude = request.longitude,
+                    radiusKm = request.radiusKm,
+                )
+            idempotentResult(
+                statusCode = HttpStatusCode.Created,
+                body = savedLocation.toResponseDto(),
+                responseHeaders = mapOf(HttpHeaders.Location to "/api/v1/saved-locations/${savedLocation.id}"),
+            )
         }
     }
 }

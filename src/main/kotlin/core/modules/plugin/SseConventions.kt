@@ -6,14 +6,21 @@ package com.mozgobolt.core.modules.plugin
 
 import com.mozgobolt.core.routing.dto.response.respondProblem
 import com.mozgobolt.core.utility.functions.currentUserIdOrNull
+import io.ktor.http.ContentType
 import io.ktor.http.HttpHeaders
+import io.ktor.http.HttpMethod
 import io.ktor.http.HttpStatusCode
 import io.ktor.server.application.ApplicationCallPipeline
 import io.ktor.server.application.isHandled
+import io.ktor.server.request.httpVersion
 import io.ktor.server.response.ApplicationSendPipeline
+import io.ktor.server.response.header
 import io.ktor.server.routing.Route
 import io.ktor.server.routing.intercept
+import io.ktor.server.routing.method
+import io.ktor.server.sse.SSE
 import io.ktor.server.sse.SSEServerContent
+import io.ktor.server.sse.ServerSSESession
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
@@ -24,6 +31,7 @@ import kotlin.random.Random
 import kotlin.time.Duration
 import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.Duration.Companion.seconds
+import io.ktor.server.response.respond as respondServerContent
 
 const val MAX_CONCURRENT_SSE_PER_USER = 6
 const val MAX_CONCURRENT_SSE_TOTAL = 10_000
@@ -45,24 +53,24 @@ class SseConnectionLimiter(
             if (currentTotal >= maxTotal) return false
             if (totalActive.compareAndSet(currentTotal, currentTotal + 1)) break
         }
-        var acquired = false
+        var wasAcquired = false
         perUserActive.compute(userId) { _, current ->
             val count = current ?: 0
             if (count >= maxPerUser) {
                 current
             } else {
-                acquired = true
+                wasAcquired = true
                 count + 1
             }
         }
-        if (!acquired) {
+        if (!wasAcquired) {
             decrementTotalSafely()
         }
-        return acquired
+        return wasAcquired
     }
 
     fun release(userId: Long) {
-        var released = false
+        var wasReleased = false
         perUserActive.compute(userId) { _, current ->
             when {
                 current == null || current <= 0 -> {
@@ -70,17 +78,17 @@ class SseConnectionLimiter(
                 }
 
                 current == 1 -> {
-                    released = true
+                    wasReleased = true
                     null
                 }
 
                 else -> {
-                    released = true
+                    wasReleased = true
                     current - 1
                 }
             }
         }
-        if (released) {
+        if (wasReleased) {
             decrementTotalSafely()
         }
     }
@@ -95,8 +103,30 @@ class SseConnectionLimiter(
 }
 
 /**
- * Configures proxy- and cache-safe response headers for SSE streams (`X-Accel-Buffering: no`,
- * `Cache-Control: no-cache, no-transform`) so reverse proxies do not buffer or transform events.
+ * Declares a GET-only SSE route that owns its complete proxy- and cache-safe response headers.
+ * Mirrors Ktor's non-serializing `processSSE` route setup, but sets the combined `Cache-Control`
+ * value before responding so `DefaultHeaders` does not append its own default.
+ */
+fun Route.sseWithConventions(handler: suspend ServerSSESession.() -> Unit) {
+    method(HttpMethod.Get) {
+        plugin(SSE)
+        handle {
+            call.response.header(HttpHeaders.ContentType, ContentType.Text.EventStream.toString())
+            call.response.header(HttpHeaders.CacheControl, SSE_VALUE_CACHE_CONTROL)
+            if (call.request.httpVersion.startsWith("HTTP/1.")) {
+                call.response.header(HttpHeaders.Connection, "keep-alive")
+            }
+            call.response.header(SSE_HEADER_ACCEL_BUFFERING, SSE_VALUE_ACCEL_BUFFERING)
+            call.respondServerContent(SSEServerContent(call, handler))
+        }
+    }
+}
+
+/**
+ * Configures proxy- and cache-safe response headers for direct Ktor SSE responses: adds
+ * `X-Accel-Buffering: no` when absent and appends the SSE `Cache-Control` value unless existing
+ * values already carry `no-transform`. [sseWithConventions] sets the combined values before
+ * sending, so this is a no-op for those routes.
  */
 @Suppress("DEPRECATION")
 fun Route.configureSseResponseHeaders() {
@@ -167,7 +197,7 @@ const val SSE_RETRY_MIN_MILLIS = 3_000L
 const val SSE_RETRY_MAX_MILLIS = 6_000L
 const val SSE_HEADER_ACCEL_BUFFERING = "X-Accel-Buffering"
 const val SSE_VALUE_ACCEL_BUFFERING = "no"
-const val SSE_VALUE_CACHE_CONTROL = "no-cache, no-transform"
+const val SSE_VALUE_CACHE_CONTROL = "$DEFAULT_CACHE_CONTROL, no-cache, no-transform"
 
 /** Sent shortly before the caller's JWT expires, so the client knows to reconnect with a fresh
  * token rather than silently losing the stream. */

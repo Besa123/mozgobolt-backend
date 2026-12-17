@@ -11,8 +11,6 @@ import com.mozgobolt.feature.company.data.repository.CompanyRepositoryI
 import com.mozgobolt.feature.company.domain.CompanyRepository
 import com.mozgobolt.feature.company.domain.model.Company
 import com.mozgobolt.feature.company.domain.model.CompanyError
-import com.mozgobolt.feature.company.domain.model.CompanyMemberSummary
-import com.mozgobolt.feature.company.domain.model.CompanyMembershipSummary
 import com.mozgobolt.feature.company.domain.model.CompanyRole
 import com.mozgobolt.feature.company.withRealCompanyDatabase
 import com.mozgobolt.feature.companyFavorite.data.repository.CompanyFavoriteRepositoryI

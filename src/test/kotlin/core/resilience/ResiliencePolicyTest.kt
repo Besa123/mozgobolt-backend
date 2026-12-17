@@ -40,6 +40,7 @@ import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
+import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
 /**
@@ -57,7 +58,6 @@ class ResiliencePolicyTest {
                 isolatedPolicy(
                     "email",
                     policies.email.circuitBreaker.circuitBreakerConfig,
-                    policies.email.retry!!.retryConfig,
                 ).execute {
                     "email"
                 },
@@ -111,16 +111,8 @@ class ResiliencePolicyTest {
         )
 
     @Test
-    fun `emailRetry is configured for three attempts with full-jitter exponential backoff`() {
-        val config = policies.email.retry!!.retryConfig
-
-        assertEquals(3, config.maxAttempts)
-        val intervalBiFunction = config.getIntervalBiFunction<Any>()
-        val attempt1Samples = (1..40).map { intervalBiFunction.apply(1, null) }
-        val attempt2Samples = (1..40).map { intervalBiFunction.apply(2, null) }
-        assertTrue(attempt1Samples.all { it in 0L..100L })
-        assertTrue(attempt2Samples.all { it in 0L..200L })
-        assertTrue(attempt2Samples.distinct().size > 1, "expected randomized full-jitter backoff samples")
+    fun `email policy owns no retry loop because the durable outbox is the single retry layer`() {
+        assertNull(policies.email.retry)
     }
 
     @Test
@@ -180,17 +172,6 @@ class ResiliencePolicyTest {
                 maxBackoff = Duration.ofMillis(-1),
             )
         }
-    }
-
-    @Test
-    fun `emailRetry only retries transient email delivery failures`() {
-        val predicate =
-            policies.email.retry!!
-                .retryConfig.exceptionPredicate
-
-        assertTrue(predicate.test(TransientEmailDeliveryException("boom", null)))
-        assertFalse(predicate.test(PermanentEmailDeliveryException("boom", null)))
-        assertFalse(predicate.test(RuntimeException("unrelated failure")))
     }
 
     @Test
@@ -401,13 +382,13 @@ class ResiliencePolicyTest {
     @Test
     fun `a transient failure is retried up to the configured attempt count, then gives up`() {
         runBlocking {
-            val retry = Retry.of("test-transient", policies.email.retry!!.retryConfig)
+            val retry = Retry.of("test-transient", policies.push.retry!!.retryConfig)
             var attempts = 0
 
-            assertFailsWith<TransientEmailDeliveryException> {
+            assertFailsWith<TransientPushDeliveryException> {
                 retry.executeSuspendFunction {
                     attempts++
-                    throw TransientEmailDeliveryException("always fails", null)
+                    throw TransientPushDeliveryException("always fails")
                 }
             }
 
@@ -418,13 +399,13 @@ class ResiliencePolicyTest {
     @Test
     fun `a permanent failure is not retried at all`() {
         runBlocking {
-            val retry = Retry.of("test-permanent", policies.email.retry!!.retryConfig)
+            val retry = Retry.of("test-permanent", policies.push.retry!!.retryConfig)
             var attempts = 0
 
-            assertFailsWith<PermanentEmailDeliveryException> {
+            assertFailsWith<PermanentPushDeliveryException> {
                 retry.executeSuspendFunction {
                     attempts++
-                    throw PermanentEmailDeliveryException("never retried", null)
+                    throw PermanentPushDeliveryException("never retried")
                 }
             }
 
@@ -435,13 +416,13 @@ class ResiliencePolicyTest {
     @Test
     fun `a transient failure that eventually succeeds does not exhaust all retries needlessly`() {
         runBlocking {
-            val retry = Retry.of("test-eventual-success", policies.email.retry!!.retryConfig)
+            val retry = Retry.of("test-eventual-success", policies.push.retry!!.retryConfig)
             var attempts = 0
 
             val result =
                 retry.executeSuspendFunction {
                     attempts++
-                    if (attempts < 2) throw TransientEmailDeliveryException("flaky", null)
+                    if (attempts < 2) throw TransientPushDeliveryException("flaky")
                     "ok"
                 }
 
@@ -508,12 +489,12 @@ class ResiliencePolicyTest {
                             "test-nesting-breaker",
                             policies.email.circuitBreaker.circuitBreakerConfig,
                         ),
-                    retry = Retry.of("test-nesting-retry", policies.email.retry!!.retryConfig),
+                    retry = Retry.of("test-nesting-retry", policies.push.retry!!.retryConfig),
                 )
 
             repeat(4) {
-                assertFailsWith<TransientEmailDeliveryException> {
-                    policy.execute<Unit> { throw TransientEmailDeliveryException("boom", null) }
+                assertFailsWith<TransientPushDeliveryException> {
+                    policy.execute<Unit> { throw TransientPushDeliveryException("boom") }
                 }
             }
 

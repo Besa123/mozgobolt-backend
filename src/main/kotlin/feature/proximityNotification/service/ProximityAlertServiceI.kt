@@ -126,53 +126,17 @@ class ProximityAlertServiceI(
             measureProximityPhase(metrics::recordProximityStateChunk) {
                 runSuspendCatching {
                     tx.transactionalWithOutcome {
-                        val candidateIds =
-                            pointChunk
-                                .asSequence()
-                                .flatMap { candidate -> (candidate.inside + candidate.outside).asSequence() }
-                                .map(UserSavedLocation::id)
-                                .toSet()
-                        val currentCandidateIds =
-                            measureProximityPhase(metrics::recordProximityCandidateLookup) {
-                                candidateRepository.lockCurrentSavedLocationIdsForCompany(
-                                    companyId = batch.companyId,
-                                    candidateIds = candidateIds,
-                                )
-                            }
-                        if (currentCandidateIds.isEmpty()) {
-                            return@transactionalWithOutcome TransactionOutcome.Commit(
-                                PointChunkResult.Committed(emptyList()),
-                            )
-                        }
-
-                        val currentPointChunk =
-                            pointChunk.map { candidate ->
-                                candidate.copy(
-                                    inside = candidate.inside.filter { it.id in currentCandidateIds },
-                                    outside = candidate.outside.filter { it.id in currentCandidateIds },
-                                )
-                            }
-                        val sequenceFence =
-                            proximityNotificationRepository.createChunkSequenceFence(
-                                batch = batch,
-                                points = pointChunk.map(PointCandidatePartitions::point),
-                            )
-                        val pendingPushes = processPointChunkState(batch, currentPointChunk, sequenceFence)
-                        if (proximityNotificationRepository.persistChunkSequenceFence(batch, sequenceFence)) {
-                            TransactionOutcome.Commit(PointChunkResult.Committed(pendingPushes))
-                        } else {
-                            TransactionOutcome.Rollback(PointChunkResult.FenceRejected)
-                        }
+                        processPointChunkOutcome(batch, pointChunk)
                     }
                 }.foldSuspend(
                     onSuccess = { it },
                     onError = { throwable ->
                         if (throwable is TransactionSavepointFailure) throw throwable
                         logStateChunkFailure(
-                            batch,
-                            pointChunk.first().point.locationSequence,
-                            pointChunk.last().point.locationSequence,
-                            throwable,
+                            batch = batch,
+                            firstSequence = pointChunk.first().point.locationSequence,
+                            lastSequence = pointChunk.last().point.locationSequence,
+                            throwable = throwable,
                         )
                         PointChunkResult.TransactionFailed
                     },
@@ -193,6 +157,47 @@ class ProximityAlertServiceI(
             }
 
             PointChunkResult.TransactionFailed -> {}
+        }
+    }
+
+    private suspend fun processPointChunkOutcome(
+        batch: ProximityAlertBatch,
+        pointChunk: List<PointCandidatePartitions>,
+    ): TransactionOutcome<PointChunkResult> {
+        val candidateIds =
+            pointChunk
+                .asSequence()
+                .flatMap { candidate -> (candidate.inside + candidate.outside).asSequence() }
+                .map(UserSavedLocation::id)
+                .toSet()
+        val currentCandidateIds =
+            measureProximityPhase(metrics::recordProximityCandidateLookup) {
+                candidateRepository.lockCurrentSavedLocationIdsForCompany(
+                    companyId = batch.companyId,
+                    candidateIds = candidateIds,
+                )
+            }
+        if (currentCandidateIds.isEmpty()) {
+            return TransactionOutcome.Commit(PointChunkResult.Committed(emptyList()))
+        }
+
+        val currentPointChunk =
+            pointChunk.map { candidate ->
+                candidate.copy(
+                    inside = candidate.inside.filter { it.id in currentCandidateIds },
+                    outside = candidate.outside.filter { it.id in currentCandidateIds },
+                )
+            }
+        val sequenceFence =
+            proximityNotificationRepository.createChunkSequenceFence(
+                batch = batch,
+                points = pointChunk.map(PointCandidatePartitions::point),
+            )
+        val pendingPushes = processPointChunkState(batch, currentPointChunk, sequenceFence)
+        return if (proximityNotificationRepository.persistChunkSequenceFence(batch, sequenceFence)) {
+            TransactionOutcome.Commit(PointChunkResult.Committed(pendingPushes))
+        } else {
+            TransactionOutcome.Rollback(PointChunkResult.FenceRejected)
         }
     }
 
@@ -220,10 +225,10 @@ class ProximityAlertServiceI(
         measureProximityPhase(metrics::recordProximityNotificationDispatch) {
             pendingPushes.forEach { pending ->
                 notifyClaimedLocations(
-                    batch.vehicleId,
-                    batch.companyId,
-                    pending.savedLocations,
-                    pending.claimedLocationIds,
+                    vehicleId = batch.vehicleId,
+                    companyId = batch.companyId,
+                    savedLocations = pending.savedLocations,
+                    claimedLocationIds = pending.claimedLocationIds,
                 )
             }
         }

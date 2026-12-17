@@ -19,10 +19,10 @@ import com.mozgobolt.feature.sync.service.SyncServiceI
 import com.mozgobolt.feature.vehicle.data.repository.VehicleRepositoryI
 import com.mozgobolt.feature.vehicleAssignment.data.repository.VehicleAssignmentRepositoryI
 import com.mozgobolt.feature.vehicleAssignment.domain.model.VehicleAssignmentError
+import com.mozgobolt.feature.vehicleAssignment.link
 import com.mozgobolt.feature.vehicleAssignment.service.VehicleAssignmentServiceI
 import com.mozgobolt.feature.vehicleAssignment.testSessionFamilyId
 import com.mozgobolt.feature.vehicleTracking.NoOpVehicleLocationHub
-import com.mozgobolt.feature.vehicleAssignment.link
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
@@ -188,7 +188,9 @@ class CompanyAssignmentSyncRealDatabaseTest {
             assertNull(harness.tx.transactional { vehicleRepository.findById(archivedVehicleId) })
             val vehicleEvents =
                 listOf(1L, 2L).flatMap { userId ->
-                    syncService.changesSince(userId, cursor = 0, limit = null).events
+                    syncService
+                        .changesSince(userId, cursor = 0, limit = null)
+                        .events
                         .filter { it.entityType == SyncEntityType.VEHICLE }
                         .map { Triple(userId, it.entityId, it.operation) }
                 }

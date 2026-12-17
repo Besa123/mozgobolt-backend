@@ -16,6 +16,7 @@ import com.mozgobolt.core.modules.plugin.SseConnectionLimiter
 import com.mozgobolt.core.modules.plugin.defaultSseRetryMillis
 import com.mozgobolt.core.modules.plugin.enforceSseConnectionLimit
 import com.mozgobolt.core.modules.plugin.runSseCollectionWithReconnectWarning
+import com.mozgobolt.core.modules.plugin.sseWithConventions
 import com.mozgobolt.core.modules.plugin.validatedPost
 import com.mozgobolt.core.routing.dto.response.ProblemJson
 import com.mozgobolt.core.routing.dto.response.idempotentProblem
@@ -42,11 +43,12 @@ import com.mozgobolt.feature.vehicleTracking.routing.dto.response.VehicleLocatio
 import com.mozgobolt.feature.vehicleTracking.routing.dto.response.VehicleLocationResponseDto
 import com.mozgobolt.feature.vehicleTracking.routing.dto.response.toResponseDto
 import io.ktor.http.HttpStatusCode
+import io.ktor.server.application.ApplicationCall
 import io.ktor.server.request.path
 import io.ktor.server.routing.Route
 import io.ktor.server.routing.route
+import io.ktor.server.sse.ServerSSESession
 import io.ktor.server.sse.heartbeat
-import io.ktor.server.sse.sse
 import io.ktor.sse.ServerSentEvent
 import kotlinx.coroutines.flow.onEach
 import kotlinx.coroutines.flow.takeWhile
@@ -138,76 +140,24 @@ private fun Route.vehicleTrackingLiveRoute(
     route(VEHICLE_TRACKING_LIVE_PATH) {
         enforceSseConnectionLimit(sseLimiter)
 
-        sse {
-            val userId = call.currentUserIdOrNull() ?: return@sse
-            val familyId = call.currentTokenFamilyIdOrNull() ?: return@sse
-            val accessTokenExpiresAt = call.currentJwtExpiresAtOrNull() ?: return@sse
+        sseWithConventions {
+            val userId = call.currentUserIdOrNull() ?: return@sseWithConventions
+            val familyId = call.currentTokenFamilyIdOrNull() ?: return@sseWithConventions
+            val accessTokenExpiresAt = call.currentJwtExpiresAtOrNull() ?: return@sseWithConventions
             val remainingTokenValidity =
                 accessTokenSessionValidator.remainingValidity(
                     userId = userId,
                     familyId = familyId,
                     expiresAt = accessTokenExpiresAt,
-                ) ?: return@sse
+                ) ?: return@sseWithConventions
 
-            suspend fun sendSnapshot(updates: List<VehicleLocationUpdate>) {
-                val batch =
-                    VehicleLocationBatchResponseDto(
-                        positions = updates.map(VehicleLocationUpdate::toResponseDto),
-                        offlineVehicleIds = emptyList(),
-                    )
-                send(
-                    ServerSentEvent(
-                        data = Json.encodeToString(batch),
-                        event = SSE_EVENT_SNAPSHOT,
-                        retry = defaultSseRetryMillis(),
-                    ),
-                )
-            }
-
-            suspend fun sendUpdates(events: List<VehicleLiveChange>) {
-                if (events.isEmpty()) return
-
-                val positions = mutableListOf<VehicleLocationResponseDto>()
-                val offlineVehicleIds = mutableListOf<Long>()
-                events.forEach { event ->
-                    when (event) {
-                        is VehicleLiveEvent.Position -> positions += event.update.toResponseDto()
-                        is VehicleLiveEvent.Offline -> offlineVehicleIds += event.vehicleId
-                    }
-                }
-
-                val batch =
-                    VehicleLocationBatchResponseDto(
-                        positions = positions,
-                        offlineVehicleIds = offlineVehicleIds,
-                    )
-                send(ServerSentEvent(data = Json.encodeToString(batch), event = SSE_EVENT_UPDATES))
-            }
-
-            val liveRequest =
-                parseLiveRequest(
-                    scope = call.request.queryParameters[QUERY_PARAM_SCOPE],
-                    lat = call.request.queryParameters[QUERY_PARAM_LAT],
-                    lon = call.request.queryParameters[QUERY_PARAM_LON],
-                    radiusKm = call.request.queryParameters[QUERY_PARAM_RADIUS_KM],
-                )
-            if (liveRequest is LiveRequest.Invalid) {
-                val problem =
-                    problemDetails(
-                        status = HttpStatusCode.BadRequest,
-                        code = ERROR_CODE_INVALID_REQUEST,
-                        detail = liveRequest.reason,
-                        instance = call.request.path(),
-                    )
-                send(ServerSentEvent(event = SSE_EVENT_ERROR, data = ProblemJson.encodeToString(problem)))
-                return@sse
-            }
-            val nearbyRequest = liveRequest as LiveRequest.Nearby
+            val session = this
+            val nearbyRequest = parseNearbyLiveRequestOrRespond(session, call) ?: return@sseWithConventions
 
             val feed = hub.openNearby(nearbyRequest.latitude, nearbyRequest.longitude, nearbyRequest.radiusKm)
             feed.use { openedFeed ->
                 heartbeat { period = SSE_HEARTBEAT_PERIOD }
-                sendSnapshot(openedFeed.snapshot)
+                sendSnapshot(session, openedFeed.snapshot)
 
                 collectVehicleTrackingLiveEvents(
                     feed = openedFeed,
@@ -217,12 +167,78 @@ private fun Route.vehicleTrackingLiveRoute(
                     sink =
                         LiveEventSink(
                             sendReconnectEvent = { send(ServerSentEvent(event = SSE_EVENT_RECONNECT)) },
-                            sendUpdates = ::sendUpdates,
+                            sendUpdates = { events -> sendUpdates(session, events) },
                         ),
                 )
             }
         }
     }
+}
+
+private suspend fun sendSnapshot(
+    session: ServerSSESession,
+    updates: List<VehicleLocationUpdate>,
+) {
+    val batch =
+        VehicleLocationBatchResponseDto(
+            positions = updates.map(VehicleLocationUpdate::toResponseDto),
+            offlineVehicleIds = emptyList(),
+        )
+    session.send(
+        ServerSentEvent(
+            data = Json.encodeToString(batch),
+            event = SSE_EVENT_SNAPSHOT,
+            retry = defaultSseRetryMillis(),
+        ),
+    )
+}
+
+private suspend fun sendUpdates(
+    session: ServerSSESession,
+    events: List<VehicleLiveChange>,
+) {
+    if (events.isEmpty()) return
+
+    val positions = mutableListOf<VehicleLocationResponseDto>()
+    val offlineVehicleIds = mutableListOf<Long>()
+    events.forEach { event ->
+        when (event) {
+            is VehicleLiveEvent.Position -> positions += event.update.toResponseDto()
+            is VehicleLiveEvent.Offline -> offlineVehicleIds += event.vehicleId
+        }
+    }
+
+    val batch =
+        VehicleLocationBatchResponseDto(
+            positions = positions,
+            offlineVehicleIds = offlineVehicleIds,
+        )
+    session.send(ServerSentEvent(data = Json.encodeToString(batch), event = SSE_EVENT_UPDATES))
+}
+
+private suspend fun parseNearbyLiveRequestOrRespond(
+    session: ServerSSESession,
+    call: ApplicationCall,
+): LiveRequest.Nearby? {
+    val liveRequest =
+        parseLiveRequest(
+            scope = call.request.queryParameters[QUERY_PARAM_SCOPE],
+            lat = call.request.queryParameters[QUERY_PARAM_LAT],
+            lon = call.request.queryParameters[QUERY_PARAM_LON],
+            radiusKm = call.request.queryParameters[QUERY_PARAM_RADIUS_KM],
+        )
+    if (liveRequest is LiveRequest.Invalid) {
+        val problem =
+            problemDetails(
+                status = HttpStatusCode.BadRequest,
+                code = ERROR_CODE_INVALID_REQUEST,
+                detail = liveRequest.reason,
+                instance = call.request.path(),
+            )
+        session.send(ServerSentEvent(event = SSE_EVENT_ERROR, data = ProblemJson.encodeToString(problem)))
+        return null
+    }
+    return liveRequest as LiveRequest.Nearby
 }
 
 /** Which user, token family, and expiry a live connection must revalidate. */

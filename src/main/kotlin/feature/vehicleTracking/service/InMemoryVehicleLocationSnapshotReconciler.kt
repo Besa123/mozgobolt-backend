@@ -71,11 +71,7 @@ internal class InMemoryVehicleLocationSnapshotReconciler(
                         isEnded = isEnded,
                         updatedAtNanos = snapshotStartedAtNanos,
                         sharesLocationWithCustomers = currentAssignment?.sharesLocationWithCustomers,
-                        lastLocationSequence =
-                            localFence
-                                ?.takeIf { it.assignmentId == assignmentId }
-                                ?.lastLocationSequence
-                                ?: 0L,
+                        lastLocationSequence = localFence?.lastLocationSequenceFor(assignmentId) ?: 0L,
                     )
             }
         }
@@ -179,8 +175,10 @@ internal class InMemoryVehicleLocationSnapshotReconciler(
             assignmentId == null ||
                 (
                     fence != null &&
-                        (assignmentId < fence.assignmentId ||
-                            (assignmentId == fence.assignmentId && fence.isEnded))
+                        (
+                            assignmentId < fence.assignmentId ||
+                                (assignmentId == fence.assignmentId && fence.isEnded)
+                        )
                 )
         var acceptedUpdateCount = 0
         var subscriberCandidates = 0
@@ -207,28 +205,19 @@ internal class InMemoryVehicleLocationSnapshotReconciler(
         snapshotUpdate: VehicleLocationUpdate,
         snapshotStartedAtNanos: Long,
     ): Boolean {
+        val isNewerByArrival = receivedAtNanos - snapshotStartedAtNanos > 0
         val snapshotAssignmentId = snapshotUpdate.assignmentId ?: return false
         if (update.assignmentId != snapshotAssignmentId) {
-            return update.assignmentId?.let { it > snapshotAssignmentId } == true &&
-                receivedAtNanos - snapshotStartedAtNanos > 0
+            val currentAssignmentId = update.assignmentId
+            return currentAssignmentId != null && currentAssignmentId > snapshotAssignmentId && isNewerByArrival
         }
 
+        val currentSequence = update.locationSequence
+        val snapshotSequence = snapshotUpdate.locationSequence
         return when {
-            update.locationSequence > 0L && snapshotUpdate.locationSequence > 0L -> {
-                update.locationSequence > snapshotUpdate.locationSequence
-            }
-
-            update.locationSequence == 0L && snapshotUpdate.locationSequence > 0L -> {
-                false
-            }
-
-            update.locationSequence > 0L && snapshotUpdate.locationSequence == 0L -> {
-                true
-            }
-
-            else -> {
-                receivedAtNanos - snapshotStartedAtNanos > 0
-            }
+            currentSequence > 0L -> snapshotSequence == 0L || currentSequence > snapshotSequence
+            snapshotSequence > 0L -> false
+            else -> isNewerByArrival
         }
     }
 

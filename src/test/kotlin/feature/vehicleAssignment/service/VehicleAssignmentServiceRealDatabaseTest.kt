@@ -32,7 +32,6 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.withTimeout
-import kotlinx.coroutines.withTimeoutOrNull
 import org.jetbrains.exposed.v1.core.eq
 import org.jetbrains.exposed.v1.jdbc.selectAll
 import java.time.Instant
@@ -328,7 +327,6 @@ class VehicleAssignmentServiceRealDatabaseTest {
             val cutoff = now.minusSeconds(12 * 60 * 60)
             val telemetryLocked = CompletableDeferred<Unit>()
             val releaseTelemetry = CompletableDeferred<Unit>()
-            val staleLookupStarted = CompletableDeferred<Unit>()
 
             coroutineScope {
                 val telemetry =
@@ -351,17 +349,24 @@ class VehicleAssignmentServiceRealDatabaseTest {
                     withTimeout(5.seconds) { telemetryLocked.await() }
                     val staleLookup =
                         async(Dispatchers.IO) {
-                            staleLookupStarted.complete(Unit)
                             harness.tx.transactional {
                                 harness.assignmentRepository.findStaleActiveBefore(cutoff = cutoff, limit = 1)
                             }
                         }
-                    withTimeout(5.seconds) { staleLookupStarted.await() }
 
-                    assertNull(withTimeoutOrNull(250) { staleLookup.await() })
+                    assertTrue(
+                        withTimeout(5.seconds) { staleLookup.await() }.isEmpty(),
+                        "SKIP LOCKED must skip the row another transaction is refreshing rather than block",
+                    )
                     releaseTelemetry.complete(Unit)
                     telemetry.await()
-                    assertTrue(withTimeout(5.seconds) { staleLookup.await() }.isEmpty())
+                    assertTrue(
+                        harness.tx
+                            .transactional {
+                                harness.assignmentRepository.findStaleActiveBefore(cutoff = cutoff, limit = 1)
+                            }.isEmpty(),
+                        "the refreshed assignment is no longer stale after the telemetry transaction commits",
+                    )
                 } finally {
                     releaseTelemetry.complete(Unit)
                 }

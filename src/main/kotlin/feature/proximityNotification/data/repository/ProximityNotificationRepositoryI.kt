@@ -203,7 +203,7 @@ class ProximityNotificationRepositoryI : ProximityNotificationRepository {
         return acceptedFence
     }
 
-    private suspend fun reserveSequenceFence(
+    private fun reserveSequenceFence(
         batch: ProximityAlertBatch,
         point: ProximityAlertPoint,
         sequenceFence: ProximitySequenceFence?,
@@ -212,23 +212,38 @@ class ProximityNotificationRepositoryI : ProximityNotificationRepository {
         val chunkFence =
             (sequenceFence as? ProximityChunkSequenceFence)
                 ?.takeIf { it.matches(batch, transactionIdentity) }
-        if (chunkFence != null) {
-            if (!chunkFence.canProcess(point)) return SequenceFenceReservation.Stale
-            if (chunkFence.requiresInitialSequenceFence) {
-                if (!advanceProximitySequenceIfCurrent(batch, point)) return SequenceFenceReservation.Stale
-            }
-            return SequenceFenceReservation.Accepted(chunkFence)
-        }
-
         val pointFence =
             (sequenceFence as? ProximityPointSequenceFence)
                 ?.takeIf { it.matches(batch, point, transactionIdentity) }
-        if (pointFence != null) return SequenceFenceReservation.Accepted(pointFence)
-        if (!advanceProximitySequenceIfCurrent(batch, point)) return SequenceFenceReservation.Stale
+        return when {
+            chunkFence != null -> {
+                val canAdvance =
+                    chunkFence.canProcess(point) &&
+                        (
+                            !chunkFence.isInitialSequenceFenceRequired ||
+                                advanceProximitySequenceIfCurrent(batch, point)
+                        )
+                if (canAdvance) {
+                    SequenceFenceReservation.Accepted(chunkFence)
+                } else {
+                    SequenceFenceReservation.Stale
+                }
+            }
 
-        return SequenceFenceReservation.Accepted(
-            ProximityPointSequenceFence(batch, point, transactionIdentity),
-        )
+            pointFence != null -> {
+                SequenceFenceReservation.Accepted(pointFence)
+            }
+
+            advanceProximitySequenceIfCurrent(batch, point) -> {
+                SequenceFenceReservation.Accepted(
+                    ProximityPointSequenceFence(batch, point, transactionIdentity),
+                )
+            }
+
+            else -> {
+                SequenceFenceReservation.Stale
+            }
+        }
     }
 
     private fun persistSequenceFenceUpdate(

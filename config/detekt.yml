@@ -97,7 +97,7 @@ complexity:
   active: true
   CognitiveComplexMethod:
     active: true
-    threshold: 20
+    threshold: 15
   ComplexCondition:
     active: true
     threshold: 3
@@ -109,7 +109,7 @@ complexity:
     ignoreOverloaded: false
   CyclomaticComplexMethod:
     active: true
-    threshold: 14
+    threshold: 12
     ignoreSingleWhenExpression: true  # ← when() blocks inflate complexity unfairly, ignore them
     ignoreSimpleWhenEntries: false
     ignoreNestingFunctions: false
@@ -139,7 +139,7 @@ complexity:
       - '**/test/**'
   LongMethod:
     active: true
-    threshold: 80
+    threshold: 60
     excludes:
       - '**/test/**'
   LongParameterList:
@@ -153,7 +153,7 @@ complexity:
     ignoreAnnotatedParameter: [ ]
   MethodOverloading:
     active: true
-    threshold: 6
+    threshold: 4
   NamedArguments:
     active: true              # ← forces named args when calls get long
     threshold: 3
@@ -708,7 +708,10 @@ style:
   MultilineLambdaItParameter:
     active: true              # ← multiline lambdas should name their parameter
   MultilineRawStringIndentation:
-    active: true              # ← consistent indentation in trimIndent blocks
+    # Disabled on purpose: this rule overlaps and conflicts with ktlint's StringTemplateIndent /
+    # indent rules that KtlintFormat enforces (detekt documents the overlap). ktlint owns all
+    # formatting, detekt owns semantic and structural rules.
+    active: false
     indentSize: 4
     trimmingMethods:
       - 'trimIndent'
@@ -808,6 +811,9 @@ style:
       - '**/feature/deviceInstallation/routing/DeviceInstallationRoutes.kt'
       - '**/feature/company/routing/CompanyRoutes.kt'
       - '**/feature/vehicle/routing/dto/request/UpdateVehicleRequestDtoTest.kt'
+      - '**/core/routing/Preconditions.kt'
+      - '**/feature/vehicleTracking/domain/VehicleLocationHub.kt'
+      - '**/feature/company/routing/CompanyRouteSupport.kt'
   UnusedParameter:
     active: true
     allowedNames: 'ignored|expected'

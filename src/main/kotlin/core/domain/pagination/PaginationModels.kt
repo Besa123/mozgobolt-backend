@@ -104,10 +104,14 @@ fun parseIdKeysetCursor(payload: String): IdKeysetCursor? {
 fun parseJoinedAtIdKeysetCursor(payload: String): JoinedAtIdKeysetCursor? {
     val parts = payload.split(':')
     if (parts.size != TS_CURSOR_PARTS || parts[0] != TS_CURSOR_PREFIX) return null
+    return parseJoinedAtIdCursorParts(parts)
+}
 
+private fun parseJoinedAtIdCursorParts(parts: List<String>): JoinedAtIdKeysetCursor? {
     val epochSec = parseStrictLong(parts[1]) ?: return null
-    val nano = parseStrictInt(parts[TS_NANO_PART_INDEX])?.takeIf { it in 0..MAX_NANOSECOND } ?: return null
-    val id = parseStrictPositiveLong(parts[TS_ID_PART_INDEX]) ?: return null
+    val nano = parseStrictInt(parts[TS_NANO_PART_INDEX])?.takeIf { it in 0..MAX_NANOSECOND }
+    val id = parseStrictPositiveLong(parts[TS_ID_PART_INDEX])
+    if (nano == null || id == null) return null
 
     return instantOfEpochOrNull(epochSec = epochSec, nano = nano)?.let { joinedAt ->
         JoinedAtIdKeysetCursor(joinedAt = joinedAt, id = id)

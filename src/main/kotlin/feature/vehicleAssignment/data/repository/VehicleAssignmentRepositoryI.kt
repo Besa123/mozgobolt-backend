@@ -24,6 +24,7 @@ import org.jetbrains.exposed.v1.core.less
 import org.jetbrains.exposed.v1.core.or
 import org.jetbrains.exposed.v1.core.plus
 import org.jetbrains.exposed.v1.core.statements.StatementType
+import org.jetbrains.exposed.v1.core.vendors.ForUpdateOption
 import org.jetbrains.exposed.v1.jdbc.insertIgnore
 import org.jetbrains.exposed.v1.jdbc.select
 import org.jetbrains.exposed.v1.jdbc.selectAll
@@ -118,8 +119,12 @@ class VehicleAssignmentRepositoryI : VehicleAssignmentRepository {
                     )
             }.orderBy(VehicleAssignmentsTable.id to SortOrder.ASC)
             .limit(limit)
-            .forUpdate()
-            .map { it.toVehicleAssignment() }
+            .forUpdate(
+                ForUpdateOption.PostgreSQL.ForUpdate(
+                    mode = ForUpdateOption.PostgreSQL.MODE.SKIP_LOCKED,
+                    VehicleAssignmentsTable,
+                ),
+            ).map { it.toVehicleAssignment() }
 
     // insertIgnore (Postgres `ON CONFLICT DO NOTHING`, no target needed since both partial
     // unique indexes should be treated the same way) rather than catching a constraint-violation

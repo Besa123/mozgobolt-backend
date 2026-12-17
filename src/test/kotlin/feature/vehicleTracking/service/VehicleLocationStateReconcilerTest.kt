@@ -128,9 +128,7 @@ class VehicleLocationStateReconcilerTest {
         var staleAfter: Duration? = null
             private set
 
-        override suspend fun findLiveStateSnapshot(
-            staleAfter: Duration,
-        ): VehicleLocationStateSnapshot {
+        override suspend fun findLiveStateSnapshot(staleAfter: Duration): VehicleLocationStateSnapshot {
             this.staleAfter = staleAfter
             return snapshot
         }

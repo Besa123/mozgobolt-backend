@@ -184,7 +184,13 @@ class CompanyFavoriteServiceITest {
             val result = fx.service.favoriteCompany(userId = 10, companyId = 42)
 
             result.fold(onSuccess = {}, onError = { fail("expected success but got $it") })
-            assertEquals(listOf(42L), fx.service.listFavorites(10).items.map { it.companyId })
+            assertEquals(
+                listOf(42L),
+                fx.service
+                    .listFavorites(10)
+                    .items
+                    .map { it.companyId },
+            )
             val favoriteEvent = fx.syncService.recorded.single()
             assertEquals(
                 Triple(10L, SyncEntityType.COMPANY_FAVORITE, 42L),
@@ -217,7 +223,12 @@ class CompanyFavoriteServiceITest {
             val result = fx.service.favoriteCompany(10, 42)
 
             result.fold(onSuccess = {}, onError = { fail("expected success but got $it") })
-            assertEquals(1, fx.service.listFavorites(10).items.size)
+            assertEquals(
+                1,
+                fx.service
+                    .listFavorites(10)
+                    .items.size,
+            )
             assertEquals(1, fx.syncService.recorded.size)
             val favoriteEvent = fx.syncService.recorded.single()
             assertEquals(42L, favoriteEvent.entityId)
@@ -234,7 +245,12 @@ class CompanyFavoriteServiceITest {
             val result = fx.service.unfavoriteCompany(10, 42)
 
             result.fold(onSuccess = {}, onError = { fail("expected success but got $it") })
-            assertTrue(fx.service.listFavorites(10).items.isEmpty())
+            assertTrue(
+                fx.service
+                    .listFavorites(10)
+                    .items
+                    .isEmpty(),
+            )
             assertEquals(listOf(10L to 42L), fx.proximityNotificationRepository.deletedFor)
             val favoriteEvent = fx.syncService.recorded.last()
             assertEquals(
@@ -283,8 +299,20 @@ class CompanyFavoriteServiceITest {
             fx.service.favoriteCompany(10, 1).fold(onSuccess = {}, onError = { fail("$it") })
             fx.service.favoriteCompany(20, 2).fold(onSuccess = {}, onError = { fail("$it") })
 
-            assertEquals(listOf(1L), fx.service.listFavorites(10).items.map { it.companyId })
-            assertEquals(listOf(2L), fx.service.listFavorites(20).items.map { it.companyId })
+            assertEquals(
+                listOf(1L),
+                fx.service
+                    .listFavorites(10)
+                    .items
+                    .map { it.companyId },
+            )
+            assertEquals(
+                listOf(2L),
+                fx.service
+                    .listFavorites(20)
+                    .items
+                    .map { it.companyId },
+            )
         }
     }
 
@@ -293,7 +321,12 @@ class CompanyFavoriteServiceITest {
         runBlocking {
             val fx = Fixture()
 
-            assertTrue(fx.service.listFavorites(10).items.isEmpty())
+            assertTrue(
+                fx.service
+                    .listFavorites(10)
+                    .items
+                    .isEmpty(),
+            )
         }
     }
 }

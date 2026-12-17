@@ -8,6 +8,8 @@ import io.ktor.server.application.Application
 import io.ktor.server.application.install
 import io.ktor.server.plugins.defaultheaders.DefaultHeaders
 
+internal const val DEFAULT_CACHE_CONTROL = "no-store, private"
+
 fun Application.configureDefaultHeaders() {
     val env = environment.config.propertyOrNull("ktor.environment")?.getString() ?: "local"
 
@@ -31,7 +33,7 @@ fun Application.configureDefaultHeaders() {
         header("Cross-Origin-Resource-Policy", "same-origin")
         header("Permissions-Policy", "camera=(), microphone=(), geolocation=(), interest-cohort=(), payment=()")
 
-        header("Cache-Control", "no-store, private")
+        header("Cache-Control", DEFAULT_CACHE_CONTROL)
         header("X-Permitted-Cross-Domain-Policies", "none")
         header("X-DNS-Prefetch-Control", "off")
     }

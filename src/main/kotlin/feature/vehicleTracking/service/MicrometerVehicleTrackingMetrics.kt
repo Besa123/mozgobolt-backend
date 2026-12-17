@@ -146,13 +146,13 @@ class MicrometerVehicleTrackingMetrics(
                     "mozgobolt.vehicle_tracking.telemetry.history.writer.last_flush_age_seconds",
                     lastWriterFlushAt,
                     ToDoubleFunction { lastWriterFlush ->
-                        lastWriterFlush
-                            .get()
-                            ?.elapsedNow()
-                            ?.inWholeNanoseconds
-                            ?.coerceAtLeast(0L)
-                            ?.toDouble()
-                            ?.div(NANOS_PER_SECOND) ?: -1.0
+                        lastWriterFlush.get()?.run {
+                            elapsedNow()
+                                .inWholeNanoseconds
+                                .coerceAtLeast(0L)
+                                .toDouble()
+                                .div(NANOS_PER_SECOND)
+                        } ?: -1.0
                     },
                 )
         writerFlushAgeGauge.description(

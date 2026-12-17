@@ -16,6 +16,7 @@ import com.mozgobolt.core.modules.plugin.SseConnectionLimiter
 import com.mozgobolt.core.modules.plugin.defaultSseRetryMillis
 import com.mozgobolt.core.modules.plugin.enforceSseConnectionLimit
 import com.mozgobolt.core.modules.plugin.runSseCollectionWithReconnectWarning
+import com.mozgobolt.core.modules.plugin.sseWithConventions
 import com.mozgobolt.core.modules.plugin.validatedPost
 import com.mozgobolt.core.routing.dto.response.idempotentProblem
 import com.mozgobolt.core.routing.dto.response.respondProblem
@@ -37,7 +38,6 @@ import io.ktor.http.HttpStatusCode
 import io.ktor.server.routing.Route
 import io.ktor.server.routing.route
 import io.ktor.server.sse.heartbeat
-import io.ktor.server.sse.sse
 import io.ktor.sse.ServerSentEvent
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.encodeToString
@@ -133,16 +133,16 @@ private fun Route.vehiclePingLiveRoute(
     route(VEHICLE_PING_LIVE_PATH) {
         enforceSseConnectionLimit(sseLimiter)
 
-        sse {
-            val vendorUserId = call.currentUserIdOrNull() ?: return@sse
-            val familyId = call.currentTokenFamilyIdOrNull() ?: return@sse
-            val accessTokenExpiresAt = call.currentJwtExpiresAtOrNull() ?: return@sse
+        sseWithConventions {
+            val vendorUserId = call.currentUserIdOrNull() ?: return@sseWithConventions
+            val familyId = call.currentTokenFamilyIdOrNull() ?: return@sseWithConventions
+            val accessTokenExpiresAt = call.currentJwtExpiresAtOrNull() ?: return@sseWithConventions
             val remainingTokenValidity =
                 accessTokenSessionValidator.remainingValidity(
                     userId = vendorUserId,
                     familyId = familyId,
                     expiresAt = accessTokenExpiresAt,
-                ) ?: return@sse
+                ) ?: return@sseWithConventions
 
             heartbeat { period = SSE_HEARTBEAT_PERIOD }
             send(ServerSentEvent(retry = defaultSseRetryMillis()))

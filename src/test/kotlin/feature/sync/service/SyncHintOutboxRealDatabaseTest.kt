@@ -6,8 +6,8 @@ package com.mozgobolt.feature.sync.service
 
 import com.mozgobolt.core.database.TransactionalRunner
 import com.mozgobolt.core.skipIfNoDocker
-import com.mozgobolt.core.withRealDatabase
 import com.mozgobolt.core.utility.ApplicationBackgroundScope
+import com.mozgobolt.core.withRealDatabase
 import com.mozgobolt.feature.sync.data.database.SyncEventsTable
 import com.mozgobolt.feature.sync.data.database.SyncHintOutboxTable
 import com.mozgobolt.feature.sync.data.repository.SyncHintOutboxRepositoryI
@@ -511,7 +511,8 @@ class SyncHintOutboxRealDatabaseTest {
             }
 
             val events =
-                sync.changesSince(userId = 1, cursor = 0, limit = null)
+                sync
+                    .changesSince(userId = 1, cursor = 0, limit = null)
                     .events
             assertEquals(eventCount, events.size)
             val expectedHintIds = events.chunked(eventsPerBatch).map { it.last().id }.toSet()

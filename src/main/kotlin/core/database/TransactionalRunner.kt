@@ -163,22 +163,15 @@ class ExposedTransactionalRunner(
             transactional(block)
         }
 
+    @Suppress("TooGenericExceptionCaught")
     override suspend fun <T> savepoint(block: suspend () -> T): T {
         val transaction =
-            try {
-                TransactionManager.current()
-            } catch (failure: Throwable) {
-                if (failure is CancellationException || failure is Error) throw failure
-                throw TransactionSavepointFailure(failure)
-            }
+            runSuspendCatching { TransactionManager.current() }
+                .getOrThrow { failure -> TransactionSavepointFailure(failure) }
         val connection = transaction.connection
         val savepoint =
-            try {
-                connection.setSavepoint("mozgobolt_${savepointSequence.incrementAndGet()}")
-            } catch (failure: Throwable) {
-                if (failure is CancellationException || failure is Error) throw failure
-                throw TransactionSavepointFailure(failure)
-            }
+            runSuspendCatching { connection.setSavepoint("mozgobolt_${savepointSequence.incrementAndGet()}") }
+                .getOrThrow { failure -> TransactionSavepointFailure(failure) }
 
         val result =
             try {
@@ -228,7 +221,9 @@ class ExposedTransactionalRunner(
             }
         }
 
+    @Suppress("CommandInjection")
     private fun applySessionTimeouts() {
+        // The SQL text is a fixed parameterized statement; every timeout is a bound argument.
         val timeouts = sessionTimeouts ?: return
         TransactionManager.current().exec(
             stmt = SET_SESSION_TIMEOUTS_SQL,
@@ -245,6 +240,7 @@ class ExposedTransactionalRunner(
         }
     }
 
+    @Suppress("TooGenericExceptionCaught")
     private fun rollbackToSavepoint(
         connection: ExposedConnection<*>,
         savepoint: ExposedSavepoint,
@@ -254,18 +250,30 @@ class ExposedTransactionalRunner(
             connection.rollback(savepoint)
             connection.releaseSavepoint(savepoint)
         } catch (recoveryFailure: Throwable) {
-            if (originalFailure is CancellationException || originalFailure is Error) {
-                originalFailure.addSuppressed(recoveryFailure)
-                throw originalFailure
-            }
-            if (recoveryFailure is CancellationException || recoveryFailure is Error) {
-                recoveryFailure.addSuppressed(originalFailure)
-                throw recoveryFailure
-            }
-            throw TransactionSavepointFailure(originalFailure, recoveryFailure)
+            throw selectRollbackFailure(originalFailure, recoveryFailure)
         }
     }
 }
+
+private fun selectRollbackFailure(
+    originalFailure: Throwable,
+    recoveryFailure: Throwable,
+): Throwable =
+    when {
+        originalFailure.isUncapturable() -> {
+            originalFailure.addSuppressed(recoveryFailure)
+            originalFailure
+        }
+
+        recoveryFailure.isUncapturable() -> {
+            recoveryFailure.addSuppressed(originalFailure)
+            recoveryFailure
+        }
+
+        else -> {
+            TransactionSavepointFailure(originalFailure, recoveryFailure)
+        }
+    }
 
 internal suspend fun <T> executeRetryingTransaction(
     maxAttempts: Int,
@@ -319,17 +327,19 @@ private fun Throwable.enqueueRelatedThrowables(
     queue: ArrayDeque<Throwable>,
     visited: MutableSet<Throwable>,
 ) {
-    enqueueIfUnvisited(cause, queue, visited)
-    enqueueIfUnvisited((this as? SQLException)?.nextException, queue, visited)
+    cause?.let { enqueueIfUnvisited(it, queue, visited) }
+    (this as? SQLException)?.nextException?.let { enqueueIfUnvisited(it, queue, visited) }
     suppressedExceptions.forEach { suppressed -> enqueueIfUnvisited(suppressed, queue, visited) }
 }
 
 private fun enqueueIfUnvisited(
-    throwable: Throwable?,
+    throwable: Throwable,
     queue: ArrayDeque<Throwable>,
     visited: MutableSet<Throwable>,
 ) {
-    if (throwable != null && visited.add(throwable)) {
+    if (visited.add(throwable)) {
         queue.addLast(throwable)
     }
 }
+
+private fun Throwable.isUncapturable(): Boolean = this is CancellationException || this is Error

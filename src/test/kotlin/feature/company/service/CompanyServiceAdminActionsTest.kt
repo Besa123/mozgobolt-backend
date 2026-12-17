@@ -38,9 +38,9 @@ class CompanyServiceAdminActionsTest {
                 )
 
             result.fold(
-                onSuccess = {
-                    assertEquals("New Name", it.name)
-                    assertEquals(created.version + 1L, it.version)
+                onSuccess = { updated ->
+                    assertEquals("New Name", updated.name)
+                    assertEquals(created.version + 1L, updated.version)
                 },
                 onError = { fail("$it") },
             )

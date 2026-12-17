@@ -13,5 +13,4 @@ import com.mozgobolt.feature.vehicleTracking.domain.model.TelemetryPoint
 suspend fun VehicleTrackingService.ingestTelemetry(
     vendorUserId: Long,
     points: List<TelemetryPoint>,
-): AppResult<Unit, TelemetryError> =
-    ingestTelemetry(vendorUserId, testSessionFamilyId(vendorUserId), points)
+): AppResult<Unit, TelemetryError> = ingestTelemetry(vendorUserId, testSessionFamilyId(vendorUserId), points)

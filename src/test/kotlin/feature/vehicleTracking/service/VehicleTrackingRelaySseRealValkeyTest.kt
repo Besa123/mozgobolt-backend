@@ -198,9 +198,8 @@ class VehicleTrackingRelaySseRealValkeyTest {
                             assertEquals(nodeAEvent.data, nodeBEvent.data)
                             withTimeout(RELAY_TIMEOUT) {
                                 while (
-                                    relayA.publishedCount < 2 ||
-                                    relayA.receivedCount < 2 ||
-                                    relayB.receivedCount < 2
+                                    listOf(relayA.publishedCount, relayA.receivedCount, relayB.receivedCount)
+                                        .any { it < 2 }
                                 ) {
                                     delay(50)
                                 }

@@ -35,94 +35,99 @@ import com.mozgobolt.feature.vehicleTracking.service.VehicleLocationRetentionPur
 import com.mozgobolt.feature.vehicleTracking.service.VehicleLocationStateReconciler
 import com.mozgobolt.feature.vehicleTracking.service.VehicleTrackingServiceI
 import io.ktor.server.application.Application
+import io.ktor.server.plugins.di.DependencyRegistry
 import io.ktor.server.plugins.di.dependencies
-import io.ktor.server.plugins.di.provide
-import io.ktor.server.plugins.di.resolve
 
 fun Application.configureVehicleTrackingDependencyInjection() {
     exemptFromRequestTimeout("$API_V1_PREFIX$VEHICLE_TRACKING_LIVE_PATH")
-
     dependencies {
-        // H3Core.newInstance() loads a native library — do this once, here, not per request; a
-        // failure here should fail application startup loudly rather than degrade silently.
-        provide<CellIndexer> { H3CellIndexer() }
+        registerTrackingCoreDependencies()
+        registerTrackingWorkerDependencies()
+    }
+}
 
-        // Provided under its own concrete type too (not just VehicleLocationHub) so the maintenance
-        // worker can sweep stale live locations and assignment fences.
-        provide<InMemoryVehicleLocationHub> {
-            InMemoryVehicleLocationHub(
-                cellIndexer = resolve<CellIndexer>(),
-                metrics = resolve<VehicleTrackingMetrics>(),
-            )
-        }
-        provide<VehicleTrackingMetrics> {
-            resolve<PrometheusMetrics>()
-                .registry
-                ?.let(::MicrometerVehicleTrackingMetrics)
-                ?: NoOpVehicleTrackingMetrics
-        }
+private fun DependencyRegistry.registerTrackingCoreDependencies() {
+    // H3Core.newInstance() loads a native library — do this once, here, not per request; a
+    // failure here should fail application startup loudly rather than degrade silently.
+    provide<CellIndexer> { H3CellIndexer() }
 
-        // Provided under its own concrete type too (not just VehicleLocationHub) purely so
-        // configureVehicleLocationRelay() below starts its collector; the shared background scope
-        // cancels that job when the application stops.
-        provide<RedisRelayVehicleLocationHub> {
-            RedisRelayVehicleLocationHub(
-                delegate = resolve<InMemoryVehicleLocationHub>(),
-                relay = resolve<MessageRelay>(),
-                backgroundScope = resolve<ApplicationBackgroundScope>(),
-                metrics = resolve<VehicleTrackingMetrics>(),
-            )
-        }
-        provide<VehicleLocationHub> { resolve<RedisRelayVehicleLocationHub>() }
-        provide<VehicleLocationRepository> { VehicleLocationRepositoryI() }
-        provide<VehicleLocationHistoryOutboxRepository> { VehicleLocationHistoryOutboxRepositoryI() }
-        provide<VehicleTrackingService> {
-            VehicleTrackingServiceI(
-                vehicleAssignmentService = resolve<VehicleAssignmentService>(),
-                vehicleRepository = resolve<VehicleRepository>(),
-                cellIndexer = resolve<CellIndexer>(),
-                hub = resolve<VehicleLocationHub>(),
-                outbox = resolve<VehicleLocationHistoryOutboxRepository>(),
-                proximityAlertService = resolve<ProximityAlertService>(),
-                tx = resolve<TransactionalRunner>(),
-                metrics = resolve<VehicleTrackingMetrics>(),
-                wakeHistoryOutbox = resolve<VehicleLocationHistoryOutboxWorker>()::wake,
-                locationRepository = resolve<VehicleLocationRepository>(),
-            )
-        }
+    // Provided under its own concrete type too (not just VehicleLocationHub) so the maintenance
+    // worker can sweep stale live locations and assignment fences.
+    provide<InMemoryVehicleLocationHub> {
+        InMemoryVehicleLocationHub(
+            cellIndexer = resolve<CellIndexer>(),
+            metrics = resolve<VehicleTrackingMetrics>(),
+        )
+    }
+    provide<VehicleTrackingMetrics> {
+        resolve<PrometheusMetrics>()
+            .registry
+            ?.let(::MicrometerVehicleTrackingMetrics)
+            ?: NoOpVehicleTrackingMetrics
+    }
 
-        provide<VehicleLocationPartitionManager> {
-            PostgresVehicleLocationPartitionManager(dataSource = resolve())
-        }
+    // Provided under its own concrete type too (not just VehicleLocationHub) purely so
+    // configureVehicleLocationRelay() below starts its collector; the shared background scope
+    // cancels that job when the application stops.
+    provide<RedisRelayVehicleLocationHub> {
+        RedisRelayVehicleLocationHub(
+            delegate = resolve<InMemoryVehicleLocationHub>(),
+            relay = resolve<MessageRelay>(),
+            backgroundScope = resolve<ApplicationBackgroundScope>(),
+            metrics = resolve<VehicleTrackingMetrics>(),
+        )
+    }
+    provide<VehicleLocationHub> { resolve<RedisRelayVehicleLocationHub>() }
+    provide<VehicleLocationRepository> { VehicleLocationRepositoryI() }
+    provide<VehicleLocationHistoryOutboxRepository> { VehicleLocationHistoryOutboxRepositoryI() }
+    provide<VehicleTrackingService> {
+        VehicleTrackingServiceI(
+            vehicleAssignmentService = resolve<VehicleAssignmentService>(),
+            vehicleRepository = resolve<VehicleRepository>(),
+            cellIndexer = resolve<CellIndexer>(),
+            hub = resolve<VehicleLocationHub>(),
+            outbox = resolve<VehicleLocationHistoryOutboxRepository>(),
+            proximityAlertService = resolve<ProximityAlertService>(),
+            tx = resolve<TransactionalRunner>(),
+            metrics = resolve<VehicleTrackingMetrics>(),
+            wakeHistoryOutbox = resolve<VehicleLocationHistoryOutboxWorker>()::wake,
+            locationRepository = resolve<VehicleLocationRepository>(),
+        )
+    }
+}
 
-        provide<VehicleLocationHistoryOutboxWorker> {
-            VehicleLocationHistoryOutboxWorker(
-                outbox = resolve<VehicleLocationHistoryOutboxRepository>(),
-                repository = resolve<VehicleLocationRepository>(),
-                tx = resolve<TransactionalRunner>(),
-                backgroundScope = resolve<ApplicationBackgroundScope>(),
-                metrics = resolve<VehicleTrackingMetrics>(),
-                partitionManager = resolve<VehicleLocationPartitionManager>(),
-            )
-        }
+private fun DependencyRegistry.registerTrackingWorkerDependencies() {
+    provide<VehicleLocationPartitionManager> {
+        PostgresVehicleLocationPartitionManager(dataSource = resolve())
+    }
 
-        provide<VehicleLocationRetentionPurger> {
-            VehicleLocationRetentionPurger(
-                repository = resolve<VehicleLocationRepository>(),
-                outbox = resolve<VehicleLocationHistoryOutboxRepository>(),
-                tx = resolve<TransactionalRunner>(),
-                backgroundScope = resolve<ApplicationBackgroundScope>(),
-                partitionManager = resolve<VehicleLocationPartitionManager>(),
-            )
-        }
-        provide<VehicleLocationStateReconciler> {
-            VehicleLocationStateReconciler(
-                repository = resolve<VehicleLocationRepository>(),
-                tx = resolve<TransactionalRunner>(),
-                hub = resolve<InMemoryVehicleLocationHub>(),
-                backgroundScope = resolve<ApplicationBackgroundScope>(),
-            )
-        }
+    provide<VehicleLocationHistoryOutboxWorker> {
+        VehicleLocationHistoryOutboxWorker(
+            outbox = resolve<VehicleLocationHistoryOutboxRepository>(),
+            repository = resolve<VehicleLocationRepository>(),
+            tx = resolve<TransactionalRunner>(),
+            backgroundScope = resolve<ApplicationBackgroundScope>(),
+            metrics = resolve<VehicleTrackingMetrics>(),
+            partitionManager = resolve<VehicleLocationPartitionManager>(),
+        )
+    }
+
+    provide<VehicleLocationRetentionPurger> {
+        VehicleLocationRetentionPurger(
+            repository = resolve<VehicleLocationRepository>(),
+            outbox = resolve<VehicleLocationHistoryOutboxRepository>(),
+            tx = resolve<TransactionalRunner>(),
+            backgroundScope = resolve<ApplicationBackgroundScope>(),
+            partitionManager = resolve<VehicleLocationPartitionManager>(),
+        )
+    }
+    provide<VehicleLocationStateReconciler> {
+        VehicleLocationStateReconciler(
+            repository = resolve<VehicleLocationRepository>(),
+            tx = resolve<TransactionalRunner>(),
+            hub = resolve<InMemoryVehicleLocationHub>(),
+            backgroundScope = resolve<ApplicationBackgroundScope>(),
+        )
     }
 }
 

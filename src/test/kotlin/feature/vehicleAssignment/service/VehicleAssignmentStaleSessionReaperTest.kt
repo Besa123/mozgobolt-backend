@@ -201,13 +201,116 @@ class VehicleAssignmentStaleSessionReaperTest {
             }
         }
     }
+
+    @Test
+    fun `a stale backlog is drained across batches in one run`() {
+        runBlocking {
+            val vehicleRepository = FakeVehicleRepository()
+            val vehicle =
+                checkNotNull(
+                    vehicleRepository.create(
+                        companyId = 1,
+                        label = "Backlog vehicle",
+                        licensePlate = "STALE-BACKLOG",
+                    ),
+                )
+            val membershipRepository = FakeCompanyMembershipRepository()
+            membershipRepository.seed(companyId = 1, userId = 8, role = CompanyRole.MEMBER)
+            val assignments =
+                (1L..105L).map { id ->
+                    VehicleAssignment(
+                        id = id,
+                        vehicleId = vehicle.id,
+                        vendorUserId = 8,
+                        startedAt = Instant.EPOCH,
+                    )
+                }
+            val repository = FakeVehicleAssignmentRepository(assignments)
+            val syncService = FakeSyncService()
+            val hub = RecordingVehicleLocationHub()
+            val backgroundScope = ApplicationBackgroundScope()
+            val reaper =
+                VehicleAssignmentStaleSessionReaper(
+                    vehicleAssignmentRepository = repository,
+                    vehicleRepository = vehicleRepository,
+                    membershipRepository = membershipRepository,
+                    syncService = syncService,
+                    hub = hub,
+                    tx = InlineTransactionalRunner,
+                    backgroundScope = backgroundScope,
+                    inactivityWindow = 1.milliseconds,
+                )
+
+            try {
+                assertEquals(105, reaper.expireStaleAssignments())
+
+                assertEquals(105, repository.endedAssignmentIds.size)
+                val notifiedEntityIds =
+                    syncService.recorded
+                        .map { it.entityId }
+                        .distinct()
+                assertEquals(105, notifiedEntityIds.size)
+                assertEquals(105, hub.endedAssignments.size)
+            } finally {
+                backgroundScope.cancel()
+            }
+        }
+    }
+
+    @Test
+    fun `batches per run are bounded and the remainder stays for the next run`() {
+        runBlocking {
+            val vehicleRepository = FakeVehicleRepository()
+            val vehicle =
+                checkNotNull(
+                    vehicleRepository.create(
+                        companyId = 1,
+                        label = "Bounded backlog vehicle",
+                        licensePlate = "STALE-BOUNDED",
+                    ),
+                )
+            val membershipRepository = FakeCompanyMembershipRepository()
+            membershipRepository.seed(companyId = 1, userId = 8, role = CompanyRole.MEMBER)
+            val assignments =
+                (1L..105L).map { id ->
+                    VehicleAssignment(
+                        id = id,
+                        vehicleId = vehicle.id,
+                        vendorUserId = 8,
+                        startedAt = Instant.EPOCH,
+                    )
+                }
+            val repository = FakeVehicleAssignmentRepository(assignments)
+            val backgroundScope = ApplicationBackgroundScope()
+            val reaper =
+                VehicleAssignmentStaleSessionReaper(
+                    vehicleAssignmentRepository = repository,
+                    vehicleRepository = vehicleRepository,
+                    membershipRepository = membershipRepository,
+                    syncService = FakeSyncService(),
+                    hub = RecordingVehicleLocationHub(),
+                    tx = InlineTransactionalRunner,
+                    backgroundScope = backgroundScope,
+                    inactivityWindow = 1.milliseconds,
+                    maxBatchesPerRun = 1,
+                )
+
+            try {
+                assertEquals(100, reaper.expireStaleAssignments())
+                assertEquals(5, reaper.expireStaleAssignments())
+            } finally {
+                backgroundScope.cancel()
+            }
+        }
+    }
 }
 
 private class FakeVehicleAssignmentRepository(
-    private val staleAssignments: List<VehicleAssignment>,
+    staleAssignments: List<VehicleAssignment>,
     private val endSucceeds: Boolean = true,
     private val databaseTime: Instant = Instant.now(),
 ) : VehicleAssignmentRepository {
+    private val activeAssignments = staleAssignments.toMutableList()
     val endedAssignmentIds = mutableListOf<Long>()
     var lastRequestedCutoff: Instant? = null
         private set
@@ -226,7 +329,7 @@ private class FakeVehicleAssignmentRepository(
     override suspend fun findAllForCompany(companyId: Long): List<VehicleAssignment> = error("not exercised")
 
     override suspend fun findAllForVendor(vendorUserId: Long): List<VehicleAssignment> =
-        staleAssignments.filter { it.vendorUserId == vendorUserId }.sortedBy(VehicleAssignment::id)
+        activeAssignments.filter { it.vendorUserId == vendorUserId }.sortedBy(VehicleAssignment::id)
 
     override suspend fun findStaleActiveBefore(
         cutoff: Instant,
@@ -234,7 +337,7 @@ private class FakeVehicleAssignmentRepository(
     ): List<VehicleAssignment> {
         lastRequestedCutoff = cutoff
         lastRequestedLimit = limit
-        return staleAssignments.take(limit)
+        return activeAssignments.take(limit)
     }
 
     override suspend fun startAssignment(
@@ -263,6 +366,8 @@ private class FakeVehicleAssignmentRepository(
         endedAt: Instant,
     ): Boolean {
         if (!endSucceeds) return false
+        val removed = activeAssignments.removeAll { it.id == id }
+        if (!removed) return false
         endedAssignmentIds += id
         return true
     }

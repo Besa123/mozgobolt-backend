@@ -287,30 +287,30 @@ class VehicleLocationRepositoryI : VehicleLocationRepository {
     override suspend fun insertAllForCurrentReferences(updates: List<VehicleLocationUpdate>): Int {
         if (updates.isEmpty()) return 0
 
-        val assignmentIds = updates.mapNotNull(VehicleLocationUpdate::assignmentId).toSet()
-        val assignmentsById =
-            if (assignmentIds.isEmpty()) {
-                emptyMap()
-            } else {
-                VehicleAssignmentsTable
-                    .select(
-                        VehicleAssignmentsTable.id,
-                        VehicleAssignmentsTable.vehicleId,
-                        VehicleAssignmentsTable.vendorUserId,
-                        VehicleAssignmentsTable.startedAt,
-                        VehicleAssignmentsTable.endedAt,
-                    ).where { VehicleAssignmentsTable.id inList assignmentIds }
-                    .associate { row ->
-                        row[VehicleAssignmentsTable.id].value to
-                            AssignmentReference(
-                                vehicleId = row[VehicleAssignmentsTable.vehicleId],
-                                vendorUserId = row[VehicleAssignmentsTable.vendorUserId],
-                                startedAt = row[VehicleAssignmentsTable.startedAt],
-                                endedAt = row[VehicleAssignmentsTable.endedAt],
-                            )
+        val assignmentsById = loadAssignmentReferences(updates)
+
+        val (existingVehicleIds, existingVendorUserIds) = existingUnassignedReferenceIds(updates)
+
+        val currentUpdates =
+            updates.filter { update ->
+                update.hasPersistableFields() &&
+                    if (update.assignmentId == null) {
+                        update.vehicleId in existingVehicleIds && update.vendorUserId in existingVendorUserIds
+                    } else {
+                        assignmentsById[update.assignmentId]?.let { assignment ->
+                            assignment.vehicleId == update.vehicleId &&
+                                assignment.vendorUserId == update.vendorUserId &&
+                                !update.recordedAt.isBefore(assignment.startedAt) &&
+                                (assignment.endedAt == null || !update.recordedAt.isAfter(assignment.endedAt))
+                        } == true
                     }
             }
 
+        insertRows(currentUpdates)
+        return updates.size - currentUpdates.size
+    }
+
+    private fun existingUnassignedReferenceIds(updates: List<VehicleLocationUpdate>): Pair<Set<Long>, Set<Long>> {
         val unassignedUpdates = updates.filter { it.assignmentId == null }
         val vehicleIds = unassignedUpdates.map(VehicleLocationUpdate::vehicleId).toSet()
         val existingVehicleIds =
@@ -334,24 +334,29 @@ class VehicleLocationRepositoryI : VehicleLocationRepository {
                     .map { it[UsersTable.id].value }
                     .toSet()
             }
+        return existingVehicleIds to existingVendorUserIds
+    }
 
-        val currentUpdates =
-            updates.filter { update ->
-                update.hasPersistableFields() &&
-                    if (update.assignmentId == null) {
-                        update.vehicleId in existingVehicleIds && update.vendorUserId in existingVendorUserIds
-                    } else {
-                        assignmentsById[update.assignmentId]?.let { assignment ->
-                            assignment.vehicleId == update.vehicleId &&
-                                assignment.vendorUserId == update.vendorUserId &&
-                                !update.recordedAt.isBefore(assignment.startedAt) &&
-                                (assignment.endedAt == null || !update.recordedAt.isAfter(assignment.endedAt))
-                        } == true
-                    }
+    private fun loadAssignmentReferences(updates: List<VehicleLocationUpdate>): Map<Long, AssignmentReference> {
+        val assignmentIds = updates.mapNotNull(VehicleLocationUpdate::assignmentId).toSet()
+        if (assignmentIds.isEmpty()) return emptyMap()
+        return VehicleAssignmentsTable
+            .select(
+                VehicleAssignmentsTable.id,
+                VehicleAssignmentsTable.vehicleId,
+                VehicleAssignmentsTable.vendorUserId,
+                VehicleAssignmentsTable.startedAt,
+                VehicleAssignmentsTable.endedAt,
+            ).where { VehicleAssignmentsTable.id inList assignmentIds }
+            .associate { row ->
+                row[VehicleAssignmentsTable.id].value to
+                    AssignmentReference(
+                        vehicleId = row[VehicleAssignmentsTable.vehicleId],
+                        vendorUserId = row[VehicleAssignmentsTable.vendorUserId],
+                        startedAt = row[VehicleAssignmentsTable.startedAt],
+                        endedAt = row[VehicleAssignmentsTable.endedAt],
+                    )
             }
-
-        insertRows(currentUpdates)
-        return updates.size - currentUpdates.size
     }
 
     private fun insertRows(updates: List<VehicleLocationUpdate>) {

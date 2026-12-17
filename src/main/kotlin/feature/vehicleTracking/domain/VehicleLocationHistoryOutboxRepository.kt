@@ -63,8 +63,12 @@ data class PendingOutboxTimestamps(
     val oldestRecordedAt: Instant,
 )
 
+/** A claimable history-outbox point with the sequence of attempts made so far. */
 data class VehicleLocationHistoryOutboxPoint(
+    /** The outbox row identifier. */
     val id: Long,
+    /** The location update to persist into partitioned history. */
     val update: VehicleLocationUpdate,
+    /** How many attempts have already failed for this point. */
     val attemptCount: Int,
 )

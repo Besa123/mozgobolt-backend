@@ -82,19 +82,23 @@ class CompanyMembershipRepositoryRealDatabaseTest {
                                 SecureTokenGenerator.generate(CompanyConstraints.INVITE_CODE_BYTE_LENGTH),
                             ).id
                     val u3 =
-                        UsersTable.insert {
-                            it[email] = "u3-${UUID.randomUUID()}@example.com"
-                            it[name] = "User Three"
-                            it[passwordHash] = UUID.randomUUID().toString()
-                            it[role] = UserRole.VENDOR
-                        }[UsersTable.id].value
+                        UsersTable
+                            .insert {
+                                it[email] = "u3-${UUID.randomUUID()}@example.com"
+                                it[name] = "User Three"
+                                it[passwordHash] = UUID.randomUUID().toString()
+                                it[role] = UserRole.VENDOR
+                            }[UsersTable.id]
+                            .value
                     val u4 =
-                        UsersTable.insert {
-                            it[email] = "u4-${UUID.randomUUID()}@example.com"
-                            it[name] = "User Four"
-                            it[passwordHash] = UUID.randomUUID().toString()
-                            it[role] = UserRole.VENDOR
-                        }[UsersTable.id].value
+                        UsersTable
+                            .insert {
+                                it[email] = "u4-${UUID.randomUUID()}@example.com"
+                                it[name] = "User Four"
+                                it[passwordHash] = UUID.randomUUID().toString()
+                                it[role] = UserRole.VENDOR
+                            }[UsersTable.id]
+                            .value
 
                     listOf(1L, 2L, u3).forEach { uid ->
                         CompanyMembershipsTable.insert {

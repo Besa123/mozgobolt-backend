@@ -20,7 +20,11 @@ class AppConfigValidationTest {
     private fun newSecretOfBytes(byteLength: Int): String {
         val raw = ByteArray(byteLength)
         secureRandom.nextBytes(raw)
-        return Base64.getUrlEncoder().withoutPadding().encodeToString(raw).take(byteLength)
+        return Base64
+            .getUrlEncoder()
+            .withoutPadding()
+            .encodeToString(raw)
+            .take(byteLength)
     }
 
     private fun newEncodedKeyPair(): Pair<String, String> {
@@ -587,6 +591,25 @@ class AppConfigValidationTest {
         assertFailsWith<IllegalArgumentException> {
             validProdConfig(tokenHmacKey = shared, paginationCursorKey = shared)
                 .validateForEnvironment("production")
+        }
+    }
+
+    @Test
+    fun `ClamAV timeout must be a positive duration that fits an Int in every environment`() {
+        val baseConfig = validProdConfig()
+        listOf("local", "production").forEach { env ->
+            listOf(0L, -1L, Int.MAX_VALUE.toLong() + 1).forEach { timeoutMs ->
+                assertFailsWith<IllegalArgumentException> {
+                    baseConfig
+                        .copy(clamAv = AppConfig.ClamAv(enabled = true, timeoutMs = timeoutMs))
+                        .validateForEnvironment(env)
+                }
+            }
+            listOf(1L, Int.MAX_VALUE.toLong()).forEach { timeoutMs ->
+                baseConfig
+                    .copy(clamAv = AppConfig.ClamAv(enabled = true, timeoutMs = timeoutMs))
+                    .validateForEnvironment(env)
+            }
         }
     }
 }

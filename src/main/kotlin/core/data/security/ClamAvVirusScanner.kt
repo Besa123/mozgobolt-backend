@@ -28,7 +28,7 @@ class ClamAvVirusScanner(
     private val resilience: ResiliencePolicy,
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
 ) : VirusScanner {
-    private val client = ClamavClient(config.host, config.port)
+    private val client = ClamavClient(config.host, config.port, timeoutMillis = config.timeoutMs.toInt())
     private val scanResilience = resilience.withTimeLimiter("clamAvScan", Duration.ofMillis(config.timeoutMs))
 
     override suspend fun scan(file: Path): VirusScanResult =

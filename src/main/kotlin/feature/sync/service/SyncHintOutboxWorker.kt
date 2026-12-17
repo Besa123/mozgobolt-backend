@@ -5,6 +5,7 @@
 package com.mozgobolt.feature.sync.service
 
 import com.mozgobolt.core.database.TransactionalRunner
+import com.mozgobolt.core.resilience.outboxRetryDelayMillis
 import com.mozgobolt.core.utility.ApplicationBackgroundScope
 import com.mozgobolt.core.utility.functions.runSuspendCatching
 import com.mozgobolt.feature.sync.domain.SyncHintOutboxRepository
@@ -22,11 +23,11 @@ import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
-import java.time.Duration as JavaDuration
 import kotlin.time.Duration
 import kotlin.time.Duration.Companion.minutes
 import kotlin.time.Duration.Companion.seconds
 import kotlin.time.toJavaDuration
+import java.time.Duration as JavaDuration
 
 private val logger = KotlinLogging.logger {}
 
@@ -38,6 +39,7 @@ class SyncHintOutboxWorker(
     private val pollInterval: Duration = 5.seconds,
     private val leaseDuration: Duration = 5.minutes,
     private val batchSize: Int = 32,
+    private val retryDelayMillis: (Int) -> Long = { attempt -> outboxRetryDelayMillis(attempt) },
 ) {
     private val transportsByTarget = transports.associateBy(SyncHintTransport::target)
     private val wakeups = Channel<Unit>(Channel.CONFLATED)
@@ -163,7 +165,7 @@ class SyncHintOutboxWorker(
                     id = delivery.id,
                     leaseToken = delivery.leaseToken,
                     now = now,
-                    nextAttemptAt = now.plusSeconds(retryDelaySeconds(delivery.attemptCount)),
+                    nextAttemptAt = now.plusMillis(retryDelayMillis(delivery.attemptCount)),
                     failureType = failureType,
                 )
             }
@@ -212,16 +214,9 @@ class SyncHintOutboxWorker(
         }
     }
 
-    private fun retryDelaySeconds(attemptCount: Int): Long {
-        val exponent = (attemptCount - 1).coerceIn(0, MAX_RETRY_EXPONENT)
-        return (1L shl exponent).coerceAtMost(MAX_RETRY_DELAY_SECONDS)
-    }
-
     private companion object {
         const val MAX_ATTEMPTS = 8
         const val MAX_FAILURE_TYPE_LENGTH = 100
-        const val MAX_RETRY_EXPONENT = 8
-        const val MAX_RETRY_DELAY_SECONDS = 300L
         val FAILED_DELIVERY_RETENTION: JavaDuration = JavaDuration.ofDays(7)
     }
 }

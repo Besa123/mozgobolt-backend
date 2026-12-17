@@ -154,6 +154,9 @@ class ProximityChunkSequenceFence internal constructor(
 
     private var progress: Progress = Progress.Unstarted
 
+    internal val isInitialSequenceFenceRequired: Boolean
+        get() = progress is Progress.Unstarted
+
     internal fun matches(
         batch: ProximityAlertBatch,
         transactionIdentity: Any,
@@ -169,9 +172,6 @@ class ProximityChunkSequenceFence internal constructor(
             is Progress.Started -> point.locationSequence >= currentProgress.highestSuccessfulSequence
         }
     }
-
-    internal val requiresInitialSequenceFence: Boolean
-        get() = progress is Progress.Unstarted
 
     internal fun recordProcessed(point: ProximityAlertPoint) {
         check(canProcess(point)) { "Only an eligible chunk point can advance its sequence fence" }
@@ -219,6 +219,7 @@ internal data class ProximitySequenceFenceUpdate(
 
 /** Result of an atomic entry-notification claim. */
 sealed interface ProximityNotificationClaimResult {
+    /** The saved-location ids claimed as currently inside the vehicle's radius. */
     val claimedLocationIds: Set<Long>
 
     /** The candidate set was empty, so no sequence or notification state was changed. */

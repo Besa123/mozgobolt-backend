@@ -75,11 +75,11 @@ class SchemaV1RealDatabaseTest {
                 tx.transactional {
                     execStatement(
                         """
-                            CREATE TEMP TABLE timestamptz_probe (
-                                id INT PRIMARY KEY,
-                                recorded_at TIMESTAMPTZ NOT NULL,
-                                optional_at TIMESTAMPTZ NULL
-                            ) ON COMMIT DROP
+                        CREATE TEMP TABLE timestamptz_probe (
+                            id INT PRIMARY KEY,
+                            recorded_at TIMESTAMPTZ NOT NULL,
+                            optional_at TIMESTAMPTZ NULL
+                        ) ON COMMIT DROP
                         """.trimIndent(),
                     )
 
@@ -169,8 +169,8 @@ class SchemaV1RealDatabaseTest {
                     tx.transactional {
                         execStatement(
                             """
-                                INSERT INTO companies ("name", invite_code, created_at)
-                                VALUES ('Valid Name', '123456789', now())
+                            INSERT INTO companies ("name", invite_code, created_at)
+                            VALUES ('Valid Name', '123456789', now())
                             """.trimIndent(),
                         )
                     }
@@ -182,8 +182,8 @@ class SchemaV1RealDatabaseTest {
                     tx.transactional {
                         execStatement(
                             """
-                                INSERT INTO users (email, "name", password_hash, "role")
-                                VALUES ('length-check@example.com', repeat('x', 101), 'unused', 'BUYER')
+                            INSERT INTO users (email, "name", password_hash, "role")
+                            VALUES ('length-check@example.com', repeat('x', 101), 'unused', 'BUYER')
                             """.trimIndent(),
                         )
                     }
@@ -212,11 +212,11 @@ class SchemaV1RealDatabaseTest {
                     tx.transactional {
                         execStatement(
                             """
-                                INSERT INTO idempotency_keys (
-                                    principal_scope, http_method, route_template, idempotency_key,
-                                    request_hash, status, status_code, response_body, expires_at
-                                )
-                                VALUES ('anon', 'POST', '/api/v1/test', 'bad-status', '', 'INVALID', 200, '', now())
+                            INSERT INTO idempotency_keys (
+                                principal_scope, http_method, route_template, idempotency_key,
+                                request_hash, status, status_code, response_body, expires_at
+                            )
+                            VALUES ('anon', 'POST', '/api/v1/test', 'bad-status', '', 'INVALID', 200, '', now())
                             """.trimIndent(),
                         )
                     }
@@ -227,25 +227,25 @@ class SchemaV1RealDatabaseTest {
                 tx.transactional {
                     queryLong(
                         """
-                            INSERT INTO companies ("name", invite_code, created_at)
-                            VALUES ('Version Check Parent Co', 'VER00002', now())
-                            RETURNING id
+                        INSERT INTO companies ("name", invite_code, created_at)
+                        VALUES ('Version Check Parent Co', 'VER00002', now())
+                        RETURNING id
                         """.trimIndent(),
                     )
                 }
             val nonPositiveVersionFailures =
                 listOf(
                     """
-                        INSERT INTO users (email, "name", password_hash, "role", version)
-                        VALUES ('v0@example.com', 'Version Zero', 'unused', 'BUYER', 0)
+                    INSERT INTO users (email, "name", password_hash, "role", version)
+                    VALUES ('v0@example.com', 'Version Zero', 'unused', 'BUYER', 0)
                     """.trimIndent(),
                     """
-                        INSERT INTO companies ("name", invite_code, created_at, version)
-                        VALUES ('Version Zero Co', 'VER00001', now(), 0)
+                    INSERT INTO companies ("name", invite_code, created_at, version)
+                    VALUES ('Version Zero Co', 'VER00001', now(), 0)
                     """.trimIndent(),
                     """
-                        INSERT INTO vehicles (company_id, created_at, version, "label", license_plate)
-                        VALUES ($vehicleVersionCompanyId, now(), 0, 'Zero Version Van', 'VER-000')
+                    INSERT INTO vehicles (company_id, created_at, version, "label", license_plate)
+                    VALUES ($vehicleVersionCompanyId, now(), 0, 'Zero Version Van', 'VER-000')
                     """.trimIndent(),
                 )
             nonPositiveVersionFailures.forEach { sql ->
@@ -272,11 +272,11 @@ class SchemaV1RealDatabaseTest {
                 tx.transactional {
                     queryLong(
                         """
-                            SELECT COUNT(*)
-                            FROM pg_inherits AS inh
-                            INNER JOIN pg_class AS child ON child.oid = inh.inhrelid
-                            WHERE inh.inhparent = 'vehicle_locations'::regclass
-                              AND pg_get_expr(child.relpartbound, child.oid) = 'DEFAULT'
+                        SELECT COUNT(*)
+                        FROM pg_inherits AS inh
+                        INNER JOIN pg_class AS child ON child.oid = inh.inhrelid
+                        WHERE inh.inhparent = 'vehicle_locations'::regclass
+                          AND pg_get_expr(child.relpartbound, child.oid) = 'DEFAULT'
                         """.trimIndent(),
                     )
                 }
@@ -425,10 +425,10 @@ class SchemaV1RealDatabaseTest {
             tx.transactional {
                 queryStrings(
                     """
-                        SELECT column_name
-                        FROM information_schema.columns
-                        WHERE table_schema = 'public' AND table_name = 'company_favorites'
-                        ORDER BY ordinal_position
+                    SELECT column_name
+                    FROM information_schema.columns
+                    WHERE table_schema = 'public' AND table_name = 'company_favorites'
+                    ORDER BY ordinal_position
                     """.trimIndent(),
                 )
             }
@@ -512,9 +512,9 @@ class SchemaV1RealDatabaseTest {
             tx.transactional {
                 queryStringPairs(
                     """
-                        SELECT idempotency_key, tableoid::regclass::text
-                        FROM vehicle_locations
-                        ORDER BY received_at ASC
+                    SELECT idempotency_key, tableoid::regclass::text
+                    FROM vehicle_locations
+                    ORDER BY received_at ASC
                     """.trimIndent(),
                 )
             }
@@ -582,11 +582,11 @@ class SchemaV1RealDatabaseTest {
             val childBrinIndexDefs =
                 queryStrings(
                     """
-                        SELECT indexdef
-                        FROM pg_indexes
-                        WHERE schemaname = 'public'
-                          AND tablename = ?
-                          AND indexdef LIKE '%USING brin%'
+                    SELECT indexdef
+                    FROM pg_indexes
+                    WHERE schemaname = 'public'
+                      AND tablename = ?
+                      AND indexdef LIKE '%USING brin%'
                     """.trimIndent(),
                     args = listOf(VarCharColumnType() to expectedRecentPartition),
                 )
@@ -667,9 +667,9 @@ class SchemaV1RealDatabaseTest {
                 queryStrings(
                     sql =
                         """
-                            SELECT unnest(reloptions)
-                            FROM pg_class
-                            WHERE relname = ? AND relnamespace = 'public'::regnamespace
+                        SELECT unnest(reloptions)
+                        FROM pg_class
+                        WHERE relname = ? AND relnamespace = 'public'::regnamespace
                         """.trimIndent(),
                     args = listOf(VarCharColumnType() to tableName),
                 ).toSet()
@@ -690,15 +690,15 @@ class SchemaV1RealDatabaseTest {
         val externalStorageCols =
             queryStringPairs(
                 """
-                    SELECT c.relname, a.attstorage::text
-                    FROM pg_attribute AS a
-                    INNER JOIN pg_class AS c ON c.oid = a.attrelid
-                    WHERE c.relnamespace = 'public'::regnamespace
-                      AND (
-                          (c.relname = 'user_email_outbox' AND a.attname = 'encrypted_token')
-                          OR (c.relname = 'device_installations' AND a.attname = 'installation_id')
-                      )
-                    ORDER BY c.relname
+                SELECT c.relname, a.attstorage::text
+                FROM pg_attribute AS a
+                INNER JOIN pg_class AS c ON c.oid = a.attrelid
+                WHERE c.relnamespace = 'public'::regnamespace
+                  AND (
+                      (c.relname = 'user_email_outbox' AND a.attname = 'encrypted_token')
+                      OR (c.relname = 'device_installations' AND a.attname = 'installation_id')
+                  )
+                ORDER BY c.relname
                 """.trimIndent(),
             )
         assertEquals(
@@ -711,10 +711,10 @@ class SchemaV1RealDatabaseTest {
         val statsNames =
             queryStrings(
                 """
-                    SELECT stxname
-                    FROM pg_statistic_ext
-                    WHERE stxnamespace = 'public'::regnamespace
-                    ORDER BY stxname
+                SELECT stxname
+                FROM pg_statistic_ext
+                WHERE stxnamespace = 'public'::regnamespace
+                ORDER BY stxname
                 """.trimIndent(),
             )
         assertTrue("vehicle_assignments_vehicle_vendor_ended_stats" in statsNames)
@@ -725,9 +725,9 @@ class SchemaV1RealDatabaseTest {
         val indexNames =
             queryStrings(
                 """
-                    SELECT indexname
-                    FROM pg_indexes
-                    WHERE schemaname = 'public'
+                SELECT indexname
+                FROM pg_indexes
+                WHERE schemaname = 'public'
                 """.trimIndent(),
             ).toSet()
         listOf(
@@ -753,11 +753,11 @@ class SchemaV1RealDatabaseTest {
             0L,
             queryLong(
                 """
-                    SELECT COUNT(*)
-                    FROM information_schema.columns
-                    WHERE table_schema = 'public'
-                      AND table_name <> 'flyway_schema_history'
-                      AND data_type IN ('character varying', 'timestamp without time zone')
+                SELECT COUNT(*)
+                FROM information_schema.columns
+                WHERE table_schema = 'public'
+                  AND table_name <> 'flyway_schema_history'
+                  AND data_type IN ('character varying', 'timestamp without time zone')
                 """.trimIndent(),
             ),
             "No VARCHAR or naive TIMESTAMP columns may remain in V1",
@@ -784,18 +784,18 @@ class SchemaV1RealDatabaseTest {
         val actualIdentityTables =
             queryStrings(
                 """
-                    SELECT col.table_name
-                    FROM information_schema.columns AS col
-                    INNER JOIN pg_class AS cls
-                        ON cls.relname = col.table_name
-                       AND cls.relnamespace = 'public'::regnamespace
-                    WHERE col.table_schema = 'public'
-                      AND NOT cls.relispartition
-                      AND col.column_name = 'id'
-                      AND col.data_type = 'bigint'
-                      AND col.is_identity = 'YES'
-                      AND col.identity_generation = 'ALWAYS'
-                    ORDER BY col.table_name
+                SELECT col.table_name
+                FROM information_schema.columns AS col
+                INNER JOIN pg_class AS cls
+                    ON cls.relname = col.table_name
+                   AND cls.relnamespace = 'public'::regnamespace
+                WHERE col.table_schema = 'public'
+                  AND NOT cls.relispartition
+                  AND col.column_name = 'id'
+                  AND col.data_type = 'bigint'
+                  AND col.is_identity = 'YES'
+                  AND col.identity_generation = 'ALWAYS'
+                ORDER BY col.table_name
                 """.trimIndent(),
             )
         assertEquals(
@@ -806,11 +806,11 @@ class SchemaV1RealDatabaseTest {
         val syncEventEntityIdType =
             queryStrings(
                 """
-                    SELECT data_type
-                    FROM information_schema.columns
-                    WHERE table_schema = 'public'
-                      AND table_name = 'sync_events'
-                      AND column_name = 'entity_id'
+                SELECT data_type
+                FROM information_schema.columns
+                WHERE table_schema = 'public'
+                  AND table_name = 'sync_events'
+                  AND column_name = 'entity_id'
                 """.trimIndent(),
             ).single()
         assertEquals("bigint", syncEventEntityIdType)
@@ -867,13 +867,15 @@ class SchemaV1RealDatabaseTest {
         )
 
     private fun queryExpiredPartitions(cutoff: Instant): List<Pair<String, Boolean>> =
-        TransactionManager.current().exec(
-            stmt = "SELECT partition_name, detach_pending FROM list_expired_vehicle_locations_partitions(?)",
-            args = listOf(InstantTimestamptzColumnType() to cutoff),
-            explicitStatementType = StatementType.SELECT,
-        ) { rs ->
-            collectRows(rs) { row -> row.getString(1) to row.getBoolean(2) }
-        }.orEmpty()
+        TransactionManager
+            .current()
+            .exec(
+                stmt = "SELECT partition_name, detach_pending FROM list_expired_vehicle_locations_partitions(?)",
+                args = listOf(InstantTimestamptzColumnType() to cutoff),
+                explicitStatementType = StatementType.SELECT,
+            ) { rs ->
+                collectRows(rs) { row -> row.getString(1) to row.getBoolean(2) }
+            }.orEmpty()
 
     private fun triggerPendingDetach(
         dataSource: DataSource,
@@ -1033,21 +1035,25 @@ class SchemaV1RealDatabaseTest {
         sql: String,
         args: List<Pair<IColumnType<*>, Any?>> = emptyList(),
     ): List<String> =
-        TransactionManager.current().exec(
-            stmt = sql,
-            args = args,
-            explicitStatementType = StatementType.SELECT,
-        ) { rs ->
-            collectRows(rs) { row -> row.getString(1) }
-        }.orEmpty()
+        TransactionManager
+            .current()
+            .exec(
+                stmt = sql,
+                args = args,
+                explicitStatementType = StatementType.SELECT,
+            ) { rs ->
+                collectRows(rs) { row -> row.getString(1) }
+            }.orEmpty()
 
     private fun queryStringPairs(sql: String): List<Pair<String, String>> =
-        TransactionManager.current().exec(
-            stmt = sql,
-            explicitStatementType = StatementType.SELECT,
-        ) { rs ->
-            collectRows(rs) { row -> row.getString(1) to row.getString(2) }
-        }.orEmpty()
+        TransactionManager
+            .current()
+            .exec(
+                stmt = sql,
+                explicitStatementType = StatementType.SELECT,
+            ) { rs ->
+                collectRows(rs) { row -> row.getString(1) to row.getString(2) }
+            }.orEmpty()
 
     private fun <T> collectRows(
         rs: ResultSet,

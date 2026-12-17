@@ -258,20 +258,36 @@ internal class RunLedger {
         event.failureReason?.let(::fail)
 
         if (event is LiveFeedEvent.Connected) {
-            if (session.liveFrom == null) {
-                concurrentConnections++
-                connectedConnectionsByNode.merge(session.nodeName, 1, Int::plus)
-                val nodeConnections = (concurrentConnectionsByNode[session.nodeName] ?: 0) + 1
-                concurrentConnectionsByNode[session.nodeName] = nodeConnections
-                peakConcurrentConnectionsByNode[session.nodeName] =
-                    maxOf(peakConcurrentConnectionsByNode[session.nodeName] ?: 0, nodeConnections)
-                peakConcurrentConnections = maxOf(peakConcurrentConnections, concurrentConnections)
-            }
-            sessions[observation.sessionId] = session.copy(liveFrom = observation.at + SUBSCRIPTION_SETTLE)
-            requestLatency.getOrPut(SSE_CONNECT, ::LatencyHistogram).record(event.latency)
-            statusCounts.merge("$SSE_CONNECT:$HTTP_OK", 1, Int::plus)
+            recordConnected(session, observation, event)
         }
         if (event is LiveFeedEvent.Rejected) statusCounts.merge("$SSE_CONNECT:${event.status}", 1, Int::plus)
+        recordSessionEvent(session, event, observation.at)
+    }
+
+    private fun recordConnected(
+        session: SessionLog,
+        observation: Observation.ViewerEventReceived,
+        event: LiveFeedEvent.Connected,
+    ) {
+        if (session.liveFrom == null) {
+            concurrentConnections++
+            connectedConnectionsByNode.merge(session.nodeName, 1, Int::plus)
+            val nodeConnections = (concurrentConnectionsByNode[session.nodeName] ?: 0) + 1
+            concurrentConnectionsByNode[session.nodeName] = nodeConnections
+            peakConcurrentConnectionsByNode[session.nodeName] =
+                maxOf(peakConcurrentConnectionsByNode[session.nodeName] ?: 0, nodeConnections)
+            peakConcurrentConnections = maxOf(peakConcurrentConnections, concurrentConnections)
+        }
+        sessions[observation.sessionId] = session.copy(liveFrom = observation.at + SUBSCRIPTION_SETTLE)
+        requestLatency.getOrPut(SSE_CONNECT, ::LatencyHistogram).record(event.latency)
+        statusCounts.merge("$SSE_CONNECT:$HTTP_OK", 1, Int::plus)
+    }
+
+    private fun recordSessionEvent(
+        session: SessionLog,
+        event: LiveFeedEvent,
+        receivedAt: MonotonicMark,
+    ) {
         when (event) {
             LiveFeedEvent.Snapshot -> {
                 session.lastEventByVehicle.clear()
@@ -279,7 +295,7 @@ internal class RunLedger {
 
             is LiveFeedEvent.Location -> {
                 session.lastEventByVehicle[event.fix.vehicleId] = event
-                recordLocation(session, event.fix, observation.at)
+                recordLocation(session, event.fix, receivedAt)
             }
 
             is LiveFeedEvent.Offline -> {
@@ -334,43 +350,53 @@ internal class RunLedger {
         }
         val missing = missingVehicleIds.sorted()
         val unexpected = shown.filterNot(mayShow::contains).sorted()
-        val missingDetails =
-            missing.map { vehicleId ->
-                val expected = lastAcceptedByVehicle.getValue(vehicleId)
-                "$vehicleId(expected=${expected.position}@${expected.recordedAt}, " +
-                    "distance=${distanceKm(vehicleId)}km, " +
-                    "lastEvent=${session.lastEventByVehicle[vehicleId] ?: "none"})"
-            }
-        val unexpectedDetails =
-            unexpected.map { vehicleId ->
-                val shownVehicle = observation.map.vehicles.getValue(vehicleId)
-                val shownPosition = shownVehicle.position
-                val shownDistance = session.center.distanceKmTo(shownPosition)
-                val expectedDetails =
-                    lastAcceptedByVehicle[vehicleId]
-                        ?.let { expected ->
-                            "${expected.position}@${expected.recordedAt}, " +
-                                "expectedDistance=${distanceKm(vehicleId)}km"
-                        } ?: "no accepted telemetry in this run"
-                "$vehicleId(shown=$shownPosition, shownDistance=${shownDistance}km, " +
-                    "expected=$expectedDetails, lastEvent=${session.lastEventByVehicle[vehicleId] ?: "none"})"
-            }
+
         val context =
             "session=${observation.sessionId}, center=${session.center}, radiusKm=${session.radiusKm}"
 
         if (missing.isNotEmpty()) {
             fail(
                 "${observation.phase} map check: an in-radius vehicle is missing ($context, " +
-                    "vehicleDistances=${missingDetails.take(10)})",
+                    "vehicleDistances=${missingDetails(missing, session).take(10)})",
             )
         }
         if (unexpected.isNotEmpty()) {
             fail(
                 "${observation.phase} map check: an out-of-radius vehicle is shown ($context, " +
-                    "vehicleDistances=${unexpectedDetails.take(10)})",
+                    "vehicleDistances=${unexpectedDetails(unexpected, observation, session).take(10)})",
             )
         }
     }
+
+    private fun missingDetails(
+        missing: List<Long>,
+        session: SessionLog,
+    ): List<String> =
+        missing.map { vehicleId ->
+            val expected = lastAcceptedByVehicle.getValue(vehicleId)
+            "$vehicleId(expected=${expected.position}@${expected.recordedAt}, " +
+                "distance=${session.center.distanceKmTo(expected.position)}km, " +
+                "lastEvent=${session.lastEventByVehicle[vehicleId] ?: "none"})"
+        }
+
+    private fun unexpectedDetails(
+        unexpected: List<Long>,
+        observation: Observation.MapChecked,
+        session: SessionLog,
+    ): List<String> =
+        unexpected.map { vehicleId ->
+            val shownVehicle = observation.map.vehicles.getValue(vehicleId)
+            val shownPosition = shownVehicle.position
+            val shownDistance = session.center.distanceKmTo(shownPosition)
+            val expectedDetails =
+                lastAcceptedByVehicle[vehicleId]
+                    ?.let { expected ->
+                        "${expected.position}@${expected.recordedAt}, " +
+                            "expectedDistance=${session.center.distanceKmTo(expected.position)}km"
+                    } ?: "no accepted telemetry in this run"
+            "$vehicleId(shown=$shownPosition, shownDistance=${shownDistance}km, " +
+                "expected=$expectedDetails, lastEvent=${session.lastEventByVehicle[vehicleId] ?: "none"})"
+        }
 
     private fun SessionLog.isLiveAt(mark: MonotonicMark): Boolean = liveFrom?.let { mark >= it } == true
 

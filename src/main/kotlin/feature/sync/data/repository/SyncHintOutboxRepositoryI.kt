@@ -95,8 +95,7 @@ class SyncHintOutboxRepositoryI : SyncHintOutboxRepository {
                     SyncHintOutboxTable.eventId,
                     SyncHintOutboxTable.target,
                     SyncHintOutboxTable.attemptCount,
-                )
-                .where {
+                ).where {
                     SyncHintOutboxTable.failedAt.isNull() and
                         (SyncHintOutboxTable.nextAttemptAt lessEq now) and
                         (SyncHintOutboxTable.target inList targets) and
@@ -113,31 +112,13 @@ class SyncHintOutboxRepositoryI : SyncHintOutboxRepository {
                         mode = ForUpdateOption.PostgreSQL.MODE.SKIP_LOCKED,
                         SyncHintOutboxTable,
                     ),
-                )
-                .toList()
+                ).toList()
 
         if (candidates.isEmpty()) return emptyList()
 
         val leaseToken = UUID.randomUUID().toString()
         val candidateIds = candidates.map { it[SyncHintOutboxTable.id].value }
-        val updated =
-            candidateIds.chunked(OUTBOX_CLAIM_UPDATE_BATCH_SIZE).sumOf { idBatch ->
-                SyncHintOutboxTable.update(
-                    where = {
-                        (SyncHintOutboxTable.id inList idBatch) and
-                            SyncHintOutboxTable.failedAt.isNull() and
-                            (SyncHintOutboxTable.nextAttemptAt lessEq now) and
-                            (
-                                SyncHintOutboxTable.leaseUntil.isNull() or
-                                    (SyncHintOutboxTable.leaseUntil lessEq now)
-                            )
-                    },
-                ) {
-                    it[SyncHintOutboxTable.attemptCount] = SyncHintOutboxTable.attemptCount + 1
-                    it[SyncHintOutboxTable.leaseUntil] = leaseUntil
-                    it[SyncHintOutboxTable.leaseToken] = leaseToken
-                }
-            }
+        val updated = markClaimed(candidateIds, leaseToken, leaseUntil, now)
         check(updated == candidates.size) { "Locked sync hint outbox rows were not all claimed" }
 
         return candidates.map { row ->
@@ -151,6 +132,30 @@ class SyncHintOutboxRepositoryI : SyncHintOutboxRepository {
             )
         }
     }
+
+    private fun markClaimed(
+        candidateIds: List<Long>,
+        leaseToken: String,
+        leaseUntil: Instant,
+        now: Instant,
+    ): Int =
+        candidateIds.chunked(OUTBOX_CLAIM_UPDATE_BATCH_SIZE).sumOf { idBatch ->
+            SyncHintOutboxTable.update(
+                where = {
+                    (SyncHintOutboxTable.id inList idBatch) and
+                        SyncHintOutboxTable.failedAt.isNull() and
+                        (SyncHintOutboxTable.nextAttemptAt lessEq now) and
+                        (
+                            SyncHintOutboxTable.leaseUntil.isNull() or
+                                (SyncHintOutboxTable.leaseUntil lessEq now)
+                        )
+                },
+            ) {
+                it[SyncHintOutboxTable.attemptCount] = SyncHintOutboxTable.attemptCount + 1
+                it[SyncHintOutboxTable.leaseUntil] = leaseUntil
+                it[SyncHintOutboxTable.leaseToken] = leaseToken
+            }
+        }
 
     override suspend fun markAttempted(
         id: Long,

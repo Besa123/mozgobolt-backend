@@ -12,6 +12,7 @@ import com.mozgobolt.core.modules.plugin.SseConnectionLimiter
 import com.mozgobolt.core.modules.plugin.defaultSseRetryMillis
 import com.mozgobolt.core.modules.plugin.enforceSseConnectionLimit
 import com.mozgobolt.core.modules.plugin.runSseCollectionWithReconnectWarning
+import com.mozgobolt.core.modules.plugin.sseWithConventions
 import com.mozgobolt.core.routing.dto.response.ProblemFieldError
 import com.mozgobolt.core.routing.dto.response.respondProblem
 import com.mozgobolt.core.utility.functions.DeviceIdHeaderResult
@@ -37,7 +38,6 @@ import io.ktor.server.routing.Route
 import io.ktor.server.routing.get
 import io.ktor.server.routing.route
 import io.ktor.server.sse.heartbeat
-import io.ktor.server.sse.sse
 import io.ktor.sse.ServerSentEvent
 import kotlinx.coroutines.withTimeoutOrNull
 
@@ -66,67 +66,77 @@ fun Route.syncRoutes(
             get(PUBNUB_SYNC_ACCESS_PATH) {
                 respondPubNubSyncAccess(call, pubNubSyncService, accessTokenSessionValidator)
             }
+            registerSyncPullRoute(syncService)
+            registerSyncLiveRoute(syncEventHub, accessTokenSessionValidator, sseLimiter)
+        }
+    }
+}
 
-            get("/sync") {
-                val userId = call.currentUserIdOrNull() ?: return@get call.respondUnauthorized()
-                val query = parseSyncQueryOrRespond(call) ?: return@get
+private fun Route.registerSyncPullRoute(syncService: SyncService) {
+    get("/sync") {
+        val userId = call.currentUserIdOrNull() ?: return@get call.respondUnauthorized()
+        val query = parseSyncQueryOrRespond(call) ?: return@get
 
-                val page = syncService.changesSince(userId = userId, cursor = query.since, limit = query.limit)
-                call.respond(HttpStatusCode.OK, page.toResponseDto())
-            }
+        val page = syncService.changesSince(userId = userId, cursor = query.since, limit = query.limit)
+        call.respond(HttpStatusCode.OK, page.toResponseDto())
+    }
+}
 
-            route(SYNC_LIVE_PATH) {
-                install(
-                    createRouteScopedPlugin("DeviceIdHeaderValidation") {
-                        on(AuthenticationChecked) { call ->
-                            if (call.parseDeviceIdHeader() is DeviceIdHeaderResult.Invalid) {
-                                call.respondProblem(
-                                    status = HttpStatusCode.BadRequest,
-                                    code = "INVALID_DEVICE_ID",
-                                    detail = "X-Device-Id header is invalid",
-                                )
-                            }
-                        }
-                    },
-                )
-                enforceSseConnectionLimit(sseLimiter)
-                sse {
-                    val userId = call.currentUserIdOrNull() ?: return@sse
-                    val familyId = call.currentTokenFamilyIdOrNull() ?: return@sse
-                    val accessTokenExpiresAt = call.currentJwtExpiresAtOrNull() ?: return@sse
-                    val myDeviceId = (call.parseDeviceIdHeader() as? DeviceIdHeaderResult.Valid)?.value
-                    val remainingTokenValidity =
-                        accessTokenSessionValidator.remainingValidity(
-                            userId = userId,
-                            familyId = familyId,
-                            expiresAt = accessTokenExpiresAt,
-                        ) ?: return@sse
+private fun Route.registerSyncLiveRoute(
+    syncEventHub: SyncEventHub,
+    accessTokenSessionValidator: AccessTokenSessionValidator,
+    sseLimiter: SseConnectionLimiter,
+) {
+    route(SYNC_LIVE_PATH) {
+        install(
+            createRouteScopedPlugin("DeviceIdHeaderValidation") {
+                on(AuthenticationChecked) { call ->
+                    if (call.parseDeviceIdHeader() is DeviceIdHeaderResult.Invalid) {
+                        call.respondProblem(
+                            status = HttpStatusCode.BadRequest,
+                            code = "INVALID_DEVICE_ID",
+                            detail = "X-Device-Id header is invalid",
+                        )
+                    }
+                }
+            },
+        )
+        enforceSseConnectionLimit(sseLimiter)
+        sseWithConventions {
+            val userId = call.currentUserIdOrNull() ?: return@sseWithConventions
+            val familyId = call.currentTokenFamilyIdOrNull() ?: return@sseWithConventions
+            val accessTokenExpiresAt = call.currentJwtExpiresAtOrNull() ?: return@sseWithConventions
+            val myDeviceId = (call.parseDeviceIdHeader() as? DeviceIdHeaderResult.Valid)?.value
+            val remainingTokenValidity =
+                accessTokenSessionValidator.remainingValidity(
+                    userId = userId,
+                    familyId = familyId,
+                    expiresAt = accessTokenExpiresAt,
+                ) ?: return@sseWithConventions
 
-                    heartbeat { period = SSE_HEARTBEAT_PERIOD }
-                    send(ServerSentEvent(retry = defaultSseRetryMillis()))
+            heartbeat { period = SSE_HEARTBEAT_PERIOD }
+            send(ServerSentEvent(retry = defaultSseRetryMillis()))
 
-                    withTimeoutOrNull(remainingTokenValidity) {
-                        runSseCollectionWithReconnectWarning(
-                            remainingTokenValidity = remainingTokenValidity,
-                            sendReconnectEvent = { send(ServerSentEvent(event = SSE_EVENT_RECONNECT)) },
-                        ) {
-                            syncEventHub.subscribe(userId).collectWhileAccessSessionActive(
-                                userId = userId,
-                                familyId = familyId,
-                                accessTokenExpiresAt = accessTokenExpiresAt,
-                                validator = accessTokenSessionValidator,
-                            ) { hint ->
-                                if (!hint.isOwnAction(myDeviceId)) {
-                                    val eventId = hint.eventId.toString()
-                                    send(
-                                        ServerSentEvent(
-                                            id = eventId,
-                                            data = eventId,
-                                            event = SSE_EVENT_CHANGED,
-                                        ),
-                                    )
-                                }
-                            }
+            withTimeoutOrNull(remainingTokenValidity) {
+                runSseCollectionWithReconnectWarning(
+                    remainingTokenValidity = remainingTokenValidity,
+                    sendReconnectEvent = { send(ServerSentEvent(event = SSE_EVENT_RECONNECT)) },
+                ) {
+                    syncEventHub.subscribe(userId).collectWhileAccessSessionActive(
+                        userId = userId,
+                        familyId = familyId,
+                        accessTokenExpiresAt = accessTokenExpiresAt,
+                        validator = accessTokenSessionValidator,
+                    ) { hint ->
+                        if (!hint.isOwnAction(myDeviceId)) {
+                            val eventId = hint.eventId.toString()
+                            send(
+                                ServerSentEvent(
+                                    id = eventId,
+                                    data = eventId,
+                                    event = SSE_EVENT_CHANGED,
+                                ),
+                            )
                         }
                     }
                 }

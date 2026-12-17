@@ -13,6 +13,7 @@ import com.mozgobolt.core.data.security.JwtTokenManager
 import com.mozgobolt.core.domain.AppResult
 import com.mozgobolt.core.domain.security.AccessTokenSessionValidator
 import com.mozgobolt.core.installTestModules
+import com.mozgobolt.core.modules.plugin.SSE_VALUE_CACHE_CONTROL
 import com.mozgobolt.core.modules.plugin.SseConnectionLimiter
 import com.mozgobolt.core.routing.apiV1
 import com.mozgobolt.core.routing.dto.response.ProblemDetails
@@ -221,7 +222,11 @@ class SyncRoutesTest {
             assertEquals(HttpStatusCode.ServiceUnavailable, response.status)
             assertEquals(
                 "DISABLED",
-                Json.parseToJsonElement(response.bodyAsText()).jsonObject["code"]?.jsonPrimitive?.content,
+                Json
+                    .parseToJsonElement(response.bodyAsText())
+                    .jsonObject["code"]
+                    ?.jsonPrimitive
+                    ?.content,
             )
         }
 
@@ -374,11 +379,9 @@ class SyncRoutesTest {
 
             assertEquals(HttpStatusCode.OK, response.status)
             assertEquals(listOf("no"), response.headers.getAll("X-Accel-Buffering"))
-            assertTrue(
-                response.headers
-                    .getAll("Cache-Control")
-                    .orEmpty()
-                    .any { it.contains("no-cache, no-transform") },
+            assertEquals(
+                listOf(SSE_VALUE_CACHE_CONTROL),
+                response.headers.getAll("Cache-Control"),
             )
             val body = response.bodyAsText()
             assertTrue(body.contains("changed"))

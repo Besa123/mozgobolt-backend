@@ -14,6 +14,7 @@ import io.github.oshai.kotlinlogging.KotlinLogging
 import io.ktor.http.ContentType
 import io.ktor.http.HttpStatusCode
 import io.ktor.http.withCharset
+import io.ktor.server.application.ApplicationCall
 import io.ktor.server.response.respond
 import io.ktor.server.response.respondText
 import io.ktor.server.routing.Route
@@ -60,41 +61,11 @@ fun Route.infrastructureRoutes(checkDatabaseReady: suspend () -> Boolean) {
     }
 
     get("/ready") {
-        val databaseProbe =
-            withTimeoutOrNull(DB_READINESS_TIMEOUT) {
-                runSuspendCatching { checkDatabaseReady() }
-            }
-        if (databaseProbe == null) logger.warn { "Readiness check database probe timed out" }
-        val isDatabaseReady =
-            databaseProbe
-                ?.let { probe ->
-                    probe
-                        .onError { logger.warn(it) { "Readiness check database probe failed" } }
-                        .getOrElse { false }
-                }
-                ?: false
-        val rateLimitStore = call.application.attributes.getOrNull(RATE_LIMIT_STORE_ATTRIBUTE)
-        val isSharedRateLimitStoreReady =
-            if (rateLimitStore == null) {
-                true
-            } else {
-                val result =
-                    runSuspendCatching { rateLimitStore.ping() }
-                        .map { true }
-                        .onError { failure ->
-                            logger.warn {
-                                "Readiness check shared rate-limit backend failed (${failure.javaClass.simpleName})"
-                            }
-                        }
-                result.getOrElse { false }
-            }
-        val isMessageRelayReady =
-            call.application.attributes
-                .getOrNull(MESSAGE_RELAY_ATTRIBUTE)
-                ?.isReady
-                ?: true
+        val isDatabaseReady = probeDatabaseReadiness(checkDatabaseReady)
+        val isSharedRateLimitStoreReady = probeSharedRateLimitStore(call)
+        val attributes = call.application.attributes
+        val isMessageRelayReady = attributes.getOrNull(MESSAGE_RELAY_ATTRIBUTE)?.isReady ?: true
         val isApplicationReady = isDatabaseReady && isSharedRateLimitStoreReady && isMessageRelayReady
-
         if (isApplicationReady) {
             call.respond(HttpStatusCode.OK, mapOf(STATUS_KEY to "ready"))
         } else {
@@ -107,4 +78,29 @@ fun Route.infrastructureRoutes(checkDatabaseReady: suspend () -> Boolean) {
             call.respondProblem(status = HttpStatusCode.ServiceUnavailable, code = code)
         }
     }
+}
+
+private suspend fun probeDatabaseReadiness(checkDatabaseReady: suspend () -> Boolean): Boolean {
+    val databaseProbe =
+        withTimeoutOrNull(DB_READINESS_TIMEOUT) {
+            runSuspendCatching { checkDatabaseReady() }
+        }
+    if (databaseProbe == null) logger.warn { "Readiness check database probe timed out" }
+    return databaseProbe?.run {
+        onError { logger.warn(it) { "Readiness check database probe failed" } }
+            .getOrElse { false }
+    } ?: false
+}
+
+private suspend fun probeSharedRateLimitStore(call: ApplicationCall): Boolean {
+    val rateLimitStore = call.application.attributes.getOrNull(RATE_LIMIT_STORE_ATTRIBUTE) ?: return true
+    val result =
+        runSuspendCatching { rateLimitStore.ping() }
+            .map { true }
+            .onError { failure ->
+                logger.warn {
+                    "Readiness check shared rate-limit backend failed (${failure.javaClass.simpleName})"
+                }
+            }
+    return result.getOrElse { false }
 }

@@ -35,7 +35,9 @@ interface TokenManager {
 
 /** A signed refresh token paired with the exact expiry encoded in its JWT. */
 data class GeneratedRefreshToken(
+    /** The compact JWS refresh token. */
     val token: String,
+    /** The exact expiry instant encoded in the token. */
     val expiresAt: Instant,
 ) {
     override fun toString(): String = "GeneratedRefreshToken(token=<redacted>, expiresAt=$expiresAt)"

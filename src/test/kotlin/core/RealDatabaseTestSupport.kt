@@ -53,8 +53,9 @@ fun assertInstantMatchesPostgresPrecision(
  * always exists in production (the id comes off an authenticated JWT); nothing seeds one here
  * automatically. Shared by every feature's own `withRealXDatabase` helper — don't re-copy this.
  */
-fun withRealDatabase(block: suspend (Database, TransactionalRunner) -> Unit) =
+fun withRealDatabase(block: suspend (Database, TransactionalRunner) -> Unit) {
     withRealDatabaseDataSource { database, tx, _ -> block(database, tx) }
+}
 
 fun withRealDatabaseDataSource(block: suspend (Database, TransactionalRunner, DataSource) -> Unit) {
     val postgres = PostgreSQLContainer(DockerImageName.parse("postgres:18-alpine"))

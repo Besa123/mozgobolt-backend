@@ -90,7 +90,13 @@ class SavedLocationServiceITest {
             val created = fx.service.createSavedLocation(10, "Home", 47.4979, 19.0402, 2.5)
 
             assertEquals("Home", created.label)
-            assertEquals(listOf(created.id), fx.service.listSavedLocations(10).items.map { it.id })
+            assertEquals(
+                listOf(created.id),
+                fx.service
+                    .listSavedLocations(10)
+                    .items
+                    .map { it.id },
+            )
             assertTrue(fx.syncService.recorded.any { it.entityType == SyncEntityType.USER_SAVED_LOCATION })
         }
     }
@@ -113,8 +119,20 @@ class SavedLocationServiceITest {
             fx.service.createSavedLocation(10, "Home", 47.4979, 19.0402, 2.5)
             fx.service.createSavedLocation(20, "Work", 47.5, 19.1, 1.0)
 
-            assertEquals(listOf("Home"), fx.service.listSavedLocations(10).items.map { it.label })
-            assertEquals(listOf("Work"), fx.service.listSavedLocations(20).items.map { it.label })
+            assertEquals(
+                listOf("Home"),
+                fx.service
+                    .listSavedLocations(10)
+                    .items
+                    .map { it.label },
+            )
+            assertEquals(
+                listOf("Work"),
+                fx.service
+                    .listSavedLocations(20)
+                    .items
+                    .map { it.label },
+            )
         }
     }
 
@@ -127,7 +145,12 @@ class SavedLocationServiceITest {
             val result = fx.service.deleteSavedLocation(userId = 10, savedLocationId = created.id)
 
             result.fold(onSuccess = {}, onError = { fail("expected success but got $it") })
-            assertTrue(fx.service.listSavedLocations(10).items.isEmpty())
+            assertTrue(
+                fx.service
+                    .listSavedLocations(10)
+                    .items
+                    .isEmpty(),
+            )
             assertTrue(fx.syncService.recorded.any { it.operation == SyncOperation.DELETE })
         }
     }
@@ -158,7 +181,9 @@ class SavedLocationServiceITest {
             })
             assertEquals(
                 1,
-                fx.service.listSavedLocations(10).items.size,
+                fx.service
+                    .listSavedLocations(10)
+                    .items.size,
                 "the victim's location must survive untouched",
             )
         }

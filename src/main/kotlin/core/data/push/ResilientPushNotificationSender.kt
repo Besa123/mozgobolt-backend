@@ -26,12 +26,34 @@ class ResilientPushNotificationSender(
     private val delegate: PushNotificationSender,
     private val resilience: ResiliencePolicy,
 ) : PushNotificationSender {
+    private val singleAttemptResilience =
+        ResiliencePolicy(
+            circuitBreaker = resilience.circuitBreaker,
+            retry = null,
+            bulkhead = resilience.bulkhead,
+            timeLimiter = resilience.timeLimiter,
+        )
+
     override suspend fun send(
         installationId: String,
         data: Map<String, String>,
     ) {
+        execute(resilience) { delegate.send(installationId, data) }
+    }
+
+    override suspend fun sendOnce(
+        installationId: String,
+        data: Map<String, String>,
+    ) {
+        execute(singleAttemptResilience) { delegate.send(installationId, data) }
+    }
+
+    private suspend fun execute(
+        policy: ResiliencePolicy,
+        block: suspend () -> Unit,
+    ) {
         runSuspendCatching {
-            resilience.execute { delegate.send(installationId, data) }
+            policy.execute(block)
         }.onError { logDeliveryFailure(it) }.getOrThrow { it }
     }
 
@@ -54,7 +76,7 @@ class ResilientPushNotificationSender(
             }
 
             is TransientPushDeliveryException -> {
-                logger.warn { "Push delivery failed after retries (${throwable.javaClass.simpleName})" }
+                logger.warn { "Push delivery failed (${throwable.javaClass.simpleName})" }
             }
 
             is PermanentPushDeliveryException -> {
@@ -62,7 +84,7 @@ class ResilientPushNotificationSender(
             }
 
             else -> {
-                logger.error { "Push delivery failed after retries (${throwable.javaClass.simpleName})" }
+                logger.error { "Push delivery failed (${throwable.javaClass.simpleName})" }
             }
         }
     }

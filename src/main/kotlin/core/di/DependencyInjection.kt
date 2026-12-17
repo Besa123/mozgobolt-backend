@@ -72,6 +72,7 @@ import io.ktor.server.application.Application
 import io.ktor.server.application.ApplicationStopped
 import io.ktor.server.application.ApplicationStopping
 import io.ktor.server.config.property
+import io.ktor.server.plugins.di.DependencyRegistry
 import io.ktor.server.plugins.di.dependencies
 import io.ktor.server.plugins.di.provide
 import io.ktor.util.AttributeKey
@@ -144,13 +145,10 @@ private fun Application.configureSecurityDependencies(
     runtimeDispatchers: RuntimeExecutionDispatchers,
 ) {
     val tokenHmacKey =
-        appConfig.security.tokenHmacKey.takeIf(String::isNotBlank)
-            ?: if (runtimeEnvironment == PRODUCTION_ENVIRONMENT) {
-                error("TOKEN_HMAC_KEY must be configured in production")
-            } else {
-                logger.warn { "TOKEN_HMAC_KEY is not set; using a deterministic non-production fallback" }
-                "non-prod-token-hmac-v1:${appConfig.security.passwordPepper}"
-            }
+        secretOrFallback(appConfig.security.tokenHmacKey, "TOKEN_HMAC_KEY", runtimeEnvironment) {
+            logger.warn { "TOKEN_HMAC_KEY is not set; using a deterministic non-production fallback" }
+            "non-prod-token-hmac-v1:${appConfig.security.passwordPepper}"
+        }
     val jwtTokenManager =
         JwtTokenManager.fromConfig(
             jwt = appConfig.jwt,
@@ -159,20 +157,9 @@ private fun Application.configureSecurityDependencies(
 
     dependencies {
         provide<IdempotencyStore> {
-            val configured = appConfig.security.idempotencyHmacKey.takeIf(String::isNotBlank)
             val fingerprintSecret =
-                when {
-                    configured != null -> {
-                        configured
-                    }
-
-                    runtimeEnvironment == PRODUCTION_ENVIRONMENT -> {
-                        error("IDEMPOTENCY_HMAC_KEY must be configured in production")
-                    }
-
-                    else -> {
-                        "non-prod-idempotency-v1:${appConfig.security.passwordPepper}"
-                    }
+                secretOrFallback(appConfig.security.idempotencyHmacKey, "IDEMPOTENCY_HMAC_KEY", runtimeEnvironment) {
+                    "non-prod-idempotency-v1:${appConfig.security.passwordPepper}"
                 }
             ExposedIdempotencyStore(
                 database = resolve(),
@@ -198,18 +185,8 @@ private fun Application.configureSecurityDependencies(
         provide<JWTVerifier> { jwtTokenManager.accessTokenVerifier }
         provide<PaginationCursorCodec> {
             val masterSecret =
-                when {
-                    appConfig.security.paginationCursorKey.isNotBlank() -> {
-                        appConfig.security.paginationCursorKey
-                    }
-
-                    runtimeEnvironment == PRODUCTION_ENVIRONMENT -> {
-                        error("PAGINATION_CURSOR_KEY must be configured in production")
-                    }
-
-                    else -> {
-                        "non-prod-pagination-cursor-v1:${appConfig.security.passwordPepper}"
-                    }
+                secretOrFallback(appConfig.security.paginationCursorKey, "PAGINATION_CURSOR_KEY", runtimeEnvironment) {
+                    "non-prod-pagination-cursor-v1:${appConfig.security.passwordPepper}"
                 }
             AesGcmPaginationCursorCodec(masterSecret = masterSecret)
         }
@@ -280,79 +257,94 @@ private fun Application.configureExternalServiceDependencyInjection(
     resiliencePolicies: ExternalServiceResiliencePolicies,
 ) {
     dependencies {
-        provide<PasswordBreachChecker> {
-            createPasswordBreachChecker(appConfig, resiliencePolicies)
-        }
+        registerEmailAndBreachDependencies(appConfig, runtimeEnvironment, resiliencePolicies)
+        registerMediaAndPushDependencies(appConfig, runtimeEnvironment, resiliencePolicies)
+    }
+}
 
-        provide<EmailService> {
-            val baseService =
-                when {
-                    appConfig.email.resendApiKey.isNotBlank() -> {
-                        ResendEmailService(appConfig) as EmailService
-                    }
+private fun DependencyRegistry.registerEmailAndBreachDependencies(
+    appConfig: AppConfig,
+    runtimeEnvironment: String,
+    resiliencePolicies: ExternalServiceResiliencePolicies,
+) {
+    provide<PasswordBreachChecker> {
+        createPasswordBreachChecker(appConfig, resiliencePolicies)
+    }
 
-                    runtimeEnvironment == PRODUCTION_ENVIRONMENT -> {
-                        error(
-                            "RESEND_API_KEY must be set in production — refusing to use the " +
-                                "development-only no-delivery email service.",
-                        )
-                    }
-
-                    else -> {
-                        LoggingEmailService() as EmailService
-                    }
+    provide<EmailService> {
+        val baseService =
+            when {
+                appConfig.email.resendApiKey.isNotBlank() -> {
+                    ResendEmailService(appConfig) as EmailService
                 }
 
-            ResilientEmailService(baseService, resiliencePolicies.email)
-        }
-
-        provide<ImageStorage> {
-            if (appConfig.objectStorage.enabled) {
-                S3ImageStorage(
-                    client = S3ImageStorage.buildClient(appConfig.objectStorage),
-                    bucket = appConfig.objectStorage.bucket,
-                    resilience = resiliencePolicies.s3,
-                )
-            } else {
-                LocalDiskImageStorage(appConfig.media.localStorageDirectory)
-            }
-        }
-
-        provide<FirebaseAppHandle> {
-            firebaseAppFor(appConfig.push.serviceAccountJson)
-        }
-
-        provide<VirusScanner> {
-            if (appConfig.clamAv.enabled) {
-                ClamAvVirusScanner(appConfig.clamAv, resiliencePolicies.clamAv)
-            } else {
-                NoOpVirusScanner()
-            }
-        }
-
-        provide<PushNotificationSender> {
-            val baseService =
-                when {
-                    appConfig.push.enabled && appConfig.push.serviceAccountJson.isNotBlank() -> {
-                        FcmPushNotificationSender(
-                            FirebaseFcmMessageSender(resolve<FirebaseAppHandle>().app),
-                        )
-                    }
-
-                    appConfig.push.enabled && runtimeEnvironment == PRODUCTION_ENVIRONMENT -> {
-                        error(
-                            "PUSH_ENABLED is true but FCM_SERVICE_ACCOUNT_JSON is blank in production — " +
-                                "refusing to fall back to LoggingPushNotificationSender.",
-                        )
-                    }
-
-                    else -> {
-                        LoggingPushNotificationSender()
-                    }
+                runtimeEnvironment == PRODUCTION_ENVIRONMENT -> {
+                    error(
+                        "RESEND_API_KEY must be set in production — refusing to use the " +
+                            "development-only no-delivery email service.",
+                    )
                 }
 
-            ResilientPushNotificationSender(baseService, resiliencePolicies.push)
+                else -> {
+                    LoggingEmailService() as EmailService
+                }
+            }
+
+        ResilientEmailService(baseService, resiliencePolicies.email)
+    }
+}
+
+private fun DependencyRegistry.registerMediaAndPushDependencies(
+    appConfig: AppConfig,
+    runtimeEnvironment: String,
+    resiliencePolicies: ExternalServiceResiliencePolicies,
+) {
+    provide<ImageStorage> {
+        if (appConfig.objectStorage.enabled) {
+            S3ImageStorage(
+                client = S3ImageStorage.buildClient(appConfig.objectStorage),
+                bucket = appConfig.objectStorage.bucket,
+                resilience = resiliencePolicies.s3,
+            )
+        } else {
+            LocalDiskImageStorage(appConfig.media.localStorageDirectory)
         }
+    }
+
+    provide<FirebaseAppHandle> {
+        firebaseAppFor(appConfig.push.serviceAccountJson)
+    }
+
+    provide<VirusScanner> {
+        if (appConfig.clamAv.enabled) {
+            ClamAvVirusScanner(appConfig.clamAv, resiliencePolicies.clamAv)
+        } else {
+            NoOpVirusScanner()
+        }
+    }
+
+    provide<PushNotificationSender> {
+        val baseService =
+            when {
+                appConfig.push.enabled && appConfig.push.serviceAccountJson.isNotBlank() -> {
+                    FcmPushNotificationSender(
+                        FirebaseFcmMessageSender(resolve<FirebaseAppHandle>().app),
+                    )
+                }
+
+                appConfig.push.enabled && runtimeEnvironment == PRODUCTION_ENVIRONMENT -> {
+                    error(
+                        "PUSH_ENABLED is true but FCM_SERVICE_ACCOUNT_JSON is blank in production — " +
+                            "refusing to fall back to LoggingPushNotificationSender.",
+                    )
+                }
+
+                else -> {
+                    LoggingPushNotificationSender()
+                }
+            }
+
+        ResilientPushNotificationSender(baseService, resiliencePolicies.push)
     }
 }
 

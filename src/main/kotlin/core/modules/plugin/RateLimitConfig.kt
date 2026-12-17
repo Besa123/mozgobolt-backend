@@ -8,15 +8,13 @@
 package com.mozgobolt.core.modules.plugin
 
 import com.mozgobolt.core.data.ratelimit.RedisRateLimitStore
-import com.mozgobolt.core.domain.security.AuthConstants
+import com.mozgobolt.core.utility.functions.currentUserIdOrNull
 import io.ktor.http.HttpHeaders
 import io.ktor.server.application.Application
 import io.ktor.server.application.ApplicationCall
 import io.ktor.server.application.ApplicationStopped
 import io.ktor.server.application.createApplicationPlugin
 import io.ktor.server.application.install
-import io.ktor.server.auth.jwt.JWTPrincipal
-import io.ktor.server.auth.principal
 import io.ktor.server.plugins.origin
 import io.ktor.server.plugins.ratelimit.RateLimit
 import io.ktor.server.plugins.ratelimit.RateLimitName
@@ -37,8 +35,19 @@ private const val X_RATE_LIMIT_LIMIT_HEADER = "X-RateLimit-Limit"
 private const val X_RATE_LIMIT_REMAINING_HEADER = "X-RateLimit-Remaining"
 private const val X_RATE_LIMIT_RESET_HEADER = "X-RateLimit-Reset"
 private const val MILLIS_PER_SECOND = 1000.0
+private const val MILLIS_PER_SECOND_LONG = 1000L
 internal val RATE_LIMIT_STORE_ATTRIBUTE = AttributeKey<RedisRateLimitStore>("shared-rate-limit-store")
 private val RATE_LIMIT_SNAPSHOT_ATTRIBUTE = AttributeKey<RateLimitHeaderSnapshot>("ietf-rate-limit-snapshot")
+
+internal fun ApplicationCall.sourceIpRateLimitKey(): String {
+    val sourceIp = request.origin.remoteHost
+    return "ip:${canonicalizeIpOrNull(sourceIp) ?: sourceIp}"
+}
+
+internal fun ApplicationCall.userOrSourceIpRateLimitKey(): String {
+    val userId = currentUserIdOrNull()
+    return if (userId == null) sourceIpRateLimitKey() else "user:$userId"
+}
 
 private data class RateLimitHeaderSnapshot(
     val policy: String,
@@ -92,8 +101,7 @@ fun Application.configureRateLimit() {
     val configuredRateLimitKey =
         environment.config
             .propertyOrNull("app.security.rateLimitHmacKey")
-            ?.getString()
-            ?.takeIf(String::isNotBlank)
+            ?.run { getString().takeIf(String::isNotBlank) }
     val rateLimitKeySecret =
         when {
             configuredRateLimitKey != null -> configuredRateLimitKey
@@ -114,29 +122,22 @@ fun Application.configureRateLimit() {
     install(RateLimit) {
         global {
             configureRateLimiter(rateLimitStore, bucket = "global", limit = 150, refillPeriod = 60.seconds)
-            requestKey { call -> call.request.origin.remoteHost }
+            requestKey { call -> call.sourceIpRateLimitKey() }
         }
 
         register(RateLimitName(AUTH_LIMIT)) {
             configureRateLimiter(rateLimitStore, bucket = AUTH_LIMIT, limit = 5, refillPeriod = 60.seconds)
-            requestKey { call -> call.request.origin.remoteHost }
+            requestKey { call -> call.sourceIpRateLimitKey() }
         }
 
         register(RateLimitName(API_LIMIT)) {
             configureRateLimiter(rateLimitStore, bucket = API_LIMIT, limit = 60, refillPeriod = 60.seconds)
-
-            requestKey { call ->
-                val userId =
-                    call.principal<JWTPrincipal>()?.run {
-                        payload.getClaim(AuthConstants.CLAIM_USER_ID).asLong()?.toString()
-                    }
-                userId ?: call.request.origin.remoteHost
-            }
+            requestKey { call -> call.userOrSourceIpRateLimitKey() }
         }
 
         register(RateLimitName(UPLOAD_LIMIT)) {
             configureRateLimiter(rateLimitStore, bucket = UPLOAD_LIMIT, limit = 10, refillPeriod = 60.seconds)
-            requestKey { call -> call.request.origin.remoteHost }
+            requestKey { call -> call.userOrSourceIpRateLimitKey() }
         }
     }
 
@@ -161,7 +162,7 @@ private fun RateLimitProviderConfig.configureRateLimiter(
     modifyResponse { call, state ->
         when (state) {
             is RateLimiter.State.Available -> {
-                val resetEpochSeconds = state.refillAtTimeMillis / 1000L
+                val resetEpochSeconds = state.refillAtTimeMillis / MILLIS_PER_SECOND_LONG
                 val deltaSeconds =
                     maxOf(0L, resetEpochSeconds - Instant.now().epochSecond).coerceIn(0L, windowSeconds)
                 call.attributes.put(

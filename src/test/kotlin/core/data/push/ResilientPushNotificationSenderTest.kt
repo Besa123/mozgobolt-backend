@@ -57,6 +57,20 @@ class ResilientPushNotificationSenderTest {
     }
 
     @Test
+    fun `sendOnce bypasses the resilience retry loop for outbox owned retries`() {
+        runBlocking {
+            val delegate = FakePushNotificationSenderDelegate(failuresBeforeSuccess = 1)
+            val sender = ResilientPushNotificationSender(delegate, resilience = freshResilience())
+
+            assertFailsWith<TransientPushDeliveryException> {
+                sender.sendOnce("fid", mapOf("type" to "SYNC_CHANGED"))
+            }
+
+            assertEquals(1, delegate.attempts, "the outbox worker, not the decorator, schedules retries")
+        }
+    }
+
+    @Test
     fun `an invalid-target failure is not retried and propagates immediately`() {
         runBlocking {
             val delegate =

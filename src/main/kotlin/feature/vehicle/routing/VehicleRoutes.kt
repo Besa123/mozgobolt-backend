@@ -62,14 +62,23 @@ private const val PARAM_COMPANY_ID = "companyId"
 private const val COMPANY_VEHICLES_ENDPOINT = "GET /api/v1/companies/{id}/vehicles"
 private const val COMPANY_VEHICLES_SORT_SPEC = "id:asc"
 
-fun Route.vehicleRoutes(
-    vehicleService: VehicleService,
-    vehicleAssignmentService: VehicleAssignmentService,
-    userService: UserService,
-    idempotencyStore: IdempotencyStore,
-    isUserEmailVerified: suspend (Long) -> Boolean,
-    paginationCursorCodec: PaginationCursorCodec,
-) {
+/** Dependencies required to register the vehicle HTTP routes. */
+data class VehicleRouteDependencies(
+    val vehicleService: VehicleService,
+    val vehicleAssignmentService: VehicleAssignmentService,
+    val userService: UserService,
+    val idempotencyStore: IdempotencyStore,
+    val isUserEmailVerified: suspend (Long) -> Boolean,
+    val paginationCursorCodec: PaginationCursorCodec,
+)
+
+fun Route.vehicleRoutes(dependencies: VehicleRouteDependencies) {
+    val vehicleService = dependencies.vehicleService
+    val vehicleAssignmentService = dependencies.vehicleAssignmentService
+    val userService = dependencies.userService
+    val idempotencyStore = dependencies.idempotencyStore
+    val isUserEmailVerified = dependencies.isUserEmailVerified
+    val paginationCursorCodec = dependencies.paginationCursorCodec
     protectedApi {
         vendorOnly {
             registerCreateVehicleRoute(vehicleService, idempotencyStore)
@@ -352,6 +361,7 @@ private suspend fun RoutingContext.handleArchiveVehicle(vehicleService: VehicleS
     )
 }
 
+@Suppress("SuspendFunWithCoroutineScopeReceiver")
 private suspend fun ApplicationCall.respondVehicleError(error: VehicleError) {
     if (error == VehicleError.VIRUS_SCANNER_UNAVAILABLE) {
         response.headers.append(HttpHeaders.RetryAfter, "5")

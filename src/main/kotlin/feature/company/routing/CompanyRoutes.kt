@@ -122,7 +122,7 @@ private fun Route.registerCompanyReadRoutes(
     get(COMPANY_BY_ID_PATH) {
         val userId = call.currentUserIdOrNull() ?: return@get call.respondUnauthorized()
         val companyId =
-            call.parameters["id"]?.toLongOrNull()?.takeIf { it > 0L }
+            call.parameters["id"]?.run { toLongOrNull()?.takeIf { it > 0L } }
                 ?: return@get call.respondProblem(status = HttpStatusCode.BadRequest, code = INVALID_COMPANY_ID)
 
         companyService.getCompany(userId = userId, companyId = companyId).fold(
@@ -279,7 +279,7 @@ private fun Route.registerCompanyDeleteRoute(companyService: CompanyService) {
     }
 }
 
-private fun Route.registerCompanyMembershipRoutes(
+private fun Route.registerCompanyMembersListRoute(
     companyService: CompanyService,
     paginationCursorCodec: PaginationCursorCodec,
 ) {
@@ -318,7 +318,13 @@ private fun Route.registerCompanyMembershipRoutes(
             onError = { error -> call.respondProblem(status = error.toHttpStatusCode(), code = error.name) },
         )
     }
+}
 
+private fun Route.registerCompanyMembershipRoutes(
+    companyService: CompanyService,
+    paginationCursorCodec: PaginationCursorCodec,
+) {
+    registerCompanyMembersListRoute(companyService, paginationCursorCodec)
     limitedPost(
         "/companies/{id}/members/{userId}/promote",
         limit = BodyLimit.TINY,
@@ -404,30 +410,3 @@ private suspend fun RoutingContext.handleRoleChange(
         onError = { error -> call.respondProblem(status = error.toHttpStatusCode(), code = error.name) },
     )
 }
-
-private suspend fun RoutingContext.respondCompanyDetail(detail: CompanyDetail) {
-    if (call.matchesIfNoneMatch(detail.company.version)) {
-        call.respondNotModifiedWithEtag(detail.company.version)
-        return
-    }
-    call.setVersionEtag(detail.company.version)
-    val dto =
-        if (detail.role == CompanyRole.ADMIN) {
-            detail.company.toResponseDto()
-        } else {
-            detail.company.toMemberResponseDto()
-        }
-    call.respond(HttpStatusCode.OK, dto)
-}
-
-private fun CompanyError.toHttpStatusCode() =
-    when (this) {
-        CompanyError.COMPANY_NOT_FOUND -> HttpStatusCode.NotFound
-        CompanyError.INVALID_INVITE_CODE -> HttpStatusCode.BadRequest
-        CompanyError.ALREADY_MEMBER -> HttpStatusCode.Conflict
-        CompanyError.NOT_A_MEMBER -> HttpStatusCode.Forbidden
-        CompanyError.NOT_ADMIN -> HttpStatusCode.Forbidden
-        CompanyError.TARGET_NOT_A_MEMBER -> HttpStatusCode.NotFound
-        CompanyError.LAST_ADMIN -> HttpStatusCode.Conflict
-        CompanyError.PRECONDITION_FAILED -> HttpStatusCode.PreconditionFailed
-    }

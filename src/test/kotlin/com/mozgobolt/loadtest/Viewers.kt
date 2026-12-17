@@ -6,7 +6,6 @@ package com.mozgobolt.loadtest
 
 import com.mozgobolt.feature.vehicleTracking.domain.model.GeoPoint
 import kotlinx.coroutines.Job
-import kotlinx.coroutines.cancel
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
@@ -103,11 +102,11 @@ internal class ViewerCrowd(
         var staticViewersWithoutConnection = 0
         viewers.forEach { viewer ->
             val watch = viewer.live.value
-            if (watch == null) {
-                if (meanSession == null) staticViewersWithoutConnection++
+            if (watch != null) {
+                sink.record(Observation.MapChecked(watch.sessionId, CheckPhase.FINAL, watch.map.value))
                 return@forEach
             }
-            sink.record(Observation.MapChecked(watch.sessionId, CheckPhase.FINAL, watch.map.value))
+            if (meanSession == null) staticViewersWithoutConnection++
         }
         if (staticViewersWithoutConnection > 0) {
             sink.record(

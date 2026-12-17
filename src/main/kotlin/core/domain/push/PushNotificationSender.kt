@@ -22,4 +22,17 @@ interface PushNotificationSender {
         installationId: String,
         data: Map<String, String>,
     )
+
+    /**
+     * Sends [data] once without the sender's own retry loop. Transactional outbox workers use this
+     * so the durable outbox remains the single retry layer for an external effect; callers without
+     * their own durable retry should keep using [send]. Simple implementations can rely on this
+     * default which delegates to [send].
+     */
+    suspend fun sendOnce(
+        installationId: String,
+        data: Map<String, String>,
+    ) {
+        send(installationId, data)
+    }
 }

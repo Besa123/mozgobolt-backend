@@ -8,6 +8,7 @@ import com.mozgobolt.core.data.validator.StandardEmailValidator
 import com.mozgobolt.core.domain.security.PasswordService
 import com.mozgobolt.feature.user.domain.model.LockoutPolicy
 import com.mozgobolt.feature.user.domain.model.LoginError
+import com.mozgobolt.feature.user.domain.model.isLockedAt
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.runBlocking
 import java.time.Instant

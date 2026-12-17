@@ -47,4 +47,16 @@ interface DeviceInstallationService {
         userId: Long,
         data: Map<String, String>,
     )
+
+    /**
+     * Same as [sendPush] but each installation gets exactly one provider attempt. Used by the
+     * durable sync-hint outbox, which owns retries itself. The default delegates to [sendPush] so
+     * simple implementations and test doubles keep their existing behavior.
+     */
+    suspend fun sendPushOnce(
+        userId: Long,
+        data: Map<String, String>,
+    ) {
+        sendPush(userId, data)
+    }
 }

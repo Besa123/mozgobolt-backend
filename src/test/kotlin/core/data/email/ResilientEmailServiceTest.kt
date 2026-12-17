@@ -9,7 +9,6 @@ import com.mozgobolt.core.resilience.ExternalServiceResiliencePolicies
 import com.mozgobolt.core.resilience.ResiliencePolicy
 import io.github.resilience4j.circuitbreaker.CallNotPermittedException
 import io.github.resilience4j.circuitbreaker.CircuitBreaker
-import io.github.resilience4j.retry.Retry
 import kotlinx.coroutines.runBlocking
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -24,7 +23,6 @@ class ResilientEmailServiceTest {
                     "test-email-breaker",
                     profile.circuitBreaker.circuitBreakerConfig,
                 ),
-            retry = Retry.of("test-email-retry", profile.retry!!.retryConfig),
         )
     }
 
@@ -52,14 +50,16 @@ class ResilientEmailServiceTest {
     }
 
     @Test
-    fun `a transient failure that recovers within maxAttempts succeeds without surfacing an error`() {
+    fun `a transient failure is not retried here because the durable outbox owns retries`() {
         runBlocking {
             val delegate = FakeEmailService(failuresBeforeSuccess = 1)
             val service = ResilientEmailService(delegate, resilience = freshResilience())
 
-            service.sendVerificationEmail("user@example.com", "token")
+            assertFailsWith<TransientEmailDeliveryException> {
+                service.sendVerificationEmail("user@example.com", "token")
+            }
 
-            assertEquals(2, delegate.attempts, "expected one failure, then a retried success")
+            assertEquals(1, delegate.attempts, "the outbox worker, not this decorator, schedules retries")
         }
     }
 

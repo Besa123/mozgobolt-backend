@@ -319,71 +319,82 @@ private fun Route.authProtectedRoutes(
     protectedApi {
         anyAuthenticatedRole {
             registerUpdateContactInfoRoute(userService)
-
             route("/auth") {
-                get("/me") {
-                    val userId =
-                        call.currentUserIdOrNull()
-                            ?: return@get call.respondUnauthorized()
-                    val currentUser =
-                        userService.findCurrentUser(userId)
-                            ?: return@get call.respondProblem(
-                                status = HttpStatusCode.NotFound,
-                                code = "USER_NOT_FOUND",
-                            )
-
-                    if (call.matchesIfNoneMatch(currentUser.version)) {
-                        call.respondNotModifiedWithEtag(currentUser.version)
-                    } else {
-                        call.setVersionEtag(currentUser.version)
-                        call.respond(HttpStatusCode.OK, currentUser.toCurrentUserResponseDto())
-                    }
-                }
-
+                registerCurrentUserRoute(userService)
                 registerAccountDeletionRoute(userSessionService)
-
-                limitedPost("/logout", limit = BodyLimit.TINY, timeout = RequestTimeout.FAST) {
-                    val userId =
-                        call.currentUserIdOrNull()
-                            ?: return@limitedPost call.respondUnauthorized()
-                    val familyId =
-                        call.currentTokenFamilyIdOrNull()
-                            ?: return@limitedPost call.respondUnauthorized()
-
-                    userSessionService.logoutUser(userId = userId, familyId = familyId)
-                    call.respond(HttpStatusCode.NoContent)
-                }
-
-                limitedPost("/logout-all", limit = BodyLimit.TINY, timeout = RequestTimeout.FAST) {
-                    val userId =
-                        call.currentUserIdOrNull()
-                            ?: return@limitedPost call.respondUnauthorized()
-
-                    userSessionService.logoutAllSessions(userId)
-                    call.respond(HttpStatusCode.NoContent)
-                }
-
-                limitedPost("/resend-verification", limit = BodyLimit.TINY, timeout = RequestTimeout.FAST) {
-                    val userId =
-                        call.currentUserIdOrNull()
-                            ?: return@limitedPost call.respondUnauthorized()
-
-                    idempotent(idempotencyStore, requestFingerprint = "resend-verification:$userId") {
-                        userService.resendVerificationEmail(userId).fold(
-                            onSuccess = { IdempotentResult(HttpStatusCode.NoContent, "") },
-                            onError = { error ->
-                                val status =
-                                    when (error) {
-                                        VerifyEmailError.ALREADY_VERIFIED -> HttpStatusCode.Conflict
-                                        VerifyEmailError.INVALID_TOKEN -> HttpStatusCode.Unauthorized
-                                        VerifyEmailError.EXPIRED_TOKEN -> HttpStatusCode.Gone
-                                    }
-                                idempotentProblem(statusCode = status, code = error.name)
-                            },
-                        )
-                    }
-                }
+                registerLogoutRoutes(userSessionService)
+                registerResendVerificationRoute(userService, idempotencyStore)
             }
+        }
+    }
+}
+
+private fun Route.registerCurrentUserRoute(userService: UserService) {
+    get("/me") {
+        val userId =
+            call.currentUserIdOrNull()
+                ?: return@get call.respondUnauthorized()
+        val currentUser =
+            userService.findCurrentUser(userId)
+                ?: return@get call.respondProblem(
+                    status = HttpStatusCode.NotFound,
+                    code = "USER_NOT_FOUND",
+                )
+
+        if (call.matchesIfNoneMatch(currentUser.version)) {
+            call.respondNotModifiedWithEtag(currentUser.version)
+        } else {
+            call.setVersionEtag(currentUser.version)
+            call.respond(HttpStatusCode.OK, currentUser.toCurrentUserResponseDto())
+        }
+    }
+}
+
+private fun Route.registerLogoutRoutes(userSessionService: UserSessionService) {
+    limitedPost("/logout", limit = BodyLimit.TINY, timeout = RequestTimeout.FAST) {
+        val userId =
+            call.currentUserIdOrNull()
+                ?: return@limitedPost call.respondUnauthorized()
+        val familyId =
+            call.currentTokenFamilyIdOrNull()
+                ?: return@limitedPost call.respondUnauthorized()
+
+        userSessionService.logoutUser(userId = userId, familyId = familyId)
+        call.respond(HttpStatusCode.NoContent)
+    }
+
+    limitedPost("/logout-all", limit = BodyLimit.TINY, timeout = RequestTimeout.FAST) {
+        val userId =
+            call.currentUserIdOrNull()
+                ?: return@limitedPost call.respondUnauthorized()
+
+        userSessionService.logoutAllSessions(userId)
+        call.respond(HttpStatusCode.NoContent)
+    }
+}
+
+private fun Route.registerResendVerificationRoute(
+    userService: UserService,
+    idempotencyStore: IdempotencyStore,
+) {
+    limitedPost("/resend-verification", limit = BodyLimit.TINY, timeout = RequestTimeout.FAST) {
+        val userId =
+            call.currentUserIdOrNull()
+                ?: return@limitedPost call.respondUnauthorized()
+
+        idempotent(idempotencyStore, requestFingerprint = "resend-verification:$userId") {
+            userService.resendVerificationEmail(userId).fold(
+                onSuccess = { IdempotentResult(HttpStatusCode.NoContent, "") },
+                onError = { error ->
+                    val status =
+                        when (error) {
+                            VerifyEmailError.ALREADY_VERIFIED -> HttpStatusCode.Conflict
+                            VerifyEmailError.INVALID_TOKEN -> HttpStatusCode.Unauthorized
+                            VerifyEmailError.EXPIRED_TOKEN -> HttpStatusCode.Gone
+                        }
+                    idempotentProblem(statusCode = status, code = error.name)
+                },
+            )
         }
     }
 }
@@ -402,28 +413,29 @@ private fun Route.registerUpdateContactInfoRoute(userService: UserService) {
                 userId = userId,
                 patch = request.toDomainPatch(),
                 expectedVersion = expectedVersion,
-            ).fold(
-            onSuccess = { updated ->
-                call.setVersionEtag(updated.version)
-                call.respond(HttpStatusCode.OK, updated.toResponseDto())
-            },
-            onError = { error ->
-                val status =
-                    when (error) {
-                        ContactInfoError.USER_NOT_FOUND -> HttpStatusCode.NotFound
+            )
+            .fold(
+                onSuccess = { updated ->
+                    call.setVersionEtag(updated.version)
+                    call.respond(HttpStatusCode.OK, updated.toResponseDto())
+                },
+                onError = { error ->
+                    val status =
+                        when (error) {
+                            ContactInfoError.USER_NOT_FOUND -> HttpStatusCode.NotFound
 
-                        ContactInfoError.PRECONDITION_FAILED -> HttpStatusCode.PreconditionFailed
+                            ContactInfoError.PRECONDITION_FAILED -> HttpStatusCode.PreconditionFailed
 
-                        ContactInfoError.INVALID_CONTACT_INFO,
-                        ContactInfoError.INVALID_PHONE_NUMBER,
-                        ContactInfoError.INVALID_WHATSAPP_NUMBER,
-                        ContactInfoError.INVALID_VIBER_NUMBER,
-                        ContactInfoError.INVALID_MESSENGER_USERNAME,
-                        -> HttpStatusCode.BadRequest
-                    }
-                call.respondProblem(status = status, code = error.name)
-            },
-        )
+                            ContactInfoError.INVALID_CONTACT_INFO,
+                            ContactInfoError.INVALID_PHONE_NUMBER,
+                            ContactInfoError.INVALID_WHATSAPP_NUMBER,
+                            ContactInfoError.INVALID_VIBER_NUMBER,
+                            ContactInfoError.INVALID_MESSENGER_USERNAME,
+                            -> HttpStatusCode.BadRequest
+                        }
+                    call.respondProblem(status = status, code = error.name)
+                },
+            )
     }
 }
 

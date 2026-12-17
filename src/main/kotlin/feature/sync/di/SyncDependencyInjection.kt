@@ -14,14 +14,14 @@ import com.mozgobolt.feature.deviceInstallation.domain.DeviceInstallationService
 import com.mozgobolt.feature.sync.data.DisabledPubNubSyncService
 import com.mozgobolt.feature.sync.data.PubNubSdkSyncClient
 import com.mozgobolt.feature.sync.data.PubNubSyncServiceI
-import com.mozgobolt.feature.sync.data.repository.SyncRepositoryI
 import com.mozgobolt.feature.sync.data.repository.SyncHintOutboxRepositoryI
+import com.mozgobolt.feature.sync.data.repository.SyncRepositoryI
 import com.mozgobolt.feature.sync.domain.PubNubSyncService
 import com.mozgobolt.feature.sync.domain.SyncEventHub
 import com.mozgobolt.feature.sync.domain.SyncHintOutboxRepository
+import com.mozgobolt.feature.sync.domain.SyncHintTransport
 import com.mozgobolt.feature.sync.domain.SyncRepository
 import com.mozgobolt.feature.sync.domain.SyncService
-import com.mozgobolt.feature.sync.domain.SyncHintTransport
 import com.mozgobolt.feature.sync.domain.model.SyncHintDeliveryTarget
 import com.mozgobolt.feature.sync.routing.SYNC_LIVE_PATH
 import com.mozgobolt.feature.sync.service.FcmSyncHintTransport

@@ -105,8 +105,9 @@ class AesGcmPaginationCursorCodec(
     private fun parsePlaintextOrNull(plaintext: String): Pair<Long, String>? {
         val parts = plaintext.split(':', limit = PLAINTEXT_PARTS)
         if (parts.size != PLAINTEXT_PARTS || parts[0] != FORMAT_VERSION) return null
-        val expEpochSec = parts[1].toLongOrNull() ?: return null
-        return if (expEpochSec.toString() == parts[1]) expEpochSec to parts[2] else null
+        val expEpochSec: Long = parts[1].toLongOrNull() ?: return null
+        val canonicalEpochSeconds = expEpochSec.toString()
+        return if (canonicalEpochSeconds == parts[1]) expEpochSec to parts[2] else null
     }
 
     private fun deriveAesKeySpec(salt: ByteArray): SecretKeySpec {

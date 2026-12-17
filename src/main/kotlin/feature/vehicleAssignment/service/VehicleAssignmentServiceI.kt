@@ -73,28 +73,9 @@ class VehicleAssignmentServiceI(
     ): AppResult<Unit, VehicleAssignmentError> {
         val (result, endedAssignment) =
             tx.transactional {
-                val initial =
-                    vehicleAssignmentRepository.findActiveForVendor(vendorUserId)
+                val (vehicle, active) =
+                    loadUnlinkTarget(vendorUserId, vehicleId)
                         ?: return@transactional AppResult.Error(VehicleAssignmentError.NOT_LINKED) to null
-                if (initial.vehicleId != vehicleId) {
-                    return@transactional AppResult.Error(VehicleAssignmentError.NOT_LINKED) to null
-                }
-
-                val initialVehicle =
-                    vehicleRepository.findById(initial.vehicleId)
-                        ?: return@transactional AppResult.Error(VehicleAssignmentError.NOT_LINKED) to null
-                if (companyRepository.findByIdForUpdate(initialVehicle.companyId) == null) {
-                    return@transactional AppResult.Error(VehicleAssignmentError.NOT_LINKED) to null
-                }
-
-                val active = vehicleAssignmentRepository.findActiveForVendor(vendorUserId)
-                if (active == null || active.id != initial.id) {
-                    return@transactional AppResult.Error(VehicleAssignmentError.NOT_LINKED) to null
-                }
-                val vehicle = vehicleRepository.findByIdForUpdate(active.vehicleId)
-                if (vehicle?.companyId != initialVehicle.companyId) {
-                    return@transactional AppResult.Error(VehicleAssignmentError.NOT_LINKED) to null
-                }
 
                 val endedAt = vehicleAssignmentRepository.currentDatabaseTime()
                 val endedAssignment =
@@ -106,6 +87,21 @@ class VehicleAssignmentServiceI(
             }
         endedAssignment?.let { notifyEndedAssignments(listOf(it)) }
         return result
+    }
+
+    private suspend fun loadUnlinkTarget(
+        vendorUserId: Long,
+        vehicleId: Long,
+    ): Pair<Vehicle, VehicleAssignment>? {
+        val initial = vehicleAssignmentRepository.findActiveForVendor(vendorUserId) ?: return null
+        if (initial.vehicleId != vehicleId) return null
+        val initialVehicle = vehicleRepository.findById(initial.vehicleId) ?: return null
+        if (companyRepository.findByIdForUpdate(initialVehicle.companyId) == null) return null
+        val active = vehicleAssignmentRepository.findActiveForVendor(vendorUserId) ?: return null
+        if (active.id != initial.id) return null
+        val vehicle = vehicleRepository.findByIdForUpdate(active.vehicleId) ?: return null
+        if (vehicle.companyId != initialVehicle.companyId) return null
+        return vehicle to active
     }
 
     @Suppress("ReturnCount")
@@ -187,19 +183,21 @@ class VehicleAssignmentServiceI(
             if (activeAssignments.isEmpty()) return@transactional emptyList()
             val endedAt = vehicleAssignmentRepository.currentDatabaseTime()
             activeAssignments.mapNotNull { candidate ->
-                val vehicle = vehicleRepository.findByIdForUpdate(candidate.vehicleId)
-                if (vehicle == null || vehicle.companyId != companyId) {
-                    return@mapNotNull null
-                }
-
-                val active = vehicleAssignmentRepository.findActiveForVehicle(vehicle.id)
-                if (active == null || active.id != candidate.id) {
-                    return@mapNotNull null
-                }
-
-                endAssignmentIfActive(active, endedAt)
+                endCompanyAssignmentIfStillActive(candidate, companyId, endedAt)
             }
         }
+
+    private suspend fun endCompanyAssignmentIfStillActive(
+        candidate: VehicleAssignment,
+        companyId: Long,
+        endedAt: Instant,
+    ): VehicleAssignment? {
+        val vehicle = vehicleRepository.findByIdForUpdate(candidate.vehicleId)
+        if (vehicle == null || vehicle.companyId != companyId) return null
+        val active = vehicleAssignmentRepository.findActiveForVehicle(vehicle.id)
+        if (active == null || active.id != candidate.id) return null
+        return endAssignmentIfActive(active, endedAt)
+    }
 
     override suspend fun findAllForCompany(companyId: Long): List<VehicleAssignment> =
         tx.transactional { vehicleAssignmentRepository.findAllForCompany(companyId) }
@@ -301,7 +299,7 @@ class VehicleAssignmentServiceI(
         sessionFamilyId: String?,
     ): Pair<Vehicle, VehicleAssignment>? {
         val initial = vehicleAssignmentRepository.findActiveForVendor(vendorUserId) ?: return null
-        if (sessionFamilyId != null && initial.sessionFamilyId != sessionFamilyId) return null
+        if (isSessionMismatch(sessionFamilyId, initial.sessionFamilyId)) return null
         val initialVehicle = vehicleRepository.findById(initial.vehicleId) ?: return null
         if (companyRepository.findByIdForUpdate(initialVehicle.companyId) == null) return null
 
@@ -309,9 +307,14 @@ class VehicleAssignmentServiceI(
         if (vehicle.companyId != initialVehicle.companyId) return null
         val active = vehicleAssignmentRepository.findActiveForVendor(vendorUserId) ?: return null
         if (active.id != initial.id || active.vehicleId != vehicle.id) return null
-        if (sessionFamilyId != null && active.sessionFamilyId != sessionFamilyId) return null
+        if (isSessionMismatch(sessionFamilyId, active.sessionFamilyId)) return null
         return vehicle to active
     }
+
+    private fun isSessionMismatch(
+        expectedSessionFamilyId: String?,
+        actualSessionFamilyId: String?,
+    ): Boolean = expectedSessionFamilyId != null && actualSessionFamilyId != expectedSessionFamilyId
 
     private suspend fun assignmentSyncChanges(
         companyId: Long,

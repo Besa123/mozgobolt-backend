@@ -116,7 +116,8 @@ class JwtTokenManager(
                 .acceptLeeway(clockSkewLeewaySeconds)
 
         // Auth0 4.6 exposes build(Clock) on its concrete verification class, not the interface.
-        return (verification as JWTVerifier.BaseVerification).build(clock)
+        val clockAwareVerification = verification as? JWTVerifier.BaseVerification ?: error(NO_CLOCK_SUPPORT_MESSAGE)
+        return clockAwareVerification.build(clock)
     }
 
     override fun generateAccessToken(
@@ -202,12 +203,22 @@ class JwtTokenManager(
     }
 
     companion object {
+        private const val NO_CLOCK_SUPPORT_MESSAGE = "Auth0 verification builder does not support a custom clock"
+
+        /** Public JOSE `typ` header value for access tokens — not a credential. */
+        @Suppress("HardcodedCredentials")
         const val ACCESS_TOKEN_JOSE_TYP = "application/at+jwt"
+
+        /** Public JOSE `typ` header value for refresh tokens — not a credential. */
+        @Suppress("HardcodedCredentials")
         const val REFRESH_TOKEN_JOSE_TYP = "rt+jwt"
         const val DEFAULT_CLOCK_SKEW_LEEWAY_SECONDS = 30L
         private const val LOCAL_KEY_ID = "local-v1"
         private const val CLAIM_EXPIRES_AT = "exp"
         private const val HMAC_SHA256_ALGORITHM = "HmacSHA256"
+
+        // Domain-separation prefix for token hashing — public input, not a credential.
+        @Suppress("HardcodedCredentials")
         private const val DB_TOKEN_HASH_DOMAIN = "mozgo-db-token-hash-v1:"
         private val DEFAULT_ACCESS_TOKEN_EXPIRATION = 15.minutes
         private val DEFAULT_REFRESH_TOKEN_EXPIRATION = 7.days

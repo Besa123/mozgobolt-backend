@@ -196,7 +196,10 @@ class DeviceInstallationServiceITest {
     fun `unregistering an owned installation by id succeeds`() {
         runBlocking {
             val fx = Fixture()
-            val installationId = java.util.UUID.randomUUID().toString()
+            val installationId =
+                java.util.UUID
+                    .randomUUID()
+                    .toString()
             val registered =
                 fx.service.registerInstallation(
                     userId = 1,
@@ -229,7 +232,10 @@ class DeviceInstallationServiceITest {
     fun `unregistering someone else's installation by id is rejected as not found`() {
         runBlocking {
             val fx = Fixture()
-            val installationId = java.util.UUID.randomUUID().toString()
+            val installationId =
+                java.util.UUID
+                    .randomUUID()
+                    .toString()
             val registered =
                 fx.service.registerInstallation(
                     userId = 1,
@@ -530,4 +536,39 @@ class DeviceInstallationServiceITest {
             assertEquals(3, tx.transactionCount, "the initial page shares the watermark transaction")
         }
     }
+
+    @Test
+    fun `sendPushOnce routes every installation through the sender single-attempt method`() =
+        runBlocking {
+            val repository = FakeDeviceInstallationRepository()
+            var singleAttemptCalls = 0
+            var retryingCalls = 0
+            val sender =
+                object : PushNotificationSender {
+                    override suspend fun send(
+                        installationId: String,
+                        data: Map<String, String>,
+                    ) {
+                        retryingCalls++
+                    }
+
+                    override suspend fun sendOnce(
+                        installationId: String,
+                        data: Map<String, String>,
+                    ) {
+                        singleAttemptCalls++
+                    }
+                }
+            val service = DeviceInstallationServiceI(repository, NoopTransactionalRunner(), sender)
+            service.registerInstallation(
+                userId = 1,
+                installationId = "device-a",
+                platform = DevicePlatform.ANDROID,
+            )
+
+            service.sendPushOnce(userId = 1, data = mapOf("k" to "v"))
+
+            assertEquals(1, singleAttemptCalls)
+            assertEquals(0, retryingCalls)
+        }
 }

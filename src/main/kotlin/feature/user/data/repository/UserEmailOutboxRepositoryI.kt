@@ -14,6 +14,7 @@ import com.mozgobolt.feature.user.domain.UserEmailOutboxRepository
 import com.mozgobolt.feature.user.domain.model.UserEmailOutboxDelivery
 import com.mozgobolt.feature.user.domain.model.UserEmailType
 import com.mozgobolt.feature.user.domain.model.userEmailOutboxEncryptionContext
+import org.jetbrains.exposed.v1.core.ResultRow
 import org.jetbrains.exposed.v1.core.SortOrder
 import org.jetbrains.exposed.v1.core.and
 import org.jetbrains.exposed.v1.core.eq
@@ -86,27 +87,7 @@ class UserEmailOutboxRepositoryI(
 
         UserEmailOutboxTable.deleteWhere { UserEmailOutboxTable.expiresAt less now }
 
-        val candidates =
-            UserEmailOutboxTable
-                .selectAll()
-                .where {
-                    UserEmailOutboxTable.failedAt.isNull() and
-                        (UserEmailOutboxTable.nextAttemptAt lessEq now) and
-                        (
-                            UserEmailOutboxTable.leaseUntil.isNull() or
-                                (UserEmailOutboxTable.leaseUntil lessEq now)
-                        )
-                }.orderBy(
-                    UserEmailOutboxTable.nextAttemptAt to SortOrder.ASC,
-                    UserEmailOutboxTable.id to SortOrder.ASC,
-                ).limit(limit)
-                .forUpdate(
-                    ForUpdateOption.PostgreSQL.ForUpdate(
-                        mode = ForUpdateOption.PostgreSQL.MODE.SKIP_LOCKED,
-                        UserEmailOutboxTable,
-                    ),
-                )
-                .toList()
+        val candidates = selectClaimCandidates(now, limit)
 
         return buildList {
             candidates.forEach { row ->
@@ -155,6 +136,30 @@ class UserEmailOutboxRepositoryI(
             }
         }
     }
+
+    private fun selectClaimCandidates(
+        now: Instant,
+        limit: Int,
+    ): List<ResultRow> =
+        UserEmailOutboxTable
+            .selectAll()
+            .where {
+                UserEmailOutboxTable.failedAt.isNull() and
+                    (UserEmailOutboxTable.nextAttemptAt lessEq now) and
+                    (
+                        UserEmailOutboxTable.leaseUntil.isNull() or
+                            (UserEmailOutboxTable.leaseUntil lessEq now)
+                    )
+            }.orderBy(
+                UserEmailOutboxTable.nextAttemptAt to SortOrder.ASC,
+                UserEmailOutboxTable.id to SortOrder.ASC,
+            ).limit(limit)
+            .forUpdate(
+                ForUpdateOption.PostgreSQL.ForUpdate(
+                    mode = ForUpdateOption.PostgreSQL.MODE.SKIP_LOCKED,
+                    UserEmailOutboxTable,
+                ),
+            ).toList()
 
     override suspend fun isCurrent(
         id: Long,

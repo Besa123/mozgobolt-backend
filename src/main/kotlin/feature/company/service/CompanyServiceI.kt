@@ -212,61 +212,16 @@ class CompanyServiceI(
                     (assignmentsByVendor.keys + favoriteUserIds + memberUserIds).sorted()
 
                 val syncChanges =
-                    buildList {
-                        affectedUserIds.forEach { userId ->
-                            assignmentsByVendor[userId]
-                                .orEmpty()
-                                .sortedBy(VehicleAssignment::id)
-                                .forEach { assignment ->
-                                    add(
-                                        SyncChange(
-                                            userId = userId,
-                                            entityType = SyncEntityType.VEHICLE_ASSIGNMENT,
-                                            entityId = assignment.id,
-                                            operation = SyncOperation.DELETE,
-                                        ),
-                                    )
-                                }
-                            if (userId in favoriteUserIds) {
-                                add(
-                                    SyncChange(
-                                        userId = userId,
-                                        entityType = SyncEntityType.COMPANY_FAVORITE,
-                                        entityId = companyId,
-                                        operation = SyncOperation.DELETE,
-                                    ),
-                                )
-                            }
-                            if (userId in memberUserIds) {
-                                vehicleIds.forEach { vehicleId ->
-                                    add(
-                                        SyncChange(
-                                            userId = userId,
-                                            entityType = SyncEntityType.VEHICLE,
-                                            entityId = vehicleId,
-                                            operation = SyncOperation.DELETE,
-                                        ),
-                                    )
-                                }
-                                add(
-                                    SyncChange(
-                                        userId = userId,
-                                        entityType = SyncEntityType.COMPANY,
-                                        entityId = companyId,
-                                        operation = SyncOperation.DELETE,
-                                    ),
-                                )
-                                add(
-                                    SyncChange(
-                                        userId = userId,
-                                        entityType = SyncEntityType.COMPANY_MEMBERSHIP,
-                                        entityId = companyId,
-                                        operation = SyncOperation.DELETE,
-                                    ),
-                                )
-                            }
-                        }
-                    }
+                    buildCompanyDeletionSyncChanges(
+                        CompanyDeletionSnapshot(
+                            companyId = companyId,
+                            affectedUserIds = affectedUserIds,
+                            assignmentsByVendor = assignmentsByVendor,
+                            favoriteUserIds = favoriteUserIds,
+                            memberUserIds = memberUserIds,
+                            vehicleIds = vehicleIds,
+                        ),
+                    )
                 syncService.recordChanges(syncChanges)
 
                 AppResult.Success(Unit) to endedAssignments
@@ -537,3 +492,69 @@ class CompanyServiceI(
             membershipRepository.countAdmins(companyId) < MIN_ADMINS_BEFORE_REMOVING_ONE_MORE
         }
 }
+
+private data class CompanyDeletionSnapshot(
+    val companyId: Long,
+    val affectedUserIds: List<Long>,
+    val assignmentsByVendor: Map<Long, List<VehicleAssignment>>,
+    val favoriteUserIds: Set<Long>,
+    val memberUserIds: Set<Long>,
+    val vehicleIds: List<Long>,
+)
+
+private fun buildCompanyDeletionSyncChanges(snapshot: CompanyDeletionSnapshot): List<SyncChange> =
+    buildList {
+        snapshot.affectedUserIds.forEach { userId ->
+            snapshot.assignmentsByVendor[userId]
+                .orEmpty()
+                .sortedBy(VehicleAssignment::id)
+                .forEach { assignment ->
+                    add(
+                        SyncChange(
+                            userId = userId,
+                            entityType = SyncEntityType.VEHICLE_ASSIGNMENT,
+                            entityId = assignment.id,
+                            operation = SyncOperation.DELETE,
+                        ),
+                    )
+                }
+            if (userId in snapshot.favoriteUserIds) {
+                add(
+                    SyncChange(
+                        userId = userId,
+                        entityType = SyncEntityType.COMPANY_FAVORITE,
+                        entityId = snapshot.companyId,
+                        operation = SyncOperation.DELETE,
+                    ),
+                )
+            }
+            if (userId in snapshot.memberUserIds) {
+                snapshot.vehicleIds.forEach { vehicleId ->
+                    add(
+                        SyncChange(
+                            userId = userId,
+                            entityType = SyncEntityType.VEHICLE,
+                            entityId = vehicleId,
+                            operation = SyncOperation.DELETE,
+                        ),
+                    )
+                }
+                add(
+                    SyncChange(
+                        userId = userId,
+                        entityType = SyncEntityType.COMPANY,
+                        entityId = snapshot.companyId,
+                        operation = SyncOperation.DELETE,
+                    ),
+                )
+                add(
+                    SyncChange(
+                        userId = userId,
+                        entityType = SyncEntityType.COMPANY_MEMBERSHIP,
+                        entityId = snapshot.companyId,
+                        operation = SyncOperation.DELETE,
+                    ),
+                )
+            }
+        }
+    }

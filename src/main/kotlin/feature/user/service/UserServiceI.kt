@@ -68,14 +68,14 @@ private fun validateAndNormalizePatch(patch: UserContactInfoPatch): AppResult<Us
     val phone = patch.phoneNumber.normalizeOrNull(::normalizePhoneNumber)
     val whatsapp = patch.whatsappNumber.normalizeOrNull(::normalizeInternationalPhoneNumber)
     val viber = patch.viberNumber.normalizeOrNull(::normalizeInternationalPhoneNumber)
-    val messengerValid =
+    val isMessengerValid =
         patch.messengerUsername !is PatchField.Value ||
             validateMessengerUsername(patch.messengerUsername.value).isEmpty()
     return when {
         phone == null -> AppResult.Error(ContactInfoError.INVALID_PHONE_NUMBER)
         whatsapp == null -> AppResult.Error(ContactInfoError.INVALID_WHATSAPP_NUMBER)
         viber == null -> AppResult.Error(ContactInfoError.INVALID_VIBER_NUMBER)
-        !messengerValid -> AppResult.Error(ContactInfoError.INVALID_MESSENGER_USERNAME)
+        !isMessengerValid -> AppResult.Error(ContactInfoError.INVALID_MESSENGER_USERNAME)
         else -> AppResult.Success(patch.copy(phoneNumber = phone, whatsappNumber = whatsapp, viberNumber = viber))
     }
 }
@@ -441,16 +441,20 @@ class UserServiceI(
                     userRepository.findPasswordResetToken(hashedToken)
                         ?: return@transactional null
                 record to userRepository.currentDatabaseTime()
-            } ?: return AppResult.Error(PasswordResetError.INVALID_TOKEN)
+            }
+        if (recordAndNow == null) return AppResult.Error(PasswordResetError.INVALID_TOKEN)
         val (record, now) = recordAndNow
 
-        record.validationErrorAt(now)?.let { return AppResult.Error(it) }
+        val validationError = record.validationErrorAt(now)
+        if (validationError != null) return AppResult.Error(validationError)
 
         val user =
             tx.transactional { userRepository.findUserById(record.userId) }
-                ?: return AppResult.Error(PasswordResetError.USER_NOT_FOUND)
-
-        return AppResult.Success(user.email)
+        return if (user == null) {
+            AppResult.Error(PasswordResetError.USER_NOT_FOUND)
+        } else {
+            AppResult.Success(user.email)
+        }
     }
 
     @Suppress("ReturnCount")

@@ -190,7 +190,7 @@ class StatusPagesConfigTest {
         }
 
     @Test
-    fun `a body sent with a content type nothing can convert is reported as an invalid body`() =
+    fun `a body sent with a content type nothing can convert returns 415 Unsupported Media Type`() =
         testApplication {
             application {
                 install(ContentNegotiation) { json() }
@@ -209,9 +209,10 @@ class StatusPagesConfigTest {
                     setBody("""{"value":"ok"}""")
                 }
 
-            assertEquals(HttpStatusCode.BadRequest, response.status)
+            assertEquals(HttpStatusCode.UnsupportedMediaType, response.status)
             assertEquals(PROBLEM_JSON_CONTENT_TYPE, response.contentType())
-            assertEquals("INVALID_BODY", Json.decodeFromString<ProblemDetails>(response.bodyAsText()).code)
+            assertEquals("UNSUPPORTED_MEDIA_TYPE", Json.decodeFromString<ProblemDetails>(response.bodyAsText()).code)
+            assertEquals("application/json", response.headers["Accept-Post"])
         }
 
     @Test

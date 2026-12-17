@@ -61,27 +61,26 @@ class Ed25519JwtAlgorithm(
 
     private fun resolveTrustedPublicKey(jwt: DecodedJWT): PublicKey? {
         if (!hasTrustedJoseHeader(jwt)) return null
-        val keyId: String? = jwt.keyId
-        return keyId?.takeIf(String::isNotBlank)?.let(verificationKeys::get)
+        val keyId: String = jwt.keyId?.takeIf(String::isNotBlank) ?: return null
+        return verificationKeys[keyId]
     }
 
     private fun hasTrustedJoseHeader(jwt: DecodedJWT): Boolean {
-        val validAlg = jwt.algorithm == JWS_ALGORITHM_NAME
-        val validTyp = expectedJoseType == null || jwt.type == expectedJoseType
+        val hasValidAlgorithm = jwt.algorithm == JWS_ALGORITHM_NAME
+        val hasValidType = expectedJoseType == null || jwt.type == expectedJoseType
         val hasForbiddenClaim = FORBIDDEN_HEADER_CLAIMS.any { name -> !jwt.getHeaderClaim(name).isMissing }
-        return validAlg && validTyp && !hasForbiddenClaim
+        return hasValidAlgorithm && hasValidType && !hasForbiddenClaim
     }
 
     private fun verifySignatureBytes(
         jwt: DecodedJWT,
         publicKey: PublicKey,
     ): Boolean {
-        val header: String? = jwt.header
-        val payload: String? = jwt.payload
-        val signature: String? = jwt.signature
-        if (header.isNullOrBlank() || payload.isNullOrBlank() || signature.isNullOrBlank()) {
-            return false
-        }
+        val header: String = jwt.header ?: return false
+        val payload: String = jwt.payload ?: return false
+        val signature: String = jwt.signature ?: return false
+        if (header.isBlank() || payload.isBlank()) return false
+        if (signature.isBlank()) return false
         if ('=' in signature) {
             return false
         }

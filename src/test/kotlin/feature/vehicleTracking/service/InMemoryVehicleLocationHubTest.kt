@@ -24,7 +24,6 @@ import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.Flow
-import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.firstOrNull
 import kotlinx.coroutines.flow.take
@@ -348,21 +347,25 @@ class InMemoryVehicleLocationHubTest {
                 )
                 val offlineVehicleIds =
                     withTimeout(TEST_AWAIT_TIMEOUT) {
-                        feed.individualEvents().take(updates.size).toList().map { event ->
-                            when (event) {
-                                is VehicleLiveEvent.Offline -> {
-                                    event.vehicleId
-                                }
+                        feed
+                            .individualEvents()
+                            .take(updates.size)
+                            .toList()
+                            .map { event ->
+                                when (event) {
+                                    is VehicleLiveEvent.Offline -> {
+                                        event.vehicleId
+                                    }
 
-                                is VehicleLiveEvent.Position -> {
-                                    error("reconciliation must remove stale locations, not reposition them")
-                                }
+                                    is VehicleLiveEvent.Position -> {
+                                        error("reconciliation must remove stale locations, not reposition them")
+                                    }
 
-                                VehicleLiveEvent.ResyncRequired -> {
-                                    error("three stale locations must not overflow the subscriber")
+                                    VehicleLiveEvent.ResyncRequired -> {
+                                        error("three stale locations must not overflow the subscriber")
+                                    }
                                 }
                             }
-                        }
                     }
 
                 assertEquals(updates.map { it.vehicleId }.toSet(), offlineVehicleIds.toSet())

@@ -6,6 +6,7 @@ package com.mozgobolt.feature.vehicleTracking.service
 
 import com.mozgobolt.core.database.TransactionSavepointFailure
 import com.mozgobolt.core.database.TransactionalRunner
+import com.mozgobolt.core.resilience.outboxRetryDelayMillis
 import com.mozgobolt.core.utility.ApplicationBackgroundScope
 import com.mozgobolt.core.utility.functions.runSuspendCatching
 import com.mozgobolt.feature.vehicleTracking.domain.NoOpVehicleLocationPartitionManager
@@ -39,8 +40,6 @@ private val logger = KotlinLogging.logger {}
 private val DEFAULT_POLL_INTERVAL = 250.milliseconds
 private val DEFAULT_LAG_SAMPLE_INTERVAL = 15.seconds
 private const val DEFAULT_BATCH_SIZE = 1_000
-private const val MAX_RETRY_EXPONENT = 8
-private const val MAX_RETRY_DELAY_SECONDS = 300L
 private const val MAX_FAILURE_TYPE_LENGTH = 100
 private const val PG_CHECK_VIOLATION_SQL_STATE = "23514"
 private const val MISSING_PARTITION_ERROR_FRAGMENT = "no partition of relation"
@@ -61,6 +60,7 @@ class VehicleLocationHistoryOutboxWorker(
     private val metrics: VehicleTrackingMetrics = NoOpVehicleTrackingMetrics,
     private val partitionManager: VehicleLocationPartitionManager = NoOpVehicleLocationPartitionManager,
     private val lagSampleInterval: Duration = DEFAULT_LAG_SAMPLE_INTERVAL,
+    private val retryDelayMillis: (Int) -> Long = { attempt -> outboxRetryDelayMillis(attempt) },
 ) {
     private data class FlushSummary(
         val persistedPoints: Int = 0,
@@ -68,16 +68,7 @@ class VehicleLocationHistoryOutboxWorker(
         val retryingPoints: Int = 0,
         val failedPoints: Int = 0,
         val missingPartitionAnchors: Set<Instant> = emptySet(),
-    ) {
-        operator fun plus(other: FlushSummary) =
-            FlushSummary(
-                persistedPoints = persistedPoints + other.persistedPoints,
-                skippedPoints = skippedPoints + other.skippedPoints,
-                retryingPoints = retryingPoints + other.retryingPoints,
-                failedPoints = failedPoints + other.failedPoints,
-                missingPartitionAnchors = missingPartitionAnchors + other.missingPartitionAnchors,
-            )
-    }
+    )
 
     private data class FlushResult(
         val claimedPoints: Int,
@@ -104,6 +95,15 @@ class VehicleLocationHistoryOutboxWorker(
         }
     }
 
+    private operator fun FlushSummary.plus(other: FlushSummary): FlushSummary =
+        FlushSummary(
+            persistedPoints = persistedPoints + other.persistedPoints,
+            skippedPoints = skippedPoints + other.skippedPoints,
+            retryingPoints = retryingPoints + other.retryingPoints,
+            failedPoints = failedPoints + other.failedPoints,
+            missingPartitionAnchors = missingPartitionAnchors + other.missingPartitionAnchors,
+        )
+
     @Synchronized
     fun start() {
         if (job?.isActive == true) return
@@ -114,14 +114,16 @@ class VehicleLocationHistoryOutboxWorker(
                     runSuspendCatching { processBatchOnce() }
                         .foldSuspend(
                             onSuccess = { claimedPoints ->
-                                if (claimedPoints == null) awaitWork()
+                                if (claimedPoints == null) {
+                                    withTimeoutOrNull(pollInterval) { wakeups.receive() }
+                                }
                             },
                             onError = { failure ->
                                 logger.warn {
                                     "Vehicle location history outbox poll failed " +
                                         "(${failure.javaClass.simpleName}); retrying"
                                 }
-                                awaitWork()
+                                withTimeoutOrNull(pollInterval) { wakeups.receive() }
                             },
                         )
                 }
@@ -206,7 +208,9 @@ class VehicleLocationHistoryOutboxWorker(
 
                     else -> {
                         val maxAttemptCount = points.maxOf(VehicleLocationHistoryOutboxPoint::attemptCount)
-                        val nextAttemptAt = databaseNow.plusSeconds(retryDelaySeconds(maxAttemptCount))
+                        // This outbox increments attempt_count in scheduleRetry, so the first retry
+                        // sees a stored count of 0. Normalize to the helper's 1-based attempt input.
+                        val nextAttemptAt = databaseNow.plusMillis(retryDelayMillis(maxAttemptCount + 1))
                         val scheduled =
                             outbox.scheduleRetry(
                                 ids = points.map(VehicleLocationHistoryOutboxPoint::id),
@@ -246,15 +250,6 @@ class VehicleLocationHistoryOutboxWorker(
             metrics.recordHistoryOutboxPointsFailed(result.summary.failedPoints)
             logger.error { "Permanently failed to persist ${result.summary.failedPoints} vehicle-location point(s)" }
         }
-    }
-
-    private fun retryDelaySeconds(attemptCount: Int): Long {
-        val exponent = attemptCount.coerceIn(0, MAX_RETRY_EXPONENT)
-        return (1L shl exponent).coerceAtMost(MAX_RETRY_DELAY_SECONDS)
-    }
-
-    private suspend fun awaitWork() {
-        withTimeoutOrNull(pollInterval) { wakeups.receive() }
     }
 
     private suspend fun ensureMissingPartitionsOutsideTransaction(anchors: Set<Instant>) {

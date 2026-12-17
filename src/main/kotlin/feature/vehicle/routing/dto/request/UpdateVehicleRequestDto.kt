@@ -23,7 +23,6 @@ data class UpdateVehicleRequestDto(
         buildList {
             when (licensePlate) {
                 PatchField.Omitted -> {
-                    Unit
                 }
 
                 PatchField.Null -> {

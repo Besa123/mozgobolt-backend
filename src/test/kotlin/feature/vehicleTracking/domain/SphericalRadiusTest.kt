@@ -30,34 +30,43 @@ class SphericalRadiusTest {
 
         centers.forEach { (centerLatitude, centerLongitude) ->
             radii.forEach { radiusKm ->
-                val radius = SphericalRadius(centerLatitude, centerLongitude, radiusKm)
-                val samples =
-                    buildList {
-                        repeat(100) {
-                            add(random.nextDouble(-90.0, 90.0) to random.nextDouble(-180.0, 180.0))
-                        }
-                        for (bearing in 0..315 step 45) {
-                            val boundaryDistances =
-                                listOf(
-                                    (radiusKm - 0.001).coerceAtLeast(0.0),
-                                    radiusKm,
-                                    radiusKm + 0.001,
-                                )
-                            for (distance in boundaryDistances) {
-                                add(destinationPoint(centerLatitude, centerLongitude, distance, bearing.toDouble()))
-                            }
-                        }
-                    }
+                assertRadiusMatchesHaversine(centerLatitude, centerLongitude, radiusKm, random)
+            }
+        }
+    }
 
-                samples.forEach { (latitude, longitude) ->
-                    val expected = haversineKm(centerLatitude, centerLongitude, latitude, longitude) <= radiusKm
-                    assertEquals(
-                        expected,
-                        radius.contains(SphericalPoint.fromDegrees(latitude, longitude)),
-                        "center=($centerLatitude,$centerLongitude), point=($latitude,$longitude), radius=$radiusKm",
-                    )
+    private fun assertRadiusMatchesHaversine(
+        centerLatitude: Double,
+        centerLongitude: Double,
+        radiusKm: Double,
+        random: Random,
+    ) {
+        val radius = SphericalRadius(centerLatitude, centerLongitude, radiusKm)
+        val samples =
+            buildList {
+                repeat(100) {
+                    add(random.nextDouble(-90.0, 90.0) to random.nextDouble(-180.0, 180.0))
+                }
+                for (bearing in 0..315 step 45) {
+                    val boundaryDistances =
+                        listOf(
+                            (radiusKm - 0.001).coerceAtLeast(0.0),
+                            radiusKm,
+                            radiusKm + 0.001,
+                        )
+                    for (distance in boundaryDistances) {
+                        add(destinationPoint(centerLatitude, centerLongitude, distance, bearing.toDouble()))
+                    }
                 }
             }
+
+        samples.forEach { (latitude, longitude) ->
+            val expected = haversineKm(centerLatitude, centerLongitude, latitude, longitude) <= radiusKm
+            assertEquals(
+                expected,
+                radius.contains(SphericalPoint.fromDegrees(latitude, longitude)),
+                "center=($centerLatitude,$centerLongitude), point=($latitude,$longitude), radius=$radiusKm",
+            )
         }
     }
 

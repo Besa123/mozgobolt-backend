@@ -384,62 +384,65 @@ class MultiCompanyOfflineSyncRealDatabaseTest {
     private suspend fun performInitialChanges(scenario: Scenario): List<InitialMutationMeasurements> =
         withTimeout(60.seconds) {
             coroutineScope {
-                scenario.fleets.mapIndexed { companyIndex, fleet ->
-                    async(Dispatchers.IO) {
-                        val rename =
-                            measureSuspendBlock {
-                                scenario.companyService.renameCompany(
-                                    adminUserId = fleet.adminUserId,
-                                    companyId = fleet.companyId,
-                                    newName = "Company $companyIndex initial update",
-                                    expectedVersion = 1L,
-                                ).fold(
-                                    onSuccess = {},
-                                    onError = { fail("initial rename failed: $it") },
-                                )
-                            }
-                        val vehicleUpdate =
-                            measureSuspendBlock {
-                                scenario.vehicleService.updateVehicle(
-                                    adminUserId = fleet.adminUserId,
-                                    companyId = fleet.companyId,
-                                    vehicleId = fleet.vehicleIds.first(),
-                                    update =
-                                        VehicleUpdate(
-                                            licensePlate = PatchField.Value(vehiclePlate(companyIndex, 0, "B")),
-                                        ),
-                                    expectedVersion = 1L,
-                                ).fold(
-                                    onSuccess = {},
-                                    onError = { fail("vehicle update failed: $it") },
-                                )
-                            }
-                        val addedVehicle =
-                            measureSuspendBlock {
-                                scenario.vehicleService
-                                    .createVehicle(
-                                        adminUserId = fleet.adminUserId,
-                                        companyId = fleet.companyId,
-                                        label = "Company $companyIndex added vehicle",
-                                        licensePlate =
-                                            vehiclePlate(
-                                                companyIndex,
-                                                INITIAL_VEHICLES_PER_COMPANY,
-                                                "N",
-                                            ),
-                                    ).fold(
-                                        onSuccess = { it },
-                                        onError = { fail("vehicle creation failed: $it") },
-                                    )
-                            }
-                        InitialMutationMeasurements(
-                            fleet = fleet.copy(vehicleIds = fleet.vehicleIds + addedVehicle.value.id),
-                            companyRename = rename.elapsed,
-                            vehicleUpdate = vehicleUpdate.elapsed,
-                            vehicleCreate = addedVehicle.elapsed,
-                        )
-                    }
-                }.awaitAll()
+                scenario.fleets
+                    .mapIndexed { companyIndex, fleet ->
+                        async(Dispatchers.IO) {
+                            val rename =
+                                measureSuspendBlock {
+                                    scenario.companyService
+                                        .renameCompany(
+                                            adminUserId = fleet.adminUserId,
+                                            companyId = fleet.companyId,
+                                            newName = "Company $companyIndex initial update",
+                                            expectedVersion = 1L,
+                                        ).fold(
+                                            onSuccess = {},
+                                            onError = { fail("initial rename failed: $it") },
+                                        )
+                                }
+                            val vehicleUpdate =
+                                measureSuspendBlock {
+                                    scenario.vehicleService
+                                        .updateVehicle(
+                                            adminUserId = fleet.adminUserId,
+                                            companyId = fleet.companyId,
+                                            vehicleId = fleet.vehicleIds.first(),
+                                            update =
+                                                VehicleUpdate(
+                                                    licensePlate = PatchField.Value(vehiclePlate(companyIndex, 0, "B")),
+                                                ),
+                                            expectedVersion = 1L,
+                                        ).fold(
+                                            onSuccess = {},
+                                            onError = { fail("vehicle update failed: $it") },
+                                        )
+                                }
+                            val addedVehicle =
+                                measureSuspendBlock {
+                                    scenario.vehicleService
+                                        .createVehicle(
+                                            adminUserId = fleet.adminUserId,
+                                            companyId = fleet.companyId,
+                                            label = "Company $companyIndex added vehicle",
+                                            licensePlate =
+                                                vehiclePlate(
+                                                    companyIndex,
+                                                    INITIAL_VEHICLES_PER_COMPANY,
+                                                    "N",
+                                                ),
+                                        ).fold(
+                                            onSuccess = { it },
+                                            onError = { fail("vehicle creation failed: $it") },
+                                        )
+                                }
+                            InitialMutationMeasurements(
+                                fleet = fleet.copy(vehicleIds = fleet.vehicleIds + addedVehicle.value.id),
+                                companyRename = rename.elapsed,
+                                vehicleUpdate = vehicleUpdate.elapsed,
+                                vehicleCreate = addedVehicle.elapsed,
+                            )
+                        }
+                    }.awaitAll()
             }
         }
 
@@ -453,14 +456,15 @@ class MultiCompanyOfflineSyncRealDatabaseTest {
                     .map { fleet ->
                         async(Dispatchers.IO) {
                             measureSuspendBlock {
-                                scenario.companyService.removeMember(
-                                    adminUserId = fleet.adminUserId,
-                                    companyId = fleet.companyId,
-                                    targetUserId = fleet.removedEmployeeUserId,
-                                ).fold(
-                                    onSuccess = {},
-                                    onError = { fail("member removal failed: $it") },
-                                )
+                                scenario.companyService
+                                    .removeMember(
+                                        adminUserId = fleet.adminUserId,
+                                        companyId = fleet.companyId,
+                                        targetUserId = fleet.removedEmployeeUserId,
+                                    ).fold(
+                                        onSuccess = {},
+                                        onError = { fail("member removal failed: $it") },
+                                    )
                             }.elapsed
                         }
                     }.awaitAll()
@@ -477,15 +481,16 @@ class MultiCompanyOfflineSyncRealDatabaseTest {
                     .mapIndexed { companyIndex, fleet ->
                         async(Dispatchers.IO) {
                             measureSuspendBlock {
-                                scenario.companyService.renameCompany(
-                                    adminUserId = fleet.adminUserId,
-                                    companyId = fleet.companyId,
-                                    newName = "Company $companyIndex final update",
-                                    expectedVersion = 2L,
-                                ).fold(
-                                    onSuccess = {},
-                                    onError = { fail("post-removal rename failed: $it") },
-                                )
+                                scenario.companyService
+                                    .renameCompany(
+                                        adminUserId = fleet.adminUserId,
+                                        companyId = fleet.companyId,
+                                        newName = "Company $companyIndex final update",
+                                        expectedVersion = 2L,
+                                    ).fold(
+                                        onSuccess = {},
+                                        onError = { fail("post-removal rename failed: $it") },
+                                    )
                             }.elapsed
                         }
                     }.awaitAll()
@@ -504,9 +509,10 @@ class MultiCompanyOfflineSyncRealDatabaseTest {
                 measurements +=
                     withTimeout(30.seconds) {
                         coroutineScope {
-                            batch.map { device ->
-                                async(Dispatchers.IO) { pullUntilCurrent(syncService, device) }
-                            }.awaitAll()
+                            batch
+                                .map { device ->
+                                    async(Dispatchers.IO) { pullUntilCurrent(syncService, device) }
+                                }.awaitAll()
                         }
                     }
             }
@@ -554,10 +560,11 @@ class MultiCompanyOfflineSyncRealDatabaseTest {
         assertMemberHistory(fleet, androidDevice)
 
         val removalEventId =
-            androidDevice.appliedEvents.single {
-                it.entityType == SyncEntityType.COMPANY_MEMBERSHIP &&
-                    it.operation == SyncOperation.DELETE
-            }.id
+            androidDevice.appliedEvents
+                .single {
+                    it.entityType == SyncEntityType.COMPANY_MEMBERSHIP &&
+                        it.operation == SyncOperation.DELETE
+                }.id
         assertEquals(cursorAfterRemoval, removalEventId)
         val postRemovalPage = syncService.changesSince(androidDevice.userId, removalEventId, limit = 10)
         assertTrue(postRemovalPage.events.isEmpty())
@@ -573,22 +580,7 @@ class MultiCompanyOfflineSyncRealDatabaseTest {
         assertEquals(if (wasRemoved) 4 else 5, events.size)
         assertTrue(events.all { it.userId == device.userId })
         assertTrue(
-            events.all { event ->
-                when (event.entityType) {
-                    SyncEntityType.COMPANY, SyncEntityType.COMPANY_MEMBERSHIP ->
-                        event.entityId == fleet.companyId &&
-                            (event.entityType != SyncEntityType.COMPANY ||
-                                event.operation == SyncOperation.UPSERT) &&
-                            (event.entityType != SyncEntityType.COMPANY_MEMBERSHIP ||
-                                event.operation == SyncOperation.DELETE)
-
-                    SyncEntityType.VEHICLE ->
-                        event.entityId in fleet.vehicleIds &&
-                            event.operation == SyncOperation.UPSERT
-
-                    else -> false
-                }
-            },
+            events.all { event -> isExpectedMemberEvent(event, fleet) },
             "device ${device.kind} for user ${device.userId} must not receive another company's entities",
         )
         assertEquals(2, events.count { it.entityType == SyncEntityType.VEHICLE })
@@ -604,6 +596,33 @@ class MultiCompanyOfflineSyncRealDatabaseTest {
             },
         )
     }
+
+    private fun isExpectedMemberEvent(
+        event: SyncEvent,
+        fleet: CompanyFleet,
+    ): Boolean =
+        when (event.entityType) {
+            SyncEntityType.COMPANY -> {
+                event.entityId == fleet.companyId && event.operation == SyncOperation.UPSERT
+            }
+
+            SyncEntityType.COMPANY_MEMBERSHIP -> {
+                event.entityId == fleet.companyId && event.operation == SyncOperation.DELETE
+            }
+
+            SyncEntityType.VEHICLE -> {
+                event.entityId in fleet.vehicleIds && event.operation == SyncOperation.UPSERT
+            }
+
+            null,
+            SyncEntityType.VEHICLE_ASSIGNMENT,
+            SyncEntityType.COMPANY_FAVORITE,
+            SyncEntityType.USER_SAVED_LOCATION,
+            SyncEntityType.USER_PROFILE,
+            -> {
+                false
+            }
+        }
 
     private suspend fun assertOutboxScope(
         scenario: Scenario,

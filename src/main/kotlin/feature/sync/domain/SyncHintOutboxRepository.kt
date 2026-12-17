@@ -4,9 +4,9 @@
 
 package com.mozgobolt.feature.sync.domain
 
+import com.mozgobolt.feature.sync.domain.model.SyncEvent
 import com.mozgobolt.feature.sync.domain.model.SyncHintDeliveryTarget
 import com.mozgobolt.feature.sync.domain.model.SyncHintOutboxDelivery
-import com.mozgobolt.feature.sync.domain.model.SyncEvent
 import java.time.Instant
 
 /**

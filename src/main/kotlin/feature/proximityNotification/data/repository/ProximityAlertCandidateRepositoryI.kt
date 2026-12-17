@@ -59,13 +59,13 @@ class ProximityAlertCandidateRepositoryI : ProximityAlertCandidateRepository {
     ): Set<Long> {
         if (candidateIds.isEmpty()) return emptySet()
 
-        val companyExists =
+        val hasCompany =
             CompaniesTable
                 .select(CompaniesTable.id)
                 .where { CompaniesTable.id eq companyId }
                 .forUpdate(ForUpdateOption.PostgreSQL.ForShare)
                 .singleOrNull() != null
-        if (!companyExists) return emptySet()
+        if (!hasCompany) return emptySet()
 
         return candidateIds
             .sorted()

@@ -370,17 +370,18 @@ class CompanyFavoriteRepositoryRealDatabaseTest {
             val favoriteRepo = CompanyFavoriteRepositoryI()
             val companyIds =
                 tx.transactional {
-                    (1..3).map { idx ->
-                        val id =
-                            companyRepo
-                                .create(
-                                    name = "Fav Co $idx",
-                                    inviteCode =
-                                        SecureTokenGenerator.generate(CompanyConstraints.INVITE_CODE_BYTE_LENGTH),
-                                ).id
-                        favoriteRepo.addIfAbsent(1L, id)
-                        id
-                    }.sorted()
+                    (1..3)
+                        .map { idx ->
+                            val id =
+                                companyRepo
+                                    .create(
+                                        name = "Fav Co $idx",
+                                        inviteCode =
+                                            SecureTokenGenerator.generate(CompanyConstraints.INVITE_CODE_BYTE_LENGTH),
+                                    ).id
+                            favoriteRepo.addIfAbsent(1L, id)
+                            id
+                        }.sorted()
                 }
             tx.transactional { favoriteRepo.addIfAbsent(2L, companyIds.first()) }
 

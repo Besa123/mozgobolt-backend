@@ -1,5 +1,7 @@
 # Frontend Security Contract Changes — Agent-to-Agent Handoff
 
+> **Superseded by [Frontend Modernization Contract Handoff — Segments 1–4](frontend-modernization-contract-handoff.md).** This security-only handoff is retained for history. The canonical guide also covers all Segment 1–4 contract changes and resolves the contradictions in this file: email verification success is `204 No Content`, all errors use RFC 9457 `application/problem+json`, and the blanket cache guidance is replaced by endpoint-specific ETag/SSE/picture rules.
+
 **Date:** 2026-12-14  
 **Source of truth:** `mozgokofa` backend (`docs/backend-skills/evals/pillar1-hydrogen-eval.md` + `pillar1-hydrogen-review-round1.md`)
 

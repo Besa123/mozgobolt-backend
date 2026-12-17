@@ -207,7 +207,7 @@ class RegisterRouteTest {
         }
 
     @Test
-    fun `a body sent with the wrong content type returns 400 instead of a 500`() =
+    fun `a body sent with the wrong content type returns 415 instead of a 500`() =
         testApplication {
             configureTestEnvironment()
             application { installAuthRoutesTestApp(FakeUserService()) }
@@ -218,8 +218,9 @@ class RegisterRouteTest {
                     setBody(VALID_BODY)
                 }
 
-            assertEquals(HttpStatusCode.BadRequest, response.status)
-            assertEquals("INVALID_BODY", response.errorBody().code)
+            assertEquals(HttpStatusCode.UnsupportedMediaType, response.status)
+            assertEquals("UNSUPPORTED_MEDIA_TYPE", response.errorBody().code)
+            assertEquals("application/json", response.headers["Accept-Post"])
         }
 
     @Test

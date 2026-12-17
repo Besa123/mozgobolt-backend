@@ -71,12 +71,12 @@ private suspend fun awaitCollectorUntilRevokedOrExpired(
         return
     }
     while (collector.isActive) {
-        val collectorCompleted =
+        val hasCollectorCompleted =
             withTimeoutOrNull(recheckIntervalMillis) {
                 collector.join()
                 true
             } ?: false
-        if (collectorCompleted) return
+        if (hasCollectorCompleted) return
 
         if (revoked.get() || !isStillActive()) {
             collector.cancelAndJoin()

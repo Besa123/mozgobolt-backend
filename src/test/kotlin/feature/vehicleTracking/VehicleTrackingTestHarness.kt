@@ -22,8 +22,8 @@ import org.jetbrains.exposed.v1.core.statements.StatementType
 import org.jetbrains.exposed.v1.jdbc.selectAll
 import org.jetbrains.exposed.v1.jdbc.transactions.TransactionManager
 import java.time.Instant
-import javax.sql.DataSource
 import java.util.UUID
+import javax.sql.DataSource
 
 data class VehicleTrackingTestHarness(
     val locationRepository: VehicleLocationRepositoryI,

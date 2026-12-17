@@ -33,10 +33,10 @@ import org.jetbrains.exposed.v1.core.SortOrder
 import org.jetbrains.exposed.v1.core.eq
 import org.jetbrains.exposed.v1.jdbc.deleteWhere
 import org.jetbrains.exposed.v1.jdbc.insert
-import java.util.UUID
 import org.jetbrains.exposed.v1.jdbc.selectAll
 import java.sql.SQLException
 import java.time.Instant
+import java.util.UUID
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFails
@@ -227,7 +227,10 @@ class UserRelationshipRealDatabaseTest {
 
         assertNull(tx.transactional { membershipRepository.find(fixture.companyId, 1) })
         assertEquals(CompanyRole.ADMIN, tx.transactional { membershipRepository.find(fixture.companyId, 2)?.role })
-        assertEquals(listOf(2L), tx.transactional { favoriteRepository.findUserIdsFavoritingCompany(fixture.companyId) })
+        assertEquals(
+            listOf(2L),
+            tx.transactional { favoriteRepository.findUserIdsFavoritingCompany(fixture.companyId) },
+        )
         assertTrue(tx.transactional { favoriteRepository.findAllForUser(1) }.isEmpty())
 
         assertTrue(tx.transactional { deviceInstallationRepository.findAllForUser(1) }.isEmpty())

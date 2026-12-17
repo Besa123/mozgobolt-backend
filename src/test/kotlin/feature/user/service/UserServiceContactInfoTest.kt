@@ -246,8 +246,7 @@ class UserServiceContactInfoTest {
                         user.id,
                         UserContactInfoPatch(whatsappVisible = PatchField.Value(false)),
                         v2.version,
-                    )
-                    .fold(onSuccess = { it }, onError = { fail("$it") })
+                    ).fold(onSuccess = { it }, onError = { fail("$it") })
             assertNull(harness.service.findContactInfo(user.id)?.whatsappNumber)
 
             harness.service.updateContactInfo(

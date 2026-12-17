@@ -27,6 +27,10 @@ indent_size = 4
 
 ktlint_code_style = ktlint_official
 
+# Detekt's CascadingCallWrapping rule owns chain wrapping; ktlint's chain rule would
+# collapse "}.call()" onto the closing line and fight that rule.
+ktlint_standard_chain-method-continuation = disabled
+
 ktlint_standard_trailing-comma-on-call-site = enabled
 ktlint_standard_trailing-comma-on-declaration-site = enabled
 

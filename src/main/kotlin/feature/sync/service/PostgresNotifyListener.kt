@@ -30,6 +30,7 @@ import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.Duration.Companion.seconds
 
 private val logger = KotlinLogging.logger {}
+
 // Bound JDBC's blocking notification wait so application shutdown can join the listener promptly.
 private val POLL_TIMEOUT_MILLIS = 1.seconds.inWholeMilliseconds.toInt()
 private val INITIAL_RECONNECT_DELAY = 1.seconds

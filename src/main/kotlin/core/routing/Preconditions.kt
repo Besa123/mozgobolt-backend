@@ -47,8 +47,9 @@ fun parseIfMatchVersion(rawHeaderValues: List<String>?): IfMatchParseResult {
     if (rawHeaderValues == null || rawHeaderValues.all { it.isBlank() }) {
         return IfMatchParseResult.Missing
     }
-    val match = rawHeaderValues.singleOrNull()?.trim(' ', '\t')?.let(STRONG_VERSION_ETAG_REGEX::matchEntire)
-    val version = match?.groupValues?.get(1)?.toLongOrNull()
+    val trimmedValue = rawHeaderValues.singleOrNull()?.trim(' ', '\t')
+    val match = trimmedValue?.let(STRONG_VERSION_ETAG_REGEX::matchEntire)
+    val version = match?.run { groupValues[1].toLongOrNull() }
     return version?.let(IfMatchParseResult::Matched) ?: IfMatchParseResult.Invalid
 }
 
