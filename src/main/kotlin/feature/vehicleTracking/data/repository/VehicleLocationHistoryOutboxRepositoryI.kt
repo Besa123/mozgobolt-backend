@@ -5,6 +5,7 @@
 package com.mozgobolt.feature.vehicleTracking.data.repository
 
 import com.mozgobolt.core.database.PostgresDatabaseClock
+import com.mozgobolt.core.observability.currentCorrelationId
 import com.mozgobolt.feature.vehicleAssignment.data.database.VehicleAssignmentsTable
 import com.mozgobolt.feature.vehicleTracking.data.database.VehicleLocationHistoryOutboxTable
 import com.mozgobolt.feature.vehicleTracking.domain.PendingOutboxTimestamps
@@ -41,6 +42,7 @@ class VehicleLocationHistoryOutboxRepositoryI : VehicleLocationHistoryOutboxRepo
         if (updates.isEmpty()) return
 
         val databaseNow = currentDatabaseTime()
+        val correlationId = currentCorrelationId()?.value
         VehicleLocationHistoryOutboxTable.batchInsert(
             data = updates,
             ignore = true,
@@ -59,6 +61,7 @@ class VehicleLocationHistoryOutboxRepositoryI : VehicleLocationHistoryOutboxRepo
             this[VehicleLocationHistoryOutboxTable.cellId] = update.cellId.value
             this[VehicleLocationHistoryOutboxTable.idempotencyKey] = update.idempotencyKey.toString()
             this[VehicleLocationHistoryOutboxTable.createdAt] = databaseNow
+            this[VehicleLocationHistoryOutboxTable.correlationId] = correlationId
             this[VehicleLocationHistoryOutboxTable.attemptCount] = 0
             this[VehicleLocationHistoryOutboxTable.nextAttemptAt] = databaseNow
         }
@@ -83,6 +86,7 @@ class VehicleLocationHistoryOutboxRepositoryI : VehicleLocationHistoryOutboxRepo
                 VehicleLocationHistoryOutboxTable.locationSequence,
                 VehicleLocationHistoryOutboxTable.cellId,
                 VehicleLocationHistoryOutboxTable.idempotencyKey,
+                VehicleLocationHistoryOutboxTable.correlationId,
                 VehicleLocationHistoryOutboxTable.attemptCount,
             ).where {
                 (VehicleLocationHistoryOutboxTable.nextAttemptAt lessEq now) and
@@ -113,6 +117,7 @@ class VehicleLocationHistoryOutboxRepositoryI : VehicleLocationHistoryOutboxRepo
                             receivedAt = row[VehicleLocationHistoryOutboxTable.receivedAt],
                         ),
                     attemptCount = row[VehicleLocationHistoryOutboxTable.attemptCount],
+                    correlationId = row[VehicleLocationHistoryOutboxTable.correlationId],
                 )
             }
     }

@@ -24,6 +24,7 @@ data object UserEmailOutboxTable : LongIdTable("user_email_outbox") {
     val encryptedToken = text("encrypted_token")
     val expiresAt = timestamptz("expires_at")
     val createdAt = timestamptz("created_at")
+    val correlationId = varchar("correlation_id", 36).nullable()
     val attemptCount = integer("attempt_count").default(0)
     val nextAttemptAt = timestamptz("next_attempt_at")
     val leaseUntil = timestamptz("lease_until").nullable()

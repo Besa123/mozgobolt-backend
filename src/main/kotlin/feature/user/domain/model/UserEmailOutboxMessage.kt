@@ -21,6 +21,7 @@ data class UserEmailOutboxDelivery(
     val expiresAt: Instant,
     val leaseToken: String,
     val attemptCount: Int,
+    val correlationId: String? = null,
 )
 
 internal fun userEmailOutboxEncryptionContext(

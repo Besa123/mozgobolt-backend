@@ -1,0 +1,119 @@
+# Auth-journey SLI + multi-window multi-burn-rate alerting.
+#
+# The availability SLI is the good-event ratio over `mozgobolt_auth_journey_requests_total`:
+#   good = result="success" (any non-5xx), bad = result="error" (5xx).
+# The latency SLI is the histogram `mozgobolt_auth_journey_duration_seconds_bucket`, already
+# bucketed to product-definable thresholds in the application (MicrometerAuthJourneyMetrics).
+#
+# The SLO target is product-owned: set `auth_journey:slo_error_budget` (1 - availability SLO) in
+# exactly one place; every burn-rate threshold below derives from it. Do NOT copy a numeric target
+# from another service — derive it from this product's requirements.
+
+groups:
+  - name: auth-journey-slo
+    rules:
+      # TODO(product): replace 0.999 with the agreed auth-journey availability SLO.
+      - record: auth_journey:slo_error_budget
+        expr: 1 - 0.999
+
+      - record: auth_journey:error_ratio_rate5m
+        expr: |
+          sum(rate(mozgobolt_auth_journey_requests_total{result="error"}[5m]))
+            /
+          sum(rate(mozgobolt_auth_journey_requests_total[5m]))
+
+      - record: auth_journey:error_ratio_rate30m
+        expr: |
+          sum(rate(mozgobolt_auth_journey_requests_total{result="error"}[30m]))
+            /
+          sum(rate(mozgobolt_auth_journey_requests_total[30m]))
+
+      - record: auth_journey:error_ratio_rate1h
+        expr: |
+          sum(rate(mozgobolt_auth_journey_requests_total{result="error"}[1h]))
+            /
+          sum(rate(mozgobolt_auth_journey_requests_total[1h]))
+
+      - record: auth_journey:error_ratio_rate6h
+        expr: |
+          sum(rate(mozgobolt_auth_journey_requests_total{result="error"}[6h]))
+            /
+          sum(rate(mozgobolt_auth_journey_requests_total[6h]))
+
+      - record: auth_journey:error_ratio_rate3d
+        expr: |
+          sum(rate(mozgobolt_auth_journey_requests_total{result="error"}[3d]))
+            /
+          sum(rate(mozgobolt_auth_journey_requests_total[3d]))
+
+      # Latency tail for the dashboard; no alert until product fixes a latency SLO.
+      - record: auth_journey:request_duration_seconds:p99
+        expr: |
+          histogram_quantile(
+            0.99,
+            sum(rate(mozgobolt_auth_journey_duration_seconds_bucket[5m])) by (le)
+          )
+
+      # All-out failure: application unreachable or target missing.
+      # Multi-window SLO burn alerts below intentionally omit `for:` because the short confirmation
+      # window already provides sustainment without making detection severity-independent.
+      - alert: AuthJourneyServiceDown
+        expr: up{job="mozgobolt"} == 0 or absent(up{job="mozgobolt"})
+        labels:
+          severity: page
+        annotations:
+          summary: "Mozgobolt application scrape target is down"
+          description: |
+            Prometheus cannot scrape the mozgobolt target, indicating an outage or broken telemetry
+            path. Check container/service health and network reachability immediately.
+          runbook_url: "docs/postgres-ops-and-admin-checklist.md#auth-journey-service-down"
+
+      # Fast burn (~2% of a 30-day budget per hour, 1h / 5m @ 14.4x): page.
+      # Note: under very low traffic (< 1000 req/5m), a single 500 can trigger 14.4x; pair with
+      # synthetic probes or loosen the SLO window if noise occurs.
+      - alert: AuthJourneyErrorBudgetBurnFast
+        expr: |
+          auth_journey:error_ratio_rate1h > 14.4 * auth_journey:slo_error_budget
+          and
+          auth_journey:error_ratio_rate5m > 14.4 * auth_journey:slo_error_budget
+        labels:
+          severity: page
+        annotations:
+          summary: "Auth journey is burning ~2% of its monthly error budget per hour"
+          description: |
+            Both the 1h and 5m auth-journey error ratios exceed 14.4x the product SLO error budget
+            (current 5m ratio: {{ $value | humanizePercentage }}). Stop rollout / mitigate first,
+            then inspect recent deployments, Redis rate-limit health, and PostgreSQL errors.
+          runbook_url: "docs/postgres-ops-and-admin-checklist.md#auth-journey-error-budget-burn"
+
+      # Medium burn (~5% of a 30-day budget per 6 hours, 6h / 30m @ 6x): page.
+      - alert: AuthJourneyErrorBudgetBurnMedium
+        expr: |
+          auth_journey:error_ratio_rate6h > 6 * auth_journey:slo_error_budget
+          and
+          auth_journey:error_ratio_rate30m > 6 * auth_journey:slo_error_budget
+        labels:
+          severity: page
+        annotations:
+          summary: "Auth journey is burning ~5% of its monthly error budget per 6 hours"
+          description: |
+            Both the 6h and 30m auth-journey error ratios exceed 6x the product SLO error budget
+            (current 30m ratio: {{ $value | humanizePercentage }}). Investigate breadth-first by
+            endpoint/status and recent changes before budget exhaustion.
+          runbook_url: "docs/postgres-ops-and-admin-checklist.md#auth-journey-error-budget-burn"
+
+      # Slow burn (~10% of a 30-day budget per 3 days, 3d / 6h @ 1x): ticket, not page.
+      - alert: AuthJourneyErrorBudgetBurnSlow
+        expr: |
+          auth_journey:error_ratio_rate3d > auth_journey:slo_error_budget
+          and
+          auth_journey:error_ratio_rate6h > auth_journey:slo_error_budget
+        labels:
+          severity: ticket
+        annotations:
+          summary: "Auth journey is burning ~10% of its monthly error budget per 3 days"
+          description: |
+            Both the 3d and 6h auth-journey error ratios exceed the allowed SLO error budget
+            (current 6h ratio: {{ $value | humanizePercentage }}). Schedule investigation during
+            business hours to prevent monthly error budget exhaustion.
+          runbook_url: "docs/postgres-ops-and-admin-checklist.md#auth-journey-error-budget-burn"

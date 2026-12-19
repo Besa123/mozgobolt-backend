@@ -74,6 +74,23 @@ application source code and Flyway migrations.
   - Continuous WAL archiving (`archive_mode = on` / managed PITR) with retention `>= 14–30 days`.
   - Schedule automated monthly restore-and-query drills against an isolated instance; verify RTO/RPO
     once product targets are defined.
+  - **Product-owned targets:** the RPO (seconds) and restore-drill cadence (seconds) are scalars in
+    `monitoring/rules/backup_recovery.yml` (`database:rpo_seconds`,
+    `database:restore_drill_interval_seconds`). Derive them from business requirements; never copy a
+    numeric default from another project.
+- **Data-safety gauges (application-emitted):**
+  - `mozgobolt_database_wal_archive_lag_seconds` — age of the last successful WAL archive, sampled by
+    `DatabaseRecoveryHealthCollector` from `pg_stat_archiver.last_archived_time` every 60s (`-1` when
+    `archive_mode = off`). Page when it approaches the RPO.
+  - `mozgobolt_database_wal_last_failure_age_seconds` — age of the last WAL-archiver failure; page when
+    a failure is recent.
+  - The collector runs against the primary; the runtime role needs `SELECT` on `pg_stat_archiver`
+    (public by default).
+- **Backup/restore-drill metric contract (infra-exported, `(B)` ops control):**
+  - The backup tool (pgBackRest / WAL-G) must export `mozgobolt_backup_last_success_age_seconds`, and
+    the restore-drill job must export `mozgobolt_restore_drill_last_success_age_seconds` (e.g. via a
+    Prometheus textfile/Node exporter sidecar). The alerts in `monitoring/rules/backup_recovery.yml`
+    page on RPO breach and ticket on a stale restore drill — never on "a backup job ran" alone.
 - **Extensions & Telemetry:**
   - Enable `pg_stat_statements` and `auto_explain` (in staging / sampled in prod with
     `auto_explain.log_min_duration = '500ms'`, `log_analyze = off` in prod unless investigating).

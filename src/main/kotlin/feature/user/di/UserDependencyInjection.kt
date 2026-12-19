@@ -8,6 +8,7 @@ import com.mozgobolt.core.database.TransactionalRunner
 import com.mozgobolt.core.domain.email.EmailService
 import com.mozgobolt.core.domain.security.AccessTokenSessionValidator
 import com.mozgobolt.core.modules.AppConfig
+import com.mozgobolt.core.modules.metrics.PrometheusMetrics
 import com.mozgobolt.core.modules.parsedEmailOutboxPreviousKeys
 import com.mozgobolt.core.utility.ApplicationBackgroundScope
 import com.mozgobolt.feature.company.domain.CompanyMembershipRepository
@@ -15,14 +16,18 @@ import com.mozgobolt.feature.sync.domain.SyncService
 import com.mozgobolt.feature.user.data.repository.UserEmailOutboxRepositoryI
 import com.mozgobolt.feature.user.data.repository.UserRepositoryI
 import com.mozgobolt.feature.user.data.security.UserEmailTokenCipherI
+import com.mozgobolt.feature.user.domain.AuthJourneyMetrics
 import com.mozgobolt.feature.user.domain.EmailTokenCipher
+import com.mozgobolt.feature.user.domain.NoOpAuthJourneyMetrics
 import com.mozgobolt.feature.user.domain.PreparedAccountOperations
 import com.mozgobolt.feature.user.domain.UserEmailOutboxRepository
 import com.mozgobolt.feature.user.domain.UserRepository
 import com.mozgobolt.feature.user.domain.UserService
 import com.mozgobolt.feature.user.domain.UserSessionService
+import com.mozgobolt.feature.user.routing.AuthJourneyMetricsPlugin
 import com.mozgobolt.feature.user.service.AccessTokenSessionValidatorI
 import com.mozgobolt.feature.user.service.AccountDeletionSyncChangePlannerI
+import com.mozgobolt.feature.user.service.MicrometerAuthJourneyMetrics
 import com.mozgobolt.feature.user.service.PreparedAccountOperationsI
 import com.mozgobolt.feature.user.service.SessionRevocationBus
 import com.mozgobolt.feature.user.service.UserEmailOutboxWorker
@@ -34,6 +39,7 @@ import com.mozgobolt.feature.vehicleAssignment.domain.VehicleAssignmentRepositor
 import com.mozgobolt.feature.vehicleAssignment.domain.VehicleAssignmentSessionTerminator
 import io.github.oshai.kotlinlogging.KotlinLogging
 import io.ktor.server.application.Application
+import io.ktor.server.application.install
 import io.ktor.server.plugins.di.DependencyRegistry
 import io.ktor.server.plugins.di.dependencies
 import kotlinx.coroutines.launch
@@ -47,6 +53,17 @@ fun Application.configureAuthDependencyInjection() {
         registerSessionValidatorDependencies()
         registerEmailCipherDependency(env = env)
         registerAccountOutboxDependencies()
+        provide<AuthJourneyMetrics> {
+            resolve<PrometheusMetrics>().registry?.let(::MicrometerAuthJourneyMetrics) ?: NoOpAuthJourneyMetrics
+        }
+    }
+}
+
+/** Installs the application-level auth-journey SLI recorder. */
+fun Application.configureAuthJourneyMetrics() {
+    val metrics: AuthJourneyMetrics by dependencies
+    install(AuthJourneyMetricsPlugin) {
+        this.metrics = metrics
     }
 }
 

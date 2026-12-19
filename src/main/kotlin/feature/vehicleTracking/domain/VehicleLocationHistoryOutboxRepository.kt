@@ -71,4 +71,6 @@ data class VehicleLocationHistoryOutboxPoint(
     val update: VehicleLocationUpdate,
     /** How many attempts have already failed for this point. */
     val attemptCount: Int,
+    /** Correlation ID of the telemetry request that staged this point, when known. */
+    val correlationId: String? = null,
 )

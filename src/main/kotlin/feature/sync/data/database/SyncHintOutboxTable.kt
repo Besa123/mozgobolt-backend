@@ -30,6 +30,7 @@ data object SyncHintOutboxTable : LongIdTable("sync_hint_outbox") {
             )
     val target = enumerationByName<SyncHintDeliveryTarget>("target", 10)
     val createdAt = timestamptz("created_at")
+    val correlationId = varchar("correlation_id", 36).nullable()
     val attemptCount = integer("attempt_count").default(0)
     val nextAttemptAt = timestamptz("next_attempt_at")
     val leaseUntil = timestamptz("lease_until").nullable()

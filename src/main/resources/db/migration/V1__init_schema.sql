@@ -99,6 +99,7 @@ CREATE TABLE IF NOT EXISTS user_email_outbox (
     user_id BIGINT NOT NULL,
     expires_at TIMESTAMPTZ NOT NULL,
     created_at TIMESTAMPTZ NOT NULL,
+    correlation_id TEXT COLLATE "C" NULL,
     next_attempt_at TIMESTAMPTZ NOT NULL,
     lease_until TIMESTAMPTZ NULL,
     failed_at TIMESTAMPTZ NULL,
@@ -115,6 +116,14 @@ CREATE TABLE IF NOT EXISTS user_email_outbox (
     CONSTRAINT user_email_outbox_attempt_count_nonnegative_check CHECK (attempt_count >= 0),
     CONSTRAINT user_email_outbox_email_type_length_check CHECK (char_length(email_type) <= 20),
     CONSTRAINT user_email_outbox_token_hash_length_check CHECK (char_length(token_hash) <= 64),
+    CONSTRAINT user_email_outbox_correlation_id_length_check
+        CHECK (
+            correlation_id IS NULL OR (
+                char_length(correlation_id) <= 36
+                AND btrim(correlation_id) <> ''
+                AND correlation_id !~ '[[:cntrl:]]'
+            )
+        ),
     CONSTRAINT user_email_outbox_lease_token_length_check CHECK (char_length(lease_token) <= 36),
     CONSTRAINT user_email_outbox_last_failure_type_length_check CHECK (char_length(last_failure_type) <= 100)
 );
@@ -295,6 +304,7 @@ CREATE TABLE IF NOT EXISTS vehicle_location_history_outbox (
     received_at TIMESTAMPTZ NOT NULL,
     location_sequence BIGINT NOT NULL,
     created_at TIMESTAMPTZ NOT NULL,
+    correlation_id TEXT COLLATE "C" NULL,
     next_attempt_at TIMESTAMPTZ NOT NULL,
     failed_at TIMESTAMPTZ NULL,
     attempt_count INT DEFAULT 0 NOT NULL,
@@ -322,6 +332,14 @@ CREATE TABLE IF NOT EXISTS vehicle_location_history_outbox (
     CONSTRAINT vehicle_location_history_outbox_attempt_count_nonnegative_check CHECK (attempt_count >= 0),
     CONSTRAINT vehicle_location_history_outbox_cell_id_length_check CHECK (char_length(cell_id) <= 16),
     CONSTRAINT vehicle_location_history_outbox_idempotency_key_length_check CHECK (char_length(idempotency_key) <= 36),
+    CONSTRAINT vehicle_location_history_outbox_correlation_id_length_check
+        CHECK (
+            correlation_id IS NULL OR (
+                char_length(correlation_id) <= 36
+                AND btrim(correlation_id) <> ''
+                AND correlation_id !~ '[[:cntrl:]]'
+            )
+        ),
     CONSTRAINT vehicle_location_history_outbox_last_failure_type_length_check
         CHECK (char_length(last_failure_type) <= 100)
 );
@@ -448,6 +466,7 @@ CREATE TABLE IF NOT EXISTS sync_hint_outbox (
     user_id BIGINT NOT NULL,
     event_id BIGINT NOT NULL,
     created_at TIMESTAMPTZ NOT NULL,
+    correlation_id TEXT COLLATE "C" NULL,
     next_attempt_at TIMESTAMPTZ NOT NULL,
     lease_until TIMESTAMPTZ NULL,
     failed_at TIMESTAMPTZ NULL,
@@ -463,6 +482,14 @@ CREATE TABLE IF NOT EXISTS sync_hint_outbox (
     CONSTRAINT sync_hint_outbox_target_check CHECK ("target" IN ('FCM', 'PUBNUB')),
     CONSTRAINT sync_hint_outbox_attempt_count_nonnegative_check CHECK (attempt_count >= 0),
     CONSTRAINT sync_hint_outbox_target_length_check CHECK (char_length("target") <= 10),
+    CONSTRAINT sync_hint_outbox_correlation_id_length_check
+        CHECK (
+            correlation_id IS NULL OR (
+                char_length(correlation_id) <= 36
+                AND btrim(correlation_id) <> ''
+                AND correlation_id !~ '[[:cntrl:]]'
+            )
+        ),
     CONSTRAINT sync_hint_outbox_lease_token_length_check CHECK (char_length(lease_token) <= 36),
     CONSTRAINT sync_hint_outbox_last_failure_type_length_check CHECK (char_length(last_failure_type) <= 100)
 );

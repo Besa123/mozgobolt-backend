@@ -1,0 +1,135 @@
+rule_files:
+  - /etc/prometheus/rules/backup_recovery.yml
+
+evaluation_interval: 1m
+
+tests:
+  # Single isolated WAL archiver failure MUST fire (previously broken by for: 5m + age < 300s)
+  # and clear once the failure ages past 600s.
+  - name: wal_archiver_single_failure_fires_and_clears
+    interval: 1m
+    input_series:
+      - series: 'mozgobolt_database_wal_last_failure_age_seconds{version="v1"}'
+        values: '-1 -1 30+60x12'
+      - series: 'mozgobolt_backup_last_success_age_seconds'
+        values: '3600x15'
+    alert_rule_test:
+      - eval_time: 1m
+        alertname: WalArchiverFailedRecently
+        exp_alerts: []
+      - eval_time: 2m
+        alertname: WalArchiverFailedRecently
+        exp_alerts:
+          - exp_labels:
+              severity: page
+            exp_annotations:
+              summary: "WAL archiver recorded a failure within the last 10 minutes"
+              description: |
+                pg_stat_archiver reported a failure 30s ago. Check archive_command exit logs,
+                object-storage credentials, and disk space before unarchived WAL approaches RPO.
+              runbook_url: "docs/postgres-ops-and-admin-checklist.md#backups-pitr--observability"
+      - eval_time: 12m
+        alertname: WalArchiverFailedRecently
+        exp_alerts: []
+
+  # WAL archive lag > 0.75 * 900s (675s) for 2m fires ONCE even across two rolling-deploy versions;
+  # archiving-off sentinel (-1) stays silent.
+  - name: wal_archive_lag_deduplicates_versions_and_ignores_sentinel
+    interval: 1m
+    input_series:
+      - series: 'mozgobolt_database_wal_archive_lag_seconds{version="v1"}'
+        values: '700x5'
+      - series: 'mozgobolt_database_wal_archive_lag_seconds{version="v2"}'
+        values: '700x5'
+      - series: 'mozgobolt_backup_last_success_age_seconds'
+        values: '3600x5'
+    alert_rule_test:
+      - eval_time: 1m
+        alertname: WalArchiveLagNearRpo
+        exp_alerts: []
+      - eval_time: 3m
+        alertname: WalArchiveLagNearRpo
+        exp_alerts:
+          - exp_labels:
+              severity: page
+            exp_annotations:
+              summary: "WAL archiving has stalled: archive lag is approaching the declared RPO"
+              description: |
+                The last successful WAL archive is 700s old, within 25% of the RPO; an
+                unarchived WAL is data that would be lost if the primary failed now.
+              runbook_url: "docs/postgres-ops-and-admin-checklist.md#backups-pitr--observability"
+
+  - name: wal_archive_lag_ignores_archiving_off_sentinel
+    interval: 1m
+    input_series:
+      - series: 'mozgobolt_database_wal_archive_lag_seconds{version="v1"}'
+        values: '-1x10'
+      - series: 'mozgobolt_backup_last_success_age_seconds'
+        values: '3600x10'
+    alert_rule_test:
+      - eval_time: 5m
+        alertname: WalArchiveLagNearRpo
+        exp_alerts: []
+
+  # Base backup age is compared to database:backup_max_age_seconds (86400s), NOT rpo_seconds (900s).
+  - name: backup_freshness_uses_backup_max_age_not_rpo
+    interval: 1m
+    input_series:
+      - series: 'mozgobolt_backup_last_success_age_seconds'
+        values: '3600x20 90000x20'
+    alert_rule_test:
+      - eval_time: 18m
+        alertname: BackupFreshnessBreach
+        exp_alerts: []
+      - eval_time: 36m
+        alertname: BackupFreshnessBreach
+        exp_alerts:
+          - exp_labels:
+              severity: page
+            exp_annotations:
+              summary: "Last base backup age exceeds the maximum allowed interval"
+              description: |
+                The most recent successful base backup is 90000s old, exceeding
+                database:backup_max_age_seconds. Verify the scheduled backup job immediately.
+              runbook_url: "docs/postgres-ops-and-admin-checklist.md#backups-pitr--observability"
+
+  # Missing backup freshness metric triggers BackupMetricsMissing ticket alert.
+  - name: backup_metrics_missing_fires_ticket
+    interval: 1m
+    input_series: []
+    alert_rule_test:
+      - eval_time: 16m
+        alertname: BackupMetricsMissing
+        exp_alerts:
+          - exp_labels:
+              severity: ticket
+            exp_annotations:
+              summary: "Backup freshness metric is missing from Prometheus"
+              description: |
+                No mozgobolt_backup_last_success_age_seconds series is being scraped. Ensure the backup
+                tool exporter (pgBackRest / WAL-G textfile collector) is running and scraped.
+              runbook_url: "docs/postgres-ops-and-admin-checklist.md#backups-pitr--observability"
+
+  # Stale restore drill > 604800s for 24h triggers ticket alert.
+  - name: restore_drill_stale_fires_ticket
+    interval: 1m
+    input_series:
+      - series: 'mozgobolt_restore_drill_last_success_age_seconds'
+        values: '700000x1600'
+      - series: 'mozgobolt_backup_last_success_age_seconds'
+        values: '3600x1600'
+    alert_rule_test:
+      - eval_time: 23h
+        alertname: RestoreDrillStale
+        exp_alerts: []
+      - eval_time: 25h
+        alertname: RestoreDrillStale
+        exp_alerts:
+          - exp_labels:
+              severity: ticket
+            exp_annotations:
+              summary: "No successful restore drill within the required interval"
+              description: |
+                A backup is only as good as its last proven restore. The most recent successful restore
+                drill is 700000s old.
+              runbook_url: "docs/postgres-ops-and-admin-checklist.md#backups-pitr--observability"

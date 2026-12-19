@@ -5,6 +5,7 @@
 package com.mozgobolt.feature.sync.data.repository
 
 import com.mozgobolt.core.database.PostgresDatabaseClock
+import com.mozgobolt.core.observability.currentCorrelationId
 import com.mozgobolt.feature.sync.data.database.SyncHintOutboxTable
 import com.mozgobolt.feature.sync.domain.SyncHintOutboxRepository
 import com.mozgobolt.feature.sync.domain.model.SyncEvent
@@ -60,6 +61,7 @@ class SyncHintOutboxRepositoryI : SyncHintOutboxRepository {
 
         if (writes.isEmpty()) return
 
+        val correlationId = currentCorrelationId()?.value
         val databaseNow = currentDatabaseTime()
         writes.chunked(OUTBOX_ENQUEUE_BATCH_SIZE).forEach { batch ->
             SyncHintOutboxTable.batchInsert(
@@ -71,6 +73,7 @@ class SyncHintOutboxRepositoryI : SyncHintOutboxRepository {
                 this[SyncHintOutboxTable.eventId] = write.eventId
                 this[SyncHintOutboxTable.target] = write.target
                 this[SyncHintOutboxTable.createdAt] = databaseNow
+                this[SyncHintOutboxTable.correlationId] = correlationId
                 this[SyncHintOutboxTable.attemptCount] = 0
                 this[SyncHintOutboxTable.nextAttemptAt] = databaseNow
             }
@@ -94,6 +97,7 @@ class SyncHintOutboxRepositoryI : SyncHintOutboxRepository {
                     SyncHintOutboxTable.userId,
                     SyncHintOutboxTable.eventId,
                     SyncHintOutboxTable.target,
+                    SyncHintOutboxTable.correlationId,
                     SyncHintOutboxTable.attemptCount,
                 ).where {
                     SyncHintOutboxTable.failedAt.isNull() and
@@ -129,6 +133,7 @@ class SyncHintOutboxRepositoryI : SyncHintOutboxRepository {
                 target = row[SyncHintOutboxTable.target],
                 leaseToken = leaseToken,
                 attemptCount = row[SyncHintOutboxTable.attemptCount] + 1,
+                correlationId = row[SyncHintOutboxTable.correlationId],
             )
         }
     }

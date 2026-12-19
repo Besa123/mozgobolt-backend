@@ -7,6 +7,8 @@ package com.mozgobolt.feature.user.service
 import com.mozgobolt.core.data.email.PermanentEmailDeliveryException
 import com.mozgobolt.core.database.TransactionalRunner
 import com.mozgobolt.core.domain.email.EmailService
+import com.mozgobolt.core.observability.CorrelationId
+import com.mozgobolt.core.observability.withCorrelationIdMdc
 import com.mozgobolt.core.resilience.outboxRetryDelayMillis
 import com.mozgobolt.core.utility.ApplicationBackgroundScope
 import com.mozgobolt.core.utility.functions.runSuspendCatching
@@ -95,7 +97,23 @@ class UserEmailOutboxWorker(
         }
     }
 
-    private suspend fun deliver(delivery: UserEmailOutboxDelivery) {
+    private suspend fun deliver(delivery: UserEmailOutboxDelivery) =
+        withCorrelationIdMdc(parseCorrelationIdOrWarn(delivery.id, delivery.correlationId)) {
+            deliverAttempt(delivery)
+        }
+
+    private fun parseCorrelationIdOrWarn(
+        deliveryId: Long,
+        raw: String?,
+    ): CorrelationId? {
+        if (raw == null) return null
+        return CorrelationId.parseOrNull(raw) ?: run {
+            logger.warn { "Ignoring invalid correlation_id on user_email_outbox id=$deliveryId" }
+            null
+        }
+    }
+
+    private suspend fun deliverAttempt(delivery: UserEmailOutboxDelivery) {
         if (!isLeaseCurrent(delivery)) return
         val token = decryptTokenOrNull(delivery) ?: return
         val failure = runSuspendCatching { sendEmail(delivery, token) }.errorOrNull()

@@ -27,6 +27,18 @@ application {
     mainClass = "com.mozgobolt.MainKt"
 }
 
+// Stamp the resolved project version into the runtime resource read by AppVersion (the Prometheus
+// `version` common tag). The JAR manifest `Implementation-Version` is not available under the
+// `application` plugin's `run` task, so a filtered resource is used instead. The version is captured
+// at configuration time so the filter closure is serializable under the configuration cache.
+tasks.processResources {
+    val buildVersion = project.version.toString()
+    inputs.property("version", buildVersion)
+    filesMatching("build-info.properties") {
+        filter { line -> line.replace("@version@", buildVersion) }
+    }
+}
+
 kotlin {
     jvmToolchain(21)
 }

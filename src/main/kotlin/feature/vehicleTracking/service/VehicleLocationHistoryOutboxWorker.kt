@@ -6,6 +6,8 @@ package com.mozgobolt.feature.vehicleTracking.service
 
 import com.mozgobolt.core.database.TransactionSavepointFailure
 import com.mozgobolt.core.database.TransactionalRunner
+import com.mozgobolt.core.observability.CorrelationId
+import com.mozgobolt.core.observability.withCorrelationIdMdc
 import com.mozgobolt.core.resilience.outboxRetryDelayMillis
 import com.mozgobolt.core.utility.ApplicationBackgroundScope
 import com.mozgobolt.core.utility.functions.runSuspendCatching
@@ -199,11 +201,7 @@ class VehicleLocationHistoryOutboxWorker(
                     }
 
                     failure.isPermanentRowFailure() -> {
-                        val failedPoint = points.single()
-                        check(outbox.markFailed(failedPoint.id, databaseNow, failureType)) {
-                            "Claimed history outbox point changed before it was marked failed"
-                        }
-                        FlushSummary(failedPoints = 1)
+                        markSinglePointFailed(points.single(), databaseNow, failureType)
                     }
 
                     else -> {
@@ -236,6 +234,23 @@ class VehicleLocationHistoryOutboxWorker(
         )
     }
 
+    private suspend fun markSinglePointFailed(
+        failedPoint: VehicleLocationHistoryOutboxPoint,
+        databaseNow: Instant,
+        failureType: String,
+    ): FlushSummary {
+        withCorrelationIdMdc(CorrelationId.parseOrNull(failedPoint.correlationId)) {
+            check(outbox.markFailed(failedPoint.id, databaseNow, failureType)) {
+                "Claimed history outbox point changed before it was marked failed"
+            }
+            logger.warn {
+                "Marked vehicle_location_history_outbox id=${failedPoint.id} permanently failed " +
+                    "(failureType=$failureType)"
+            }
+        }
+        return FlushSummary(failedPoints = 1)
+    }
+
     private fun recordResult(result: FlushResult) {
         metrics.recordHistoryBatchFlush(
             persistedPoints = result.summary.persistedPoints,
@@ -263,22 +278,6 @@ class VehicleLocationHistoryOutboxWorker(
                 }
         }
     }
-
-    private fun utcIsoWeekStart(instant: Instant): Instant =
-        instant
-            .atZone(ZoneOffset.UTC)
-            .toLocalDate()
-            .with(TemporalAdjusters.previousOrSame(DayOfWeek.MONDAY))
-            .atStartOfDay(ZoneOffset.UTC)
-            .toInstant()
-
-    private fun Throwable.isMissingPartitionFailure(): Boolean =
-        generateSequence(this) { it.cause }
-            .filterIsInstance<SQLException>()
-            .any { sqlException ->
-                sqlException.sqlState == PG_CHECK_VIOLATION_SQL_STATE &&
-                    sqlException.message?.contains(MISSING_PARTITION_ERROR_FRAGMENT, ignoreCase = true) == true
-            }
 
     private suspend fun sampleOutboxLagIfDue() {
         val lastSample = lastLagSampleAt
@@ -311,12 +310,28 @@ class VehicleLocationHistoryOutboxWorker(
             eventTimeLagSeconds = eventTimeLagSeconds,
         )
     }
-
-    private fun Throwable.isPermanentRowFailure(): Boolean =
-        !isMissingPartitionFailure() &&
-            generateSequence(this) { it.cause }
-                .filterIsInstance<SQLException>()
-                .any { sqlException ->
-                    sqlException.sqlState?.startsWith("22") == true || sqlException.sqlState?.startsWith("23") == true
-                }
 }
+
+private fun utcIsoWeekStart(instant: Instant): Instant =
+    instant
+        .atZone(ZoneOffset.UTC)
+        .toLocalDate()
+        .with(TemporalAdjusters.previousOrSame(DayOfWeek.MONDAY))
+        .atStartOfDay(ZoneOffset.UTC)
+        .toInstant()
+
+private fun Throwable.isMissingPartitionFailure(): Boolean =
+    generateSequence(this) { it.cause }
+        .filterIsInstance<SQLException>()
+        .any { sqlException ->
+            sqlException.sqlState == PG_CHECK_VIOLATION_SQL_STATE &&
+                sqlException.message?.contains(MISSING_PARTITION_ERROR_FRAGMENT, ignoreCase = true) == true
+        }
+
+private fun Throwable.isPermanentRowFailure(): Boolean =
+    !isMissingPartitionFailure() &&
+        generateSequence(this) { it.cause }
+            .filterIsInstance<SQLException>()
+            .any { sqlException ->
+                sqlException.sqlState?.startsWith("22") == true || sqlException.sqlState?.startsWith("23") == true
+            }

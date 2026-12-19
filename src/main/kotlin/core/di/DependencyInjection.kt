@@ -54,6 +54,10 @@ import com.mozgobolt.core.modules.RuntimeExecutionDispatchers
 import com.mozgobolt.core.modules.createDispatchers
 import com.mozgobolt.core.modules.metrics.PrometheusMetrics
 import com.mozgobolt.core.modules.validateForEnvironment
+import com.mozgobolt.core.observability.DatabaseRecoveryHealthCollector
+import com.mozgobolt.core.observability.DatabaseRecoveryMetrics
+import com.mozgobolt.core.observability.MicrometerDatabaseRecoveryMetrics
+import com.mozgobolt.core.observability.NoOpDatabaseRecoveryMetrics
 import com.mozgobolt.core.resilience.ExternalServiceResiliencePolicies
 import com.mozgobolt.core.utility.ApplicationBackgroundScope
 import com.mozgobolt.feature.company.di.configureCompanyDependencyInjection
@@ -115,6 +119,18 @@ fun Application.configureDependencyInjection() {
         provide<ApplicationBackgroundScope> { backgroundScope }
         provide<PrometheusMetrics> { prometheusMetrics }
         provide<ExternalServiceResiliencePolicies> { resiliencePolicies }
+        provide<DatabaseRecoveryMetrics> {
+            resolve<PrometheusMetrics>().registry?.let(::MicrometerDatabaseRecoveryMetrics)
+                ?: NoOpDatabaseRecoveryMetrics
+        }
+        provide<DatabaseRecoveryHealthCollector> {
+            DatabaseRecoveryHealthCollector(
+                dataSource = resolve<DataSource>(),
+                metrics = resolve<DatabaseRecoveryMetrics>(),
+                backgroundScope = resolve<ApplicationBackgroundScope>(),
+                databaseDispatcher = runtimeDispatchers.database,
+            )
+        }
 
         provide<ImageSanitizer> { JavaImageSanitizer(appConfig.media, runtimeDispatchers.imageProcessing) }
 

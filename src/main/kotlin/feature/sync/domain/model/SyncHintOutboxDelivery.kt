@@ -11,4 +11,5 @@ data class SyncHintOutboxDelivery(
     val target: SyncHintDeliveryTarget,
     val leaseToken: String,
     val attemptCount: Int,
+    val correlationId: String? = null,
 )

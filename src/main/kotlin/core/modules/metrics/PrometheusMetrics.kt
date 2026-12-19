@@ -4,6 +4,7 @@
 
 package com.mozgobolt.core.modules.metrics
 
+import com.mozgobolt.core.observability.AppVersion
 import io.micrometer.prometheusmetrics.PrometheusConfig
 import io.micrometer.prometheusmetrics.PrometheusMeterRegistry
 
@@ -14,7 +15,9 @@ class PrometheusMetrics(
     /** The registry to scrape when metrics are enabled; `null` otherwise. */
     val registry: PrometheusMeterRegistry? =
         if (enabled) {
-            PrometheusMeterRegistry(PrometheusConfig.DEFAULT)
+            PrometheusMeterRegistry(PrometheusConfig.DEFAULT).apply {
+                config().commonTags("version", AppVersion.current)
+            }
         } else {
             null
         }

@@ -1,0 +1,93 @@
+# Backup / WAL-freshness + restore-drill alerting (data-safety / RPO side).
+#
+# Metric contract (see docs/postgres-ops-and-admin-checklist.md, "Backups, PITR & Observability"):
+#   * mozgobolt_database_wal_archive_lag_seconds      — emitted by the application's
+#     DatabaseRecoveryHealthCollector from pg_stat_archiver.last_archived_time (-1 = archiving off).
+#   * mozgobolt_database_wal_last_failure_age_seconds — same source, pg_stat_archiver.last_failed_time.
+#   * mozgobolt_backup_last_success_age_seconds       — exported by the deployment's backup tool
+#     (pgBackRest / WAL-G) via Prometheus textfile/Node exporter.
+#   * mozgobolt_restore_drill_last_success_age_seconds — exported by the restore-drill job.
+#
+# RPO / restore-drill cadence are product-owned: set the two scalars below in one place each.
+
+groups:
+  - name: backup-recovery
+    rules:
+      # TODO(product): replace with the agreed RPO (seconds). Placeholder: 15 minutes.
+      - record: database:rpo_seconds
+        expr: 900
+
+      # TODO(product): replace with the agreed max base-backup age (seconds). Placeholder: 24 hours.
+      # Distinct from RPO: WAL archiving bounds continuous RPO, base backups bound restore baseline.
+      - record: database:backup_max_age_seconds
+        expr: 86400
+
+      # TODO(product): replace with the agreed restore-drill cadence (seconds). Placeholder: 7 days.
+      - record: database:restore_drill_interval_seconds
+        expr: 604800
+
+      # Aggregate across replicas/versions with max() so rolling deploys do not emit duplicate pages.
+      - alert: WalArchiveLagNearRpo
+        expr: |
+          max(mozgobolt_database_wal_archive_lag_seconds) >= 0
+          and max(mozgobolt_database_wal_archive_lag_seconds) > 0.75 * database:rpo_seconds
+        for: 2m
+        labels:
+          severity: page
+        annotations:
+          summary: "WAL archiving has stalled: archive lag is approaching the declared RPO"
+          description: |
+            The last successful WAL archive is {{ $value }}s old, within 25% of the RPO; an
+            unarchived WAL is data that would be lost if the primary failed now.
+          runbook_url: "docs/postgres-ops-and-admin-checklist.md#backups-pitr--observability"
+
+      # Window (600s) exceeds the collector's 60s cadence with no 5m `for:` hold, so even a single
+      # isolated failure is surfaced before the age ages past the threshold.
+      - alert: WalArchiverFailedRecently
+        expr: |
+          max(mozgobolt_database_wal_last_failure_age_seconds) >= 0
+          and max(mozgobolt_database_wal_last_failure_age_seconds) < 600
+        labels:
+          severity: page
+        annotations:
+          summary: "WAL archiver recorded a failure within the last 10 minutes"
+          description: |
+            pg_stat_archiver reported a failure {{ $value }}s ago. Check archive_command exit logs,
+            object-storage credentials, and disk space before unarchived WAL approaches RPO.
+          runbook_url: "docs/postgres-ops-and-admin-checklist.md#backups-pitr--observability"
+
+      - alert: BackupFreshnessBreach
+        expr: max(mozgobolt_backup_last_success_age_seconds) > database:backup_max_age_seconds
+        for: 15m
+        labels:
+          severity: page
+        annotations:
+          summary: "Last base backup age exceeds the maximum allowed interval"
+          description: |
+            The most recent successful base backup is {{ $value }}s old, exceeding
+            database:backup_max_age_seconds. Verify the scheduled backup job immediately.
+          runbook_url: "docs/postgres-ops-and-admin-checklist.md#backups-pitr--observability"
+
+      - alert: BackupMetricsMissing
+        expr: absent(mozgobolt_backup_last_success_age_seconds)
+        for: 15m
+        labels:
+          severity: ticket
+        annotations:
+          summary: "Backup freshness metric is missing from Prometheus"
+          description: |
+            No mozgobolt_backup_last_success_age_seconds series is being scraped. Ensure the backup
+            tool exporter (pgBackRest / WAL-G textfile collector) is running and scraped.
+          runbook_url: "docs/postgres-ops-and-admin-checklist.md#backups-pitr--observability"
+
+      - alert: RestoreDrillStale
+        expr: max(mozgobolt_restore_drill_last_success_age_seconds) > database:restore_drill_interval_seconds
+        for: 24h
+        labels:
+          severity: ticket
+        annotations:
+          summary: "No successful restore drill within the required interval"
+          description: |
+            A backup is only as good as its last proven restore. The most recent successful restore
+            drill is {{ $value }}s old.
+          runbook_url: "docs/postgres-ops-and-admin-checklist.md#backups-pitr--observability"

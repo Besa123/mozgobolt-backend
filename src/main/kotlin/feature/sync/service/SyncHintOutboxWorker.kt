@@ -5,6 +5,8 @@
 package com.mozgobolt.feature.sync.service
 
 import com.mozgobolt.core.database.TransactionalRunner
+import com.mozgobolt.core.observability.CorrelationId
+import com.mozgobolt.core.observability.withCorrelationIdMdc
 import com.mozgobolt.core.resilience.outboxRetryDelayMillis
 import com.mozgobolt.core.utility.ApplicationBackgroundScope
 import com.mozgobolt.core.utility.functions.runSuspendCatching
@@ -123,7 +125,23 @@ class SyncHintOutboxWorker(
         return deliveries.size
     }
 
-    private suspend fun deliver(delivery: SyncHintOutboxDelivery) {
+    private suspend fun deliver(delivery: SyncHintOutboxDelivery) =
+        withCorrelationIdMdc(parseCorrelationIdOrWarn(delivery.id, delivery.correlationId)) {
+            deliverAttempt(delivery)
+        }
+
+    private fun parseCorrelationIdOrWarn(
+        deliveryId: Long,
+        raw: String?,
+    ): CorrelationId? {
+        if (raw == null) return null
+        return CorrelationId.parseOrNull(raw) ?: run {
+            logger.warn { "Ignoring invalid correlation_id on sync_hint_outbox id=$deliveryId" }
+            null
+        }
+    }
+
+    private suspend fun deliverAttempt(delivery: SyncHintOutboxDelivery) {
         val transport =
             transportsByTarget[delivery.target]
                 ?: run {

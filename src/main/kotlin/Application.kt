@@ -5,12 +5,14 @@
 package com.mozgobolt
 
 import com.mozgobolt.core.database.DatabaseFactory.runFlywayMigration
+import com.mozgobolt.core.di.configureDatabaseRecoveryHealthCollector
 import com.mozgobolt.core.di.configureDependencyInjection
 import com.mozgobolt.core.di.configureIdempotencyRetentionPurger
 import com.mozgobolt.core.di.configureMessageRelay
 import com.mozgobolt.core.modules.AppConfig
 import com.mozgobolt.core.modules.configureModules
 import com.mozgobolt.feature.sync.di.configureSyncEventListener
+import com.mozgobolt.feature.user.di.configureAuthJourneyMetrics
 import com.mozgobolt.feature.user.di.configureSessionRevocationRelay
 import com.mozgobolt.feature.user.di.configureUserEmailOutboxWorker
 import com.mozgobolt.feature.user.di.configureUserSecurityDataRetentionPurger
@@ -34,10 +36,12 @@ fun Application.rootModule() {
     val appConfig: AppConfig by dependencies
     runFlywayMigration(appConfig.database)
 
+    configureAuthJourneyMetrics()
     configureModules()
     configureRouting()
 
     configureIdempotencyRetentionPurger()
+    configureDatabaseRecoveryHealthCollector()
     configureUserEmailOutboxWorker()
     configureUserSecurityDataRetentionPurger()
     configureSyncEventListener()
@@ -46,7 +50,6 @@ fun Application.rootModule() {
     configureVehicleLocationRetentionPurger()
     configureVehiclePingRetentionPurger()
 
-    // The relay must be connected before either hub below tries to subscribe through it.
     configureMessageRelay()
     configureSessionRevocationRelay()
     configureVehicleLocationRelay()

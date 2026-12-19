@@ -6,6 +6,7 @@ package com.mozgobolt.feature.sync.service
 
 import com.mozgobolt.core.database.TransactionOutcome
 import com.mozgobolt.core.database.TransactionalRunner
+import com.mozgobolt.core.observability.CorrelationId
 import com.mozgobolt.core.resilience.outboxRetryDelayMillis
 import com.mozgobolt.core.utility.ApplicationBackgroundScope
 import com.mozgobolt.feature.sync.domain.SyncHintOutboxRepository
@@ -15,6 +16,7 @@ import com.mozgobolt.feature.sync.domain.model.SyncHint
 import com.mozgobolt.feature.sync.domain.model.SyncHintDeliveryTarget
 import com.mozgobolt.feature.sync.domain.model.SyncHintOutboxDelivery
 import kotlinx.coroutines.runBlocking
+import org.slf4j.MDC
 import java.io.IOException
 import java.time.Duration
 import java.time.Instant
@@ -47,6 +49,7 @@ class SyncHintOutboxWorkerTest {
         val eventId: Long,
         val leaseToken: String,
         val attemptCount: Int,
+        val correlationId: String? = null,
     )
 
     private class DirectTransactionalRunner : TransactionalRunner {
@@ -104,6 +107,7 @@ class SyncHintOutboxWorkerTest {
                         target = SyncHintDeliveryTarget.PUBNUB,
                         leaseToken = delivery.leaseToken,
                         attemptCount = delivery.attemptCount,
+                        correlationId = delivery.correlationId,
                     )
                 }
         }
@@ -151,12 +155,15 @@ class SyncHintOutboxWorkerTest {
         override val target: SyncHintDeliveryTarget = SyncHintDeliveryTarget.PUBNUB
         var attemptCount = 0
             private set
+        var lastPublishMdcCorrelationId: String? = null
+            private set
 
         override suspend fun publish(
             userId: Long,
             hint: SyncHint,
         ) {
             attemptCount++
+            lastPublishMdcCorrelationId = MDC.get(CorrelationId.MDC_KEY)
             failureToThrow?.let { throw it }
         }
     }
@@ -289,5 +296,71 @@ class SyncHintOutboxWorkerTest {
                 ),
                 terminalRepository.failedDelivery,
             )
+        }
+
+    @Test
+    fun `delivery restores its correlation id into the worker MDC`() =
+        runBlocking {
+            val transport = RecordingTransport()
+            val repository =
+                RecordingOutboxRepository(
+                    databaseNow,
+                    listOf(
+                        UserDelivery(
+                            id = 1,
+                            userId = 7,
+                            eventId = 42,
+                            leaseToken = "lease",
+                            attemptCount = 1,
+                            correlationId = "corr-1",
+                        ),
+                    ),
+                )
+            val worker =
+                SyncHintOutboxWorker(
+                    repository = repository,
+                    tx = DirectTransactionalRunner(),
+                    transports = listOf(transport),
+                    backgroundScope = ApplicationBackgroundScope(),
+                    retryDelayMillis = { attempt -> outboxRetryDelayMillis(attempt) { cap -> cap } },
+                )
+
+            MDC.remove(CorrelationId.MDC_KEY)
+            assertEquals(1, worker.processAvailableOnce())
+            assertEquals("corr-1", transport.lastPublishMdcCorrelationId)
+            assertNull(MDC.get(CorrelationId.MDC_KEY))
+        }
+
+    @Test
+    fun `delivery degrades invalid correlation id without failing the batch`() =
+        runBlocking {
+            val transport = RecordingTransport()
+            val repository =
+                RecordingOutboxRepository(
+                    databaseNow,
+                    listOf(
+                        UserDelivery(
+                            id = 2,
+                            userId = 7,
+                            eventId = 43,
+                            leaseToken = "lease-2",
+                            attemptCount = 1,
+                            correlationId = "bad\nid",
+                        ),
+                    ),
+                )
+            val worker =
+                SyncHintOutboxWorker(
+                    repository = repository,
+                    tx = DirectTransactionalRunner(),
+                    transports = listOf(transport),
+                    backgroundScope = ApplicationBackgroundScope(),
+                    retryDelayMillis = { attempt -> outboxRetryDelayMillis(attempt) { cap -> cap } },
+                )
+
+            MDC.remove(CorrelationId.MDC_KEY)
+            assertEquals(1, worker.processAvailableOnce())
+            assertNull(transport.lastPublishMdcCorrelationId)
+            assertNull(MDC.get(CorrelationId.MDC_KEY))
         }
 }

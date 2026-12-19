@@ -31,6 +31,7 @@ data object VehicleLocationHistoryOutboxTable : LongIdTable("vehicle_location_hi
     val cellId = varchar("cell_id", H3CellIndexer.CELL_ADDRESS_MAX_LENGTH)
     val idempotencyKey = varchar("idempotency_key", 36)
     val createdAt = timestamptz("created_at")
+    val correlationId = varchar("correlation_id", 36).nullable()
     val attemptCount = integer("attempt_count").default(0)
     val nextAttemptAt = timestamptz("next_attempt_at")
     val failedAt = timestamptz("failed_at").nullable()

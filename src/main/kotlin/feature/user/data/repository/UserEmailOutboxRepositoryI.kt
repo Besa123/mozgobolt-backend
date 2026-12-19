@@ -5,6 +5,7 @@
 package com.mozgobolt.feature.user.data.repository
 
 import com.mozgobolt.core.database.PostgresDatabaseClock
+import com.mozgobolt.core.observability.currentCorrelationId
 import com.mozgobolt.feature.user.data.database.EmailVerificationTokensTable
 import com.mozgobolt.feature.user.data.database.PasswordResetTokensTable
 import com.mozgobolt.feature.user.data.database.UserEmailOutboxTable
@@ -47,6 +48,7 @@ class UserEmailOutboxRepositoryI(
         expiresAt: Instant,
     ) {
         val now = currentDatabaseTime()
+        val correlationId = currentCorrelationId()?.value
         val encryptedToken =
             tokenCipher.encrypt(
                 rawToken,
@@ -60,6 +62,7 @@ class UserEmailOutboxRepositoryI(
             it[UserEmailOutboxTable.encryptedToken] = encryptedToken
             it[UserEmailOutboxTable.expiresAt] = expiresAt
             it[UserEmailOutboxTable.createdAt] = now
+            it[UserEmailOutboxTable.correlationId] = correlationId
             it[UserEmailOutboxTable.attemptCount] = 0
             it[UserEmailOutboxTable.nextAttemptAt] = now
         }
@@ -131,6 +134,7 @@ class UserEmailOutboxRepositoryI(
                         expiresAt = expiresAt,
                         leaseToken = leaseToken,
                         attemptCount = attemptCount,
+                        correlationId = row[UserEmailOutboxTable.correlationId],
                     ),
                 )
             }

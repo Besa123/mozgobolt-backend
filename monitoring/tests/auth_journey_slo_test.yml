@@ -1,0 +1,126 @@
+rule_files:
+  - /etc/prometheus/rules/auth_journey_slo.yml
+
+evaluation_interval: 1m
+
+tests:
+  # Target down fires immediately when up == 0.
+  - name: auth_journey_service_down_when_target_down
+    interval: 1m
+    input_series:
+      - series: 'up{job="mozgobolt"}'
+        values: '1 1 0 0'
+    alert_rule_test:
+      - eval_time: 1m
+        alertname: AuthJourneyServiceDown
+        exp_alerts: []
+      - eval_time: 2m
+        alertname: AuthJourneyServiceDown
+        exp_alerts:
+          - exp_labels:
+              job: mozgobolt
+              severity: page
+            exp_annotations:
+              summary: "Mozgobolt application scrape target is down"
+              description: |
+                Prometheus cannot scrape the mozgobolt target, indicating an outage or broken telemetry
+                path. Check container/service health and network reachability immediately.
+              runbook_url: "docs/postgres-ops-and-admin-checklist.md#auth-journey-service-down"
+
+  # Target missing (absent) also fires AuthJourneyServiceDown.
+  - name: auth_journey_service_down_when_absent
+    interval: 1m
+    input_series: []
+    alert_rule_test:
+      - eval_time: 1m
+        alertname: AuthJourneyServiceDown
+        exp_alerts:
+          - exp_labels:
+              job: mozgobolt
+              severity: page
+            exp_annotations:
+              summary: "Mozgobolt application scrape target is down"
+              description: |
+                Prometheus cannot scrape the mozgobolt target, indicating an outage or broken telemetry
+                path. Check container/service health and network reachability immediately.
+              runbook_url: "docs/postgres-ops-and-admin-checklist.md#auth-journey-service-down"
+
+  # Fast burn (1h / 5m @ 14.4x -> > 1.44% error rate): sustained 2% error ratio fires;
+  # healthy traffic and a short 2m spike stay silent.
+  - name: auth_journey_fast_burn
+    interval: 1m
+    input_series:
+      - series: 'mozgobolt_auth_journey_requests_total{result="success",version="v1"}'
+        values: '0+98x70'
+      - series: 'mozgobolt_auth_journey_requests_total{result="error",version="v1"}'
+        values: '0+2x70'
+    alert_rule_test:
+      - eval_time: 65m
+        alertname: AuthJourneyErrorBudgetBurnFast
+        exp_alerts:
+          - exp_labels:
+              severity: page
+            exp_annotations:
+              summary: "Auth journey is burning ~2% of its monthly error budget per hour"
+              description: |
+                Both the 1h and 5m auth-journey error ratios exceed 14.4x the product SLO error budget
+                (current 5m ratio: 2%). Stop rollout / mitigate first,
+                then inspect recent deployments, Redis rate-limit health, and PostgreSQL errors.
+              runbook_url: "docs/postgres-ops-and-admin-checklist.md#auth-journey-error-budget-burn"
+
+  # Short 2m blip at 10% errors must NOT fire fast burn because 1h window stays below 1.44%.
+  - name: auth_journey_fast_burn_ignores_brief_blip
+    interval: 1m
+    input_series:
+      - series: 'mozgobolt_auth_journey_requests_total{result="success",version="v1"}'
+        values: '0+100x60 6000+90x2 6180+100x10'
+      - series: 'mozgobolt_auth_journey_requests_total{result="error",version="v1"}'
+        values: '0+0x60 0+10x2 20+0x10'
+    alert_rule_test:
+      - eval_time: 62m
+        alertname: AuthJourneyErrorBudgetBurnFast
+        exp_alerts: []
+
+  # Medium burn (6h / 30m @ 6x -> > 0.6% error rate): sustained 1% error ratio fires.
+  - name: auth_journey_medium_burn
+    interval: 5m
+    input_series:
+      - series: 'mozgobolt_auth_journey_requests_total{result="success",version="v1"}'
+        values: '0+99x80'
+      - series: 'mozgobolt_auth_journey_requests_total{result="error",version="v1"}'
+        values: '0+1x80'
+    alert_rule_test:
+      - eval_time: 6h30m
+        alertname: AuthJourneyErrorBudgetBurnMedium
+        exp_alerts:
+          - exp_labels:
+              severity: page
+            exp_annotations:
+              summary: "Auth journey is burning ~5% of its monthly error budget per 6 hours"
+              description: |
+                Both the 6h and 30m auth-journey error ratios exceed 6x the product SLO error budget
+                (current 30m ratio: 1%). Investigate breadth-first by
+                endpoint/status and recent changes before budget exhaustion.
+              runbook_url: "docs/postgres-ops-and-admin-checklist.md#auth-journey-error-budget-burn"
+
+  # Slow burn (3d / 6h @ 1x -> > 0.1% error rate): sustained 0.2% error ratio fires ticket alert.
+  - name: auth_journey_slow_burn
+    interval: 1h
+    input_series:
+      - series: 'mozgobolt_auth_journey_requests_total{result="success",version="v1"}'
+        values: '0+998x80'
+      - series: 'mozgobolt_auth_journey_requests_total{result="error",version="v1"}'
+        values: '0+2x80'
+    alert_rule_test:
+      - eval_time: 74h
+        alertname: AuthJourneyErrorBudgetBurnSlow
+        exp_alerts:
+          - exp_labels:
+              severity: ticket
+            exp_annotations:
+              summary: "Auth journey is burning ~10% of its monthly error budget per 3 days"
+              description: |
+                Both the 3d and 6h auth-journey error ratios exceed the allowed SLO error budget
+                (current 6h ratio: 0.2%). Schedule investigation during
+                business hours to prevent monthly error budget exhaustion.
+              runbook_url: "docs/postgres-ops-and-admin-checklist.md#auth-journey-error-budget-burn"
