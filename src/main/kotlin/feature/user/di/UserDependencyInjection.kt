@@ -4,6 +4,8 @@
 
 package com.mozgobolt.feature.user.di
 
+import com.mozgobolt.core.data.idempotency.deleteIdempotencyKeysForPrincipalInCurrentTransaction
+import com.mozgobolt.core.data.idempotency.userPrincipalScope
 import com.mozgobolt.core.database.TransactionalRunner
 import com.mozgobolt.core.domain.email.EmailService
 import com.mozgobolt.core.domain.security.AccessTokenSessionValidator
@@ -169,6 +171,9 @@ private fun DependencyRegistry.registerAccountServices() {
             syncService = resolve(),
             tx = resolve<TransactionalRunner>(),
             revocationBus = resolve<SessionRevocationBus>(),
+            idempotencyEraser = { userId ->
+                deleteIdempotencyKeysForPrincipalInCurrentTransaction(userPrincipalScope(userId))
+            },
         )
     }
     provide<UserService> {

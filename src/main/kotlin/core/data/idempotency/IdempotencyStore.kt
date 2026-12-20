@@ -45,6 +45,18 @@ private const val PRINCIPAL_SCOPE_MAX_LENGTH = 128
 private const val HTTP_METHOD_MAX_LENGTH = 16
 private const val ROUTE_TEMPLATE_MAX_LENGTH = 255
 private const val IDEMPOTENCY_KEY_MAX_LENGTH = 64
+const val USER_PRINCIPAL_SCOPE_PREFIX = "user:"
+
+/** Returns the canonical `principal_scope` value used for authenticated user idempotency rows. */
+fun userPrincipalScope(userId: Long): String = "$USER_PRINCIPAL_SCOPE_PREFIX$userId"
+
+/**
+ * Deletes every idempotency record owned by [principalScope] inside the caller's active database
+ * transaction. Uses the leading column of `pk_idempotency_keys` and preserves atomicity with
+ * account erasure.
+ */
+fun deleteIdempotencyKeysForPrincipalInCurrentTransaction(principalScope: String): Int =
+    IdempotencyKeysTable.deleteWhere { IdempotencyKeysTable.principalScope eq principalScope }
 
 data class IdempotencyScope(
     val principalScope: String,

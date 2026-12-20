@@ -205,11 +205,13 @@ class UserEmailOutboxRepositoryI(
         nextAttemptAt: Instant,
         failureType: String,
     ): Boolean {
+        val now = currentDatabaseTime()
         val updated =
             UserEmailOutboxTable.update(
                 where = {
                     (UserEmailOutboxTable.id eq id) and
                         (UserEmailOutboxTable.leaseToken eq leaseToken) and
+                        (UserEmailOutboxTable.leaseUntil greater now) and
                         UserEmailOutboxTable.failedAt.isNull()
                 },
             ) {
@@ -227,11 +229,13 @@ class UserEmailOutboxRepositoryI(
         failedAt: Instant,
         failureType: String,
     ): Boolean {
+        val now = currentDatabaseTime()
         val updated =
             UserEmailOutboxTable.update(
                 where = {
                     (UserEmailOutboxTable.id eq id) and
                         (UserEmailOutboxTable.leaseToken eq leaseToken) and
+                        (UserEmailOutboxTable.leaseUntil greater now) and
                         UserEmailOutboxTable.failedAt.isNull()
                 },
             ) {

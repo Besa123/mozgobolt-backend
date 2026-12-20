@@ -23,6 +23,7 @@ class UserSessionServiceI(
     private val syncService: SyncService,
     private val tx: TransactionalRunner,
     private val revocationBus: SessionRevocationBus? = null,
+    private val idempotencyEraser: (suspend (userId: Long) -> Unit)? = null,
 ) : UserSessionService {
     override suspend fun logoutUser(
         userId: Long,
@@ -81,6 +82,8 @@ class UserSessionServiceI(
                     if (!userRepository.deleteUser(userId)) {
                         return@transactional AppResult.Error(AccountDeletionError.USER_NOT_FOUND) to null
                     }
+                    // idempotency_keys has no FK to users; erase cached response bodies in the same TX.
+                    idempotencyEraser?.invoke(userId)
                     // The deleted user's sync rows cascade; preserve tombstones for surviving company members.
                     if (syncChanges.isNotEmpty()) syncService.recordChanges(syncChanges)
 

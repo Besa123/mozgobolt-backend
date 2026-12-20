@@ -172,7 +172,7 @@ internal fun validIdempotencyKeyOrNull(allValues: List<String>): String? {
 
 private fun RoutingContext.buildIdempotencyScope(key: String): IdempotencyScope {
     val userId = call.currentUserIdOrNull()
-    val principalScope = if (userId != null) "user:$userId" else ANON_PRINCIPAL_SCOPE
+    val principalScope = if (userId != null) userPrincipalScope(userId) else ANON_PRINCIPAL_SCOPE
     return IdempotencyScope(
         principalScope = principalScope,
         httpMethod = call.request.httpMethod.value,
