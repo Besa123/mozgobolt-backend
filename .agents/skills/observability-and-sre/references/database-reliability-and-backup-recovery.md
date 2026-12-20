@@ -26,7 +26,7 @@ Expose these as gauges with alert thresholds tied to the declared RPO — never 
 - **Instrument every recovery for time, size, and pressure.** Capture per-component and end-to-end time (uncompress, copy, log apply, validation), compressed and uncompressed backup size, and throughput/load placed on storage. These feed RTO calibration and expose capacity threats before recovery becomes unviable.
 - **Exercise the rollback path on every deploy.** For schema/data changes, run apply → quick tests → rollback → quick tests → reapply → quick tests, and treat a missing or untested rollback as a release blocker. A rollback that was never re-applied is unproven.
 
-- **Rebuild non-production from replicated event logs, not mutated DB copies.** Routinely regenerate UAT/staging by replaying the immutable command/event log, so rebuild/rollback tooling stays continuously battle-tested — operators rightly distrust recovery scripts they rarely run. Immutable, ordered command/event logs also eliminate "distributed murder mystery" forensics by preserving exact inbound inputs and ordered state transitions.
+- **Rebuild non-production from replicated event logs, not mutated DB copies, and use event-sourced logs for time-travel debugging.** Routinely regenerate UAT/staging by replaying the immutable command/event log, so rebuild/rollback tooling stays continuously battle-tested — operators rightly distrust recovery scripts they rarely run. Immutable, strongly consistent event-sourced audit logs also eliminate "distributed murder mystery" forensics by preserving exact inbound inputs and enabling retroactive time-travel replay to the exact failure state.
 
 ## Datastore operational-visibility SLIs
 

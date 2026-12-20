@@ -8,7 +8,8 @@ Concrete execution rules for adversarial threat modeling, software-centric DFDs,
 
 - **Adversarial Mindset, 6-Layer Boundaries & 5-Pillar Alignment:**
   - Defend against an adaptive adversary exploiting worst-case logic and timing (not random accidental faults).
-  - Align **(1) Policy, (2) Mechanism, (3) Assurance, (4) Incentives, and (5) Usability** (both end-user and developer) across all **6 socio-technical layers**: `component -> OS/network -> applications -> IT ops -> internal staff -> external users` (certifications typically audit layers 1–2 while real breaches hit layers 5–6).
+  - Align **(1) Policy, (2) Mechanism, (3) Assurance, (4) Incentives, and (5) Usability** (both end-user and developer) across all **6 socio-technical layers**: `component -> OS/network -> applications -> IT ops -> internal staff -> external users` (certifications typically audit layers 1–2 while real breaches hit layers 5–6). Treat security as a **lifecycle property across every delivery, cloud, and IaC path** — organize controls across the **preventative / detective / responsive** triad and **NIST CSF** functions (`Govern`, `Identify`, `Protect`, `Detect`, `Respond`, `Recover`), shipping reusable approved patterns and automated tests alongside mandatory monitoring.
+  - **Explicit Adversary Taxonomy & Fault-Model Gate:** Maintain an explicit adversary taxonomy plus **insider threat matrix** (opportunistic, targeted, malicious insider, compromised operator/credential). **Never assume crash-fault consensus (Raft/Paxos — honest-but-faulty nodes) resists Byzantine/adversarial participants** able to forge messages or deviate from protocol; require BFT + cryptographic authentication across untrusted domains.
   - Reject vague policy prose: maintain a concise **Security Policy Model** (<=1-page formal core) -> **Protection Profile** (implementation-independent requirements) -> **Security Target** (product evaluation mapping).
 - **The Four Questions (Iterate at Project Start, Feature Iteration & Pre-Ship):**
   1. *What are we building?* (Top-down whole-system DFD, trust boundaries, scope, explicit Non-Requirements — bottom-up feature-only models fail to reconcile.)
@@ -49,7 +50,7 @@ Concrete execution rules for adversarial threat modeling, software-centric DFDs,
 
 ## 2. Security Design Reviews (SDR), Intersystem Seams & Anti-Patterns
 
-- **Strict Review Separation:** Separate SDR from functional design review (insecure designs pass functional reviews) and separate divergent brainstorming from authoritative triage. Run preliminary SDR early, full SDR pre-implementation, and **incremental delta SDRs** on every connectivity, auth, schema, or design change.
+- **Strict Review Separation:** Separate SDR from functional design review (insecure designs pass functional reviews) and separate divergent brainstorming from authoritative triage. Run preliminary SDR early, full **prelaunch SDR** before implementation/launch, and **incremental delta SDRs** on every connectivity, auth, schema, or design change.
 - **6-Stage SDR Algorithm:**
   1. **Study:** Functional read, then 2nd "security hat" pass flagging leads.
   2. **Inquire:** Close doc gaps; ask *"what do you worry about most?"* (`"nothing"` = red flag); reject vague `"store data securely"` prose; label dummy-data prototypes non-production.

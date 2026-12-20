@@ -59,7 +59,17 @@ Continuous delivery is the strongest predictor of the four metrics. Its foundati
 - **All measures are proxies**: triangulate multi-metric telemetry + practitioner survey + SMEs/community/literature; system data is blind outside its boundary and can silently drift.
 - **Sampling honesty**: state representativeness limits and never universalize dataset-bound numbers.
 
-## 8. Kotlin/JVM anchors
+## 8. CI/CD pipelines as observable production systems
+
+Treat the build/release pipeline as a production feedback system, not an unmeasured script runner:
+
+- **Model CI/CD as traces:** map `workflow → job → step` as `trace → spans`, reconstruct the workflow **DAG**, and optimize **only the critical path** (speeding up a non-critical parallel job changes end-to-end delivery time by zero).
+- **Declare build SLIs/SLOs:** track (1) pipeline success rate, (2) end-to-end validated lead time, (3) **flake rate** (detected via jobs that pass on retry after failing), (4) main-branch failure rate, and (5) compute/resource cost per validated change.
+- **Deterministic-input caching is a correctness contract:** reuse a cached artifact, image layer, digest, or test result **only** when identical declared inputs guarantee byte-identical outputs (including compiler/toolchain version and env inputs).
+- **Measure the retry tail-latency tax:** before hiding a flaky job behind automatic retries, compare **P50 vs P90** duration and inspect success-after-failure spans; retries inflate tail latency and mask real regressions.
+- **Cross-tool trace stitching:** propagate trace context across machine/container boundaries **explicitly** (never assume ambient `TRACEPARENT` or local disk survives remote workers); use **one** native instrumentation mechanism per step (never double-instrument both Docker OTel and an external `otel-cli` wrapper); stitch CI job/step traces directly to BuildKit/build-daemon command traces via matching trace/span IDs.
+
+## 9. Kotlin/JVM anchors
 
 - Instrument the four metrics in the pipeline and telemetry: deploy frequency/lead time from CI/CD events, MTTR from incident tooling, change-failure rate from release+rollback records; compare RC against prior-release baseline (P1-14).
 - Gradle/GitHub-Actions emit build/deploy events for lead-time measurement; Flyway + PostgreSQL migration success/failure feeds change-failure rate.

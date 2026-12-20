@@ -103,6 +103,9 @@ Sibling boundaries: geospatial-telemetry-and-fanout (ingest/fan-out/SSE), postgr
 | Merged failure-trace table for incident pattern-matching | [references/debugging-failure-traces.md](./references/debugging-failure-traces.md) |
 | SLI/SLO/error-budget definitions, event-based SLIs, percentiles, dependency composition | [references/slo-sli-and-error-budget-design.md](./references/slo-sli-and-error-budget-design.md) |
 | Multi-window multi-burn-rate alerting, relative/predictive burn, helpful-alert gate | [references/slo-burn-rate-alerting-and-monitoring.md](./references/slo-burn-rate-alerting-and-monitoring.md) |
+| Alert rule CI/PromQL/Alertmanager, `4xx` gray-area, dead-man/out-of-DC synthetics, chaos plane | [references/alert-engineering-and-synthetics.md](./references/alert-engineering-and-synthetics.md) |
+| Distributed failure detectors, consensus/anti-entropy lag, DLQs, messaging patterns, pub/sub heartbeats | [references/messaging-and-distributed-telemetry.md](./references/messaging-and-distributed-telemetry.md) |
+| Linux/eBPF/container forensics, JVM `Thread.dump_to_file`, NGINX/Envoy edge telemetry | [references/linux-container-and-edge-forensics.md](./references/linux-container-and-edge-forensics.md) |
 | MLE/MAP/posterior/HDI, availability composition, queueing, durability math | [references/slo-statistics-and-reliability-math.md](./references/slo-statistics-and-reliability-math.md) |
 | SLO adoption/rollout, data-property SLIs, evolution/revisit, reporting | [references/slo-culture-evolution-and-reporting.md](./references/slo-culture-evolution-and-reporting.md) |
 | On-call pager-load anatomy, shifts/staffing, P1/P2/P3, ICS, mitigation-first, drills | [references/on-call-and-incident-response.md](./references/on-call-and-incident-response.md) |

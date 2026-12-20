@@ -19,9 +19,14 @@ Anchored to Kotlin/JVM, Ktor, Exposed, PostgreSQL. How to build a *repeatable, a
 - **API9 improper inventory:** docs are hypotheses — sweep undocumented methods/versions/`/internal/`/fields; inventory + retire old/dev versions; audit changelogs.
 - **API7 SSRF / API10 unsafe consumption:** never arbitrary user-URL fetch (ImportPaste-style SSRF); decode exactly once at one boundary; reject NUL/control chars in free text.
 
-## 3. Fuzzing discipline
+## 3. Fuzzing, crypto vectors & adversarial verification
 
 - **Wide-then-deep** with a capped request budget; encode/decode exactly once at one boundary; probe case-switch, single/double URL-encoding, and terminator variants.
+- **Inbound AND outbound generative/fuzz testing:** fuzz both inputs entering your service (parsers, HTTP framing, DTOs, uploads) **and** responses received from upstream/third-party APIs (truncated JSON, unexpected enums, oversized headers, malformed UTF-8) to ensure client parsers fail closed.
+- **Deterministic continuous fuzzing + sanitizers:** run seed-pinned, corpus-persisting fuzzers continuously in CI/nightly jobs (so crashes replay deterministically); compile native/C-interop/JNI components with **`ASan`/`TSan`/`UBSan`** under fuzzing and regression runs.
+- **Standard crypto test vectors:** verify cryptographic primitives, TLS/JOSE/AEAD/HMAC/EC/HKDF implementations against **`C2SP/Wycheproof`** edge-case vectors (invalid curve points, malleable signatures, bad tags, weak keys, padding/non-canonical encodings) rather than happy-path round-trips alone.
+- **Parameterized boundary/overflow/ACL matrix & mutation mindset:** run parameterized tests across integer overflow/underflow, empty/max lengths, negative values, and full ACL allow/deny matrices; apply a mutation-testing mindset (verify every security branch fails if inverted or removed — never ship green tests that survive deleting the guard).
+- **Dual least-privilege & Red-Purple verification:** test both **of** least privilege (disallowed syscalls, IAM actions, DB grants, and routes fail closed) and **with** least privilege (legitimate traffic succeeds under the restricted profile). Pair offensive **Red** probes with defensive **Blue** telemetry in **Purple** verification to prove attacks are both *blocked* and *alerted*.
 - **GraphQL (if present):** `200` is not success (body/length error oracle); no GraphiQL/introspection in production; authorization checked per-field. (Note: aliasing/batching DoS must be supplemented externally — the canonical text omits it.)
 
 ## 4. Evidence, regression, and repeatability

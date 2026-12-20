@@ -46,9 +46,10 @@ Concrete rules for preventing re-identification, multilateral record isolation, 
 
 ---
 
-## 4. 3-Tier Privacy Crypto Hierarchy, Finite-Domain PII & Retention
+## 4. 3-Tier Privacy Crypto Hierarchy, Finite-Domain PII & GDPR Art. 17 / Erasure
 
-1. **Tier 1 — Minimization (Strongest):** Treat **PII as toxic waste**. **Inspect != Store** (never retain government ID scans unless legally compelled + executive sign-off). Enforce purpose-bound TTL destruction — retained data is permanent subpoena and breach liability — and enforce post-*Schrems* cross-border transfer safeguards.
+1. **Tier 1 — Minimization (*Datensparsamkeit*, Strongest):** Treat **PII as toxic waste** (reserve bespoke engineering for domain-specific privacy/de-identification core domains; adopt OAuth 2.1 / OIDC / TLS 1.3 rather than bespoke AuthN/crypto). **Inspect != Store** (never retain government ID scans unless legally compelled + executive sign-off). **Scrub all PII from production-derived test/staging data.** Enforce purpose-bound TTL destruction — retained data is permanent subpoena and breach liability.
+   - **Confidentiality Incidents Are Irreversible (Unlike Availability Outages):** Once unmasked PII is copied to a shared or test environment, **restoring a backup cannot undo the exposure** — mask/hash/tokenize before movement, restrict access, log access, encrypt at rest, and plan erasure upfront.
 2. **Tier 2 — Privacy-Enhancing Cryptography & PETs:**
    - **CRITICAL Finite-Domain Hash Warning:** **NEVER bare-hash OR unkeyed-salted-hash finite-domain PII** (`SHA-256(id || row_salt)` when `row_salt` lives in the same DB defeats rainbow tables ONLY — NOT targeted GPU brute-force of $10^9$ SSNs/passports/phone numbers per leaked row in milliseconds!).
    - **Sound Replacements:**
@@ -57,6 +58,11 @@ Concrete rules for preventing re-identification, multilateral record isolation, 
      - **Isolated Tokenization Vaults** (separate network/IAM/DB boundary mapping opaque tokens to raw PII).
      - **Advanced PETs** where warranted: Differential Privacy (with budget), Mix nets, Zero-Knowledge Proofs / Anonymous Credentials, Private Information Retrieval (PIR), Secure Multi-Party Computation (SMPC), Homomorphic Encryption.
 3. **Tier 3 — Compliance & Policy (Weakest):** Necessary for governance, never sufficient without Tiers 1–2.
+4. **GDPR Art. 17 Erasure, Immutable Stores, Analytical Stores & Residency (Art. 83(5) `€20M` / `4%` global turnover tier; Art. 33 72h breach notice):**
+   - **Immutable consensus logs, checkpoints & Merkle trees:** Keep erasable PII out of committed log payloads via external indirection or per-subject KMS crypto-shredding.
+   - **Forgettable Payload (Immutable Event Stores):** Encrypt PII payloads with AEAD + unique nonce per event; store each subject's `<data-encryption-key>` in an **isolated KMS/KV store excluded from immutable backups and WAL**; minimize header metadata; tombstone downstream projections, caches, logs, and retry/DLQ queues; preserve **Art. 17(3)(b)/(e)** legal-hold and immutable-audit carve-outs.
+   - **Soft/lazy deletion reconciliation:** Reconcile lazy/soft-deletion pipelines against hard Art. 17 erasure deadlines so expired rows cannot linger indefinitely; **verify erasure end-to-end using isolated synthetic canary accounts**.
+   - **Analytical Data Lakes & Cross-Border Residency:** Prevent cross-dataset PII stitching/re-identification with **domain-owned Data Product Quanta (DPQs)** enforcing policy-as-code (sidecar/proxy/catalog/RLS) at read/write time, and propagate Art. 17 erasure into analytical/vector stores. Pair **EU-US DPF (2023)** (post-*Schrems*) with EU multi-region residency and BYOK as defense-in-depth.
 
 ---
 

@@ -12,10 +12,13 @@ Anchored to Kotlin/JVM, Gradle, Git, GitHub Actions/Jenkins, Docker/OCI, Flyway,
 ## 2. Build once, promote the identical artifact
 
 - **Compile/assemble exactly once** in the commit stage; store the immutable binary + metadata + reports in an artifact repository; record the source revision and a **SHA-256** digest; verify the digest at every stage.
+- **Hermetic, reproducible builds & small self-contained artifacts:** pin compiler, toolchain, dependencies, and base digests so identical source yields byte-identical output with zero network/ambient-host drift; keep deployable artifacts small and self-contained.
 - **Never rebuild per environment** — per-environment binaries explode special-case complexity and break fast feedback. **Separate code from configuration**: environment differences (IPs, DB/service locations) are external config selected by hostname/env var, never script forks.
 - **Never commit build outputs** — they are derivatives, recreatable from the exact revision (which is itself proof your configuration management is complete). "Binaries can't be reproduced from the repo" = broken config management.
 - **Bundle all runtime libraries in the artifact** — dependency managers have no place resolving on production; the artifact must run on a fresh machine without a dev toolchain. (JVM: fat JAR or OCI image.)
 - **Provenance:** SHA-256 + Sigstore/cosign/in-toto + SBOM + SLSA; never MD5 for integrity/collision resistance.
+- **Continuous delivery vs. continuous deployment:** *continuous delivery* keeps every green change releasable to prod with an explicit release trigger; *continuous deployment* auto-releases every green change. Favor daily **trunk-based development** over long-lived diverging branch models (e.g. GitFlow) to keep batches small and feedback fast.
+- **CI security & client-weight gates:** enforce secret scanning (`gitleaks`), SAST/SCA, DAST (e.g. ZAP), and client/SPA bundle-weight budgets directly in CI (never deferred solely to pre-release manual checks); see [security-probe-and-fuzz-suites.md](./security-probe-and-fuzz-suites.md) and [supply-chain-and-container-verification.md](./supply-chain-and-container-verification.md).
 
 ## 3. Stage structure and gates
 
@@ -48,10 +51,20 @@ Rules: express acceptance in business language, run through a **stable public AP
 - **Capacity/performance: measure, never guess or extrapolate linearly.** Scenario-based composable capacity tests with predefined thresholds, production-like isolated env, generator no-op calibration, JVM warm-up, trend graphs. (Gatling/k6; linear extrapolation is a trap.)
 - Replace fixed async `sleep` in tests with **deadline-bounded polling/events** (a small pause ≥2 orders of magnitude below the deadline); capture traces/logs/video before failing UI tests.
 
-## 6. Deploy ≠ release — blue-green, canary, rollback
+## 6. Deploy ≠ release — blue-green, canary, rollback & SLO gating
 
+- **A successful release = available with zero severe defects or SLO violations.** Pre-release validation (QA/testing, staging, canarying) is a reliability control with real cost — align test depth and rollout speed to user-facing **SLIs** (so QA/interface tests and SLO monitors share one vocabulary, never two disconnected checklists).
+- **Wire SLI metrics into CI/CD & rollout controllers:** expose per-release SLI regressions in CI/CD to trigger **automatic rollback**; use metric-gated progressive delivery controllers (e.g. Argo Rollouts, Flagger, Spinnaker), **feature flags / dark launches / A/B toggles**, and side-effect-safe parallel runs.
+- **Avoid release freezes:** freezes queue unshipped changes into a giant batch that causes a worse second incident on thaw. Prefer **fast rollback + staggered small rollouts** over binary go/stop gates; recover from a freeze via monitoring, rollback, slower risk-tiered canaries, presubmit checks, dry-run validation, and traffic replay.
 - **Deployment** (install a version) is separate from **release** (route user traffic to it). **Blue-green**: bring the new version fully up beside the old, warm it, smoke-test it, then switch traffic; rollback is a near-instant traffic switch back.
-- **Canary**: route a small percentage to the new version, compare behavior/effectiveness, ramp or abort. Limit production to **two live versions**; every concurrently-live version must tolerate a shared DB/cache/services (schema compatibility).
+- **Canary rigor & failure modes:**
+  - Compare the canary subset against a **concurrent control** cohort — never before/after time-sliced comparisons (which confound traffic/time shifts).
+  - Emit **per-version/population metric breakdowns** with metric windows **`≤` canary duration** (a 5% canary serving 20% errors appears as only 1% in a whole-service aggregate).
+  - **Synthetic load and traffic teeing are NOT a canary** — both have state/side-effect limits. Noninteractive/batch canaries must span at least one complete work unit with **same-pool affinity** per stage.
+  - Use **risk-tiered exponential ramps** (e.g. `1% → 5% → 25% → 50% → 100%`) and **multi-region bake-time gates** before promoting across regions. Limit production to **two live versions**; every concurrently-live version must tolerate shared DB/cache/services (schema compatibility).
+- **4-way probe matrix & flakiness budget:** verify health across the 4-way matrix (`{expected pass, expected fail} × {old version, new version}`) or equivalent positive/negative control probes before shifting traffic. For a suite of `N` tests run across two gates (e.g. commit + release), achieving suite flake-free probability `1 - p` requires per-test pass reliability **`r = (1 - p)^(1/(2N))`** — even tiny per-test flakiness breaks large suites.
+- **Strangler Fig incremental migration:** place a routing Façade in front of legacy and new implementations, verify parity incrementally per route/tenant, and retire the legacy host only after zero live traffic and verified rollback window.
+- **Rapid emergency release path (`<24h`):** maintain the exact same automated pipeline in an expedited lane (no skipped security/smoke tests, no manual SSH hotfixes) so critical security/availability fixes reach production safely in `<24h`.
 - **Rollback = switch to a complete known-good version** (keep the old deployment or redeploy the exact previous passing version from the artifact repo). **Never** incremental/partial deploy or rollback — it starts from no known-good baseline and is brittle.
 - **Rehearse back-out before every release**: back up the production DB + filesystem, practise restore/migrate-back, preserve the old version + evidence, and never lose post-upgrade transactions to a blind backup restore.
 

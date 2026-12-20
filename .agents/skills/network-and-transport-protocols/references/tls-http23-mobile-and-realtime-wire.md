@@ -23,7 +23,7 @@
    - Emit `Strict-Transport-Security: max-age=31536000; includeSubDomains` (eliminates HTTP->HTTPS redirect RTTs); **never deploy deprecated HPKP (RFC 7469)** (self-bricking/ransom-pinning hazard).
    - Software TLS on modern CPUs costs `< 1%` CPU (no hardware SSL offloaders needed), but tune per-connection TLS buffers (`~5 KB` vs. `~50 KB` default) at high concurrency.
 
-## 3. HTTP/1.1 vs. HTTP/2 (RFC 9113) vs. HTTP/3 / QUIC (RFC 9000–9002, 9114)
+## 3. HTTP/1.1 (RFC 9110/9112) vs. HTTP/2 (RFC 9113) vs. HTTP/3 / QUIC (RFC 9000–9002, 9114)
 - **HTTP/1.1 Limits & Obsolete Hacks:**
   - Pipelining is dead on the open web (FIFO response HoL blocking, buffer DoS, retry duplication, broken proxies).
   - Browsers cap HTTP/1.1 at **6 TCP sockets per `(scheme, host, port)` origin** -> mixing long-lived SSE/WS/long-poll with REST on HTTP/1.1 starves REST calls (**client self-DoS**).
@@ -36,6 +36,9 @@
   - **Prioritization & Preload:** Use **RFC 9218** (`Priority: u=0..7, i`) + **`103 Early Hints` (RFC 8297)** (`Link: <...>; rel=preload`) — **do NOT use HTTP/2 Server Push** (deprecated/removed due to cache races) or deprecated `Upgrade: h2c` on public traffic.
 - **HTTP/3 over QUIC (RFC 9000–9002, 9114):**
   - Single-TCP HTTP/2 still suffers **TCP-level HoL blocking** on lossy mobile links (> 1–2% packet loss stalls all multiplexed streams). HTTP/3 runs over UDP+QUIC (Initial packets padded `>= 1,200 B` + DPLPMTUD, pre-address-validation anti-amplification cap `<= 3x` bytes received) with **independent per-stream loss recovery**, **QPACK (RFC 9204)** header compression, **1-RTT integrated TLS 1.3**, and **Connection ID migration** across Wi-Fi <-> cellular IP transitions.
+- **Reverse-Proxy L4/L7 Directives & Regional Pools:**
+  - Isolate **L4 `stream`** (raw TCP/TLS passthrough, no HTTP inspection) from **L7 `http`** (routing, rate-limiting, header normalization, caching). Size **regional proxy pools** independently to contain global thundering-herd spillover.
+  - Enable HTTP/2 via **`http2 on;`** (Nginx `1.25.1+`, replacing deprecated `listen ... http2;`), HTTP/3 QUIC via **`listen 443 quic reuseport;`** + **`Alt-Svc: h3=":443"; ma=86400`** + firewall **UDP/443**, and route gRPC over HTTP/2 TLS using **`grpc_pass` / `grpcs://`**.
 - **Caching, Compression & Proxy Pools:**
   - **Pair freshness AND revalidation** on cacheable resources (`Cache-Control: max-age=...` + `ETag`) — omitting either causes ~18–20% redundant mobile HTTP transfers.
   - Compress text/JSON with **`br` (RFC 7932) / `zstd` (RFC 8878) / `gzip`**; resize and serve images as **AVIF/WebP** server-side (decoded RGBA bitmaps consume `width * height * 4` bytes RAM).
@@ -48,7 +51,7 @@
 - **Cellular RRC State Machines & Energy Tails (4G LTE / 5G NR):**
   - Mobile radios draw `< 15 mW` idle vs. **`1,000–3,500 mW`** active (second only to screen). Promoting from `RRC_IDLE`/`RRC_INACTIVE` adds control-plane latency (10–100 ms on LTE/5G; 500–2,500 ms on legacy 3G) atop 30–100 ms core network transit.
   - Demotion is **inactivity-timer driven**: every isolated tiny request forces a multi-second high-power **energy tail** (a 60 s analytics beacon can be **0.2% of bytes and 46% of total app battery** — ~3% battery/hr per polling app!).
-  - **Burst-then-idle discipline:** Coalesce telemetry/beacons onto active bursts, batch predictable fetches, offload bulk syncs/uploads to unmetered Wi-Fi, decouple UI feedback from network RTTs, and support offline local queues + bounded backoff across handoffs.
+  - **Burst-then-idle discipline:** Coalesce telemetry/beacons onto active bursts, batch predictable fetches, add **jitter to periodic client syncs** (prevents top-of-hour mobile thundering herds), control sync cadences via **remote mobile config flags**, offload bulk syncs/uploads to unmetered Wi-Fi, decouple UI feedback from network RTTs, and support offline local queues + bounded backoff across handoffs.
 - **PGW/UPF Decoupling & Carrier-Grade NAT (CGNAT):**
   - External TCP/UDP connections terminate at the carrier **PGW/UPF**, NOT the cell tower: radio sleep **does NOT drop open TCP/SSE/WS connections** (inbound packets trigger MME/AMF tracking-area paging -> extra first-packet jitter).
   - Carrier NAT idle timeouts are typically **5–30 minutes** — **never add sub-minute mobile keepalives** to "keep the radio awake"; fix short timeouts in your own LB/proxy first!

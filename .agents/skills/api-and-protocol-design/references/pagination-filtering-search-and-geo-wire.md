@@ -5,7 +5,7 @@ Retrofitting pagination onto an unpaginated `GET /collection` endpoint is a **si
 
 ### Three-Field Wire Contract
 - **Request:** `maxPageSize?: int` (maximum — NEVER exact!; `min = 1`, sensible domain-driven `default` and `max`), `pageToken?: string` (opaque continuation cursor). Never use the HTTP `Range` header for JSON list pagination (proxies strip non-binary `Range`).
-- **Response (Object Envelope):** `{ data: T[], nextPageToken?: string, metadata?: { pagination, sort, filters } }` (use one consistent generic collection key like `data` or `results` API-wide; `nextPageToken` omitted/`null`/empty ONLY when no further results exist). **Empty search/list results MUST return `200 OK` with `{ data: [] }` — NEVER `404 Not Found`!**
+- **Response (Object Envelope):** `{ data: T[], nextPageToken?: string, metadata?: { pagination, sort, filters } }` (use one consistent generic collection key like `data` or `results` API-wide; `nextPageToken` omitted/`null`/empty ONLY when no further results exist). **Empty search/list results MUST return `200 OK` with `{ data: [] }` — NEVER `404 Not Found`!** Classify status codes per user journey in SLIs/monitoring (never treat all `4xx` uniformly — zero search hits is a valid `200 OK` success).
 - **Optional query parameters rule:** All filter, sort, and pagination query parameters MUST be optional (a required query parameter signals a missing path parameter). Provide a helpful default `sort` (e.g., `date:desc`).
 
 ### Non-Negotiable Pagination Invariants
@@ -41,7 +41,7 @@ Retrofitting pagination onto an unpaginated `GET /collection` endpoint is a **si
 
 ## 4. End-to-End Latency Physics, Blobs & Transfer Contracts
 - **RTT-bound chatty APIs:** User abandonment spikes past 1.5–3s. Sequential chatty client-to-API round-trips scale with `hops × messages` (RTT-bound, NOT bandwidth-bound — faster pipes or bigger servers cannot fix 20 sequential calls).
-- **Contract-driven aggregate transfer models:** Design explicit aggregate read DTOs (with selective sub-object expansion / field projection) so UI/mobile screens load in **1–2 round trips** while backend/DB schemas evolve independently behind the transfer contract.
+- **Contract-driven aggregate transfer models:** Design explicit aggregate read DTOs (with selective sub-object expansion / field projection) so UI/mobile screens load in **1–2 round trips** while backend/DB schemas evolve independently behind the transfer contract. Avoid **stamp coupling** (passing bloated full-entity payloads when callers need 2 fields): `2,000 req/s × 500 KB = 1 GB/s` vs. `2,000 req/s × 200 B = 400 KB/s` (2,500× bandwidth gap).
 - **Media / large blob offloading:** PostgreSQL `bytea` (~1 GB max) has no chunked wire streaming (`SELECT` materializes the whole blob in DB RAM, network buffer, and JVM heap). Serve large media via **object storage (S3) + short-lived DB-authorized pre-signed URLs** (with immutable object keys and upload-then-commit + outbox GC).
 - **Canonical cache-friendly URLs:** Replace arbitrary cache-busting query ranges (`?from=1700000001&to=1700000061`) on hot public read feeds with canonical CDN-cacheable routes (`/data/recent`, quantized bucket windows).
 

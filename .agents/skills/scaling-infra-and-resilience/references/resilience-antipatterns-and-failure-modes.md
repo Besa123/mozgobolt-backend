@@ -12,6 +12,11 @@ Failure mechanics, propagation math, database/transport collapse modes, and stru
 - **Interactive complexity + tight coupling:** Hidden cross-service links invalidate operator mental models during incidents; tight coupling amplifies cracks across tiers. Design explicit fault-containment barriers — decide upfront which non-critical features shed first so core transactions survive.
 - **Longevity definition:** Sustain transaction processing across at least one full release cycle, including multi-hour overnight idle windows. The two dominant longevity killers are **memory leaks** and **unbounded data growth**.
 - **System-level transaction:** An end-to-end user action spanning multiple HTTP requests, DB transactions, and external calls. Distinguish transient **impulses** (short load spikes) from prolonged **stresses** (sustained slowdown or saturation).
+- **Four redundancy prerequisites:** Redundancy delivers zero HA unless all four hold: (1) no single point of failure, (2) reliable fault detection, (3) reliable failover mechanism, and (4) proven failover via live testing/drills. Most real outages stem from **mundane causes** (config pushes, expired certs, bad deploys, disk-full, resource exhaustion) rather than exotic hardware loss.
+- **False-timeout math, panic thresholds & constant work:**
+  - Set finite timeouts above tail percentiles (`p(100 - false_timeout_%)`, e.g., above `p99.9` unless hedging) and audit every third-party client default.
+  - **Fail-open health-check panic threshold:** If `> 50%` of endpoints fail health checks simultaneously, ignore health status and spread across all endpoints so surviving nodes are not overloaded into cascade; pair with **heartbeat watchdog restarts** for wedged event loops.
+  - **Load-leveling queues & Constant Work:** Buffer async bursts in durable load-leveling queues to protect fixed-capacity backends; design control planes for **constant work** (fixed periodic full-state sync regardless of steady vs. failure state) so outages never multiply control-plane traffic.
 - For algorithmic/entropy DoS, transport hangs, PostgreSQL lock/`work_mem`/WAL bombs, and silent operational failure modes, see [database-transport-and-dos-failure-modes.md](./database-transport-and-dos-failure-modes.md).
 
 ## 2. The 12 Core Stability Antipatterns

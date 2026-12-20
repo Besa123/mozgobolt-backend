@@ -19,8 +19,13 @@
 
 ### API Granularity, Naming, Layering & Style Selection
 - **Bounded-Context API splitting:** Decide single vs. multiple APIs AFTER optimizing flows by identifying independent operation-flow subgraphs linked solely by interoperable IDs. Align API boundaries with team ownership (Conway's Law). Name APIs strictly after domain/capability (`Shipment API`, `/shipment`), NEVER generic (`API`), internal app codenames, or temporary project names.
-- **API Layering:** Keep **Business APIs** versatile and domain-oriented; hide legacy **System APIs** behind them; isolate heavy consumer-specific aggregations in an **Experience / BFF API** layer (guarding against uncontrolled multi-layer sprawl).
-- **Escape "Law of the Instrument" — API Style Matrix:**
+- **API Layering & Boundary Patterns:**
+  - **Open-Host Service & Published Language:** Expose stable consumer-facing contracts (OpenAPI 3.1 sync / AsyncAPI 3.0 + CloudEvents 1.0 async) decoupled from internal domain models; place an **Anti-Corruption Layer (ACL)** in front of unstable external/upstream APIs and an **Interchange Context** for canonical cross-boundary wire shapes.
+  - **Coarse business facades:** Keep **Business APIs** at meaningful business intent (`PlaceOrder` — neither chatty per-field RPCs nor over-coarse god endpoints), wrap fine-grained FaaS functions behind coarser external facades, and hide legacy **System APIs**.
+  - **BFF vs. Central Gateway vs. GraphQL:** Prefer **"one experience, one BFF"** (independent team ownership/deploy) over a monolithic **Central Aggregating Gateway** (contention/coupling hotspot); for **GraphQL** perimeter read aggregation, enforce query-depth/cost/rate/write limits and account for weak HTTP caching.
+  - **Data-product output ports (Data Mesh):** Analytical/polyglot data-product output ports require the same SLA contracts, schema governance, and versioning discipline as operational APIs.
+- **Escape "Law of the Instrument" — API Style Matrix & Protocol Standardization:**
+  Standardize organization-wide on **1–2 primary integration protocols** with uniform pagination, error, and versioning conventions (avoid unbounded protocol sprawl).
   | Communication Need | Recommended Style | Key Constraint |
   |---|---|---|
   | Public, partner, or browser CRUD & resource APIs | **REST over HTTP/2–3** | Universal tooling, caching, gateway support. |
@@ -29,6 +34,7 @@
   | Internal async cross-service domain facts | **Event-Driven Architecture (Broker)** | Decouples availability across bounded contexts. |
   | Consumer-specific BFF with variable query shapes | **GraphQL** | Requires query-depth/cost/authZ guards; weak HTTP caching. |
   | High-throughput internal service-to-service RPC | **gRPC (HTTP/2 + Protobuf)** | Compact binary + streaming; not native browser-friendly. |
+  - **Strict-to-loose contract spectrum:** `RMI` (tightest, avoid cross-team) -> `gRPC/Protobuf` -> `JSON Schema` -> `REST` additive evolution -> `GraphQL` (queries/mutations/subscriptions) -> loose name-value + extension slot (useful only for slow app-store mobile clients requiring dynamic attributes).
 
 ## 2. File Transfer & Large Binary API Contracts
 1. **Upload topology:** Choose either **resource-attached** (`PUT /applications/{id}/documents/{docType}`) or a **generic File API** (`POST /files` returning `fileId` attached to domain resources — enables reuse across multiple tasks and isolates binary concerns, with orphan-file GC).
@@ -43,7 +49,7 @@
    - *Uploads:* Expose `POST .../upload-requests` returning **`200 OK` `{ "method": "PUT", "url": "<presigned-url>", "headers": { "Content-Type": "..." } }`** so clients execute exact signed headers/method without hardcoding storage-provider specifics.
 
 ## 3. Webhooks & Callbacks (CloudEvents 1.0 + Standard Webhooks)
-- **Distinction:** **Webhooks** (OpenAPI top-level `webhooks:`) deliver provider-sourced events independent of a specific request; **Callbacks** (OpenAPI operation-level `callbacks:`) notify completion of a consumer-initiated async operation. Always use `POST`; consumers own the destination path.
+- **Distinction:** **Webhooks** (OpenAPI top-level `webhooks:`) deliver provider-sourced events independent of a specific request; **Callbacks** (OpenAPI operation-level `callbacks:`) implement **async Request-Reply** for a consumer-initiated operation by pairing a **`Return Address`** callback URL with a **`Correlation Identifier`**. Always use `POST`; consumers own the destination path. Describe async channels with **AsyncAPI 3.0** + **CloudEvents 1.0** (prefer document-style typed message contracts over legacy RPC-encoded SOAP coupling).
 - **Make webhooks optional:** Mobile/firewalled consumers cannot expose public HTTPS endpoints — always provide an efficient pull alternative (`GET /transactions`, `GET /notifications`) alongside webhooks.
 - **Standard Event Envelope (CloudEvents 1.0):** Use `Content-Type: application/cloudevents+json` (`specversion: "1.0"`, reverse-DNS `type`, globally unique `(source, id)` pair, total event **`<= 64 KB`**).
   - **Thin vs. Thick events:** Use **thin events** (`data: { "href": "/accounts/123" }`) for **volatile, large, or sensitive** data (caller fetches fresh authorized state); reserve **thick events** strictly for small, immutable, non-sensitive facts.
@@ -54,8 +60,9 @@
 
 ## 4. OpenAPI 3.1, JSON Schema 2020-12 & Governance Automation
 ### Specification-First & OpenAPI 3.1 Authoring
-- **Specification-first default:** Treat the OpenAPI 3.1 YAML document as the independent contract source of truth (prevents silent implementation drift and drives gateway allowlists). Code-first is acceptable only when paired with CI semantic OpenAPI diffing.
-- **OpenAPI 3.1 / JSON Schema 2020-12 precision rules:**
+- **Specification-first default:** Treat the OpenAPI 3.1 YAML document as the independent contract source of truth (prevents silent implementation drift, drives gateway allowlists, and enables **generated multi-language client SDKs**). Code-first is acceptable only when paired with CI semantic OpenAPI diffing.
+- **OpenAPI 3.1 / JSON Schema 2020-12 precision rules (migrate off legacy `draft-04`):**
+  - Decouple internal SQL column names/types (`EXPIRATION_DT DATE`) from external JSON contract schemas (`expirationDate` string) — never mirror DB schemas 1:1.
   - Use `type: ["string", "null"]` (replaces 3.0 `nullable: true`), `examples: [...]` (replaces deprecated `example`), `contentMediaType`/`contentEncoding` (replaces 3.0 `format: binary`), `$ref` sibling `description`/`summary`, top-level `webhooks:`, and standalone valid `components`-only shared library files (bundle via Redocly CLI for tools that choke on split `$ref` files).
   - **Valid JSON Schema keywords only:** Use `type: number` (NEVER non-existent `type: float`), `minimum`/`exclusiveMinimum`/`maximum`/`exclusiveMaximum` (NEVER `minValue`/`maxValue`), `minLength`/`maxLength`, `minItems`/`maxItems`, `const`, `default`.
   - **Always anchor `pattern` regexes (`"^acc-[0-9]+$"`):** JSON Schema `pattern` is **unanchored by default** — an unanchored pattern lets `"../evil?acc-1"` pass validation!
@@ -72,7 +79,7 @@
   - Link every rule to its guideline (`documentationUrl`), verify JSONPath (RFC 9535) `given` targets with temporary `function: undefined`, define reusable `aliases` (`CollectionResources`, `UnitResources`, `SearchOperations`), map RFC 2119 levels to explicit `severity` (`error`/`warn`/`info`/`hint`), and write problem-solving `message` templates with `{{placeholders}}`.
   - Collapse repetitive structural checks into single `$ref` rules using **`resolved: false`** + `schema` `const: { $ref: "<library>#/components/..." }`.
   - Version rulesets in VCS (`extends` with `[spectral:oas, off]` + opt-in `oas3-schema`, `path-keys-no-trailing-slash`, `oas3-valid-media-example`, `oas3-valid-schema-example`, `operation-operationId-unique`), isolate intentional exceptions via `.spectral.yaml` `overrides` (JSON Pointer `~1` escaping), and pair with **semantic OpenAPI diffing** in CI to block unintended breaking changes.
-  - **Testing & Prototyping:** Prefer an early thin implementation prototype over heavily scripted mocks during design; attach portable conformance tests to internal standard APIs; coordinate API gateway schema pre-validation so fail-fast gateway checks do not suppress backend exhaustive RFC 9457 error responses.
+  - **Testing & Prototyping:** Prefer an early thin implementation prototype over heavily scripted mocks during design; attach portable conformance tests to internal standard APIs; pair CI **`oasdiff`** structural checks with **Consumer-Driven Contracts (CDCs)** to catch behavioral/semantic breakages; coordinate API gateway schema pre-validation so fail-fast gateway checks do not suppress backend exhaustive RFC 9457 error responses.
 
 ## 5. Failure Traces
 | Temptation / Bug | Concrete Failure / Attack Trace | Sound Fix |

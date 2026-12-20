@@ -22,7 +22,7 @@
 - **Nondeterministic sources** (unordered pull brokers like Cloud Pub/Sub or HTTP ingest gateways where redeliveries hit different workers in arbitrary orders):
   1. Source MUST supply a stable record ID per message for downstream deduplication.
   2. **Critical Producer-Retry Trap:** Broker-assigned message IDs are unique *per publish call*. If a mobile app or upstream producer retries after an ambiguous HTTP/RPC timeout, the broker assigns **two different message IDs** to the duplicate publishes!
-  3. **Fix:** Require **publisher-supplied deterministic/idempotent record IDs** (`event_id` / `Idempotency-Key` generated once before first send and reused identically across all retries) in payload/attributes, hashed to route duplicates to the same dedup shard/key.
+  3. **Fix:** Require **publisher-supplied deterministic/idempotent record IDs** (`event_id` / `Idempotency-Key` generated once before first send and reused identically across all retries, or derived from deterministic business keys such as `(entity_id, transition_step)`) in payload/attributes, hashed to route duplicates to the same dedup shard/key.
 
 ### Pillar B — Shuffle / Inter-Stage Delivery
 - **Upstream Backup:** Senders persist outgoing messages and retry RPCs across sender restarts until receiving explicit positive ACK -> guarantees **at-least-once** delivery.
@@ -42,10 +42,10 @@
 ### Pillar C — Sinks (Determinism Boundary + Idempotent Write)
 Idempotency on an external API is **NOT sufficient** by itself if the input payload or dedup key changes across retries!
 
-- **Mandatory Two-Stage Sink Pattern:**
-  1. **Stage 1 (Prepare — may be nondeterministic):** Compute payload, assign random/derived dedup IDs, or assemble window batch.
-  2. **Determinism Boundary (Checkpoint / Persist):** Commit Stage 1's output stably (`Reshuffle` / `GroupByKey` / `@RequiresStableInput` in stream engines; **PostgreSQL transactional outbox row** with committed payload + `idempotency_key` in Ktor/JVM services) so only ONE winning output version crosses the boundary.
-  3. **Stage 2 (External Side Effect — strictly idempotent):** Replay-safe write using the frozen payload + frozen key.
+- **Mandatory Two-Stage Sink & Validated Mutation Pattern:**
+  1. **Stage 1 (Prepare — may be nondeterministic):** Compute payload, assign random/derived dedup IDs, or assemble window batch. **Checkpoint partial batch/pipeline state** regularly so worker preemption or restarts resume from saved progress rather than recomputing from scratch.
+  2. **Determinism Boundary & Verification Gate (Checkpoint / Validate):** Commit Stage 1's proposed output stably (`Reshuffle` / `GroupByKey` / `@RequiresStableInput` in stream engines; staging table / **PostgreSQL transactional outbox row** with committed payload + `idempotency_key` in Ktor/JVM services) so only ONE winning output version crosses the boundary; for high-stakes dataset/table mutations, **stage proposed writes -> independently verify schema, row-count, and invariant checks -> promote/apply only validated writes**.
+  3. **Stage 2 (External Side Effect — strictly idempotent):** Replay-safe write using the frozen payload + frozen deterministic/business key.
 - **Concrete Sink Recipes:**
   - *Atomic File / Object Sink:* `WriteTempFile` (nondeterministic; retries may write extra orphan temp files) -> `GroupByKey` / DB commit (selects single winning manifest) -> `Finalize` (idempotent atomic `rename(tmp, final)` or immutable content-addressed key promotion, tolerating already-renamed source).
   - *Deduping Warehouse / External API Sink:* Generate `UUID` once -> persist across determinism boundary -> call external API with that frozen `insertId` / `Idempotency-Key` (remembering global cloud warehouses with best-effort streaming dedup still require periodic dedup or `MERGE` reconciliation if strict zero-duplication is required).
@@ -75,7 +75,7 @@ Brokered messaging has **two distinct duplication surfaces**:
 - **Amortized Overhead:** Commit per batch rather than per message (e.g., ~100 ms commit intervals for 1 KB records add only ~3% overhead vs. at-least-once delivery).
 
 ### Hard Limits of Broker Transactions (Non-Negotiable)
-1. **Strictly Broker-Internal (`Kafka-in -> Kafka-out` ONLY):** External HTTP calls, external DB writes, emails, push notifications, or `.peek()` side effects are **NOT** protected by broker transactions and WILL duplicate on task crash/rebalance. Always cross a determinism boundary (output topic or DB outbox row) into an idempotent external sink (or store consumer offsets inside the external DB transaction)!
+1. **Strictly Broker-Internal (`Kafka-in -> Kafka-out` ONLY):** External HTTP calls, external DB writes, emails, push notifications, or `.peek()` side effects are **NOT** protected by broker transactions and WILL duplicate on task crash/rebalance. Always cross a determinism boundary (output topic or DB outbox row) into an idempotent external sink (or store consumer offsets inside the external DB transaction), and enforce **consumer-side message-ID / business-key idempotency even when broker EOS is enabled** as defense-in-depth!
 2. **No Request-Reply Inside Open Transactions (Deadlock):** Producing a record inside an open transaction and awaiting a reply from a downstream `read_committed` service **deadlocks** until `transaction.timeout.ms` aborts the transaction.
 3. **No Retroactive Multi-Service Rollback or Cross-Cluster Atomicity:** Downstream failures cannot roll back committed upstream events (use **Sagas**), and cross-cluster mirroring (MirrorMaker 2) drops transactional atomicity across topics.
 4. **No Synchronized Cross-Topic Read Timing:** `read_committed` exposes NO transaction boundaries; independent consumers may lag or subscribe to a subset of topics.

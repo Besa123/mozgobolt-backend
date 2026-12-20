@@ -40,7 +40,7 @@ Individually "safe" crypto API commands compose into full key extraction at mach
   - Use **128-bit block ciphers** (`AES-128`/`AES-256`) or ARX counter stream ciphers (**`ChaCha20`** / `Salsa20`). Ban `DES`, `3DES` (112-bit MitM + 64-bit Sweet32 collisions), and **`RC4`** (severe keystream biases).
   - **Table-based software AES = cache-timing leak:** Verify production hosts/containers expose hardware **AES-NI** (`AESENC` + `CLMUL` for GCM; ~10x faster and constant-time) — otherwise prefer **`ChaCha20-Poly1305`** (naturally constant-time in software, ideal for mobile ARM). Never micro-optimize crypto code (e.g., XOR-swap `x ^= y` zeroing state when `i == j`).
 - **Cryptographic Hashes & Iterated-Hash Traps:**
-  - **Ban MD5 and SHA-1** (practical collisions). Use **`SHA-256`**, **`SHA-512`**, **`SHA-3` / `SHAKE128`/`256`** (FIPS 202), or **`BLAKE2b`/`BLAKE2s`** (RFC 7693, immune to length extension, faster than SHA-2/3). Never use CRCs or non-crypto hashes for integrity.
+  - **Ban MD5 and SHA-1** (practical collisions). Use **`SHA-256`**, **`SHA-512`**, **`SHA-3` / `SHAKE128`/`256`** (FIPS 202), or **`BLAKE2b`/`BLAKE2s`** (RFC 7693, immune to length extension, faster than SHA-2/3). Never use CRCs, non-crypto hashes, or **process-randomized `hashCode()` / `string.GetHashCode()`** for security, integrity, sharding, or persistence keys.
   - **Merkle–Damgård length-extension:** Raw `SHA-256`/`SHA-512` allow computing `Hash(M || pad || M_ext)` from `Hash(M)` without knowing `M`.
   - **Proof-of-storage ordering invariant:** `Hash(File || Challenge)` is broken on **ALL** iterated hashes (SHA-2, SHA-3, AND BLAKE2 — server saves intermediate chaining state and deletes `File`). Always put the random challenge first: **`Hash(Challenge || File)`**.
 - **MACs, Non-Repudiation Limit & RAM-Dump Resilience:**
@@ -80,8 +80,8 @@ Individually "safe" crypto API commands compose into full key extraction at mach
 - **Post-Quantum Migration (Shor vs. Grover):**
   - Shor breaks RSA/DH/ECC completely; Grover halves symmetric/hash bits (**256-bit symmetric/hashes keep >=128-bit PQ security**).
   - **Prioritize PQ Confidentiality (KEX / Encryption) over PQ Signatures** ("harvest now, decrypt later" vs. revocable signatures). Deploy **hybrid classical + NIST PQC** (`X25519 + ML-KEM-768` FIPS 203; later `ML-DSA` FIPS 204 / `SLH-DSA` FIPS 205) with `kid` crypto-agility.
-- **Integrity Checksums vs. Cryptographic Hashes & E2E Encrypted Messaging:**
-  - Split hardware bit-rot detection (**CRC32C**) from tamper-resistant integrity (**SHA-256 / BLAKE3**); **NEVER** use MD5 for integrity verification.
+- **Integrity Checksums vs. Cryptographic Hashes, Replication & E2E Encrypted Messaging:**
+  - Split hardware bit-rot detection (**CRC32C**) from tamper-resistant integrity (**SHA-256 / SHA-3 / BLAKE3**); **NEVER** use MD5 for integrity verification. In distributed **anti-entropy / read-repair**, non-cryptographic hashes and MD5 detect *accidental divergence only*; adversarial/Byzantine (BFT) consensus and inter-node replication require collision-resistant digests (`SHA-256`/`SHA-3`), **TLS 1.3**, and MAC/public-key authentication (`<hmac-tag>`, `<public-key>`). Prefer high-level misuse-resistant libraries (e.g., **Tink AEAD + KMS**) over hand-wired low-level cipher calls.
   - On end-to-end encrypted broker/queue payloads, **disable producer/broker compression** (ciphertext is incompressible, and compressing mixed attacker+secret data pre-encryption creates a CRIME/BREACH length oracle) and derive PII partition keys via **keyed hash / HMAC** (carrying encrypted original key in payload/header) to preserve partition affinity without leaking PII.
 
 ---

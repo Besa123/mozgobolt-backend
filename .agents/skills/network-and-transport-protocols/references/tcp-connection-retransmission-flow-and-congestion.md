@@ -1,12 +1,13 @@
 # TCP Connection Management, Retransmission, Flow, Congestion & Keepalive
 
 ## 1. Header, Options, Handshake & 11-State FSM (RFC 9293, 6528, 7323)
-- **Byte Stream & 4-Tuple Demux:** TCP exposes a full-duplex **unstructured byte stream** (ZERO message boundaries -> applications must frame messages explicitly) demultiplexed by `(src_ip, src_port, dst_ip, dst_port)`. Header = `20 B` min / `60 B` max (`40 B` option budget).
+- **Byte Stream, Framing & 4-Tuple Demux:** TCP exposes a full-duplex **unstructured byte stream** (ZERO message boundaries, unlike datagrams) demultiplexed by `(src_ip, src_port, dst_ip, dst_port)`. Applications MUST frame explicitly using either fixed-width **network-byte-order (`htons`/`htonl`) length prefixes** (with a strict max-frame cap) or delimiters with **oversized-line discard** (prevent unbounded buffer OOM). Header = `20 B` min / `60 B` max (`40 B` option budget).
 - **MSS & Key Options:**
   - `MSS` advertises max TCP payload bytes excluding TCP/IP headers (`1,460 B` IPv4 / `1,440 B` IPv6 on 1,500 B Ethernet; `536 B` IPv4 default if omitted). **TCP Timestamps (`TSopt`, 10 B + 2 B NOP = 12 B)** cut effective payload to `1,448 B` / `1,428 B` while enabling **RTTM** and **PAWS** (Protection Against Wrapped Sequence Numbers, RFC 7323) — essential on Gbps+ links where 32-bit sequence space wraps in seconds!
   - `WSCALE` (shift `0–14`, max ~1 GB window) and `SACK-Permitted` are negotiated **ONLY in SYN/SYN-ACK**.
 - **ISN & Blind Spoofing Defense:** Generate ISNs via cryptographic keyed hash of 4-tuple + monotonic clock (**RFC 6528**) + randomize ephemeral ports (**RFC 6056**). Enforce **RFC 5961** exact-sequence/Challenge-ACK validation on `RST`/`SYN`/data segments to block blind off-path connection resets on large high-BDP windows.
-- **State Machine & Close Semantics (Operational Forensics):**
+- **State Machine & Close Semantics (4-Way Teardown & Operational Forensics):**
+  - Graceful full close uses a **4-way `FIN`/`ACK` teardown** (half-close allows draining one direction via `shutdown(SHUT_WR)`).
   - **`TIME_WAIT` (`2*MSL`, hardcoded `60 s` on Linux!):** Entered ONLY by the side performing **active close** (sending the first `FIN`). Exists to (1) re-ACK a retransmitted final `FIN` if the final `ACK` is lost, and (2) let wandering old segments die before the exact 4-tuple is reincarnated. **CRITICAL Linux fact:** `net.ipv4.tcp_fin_timeout` does **NOT** change `TIME_WAIT` — it controls **`FIN_WAIT_2` orphan timeout**! **NEVER enable `net.ipv4.tcp_tw_recycle`** (removed in Linux 4.12; dropped SYNs from distinct clients sharing a NAT IP due to non-monotonic timestamps). Use persistent pools; use `tcp_tw_reuse = 2` only for loopback/outbound with timestamps enabled. Ignore `RST` in `TIME_WAIT` (**RFC 1337**, prevents TIME-WAIT Assassination).
   - **`CLOSE_WAIT` accumulation:** Means the remote peer sent `FIN` and **your local application leaked the socket without calling `close()`** — not a network bug!
   - **`FIN_WAIT_2`:** Active closer received ACK for its `FIN` and awaits peer's `FIN` (bounded on full close by `net.ipv4.tcp_fin_timeout`, default 60 s). Use `shutdown(SHUT_WR)` only for intentional half-close.
@@ -14,7 +15,7 @@
 - **Server Listeners, `SO_REUSEADDR` & Dual Listen Queues:**
   - Always set **`SO_REUSEADDR`** on server listeners so restarts bind immediately even while old connections sit in `TIME_WAIT` (and use `SO_REUSEPORT` deliberately when sharding accept queues across worker threads).
   - **Two separate kernel queues:** (1) **SYN queue** (`net.ipv4.tcp_max_syn_backlog` — half-open `SYN_RCVD`), and (2) **Accept queue** (`min(listen(backlog), net.core.somaxconn)` — completed `ESTABLISHED` awaiting `accept()`; Linux 5.4+ raised default `somaxconn` from `128` to `4,096`).
-  - **Silent overflow cliff:** On Linux, `net.ipv4.tcp_abort_on_overflow = 0` (default) causes accept-queue overflow to **silently drop final ACKs/SYNs** instead of sending `RST` — clients think `connect()` succeeded or stall through exponential SYN retries (`1s + 2s + 4s + 8s...`, default `tcp_syn_retries = 6` -> `127 s`). Size `somaxconn` + app `listen()` backlog >= peak burst, enable **SYN cookies** (`net.ipv4.tcp_syncookies = 1`, RFC 4987 — modern Linux encodes `WSCALE`/`SACK`/`ECN` in timestamps), and monitor `ListenOverflows`/`ListenDrops`.
+  - **Silent overflow cliff & `RST`-before-`accept()` race:** On Linux, `net.ipv4.tcp_abort_on_overflow = 0` (default) causes accept-queue overflow to **silently drop final ACKs/SYNs** instead of sending `RST` — clients think `connect()` succeeded or stall through exponential SYN retries (`1s + 2s + 4s + 8s...`, default `tcp_syn_retries = 6` -> `127 s`). Size `somaxconn` + app `listen()` backlog >= peak burst, enable **SYN cookies** (`net.ipv4.tcp_syncookies = 1`, RFC 4987 — modern Linux encodes `WSCALE`/`SACK`/`ECN` in timestamps), and monitor `ListenOverflows`/`ListenDrops`. If a peer sends `RST` while sitting in the accept queue, `accept()` may return **`ECONNABORTED`** (or block on Linux) — always treat transient accept aborts as recoverable and keep the accept loop running.
 
 ## 2. RTT Estimation, RTO, SACK, RACK-TLP & Spurious Timeouts (RFC 6298, 2018, 2883, 8985)
 - **Jacobson/Karels RTO Estimator (RFC 6298):**
@@ -36,7 +37,7 @@
   - **Delayed ACKs** (RFC 1122/5681) wait for every 2nd full-size segment or timer expiry (**`40 ms`** Linux, **`200 ms`** Windows, `500 ms` RFC max) to piggyback ACKs.
   - **Nagle's Algorithm (RFC 896)** forbids sending a second sub-MSS segment while unacknowledged data is in flight.
   - **Deadlock:** Write-write-read patterns (e.g., separate HTTP headers + body `write()` calls where both are `< MSS`, or small RPC framing) stall for **`40–200 ms` on every request** waiting for the peer's Delayed ACK timer!
-  - **Fix:** Set **`TCP_NODELAY = 1`** on interactive/HTTP/RPC sockets AND coalesce logical frames in user space (buffered writes / `writev()` / `TCP_CORK` on sendfile) to avoid tinygrams.
+  - **Fix:** Set **`TCP_NODELAY = 1`** on interactive/HTTP/RPC sockets AND coalesce logical frames in user space (buffered writes / `writev()`). For bulk static file/header+body transfers, pair **`TCP_CORK`** (mutually exclusive with `TCP_NODELAY` while corked; uncork on final chunk) with zero-copy **`sendfile()`**.
 - **Zero Window & Infinite Persist Timer DoS:**
   - When a slow/stalled receiver advertises `rwnd = 0`, the sender starts an exponential **Persist Timer** sending 1-byte **Window Probes** (breaks deadlock if the subsequent pure-ACK Window Update is lost).
   - **CRITICAL DoS hazard:** Standard TCP **NEVER gives up sending Window Probes** — a malicious or hung zero-window client pins server sockets and kernel send buffers **forever**! Enforce **`TCP_USER_TIMEOUT` (RFC 5482)** + application write deadlines + slow-reader eviction!
@@ -44,11 +45,11 @@
   - Receiver avoids SWS by withholding tiny window increases until `min(RCV.MSS, rcv_buf / 2)` is free (overridden ONLY to avoid shrinking the right edge). Sender avoids SWS by transmitting only when: full `SMSS` available, `>= max_rwnd / 2` available, or all queued data fits with no unacked data / `TCP_NODELAY`.
 - **Buffer Auto-Tuning & Urgent Pointer Ban:**
   - Leave OS buffer auto-tuning (`net.ipv4.tcp_rmem`, `net.ipv4.tcp_wmem`) active — manually calling `setsockopt(SO_SNDBUF`/`SO_RCVBUF)` disables kernel auto-tuning and cripples high-BDP transfers!
-  - **NEVER use TCP `URG` / `MSG_OOB` (RFC 6093):** Not true out-of-band (inline), single pointer overwrites prior urgent marks, and RFC 793 vs. 1122 off-by-one ambiguity broke interoperability -> open a separate control stream/connection instead.
+  - **NEVER use TCP `URG` / `MSG_OOB` / `POLLPRI` (RFC 6093):** Not true out-of-band (inline), single pointer overwrites prior urgent marks, and RFC 793 vs. 1122 off-by-one ambiguity broke interoperability -> open a separate control stream/connection instead.
 
 ## 4. Congestion Control, Bufferbloat, ECN & Keepalive (RFC 5681, 6928, 6937, 8290, 9438)
 - **Classic Mechanics & Math:**
-  - Conservation of packets + ACK self-clocking; `in_flight <= min(awnd, cwnd)`.
+  - Conservation of packets + ACK self-clocking; `in_flight <= min(awnd, cwnd)` (window-limited ceiling: **`throughput <= min(rwnd, cwnd) / RTT`**).
   - **Slow Start:** Start at `IW = 10 * SMSS` (**RFC 6928**), grow `cwnd` by `min(bytes_acked, SMSS)` per good ACK (using **Appropriate Byte Counting, RFC 3465**, defeating **ACK division** attacks where a malicious receiver splits ACKs to accelerate sender!). On loss: `ssthresh = max(flight / 2, 2 * SMSS)`.
   - **Congestion Avoidance (AIMD):** `cwnd += SMSS * SMSS / cwnd` per good ACK (~`+1 SMSS/RTT`). Simplified Reno steady-state throughput: `T ≈ 1.2 * SMSS / (RTT * sqrt(p))` — proves classic loss-based TCP suffers **severe RTT unfairness** (short-RTT flows starve long-RTT flows) and requires unrealistically tiny loss (`< 10^-8`) on 10 Gbps WANs.
 - **Modern Congestion & Recovery Stack:**

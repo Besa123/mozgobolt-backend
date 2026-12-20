@@ -10,7 +10,7 @@
 - **Non-Blocking Callback Rule:** `Callback.onCompletion()` executes sequentially per partition on the producer's **Sender I/O thread**. NEVER perform DB/HTTP/blocking work inside a callback — offload blocking work to an executor so sends to all partitions do not stall.
 - **Batching, Compression & Sizing:**
   - Set `linger.ms = 5..10` and `compression.type = lz4 | zstd | snappy` (disable Kafka compression on E2E-encrypted payloads). Increasing `batch.size` never delays half-full batches (only allocates buffer ceilings).
-  - Keep producer `max.request.size <= broker message.max.bytes` (measured on *compressed* batch bytes) and align with broker `replica.fetch.max.bytes`.
+  - Keep producer `max.request.size <= broker message.max.bytes` (`1,048,588` B default, measured on *compressed* batch bytes) and align with broker `replica.fetch.max.bytes`; offload multi-megabyte blobs via S3 Claim-Check events.
 - **Partitioning & Headers:**
   - Kafka 3.3+ built-in adaptive sticky partitioner (`partitioner.class = null`) fills full batches per partition for null keys and steers away from slow/backpressured brokers.
   - Never change partition count on a **keyed** topic without a migration plan (`hash(key) % N` breaks key affinity between old and new records; size keyed topics for future peak throughput upfront).
@@ -45,9 +45,11 @@
   1. `onPartitionsAssigned(partitions)`: Runs on every cooperative rebalance (even with an empty collection); hydrate local state / seek offsets and finish strictly within `max.poll.interval.ms`.
   2. `onPartitionsRevoked(partitions)`: Commit `commitSync()` **only for the revoked partitions**, and **remove them from the tracked offset map** so stale offsets are never re-committed later.
   3. **`onPartitionsLost(partitions)`:** Fires when partitions were already reassigned to another owner (e.g., `max.poll.interval.ms` exceeded). Clean up local state **WITHOUT committing offsets** or clobbering the new owner's state!
-- **Retrying Failed Records Without Skipping Offsets:** Kafka tracks partition offsets, NOT per-message ACKs — never skip failed record `#30` and commit `#31`!
+- **Retrying Failed Records, Quarantine Lanes & Backlog Monitoring:** Kafka tracks partition offsets, NOT per-message ACKs — never skip failed record `#30` and commit `#31`! (Contrast point-to-point queues, which rely on per-message **visibility timeouts** and delete-after-processing ACKs.)
   - *Pattern A (In-Order Pause):* Commit offset `#30`, buffer failed batch, call `consumer.pause(partitions)` while retrying, and **keep calling `poll()`** so heartbeats and `max.poll.interval.ms` stay alive; call `consumer.resume(partitions)` on recovery.
-  - *Pattern B (Non-Blocking Retry/DLQ Topic):* Publish failed record with error metadata to a dedicated retry topic or DLQ and advance the main partition offset.
+  - *Pattern B (Non-Blocking Retry / DLQ / Slow Quarantine):* Route unparseable payloads immediately to an **Invalid Message Channel**, transient failures up to bounded `maxRetries` to retry/DLQ topics, and noisy/chronically slow producers to **producer-tagged slow quarantine topics** so one bad tenant cannot starve healthy traffic.
+  - *Resequencer for Parallel Worker Pools:* When a single partition consumer fans out to parallel worker threads before an ordered downstream sink, insert a bounded **`Resequencer`** buffer keyed by sequence/offset with a strict gap timeout to restore per-key FIFO order.
+  - *Message-Age Backlog Monitoring:* Monitor **oldest unprocessed message age** per partition alongside raw offset lag — a stalled low-traffic partition has tiny count lag yet unbounded business-impact age.
 - **Timestamp Seeking (`offsetsForTimes`):** Always pass **Unix epoch milliseconds** (`Instant.toEpochMilli()`, NEVER seconds!) and null-check `OffsetAndTimestamp` (Kafka returns `null` when no record exists at/after the timestamp).
 
 ## 4. Programmatic `AdminClient` & Operational Hygiene

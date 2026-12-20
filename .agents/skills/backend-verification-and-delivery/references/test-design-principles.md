@@ -69,3 +69,34 @@ All three are roughly equal on protection and speed (assuming no out-of-process 
 - Moq→MockK: `every { dep.query() } returns x` (stub), `verify(exactly=1) { dep.command() }` (mock), `coEvery`/`coVerify` for suspend, `just Runs` for Unit. MockK mocks final Kotlin classes; still prefer owned adapters/fakes over mocking vendor SDK types.
 - `decimal`/`0.05m`→`BigDecimal`/integer minor units (never binary floating point for money); `DateTime.Now`→`java.time.Clock`/`Instant` (inject, never ambient).
 - Use `data class`/sealed types/immutability to make output-based patterns easier than the C# originals; this does not change the invariants.
+
+## 8. Fix verification, instrument fidelity & boundary oracles
+
+- **Replay the exact failing trigger — never accept happy-path passes:** a bug fix is proven only by replaying the exact failing condition/trigger and observing the failure absent. Passing an unrelated happy path or an arbitrary retry count proves nothing.
+- **Causal fix-verification triad + disturbance toggling:** in a regression suite, toggle **only** the intended fix:
+  1. Unpatched reproduction fails.
+  2. Fix applied passes.
+  3. Fix removed fails again.
+  4. Fix re-applied passes.
+  When an extraneous stimulus or timing disturbance may mask a symptom, test with the disturbance **both absent and present**. If the root cause is a shared design flaw, add sibling regression coverage across affected paths.
+- **Validate the test/observation instrument itself:** before trusting a green result (or empty log), verify the probe, meter, gauge, or logger is live (not a dead meter, inactive probe, stuck gauge, or conditional print hidden behind a branch). Test-harness logging and probes must emit **both** outcome branches (pass and fail) so silence is distinguishable from a broken instrument.
+- **Reproducible defect-report contract:** every bug/repro report must record environment, exact build/version, ordered reproduction sequence, observed symptom, duration/magnitude, intermittency rate, timestamp, and annotated logs. Version-control build tools/toolchains alongside source so any historical build can be reproduced identically.
+- **Boundary-sensitive raw oracles (not aggregates only):** averages, sums, hashes, or rolled-up metrics can mask off-by-one shifts and uninitialized tails (e.g. a 1-slot buffer shift invisible until the boundary). Assert **raw stored/generated values** at boundaries and tail slots, not only aggregate outcomes.
+- **Test-scope vs. test-size:** keep *scope* (sociable unit, narrow integration, E2E) distinct from *size* (small/in-process, medium/single-host container, large/multi-host). Prefer sociable unit tests over over-mocked solitary unit tests for cohesive domain modules.
+
+## 9. Domain-driven test shapes, BDD & nondeterministic AI evals
+
+- **Match test shape to domain architecture** (always using pinned-major real PostgreSQL Testcontainers rather than H2/SQLite for DB-backed layers):
+
+| Domain Modeling Pattern | Default Test Shape | Why |
+|---|---|---|
+| Rich Domain Model / Event-Sourced | **Pyramid** (unit-heavy) | Complex invariants live in pure in-memory aggregates/deciders |
+| Active Record | **Diamond** (integration-heavy) | Persistence and business logic are intertwined; mocks lie |
+| Transaction Script | **Inverted Pyramid** (E2E/API-heavy) | Shallow procedural scripts have little isolated logic to unit-test |
+
+- **Executable BDD for core subdomains:** for high-value Core subdomains, maintain executable Gherkin/Given-When-Then behavioral specifications co-reviewed by domain experts so requirements and automated acceptance share one unambiguous vocabulary.
+- **Evaluations for nondeterministic AI/LLM endpoints:** traditional exact-match unit assertions break on stochastic outputs; use an **eval harness** combining:
+  - **Question evals** — factual golden datasets scored deterministically (string/schema match).
+  - **Task evals** — open-ended/fuzzy workflows scored via rubric LLM-judge **plus periodic manual human sample review** (tri-state `pass`/`fail`/`maybe`).
+  - **Statistical at-scale quality evals** — measure pass rates and regression confidence intervals across representative sample sizes, not single prompts.
+  - **Production replay & curation** — replay sanitized production sessions against new model/prompt versions before promotion; continuously promote real production failure traces into the eval set and prune unrepresentative cases.

@@ -35,6 +35,7 @@ The primitives most worth specifying + model-checking in a backend:
 - **Sync cursor** — acks only a gap-free, durable prefix (no lost update).
 - **Lease/fencing** — only a current epoch may commit; a stale holder is fenced, never double-commits.
 - **Per-entity conflation (SSE)** — a slow subscriber skips intermediate positions but always receives latest state incl. `Offline`.
+- **Dual-write / schema-migration cutovers** — verify safety (no lost/divergent writes across old+new stores or schemas) and liveness (backfill + drain converge) across crash/retry interleavings before shipping.
 
 Model each as a spec with its safety invariant + liveness/fairness, then translate the invariant into a real DB constraint/conditional write + a concurrency test.
 

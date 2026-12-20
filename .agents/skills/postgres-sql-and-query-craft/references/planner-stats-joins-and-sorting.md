@@ -83,6 +83,7 @@
      - **External Merge Sort** (temp tapes, 32-page read batches, merge order `6..500`).
      - **Incremental Sort** (input presorted on leading prefix `K1..Km` -> sorts per group on `Km+1..Kn`, low startup, supports `WindowAgg`).
   5. **`GroupAggregate` vs. `HashAggregate`:** `GroupAggregate` over a matching B-tree index is **pipelined** (streams groups with zero full-input sort buffer, requiring equality on leading prefix columns). `HashAggregate` buffers distinct group aggregates in RAM (`work_mem * hash_mem_multiplier`), spilling recursively to disk (`Batches: N Disk Usage: YkB`) when exceeded.
+  6. **`Merge Join` vs. Composite Index & Snapshot Pagination (`1000×` Skew Cap):** Use a composite index to drive pipelined `Nested Loop` / `Index Only Scan` on selective lookups (`<= 10%`); favor `Merge Join` when joining two *large* inputs already sharing index sort order (avoids hash-table RAM/spill). Enforce **bounded snapshot/keyset pagination** (plus ORM traversal bounds) on list endpoints so one skewed tenant/entity cannot trigger `1000×` query latency spikes.
 
 ---
 

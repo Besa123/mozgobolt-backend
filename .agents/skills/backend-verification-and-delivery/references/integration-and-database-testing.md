@@ -60,9 +60,39 @@ Anchored to Kotlin/JVM, Ktor, Exposed, PostgreSQL 18, Flyway, Testcontainers. Co
 - **Logging:** test only **support logging** (visible to support staff/admins/customers), never **diagnostic logging** (developer-only). Express support logging via a **domain-language logger port** (`DomainLogger.userTypeHasChanged(userId, old, new)`), test it as observable behavior, and raise domain events from the domain (dispatch in the controller) rather than injecting a logger into the domain. **Inject loggers explicitly** (constructor/method arg), never an ambient/static resolver. **Never log emails/tokens/PII** — user IDs only.
 - Structured logging decouples capture from rendering (message template + parameters); on JVM use SLF4J parameterized logging + Logback JSON + OTel, not the .NET template-hash mechanics.
 
-## 9. Kotlin/JVM anchors
+## 9. Test-double fidelity, service contracts & safe in-prod checks
 
-- `DbContext`/`SaveChanges` (EF Core dirty-tracking) ≠ Exposed: Exposed executes inside an explicit `transaction { ... }`; no silent deferred writes, but a transaction owner is still required for atomicity. JDBC/Exposed `commit()`/`rollback()` map the book's `Commit`/`Dispose`.
+- **Test-double ladder:** prefer `real dependency → canonical in-memory fake (shared with owner) → contract-tested stub/mock → bare stub/mock`. Never rely on an ad-hoc fake whose semantics diverge from the real service; build **peer fake exchanges** (record/replay or bidirectional contract tests proving fake and real peer emit identical responses/errors).
+- **Emulator constraint fidelity:** an emulator/QA fixture that mimics API signaling without enforcing real production constraints (uniqueness, FKs, locking, authZ, pagination limits, size caps) masks real defects. Assert that every passing test configuration actually exercised the constrained path it claims to cover.
+- **Hermetic vs synthetic-data integration tests:** prefer hermetic local/containerized suites with synthetic data generators; **ban production PII database snapshots** in dev/CI. When prod-like scale or skew is required, use scrubbed/anonymized synthetic full-dataset fixtures.
+- **Stubbed service tests & CDCs over cross-team E2E pile-ups:** keep a healthy `~10:1` unit/contract-to-E2E heuristic rather than an inverted "snow cone". Replace brittle shared-staging cross-team E2E suites (which cause version-lockstep release pile-ups) with local stubbed service tests (WireMock/mountebank/Testcontainers) plus **Consumer-Driven Contracts (Pact / Spring Cloud Contract)** verified in provider CI. Split request and response conformance checks so additive evolution stays testable.
+- **Flaky test zero-tolerance & recovery focus:** treat flaky tests as production-grade defects (never normalize reruns-until-green). Balance **MTBF** (preventing failure) with **MTTR** (fast rollback/diagnosis) rather than relying solely on slow E2E gates.
+- **Safe in-production verification:** use **isolated synthetic canary accounts** (tagged test tenants/GDPR canary accounts) with hard safeguards so synthetic checks never charge real cards, pollute analytics, or trigger external user notifications.
+
+## 10. Database CI suites, migration parity & tiered restore drills
+
+- **Full database CI suite matrix:** run (1) metadata/schema checks, (2) functional/constraint tests, (3) scrubbed full-dataset scale/skew tests, (4) downstream-consumer compatibility tests, and (5) operational readiness tests (locks, timeouts, permissions).
+- **Migration apply→rollback→reapply quick test:** in ephemeral CI (before release), prove every reversible migration executes `apply → rollback → reapply` cleanly with identical resulting schema/metadata; keep **production** rollbacks forward-safe (expand-contract + known-good app version) and never mutate an applied migration.
+- **Mixed-version CRUD & dual-run migration parity:** test CRUD paths while old and new app versions run concurrently against the transitional schema; for storage/engine/service migrations, run **dual-run parity** comparisons (old vs new reads/writes) until zero unexplained diffs hold over a representative window.
+- **Tiered restore validation & continuous drills:** never mark a backup "good" on exit code 0 alone. Automate continuous restore drills (including **production-scale partial restores**) with tiered verification:
+  1. Metadata/manifest/schema checksums.
+  2. Clean DB startup and WAL/recovery completion.
+  3. Replication connection establishment (where applicable).
+  4. Data checksums, row counts, latest-ID continuity, and sample application reads.
+- **Shared integrity/recoverability ownership:** treat data integrity and recoverability as cross-team responsibilities; fund automated validation pipelines and recovery APIs early, tracking stopgap integrity anomalies and manual-recovery toil to justify investment.
+
+## 11. Messaging, async pipelines & telemetry contract verification
+
+- **Pipes-and-filters `Test Message` isolation:** inject targeted synthetic `Test Message` payloads per pipeline stage (using a `Messaging Gateway` + in-memory `Service Stub`/`MockQueue` for deterministic brokerless unit tests).
+- **Purge / ephemeral reply queues:** use channel purgers or unique ephemeral reply queues per test run so stale messages never produce phantom replies across tests.
+- **Bottom-up ordering & topic taps:** verify message transforms reverse-dependency (bottom-up from sinks/adapters); attach non-intrusive pub-sub topic tap listeners to inspect fan-out payloads without changing consumer offsets.
+- **Active synthetic safety & stage fault injection:** ensure production synthetic `Test Message` headers/flags short-circuit billing, ledger, and irreversible external DB side effects; exercise DLQ/retry/backpressure with a fault-injecting filter (`RandomlyFailingFilter`).
+- **Micrometer-to-Prometheus metric export proof:** test metric registration against **`PrometheusMeterRegistry.scrape()`** (never `SimpleMeterRegistry` alone — it hides naming/suffix bugs such as `.total` → `_total_total` double-suffixing in Prometheus exposition output).
+- **Alert-rule validation:** validate Prometheus configs and alert rules in CI with **`promtool check config`** and **`promtool test rules`**, using scrape-cadence-realistic `interval` values (e.g. `1m`, never `1h`, because Prometheus's 5m lookback delta falsely resets `for:` timers under coarse synthetic intervals).
+
+## 12. Kotlin/JVM anchors
+
+- `DbContext`/`SaveChanges` (EF Core dirty-tracking) ≠ Exposed: Exposed executes inside an explicit `transaction { ... }`; no silent deferred writes, but a transaction owner is still required for atomicity. JDBC/Exposed `commit()`/`rollback()` map transactional `Commit`/`Dispose` semantics.
 - Testcontainer the real PostgreSQL 18 image; reuse containers/images; measure the parallel/serial trade-off in the target CI rather than assuming "always serial".
 - Object Mother (factory methods with default args) vs Test Data Builder (fluent `.withEmail(...).build()`) — Kotlin default/named args make Object Mother ergonomic; either is fine, pick per style.
 - Assertion helpers: top-level extension functions or matcher libraries; never add production-only methods just for tests.

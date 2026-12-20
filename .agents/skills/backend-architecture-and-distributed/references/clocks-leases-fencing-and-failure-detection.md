@@ -39,16 +39,18 @@ Over asynchronous links, a **slow process** (stop-the-world GC pause, CPU starva
   2. OS thread preemption / page fault / container CPU throttling,
   3. Kernel/NIC socket buffer stall or delayed in-flight network packet.
   By the time the write packet arrives at storage/DB/broker, the lease has expired and Worker B holds the new lease — stale Worker A ("zombie writer") silently clobbers B's committed state!
-- **Sound fencing protocol:**
-  1. Lease coordinator returns `(lease_id, fence_token)` where **`fence_token`** is strictly monotonically increasing across all acquisitions (e.g., Raft log index, `etcd` `mod_revision`, PG `BIGSERIAL`/epoch sequence).
-  2. **Resource server (DB, S3 conditional write, broker, worker table)** persists `last_fence_token` and rejects any write with `incoming_token < current_token` (or `!= active_token`) **atomically** in the mutation itself:
+- **Sound fencing protocol & lease lifecycle (`etcd v3`, K8s `Lease`):**
+  1. Lease coordinator returns `(lease_id, fence_token)` where **`fence_token`** is strictly monotonically increasing across all acquisitions (e.g., Raft log index, `etcd` `mod_revision`, PG `BIGSERIAL`/epoch sequence; in Kubernetes `coordination.k8s.io/v1` `Lease`, update `holderIdentity` + `leaseTransitions` via `resourceVersion` CAS).
+  2. Renew at **`<= ttl/2`** (`ttl/3` for safety) and run a **local monotonic watchdog timer** that invokes **`handleLockLost()`** and halts local work *before* lease TTL expiry whenever renewals stall.
+  3. **Resource server (DB, S3 conditional write, broker, worker table)** persists `last_fence_token` and rejects any write with `incoming_token < current_token` (or `!= active_token`) **atomically** in the mutation itself:
      ```sql
      UPDATE job_state
      SET payload = $2, updated_at = now(), fence_token = $3
      WHERE job_id = $1 AND fence_token <= $3 -- or = $3 for exclusive owner
      RETURNING job_id; -- 0 rows => stale zombie rejected!
      ```
-  3. **Alternative when resource lacks token checking:** Strictly idempotent/commutative mutations (e.g., content-addressed S3 writes + atomic pointer swap via `If-Match` ETag) — otherwise fencing is mandatory!
+  4. **Alternative when resource lacks token checking:** Strictly idempotent/commutative mutations (e.g., content-addressed S3 writes + atomic pointer swap via `If-Match` ETag) — otherwise fencing is mandatory!
+- **Ratcheted 64-bit epochs, revocation vectors & `MASVN` rollback guards:** Use non-wrapping **ratcheted 64-bit integer epochs** paired with **explicit revocation vectors/bitsets** (never rely on TTL expiry alone), and anchor a **Minimum Acceptable Security Version Number (`MASVN`)** in an external tamper-resistant monotonic root (HSM/TPM/quorum metadata) so snapshot restores cannot roll back valid key/config epochs.
 - **Leader lease read safety:** Serving linearizable local reads from a leader using a lease requires **monotonic elapsed time** with a conservative guard band strictly shorter than the minimum acceptor expiry minus worst-case clock drift + GC pause. Default to **`ReadIndex`** (1 heartbeat RTT quorum check) when GC/VM pause ceilings cannot be guaranteed.
 - **Control-plane epoch fencing (Kafka pattern):** Fence zombies across *every* subsystem independently — controller epoch, producer epoch (bumped on `initTransactions()`), consumer-group generation (`KIP-447`), and **Leader Epoch** (`KIP-101/279`) in batch headers (prevents High Watermark truncation divergence on failover; never enable `unclean.leader.election`!). Monitor `read_committed` **Last Stable Offset (LSO)** stalls caused by orphaned open transactions.
 - **Stream watermark/state fencing:** Validate state-ownership lease/epoch before admitting *any* worker's watermark advancement or state-table mutation.

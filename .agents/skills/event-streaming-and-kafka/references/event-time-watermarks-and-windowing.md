@@ -29,6 +29,7 @@ Decompose every stateful streaming pipeline across four independent decisions:
 | **Heuristic** | Partition growth rates, bounded reorder bands, or dual-subscription backlog inspection | Yes (must handle late firings) | Unordered brokers, dynamic unknown log sets, or mobile clients going offline arbitrarily |
 | **Percentile ($p$-th)** | $p$-th percentile of in-flight event-time distribution instead of 100th-percentile minimum | Explicit tail drops | Latency-critical pipelines (abuse/fraud alerts) willing to drop extreme stragglers |
 
+- **All-or-Nothing Snapshot Completeness Gates (Replacing Naive Arrival Gaps):** Never declare a daily/periodic batch ingestion snapshot "complete" based on a naive fixed arrival-timestamp gap (e.g., 1 minute with no new rows). Enforce all-or-nothing completeness using **four combined signals**: (1) **event-time low watermark** past the cutoff, (2) **Kafka partition end-offset continuity** (zero missing producer offset/sequence gaps), (3) **explicit producer heartbeat / end-of-epoch markers**, and (4) **statistical volume/anomaly gates** before promoting the snapshot.
 - **Unordered Broker Dual-Subscription Heuristic:** When a broker does not guarantee per-partition ordering (e.g., managed Pub/Sub) but exposes oldest-unacknowledged publish time (`pt`): run a cheap **tracking subscription** alongside the **base** processing subscription, persist `(pt, et)` in compact sparse histograms, and compute `min(et)` over all messages newer than `min(base_oldest_unacked_pt, now - estimation_band)` (e.g., `estimation_band >= 10s`). Advance near real-time after an idle timeout (e.g., `2 min` with empty backlog) so sparse streams do not stall indefinitely.
 - **Idle-Partition Stalling:** Because `stageInputWM = min(all upstream partition outputWMs)`, one quiet shard freezes every downstream window unless the engine configures an explicit idle-source timeout (e.g., Flink `withIdleness`) to temporarily exclude idle partitions from the `min`.
 
@@ -49,10 +50,11 @@ Decompose every stateful streaming pipeline across four independent decisions:
   - Default to **`END_OF_WINDOW`** for smoothest watermark progression and representative window bounds. Using `EARLIEST` element timestamp holds back downstream watermarks until window close AND shifts which downstream bucket a re-windowed result lands in.
   - **Overlapping Sliding-Window Holdback Fix:** Chaining overlapping sliding windows with `EARLIEST` output timestamps causes upstream windows `N+1` and `N+2` to hold back stage 2's watermark past window `N`, stalling all 3 until they burst out together. Enforce `outputTs(window N+1) > end(window N)`.
 
-## 4. Dual-Domain Lag Diagnostics (Event-Time vs. Processing-Time Watermarks)
+## 4. Dual-Domain Lag Diagnostics & Pipeline Completeness SLIs
 Never diagnose pipeline health with throughput rate or event-time watermark alone:
 - **Event-time watermark lag** (`now - eventTimeWM`): measures total data delay (skew + buffering + system delay).
 - **Processing-time watermark lag / System Lag** (`now - oldestUncompletedOperationProcessingTime`): tracks stuck RPCs, slow I/O, or failing retries.
+- **Operational Bucket Assignment & Timeliness / Skewness / Completeness Separation:** For operational ingestion/accounting buckets where closed buckets cannot silently mutate post-close, assign immutable storage/SLA buckets by **server-received timestamp** (distinct from **event-time** business windows) so late client arrivals do not rewrite closed buckets. Track three independent SLIs: **timeliness** (bucket close latency), **skewness** (late arrivals falling outside closed buckets), and **completeness** (fraction of expected events captured), and audit **published-vs-delivered counts daily**.
 
 | Event-Time Lag | Processing-Time Lag | Diagnosis & Action |
 |---|---|---|
@@ -69,6 +71,7 @@ Never diagnose pipeline health with throughput rate or event-time watermark alon
   2. `1` **On-Time** pane at watermark pass -> authoritative signal for missing-data logic (outer joins, dip alerts).
   3. `0+` **Late** correction panes (`AfterCount(1)` or short delay) -> solves "too fast" for correctness.
 - **Trigger Asynchronicity:** Triggers guarantee *at-least* semantics (`AfterWatermark`, `AfterCount(N)`), never exact boundary firing — never write logic assuming firing occurs at exact `watermark == windowEnd`.
+- **Stateful Aggregator Completeness Policies:** When building custom correlation/batching aggregators, choose completeness closure explicitly — **Wait-for-All** (bounded by watermark/deadline), **Watermark-Timeout** (emit partial on expiry), or **Override/First-Best** — and route post-expiry stragglers to **late-arrival tombstones / audit logs** rather than silently mutating closed outputs.
 
 ### Allowed Lateness (Event-Time Garbage Collection)
 - Bound window state lifetime with **`allowedLateness`** / explicit grace period evaluated against the **event-time low watermark** (`drop if watermark > windowEnd + allowedLateness`). Standardize all stream timestamps to **UTC** across the entire pipeline (carry original timezone separately if needed). In Kafka Streams 3.0+, always use explicit grace constructors (`TimeWindows.ofSizeAndGrace(...)` / `ofSizeWithNoGrace(...)` and `JoinWindows.ofTimeDifferenceAndGrace(...)` / `ofTimeDifferenceWithNoGrace(...)`) rather than legacy defaults that silently retain windows for 24h and bloat RocksDB.

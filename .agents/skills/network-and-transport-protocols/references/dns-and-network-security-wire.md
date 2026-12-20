@@ -13,7 +13,8 @@
   - Legacy UDP DNS caps messages at **`512 B`**. EDNS0 adds an `OPT` pseudo-RR in the Additional section (max 1 per message) to negotiate larger UDP sizes, extended RCODEs, and the `DO` (DNSSEC OK) bit.
   - **Cap EDNS0 UDP payload size at `1,232 bytes`** (DNS Flag Day 2020 recommendation): fits inside IPv6's `1,280 B` minimum MTU without IP fragmentation (`1,280 - 40 IPv6 - 8 UDP = 1,232 B`)! Larger EDNS0 sizes (`4,096 B`) trigger IP fragmentation, which NATs/firewalls drop.
   - When a response exceeds the UDP limit, the server sets `TC=1` (Truncated) and the resolver retries over **TCP/53** (**RFC 7766**, mandatory!). Blocking TCP/53 at firewalls or broken DNS proxies breaks DNSSEC, large `TXT` (SPF/DKIM), and multi-IP `A`/`AAAA` responses.
-- **Positive & Negative Caching (RFC 2308) + Operational Cutovers:**
+- **Positive & Negative Caching (RFC 2308), Iterative Resolution & Static Stability:**
+  - Recursive resolvers perform **iterative resolution** (`root -> TLD -> authoritative`) and cache results within TTL; preserve **static stability** by keeping pre-resolved/cached fallback records and health-checked origins usable when the DNS control plane degrades (never require synchronous uncached DNS reloads on every request).
   - **Negative caching (`NXDOMAIN` / `NODATA`) is mandatory (RFC 2308)** and bounded by `min(SOA.TTL, SOA.MINIMUM)`. Misconfigured huge `SOA.MINIMUM` traps newly launched hostnames behind stale `NXDOMAIN` caches for hours!
   - Before planned DNS cutovers, lower the record TTL at least `old_TTL` in advance.
   - **JVM & Stub Resolver Pitfalls:** Audit JVM DNS cache TTLs (`networkaddress.cache.ttl` and `networkaddress.cache.negative.ttl`) and Kubernetes `ndots:5` search-list amplification (unqualified names generate `2 * len(search)` extra `A`+`AAAA` lookups before reaching the root; use trailing dot or lowered `ndots` where appropriate).

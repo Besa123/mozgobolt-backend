@@ -18,8 +18,9 @@ Imperative discipline derived from the public standards that anchor this skill. 
 
 ## Prometheus conventions
 
-- **Metric naming:** snake_case with a domain prefix (`http_requests_total`); unit expressed by the name (`_seconds`, `_bytes`), never a `_ms` suffix in an arbitrary position.
-- **Histogram buckets:** the defaults (`.005, .01, .025, .05, .1, .25, .5, 1, 2.5, 5, 10`) assume HTTP latency in seconds. **Re-bucket to SLO thresholds** so the SLO percentile can be computed exactly.
+- **Metric naming & Prometheus 3.x OTLP:** snake_case with a domain prefix (`http_requests_total`); unit expressed by the name (`_seconds`, `_bytes`), never a `_ms` suffix in an arbitrary position. Prefer Prometheus `3.x` native OTLP ingestion with Exponential/Native Histograms and Exemplars (linking outlier histogram samples directly to `trace_id`) over legacy Pushgateway patterns.
+- **Four Golden Signals & separate error latency:** track Latency, Traffic, Errors, and Saturation; always measure **error latency separately from success latency** because fast `500` failures pull down combined latency percentiles and mask slow degraded `200`s.
+- **Histogram buckets:** the defaults (`.005, .01, .025, .05, .1, .25, .5, 1, 2.5, 5, 10`) assume HTTP latency in seconds. **Re-bucket to SLO thresholds** (or use Native/Exponential Histograms) so the SLO percentile can be computed accurately.
 - **Recording rules:** named `level:metric:operations` (e.g. `job:request_duration_seconds:rate5m`); use them to pre-compute low-cardinality aggregates and reduce cardinality.
 - **Cardinality:** strictly low-cardinality label sets; a high-cardinality identifier (`transaction.id`, `user_id`) belongs in logs/events/traces, never as a metric label.
 
@@ -34,13 +35,13 @@ Imperative discipline derived from the public standards that anchor this skill. 
 - **Worked:** a 100 s test with one 50 s stall can report p99 < 1 ms while the true mean is ~25 s.
 - **Never report mean latency alone** (means hide multimodal/tail behavior); report histograms + p95/p99/p99.9. **Measure from the request's true arrival time** (schedule the next request on a timer independent of the response) so stalls still generate timed-out samples.
 
-- **Measure tail latency with a reservoir histogram, not averages.** Use an HDR-style histogram to surface p99/p99.99 and JVM safepoint/GC pauses that a mean hides. Anchor latency to human-perception thresholds (0–100 ms instant, 100–300 ms perceptible, 300–1,000 ms working, >1,000 ms context switch, >10,000 ms abandonment) so a "fast enough" number stays meaningful.
-- **Pair synthetic budgets with Real-User Measurement.** Controlled synthetic probes detect regressions; RUM (navigation/resource/user timing) captures real cache state, devices, and wireless weather. Use both.
+- **Measure real per-hop and tail latency with HDR/exponential histograms, never averages or rules of thumb.** Measure actual inter-service hop latency (network, authZ, DB, `queue_time` vs `processing_time`) via OTel distributed traces and HDR/exponential histograms (`p90`/`p99`/`p99.99`) — never assume static rules of thumb (e.g. `300 ms` per hop) or arithmetic averages. Anchor latency to human-perception thresholds (0–100 ms instant, 100–300 ms perceptible, 300–1,000 ms working, >1,000 ms context switch, >10,000 ms abandonment).
+- **Pair isolated synthetic transactions with Real-User Measurement.** Controlled synthetic probes (using dedicated test tenants isolated from production billing/side-effects) detect regressions deterministically; RUM (navigation/resource/user timing) captures real cache state, devices, and wireless weather. Use both.
 
 ## How the unified-storage model aligns with these standards
 
-- The book's unified-storage model (one wide high-cardinality structured event per unit of work, raw, columnar, read-time aggregation) is **aligned with, not in conflict with**, these standards: OTel supplies portable instrumentation and trace context; W3C Trace Context supplies wire propagation; Prometheus supplies the *derived* low-cardinality metric view. All are emission-time or read-time projections of the same structured events.
-- **The one hard override:** the book replaces the three-pillars *storage* model (separate stores) with unified columnar storage for developer-owned code — a storage/architecture choice, not a rejection of the OTel/W3C/Prometheus signal formats. Emit OTel/W3C-compatible telemetry into a unified columnar store; still derive Prometheus metrics from the same events.
+- The unified-storage model (one wide high-cardinality structured event per unit of work, raw, columnar, read-time aggregation) is **aligned with, not in conflict with**, these standards: OTel supplies portable instrumentation and trace context; W3C Trace Context supplies wire propagation; Prometheus supplies the *derived* low-cardinality metric view. All are emission-time or read-time projections of the same structured events.
+- **The one hard override:** replace the three-pillars *storage* model (separate stores) with unified columnar storage for developer-owned code — a storage/architecture choice, not a rejection of the OTel/W3C/Prometheus signal formats. Emit OTel/W3C-compatible telemetry into a unified columnar store; still derive Prometheus metrics from the same events.
 
 ## Failure-trace table
 

@@ -9,7 +9,7 @@ Imperative discipline for running blameless postmortems and eliminating operatio
 - **Leaders model blamelessness** in every discussion — even about missed training — and respond constructively when senior people lapse. Include all incident participants in authoring; writing in isolation misses contributing factors.
 - **"Human error" and "train people not to run unsafe commands" are weak fixes.** Changing automated systems and processes is more reliable than changing human behavior; prefer code, guardrails, and process changes.
 - **One accountable owner, multiple collaborators.** A single point of contact owns the postmortem, follow-up, and completion; shared ownership without a lead dilutes accountability.
-- **Wide sharing is the default** (company-wide, possibly customers). Prompt publication preserves accuracy (the exemplar circulated under a week after closure; the anti-pattern waited four months).
+- **Wide sharing is the default** (company-wide, possibly customers). Prompt publication preserves accuracy (the exemplar circulated under a week after closure; the anti-pattern waited four months). Run blameless postmortems on **high-risk near misses and unexpected behavioral diffs** too, not only customer-visible outages.
 - **Depth and conciseness are compatible:** abstract raw chat/log transcripts and link the sources; explain graphs; link conclusions back to the data.
 
 ## Postmortem content (the factual record)
@@ -38,7 +38,7 @@ A postmortem must let any reader learn what happened, how it was mitigated, and 
 
 - **Toil** is repetitive, predictable, constant-stream maintenance work tied to a service: rollouts, upgrades, restarts, alert triage. It is a spectrum, not a binary label.
 - **Six toil characteristics** (diagnostic lenses, not a checklist every task must satisfy): manual; repetitive; automatable; nontactical/reactive; lacking enduring value; growing at least as fast as its source.
-- **Google caps operational work (toil + non-toil ops) at 50% of an SRE's time** — organization-specific, but an upper bound protects engineering time. At least 50% must remain project work.
+- **Cap operational work at `<=50%` (and pure toil at `<=25%`) of an SRE's time** — an upper bound protecting engineering time so at least `50%` remains project work.
 - **Toil harms people as well as throughput:** it deflates morale, promotes burnout and turnover, and displaces critical thinking. Reducing avoidable toil supports team, service, and individual health.
 - **Fix root causes, not symptoms.** A script that truncates logs and restarts syslog would have hidden a kernel/driver log-volume bug; the durable fix patches the driver and adds log-volume coverage to the release test suite.
 

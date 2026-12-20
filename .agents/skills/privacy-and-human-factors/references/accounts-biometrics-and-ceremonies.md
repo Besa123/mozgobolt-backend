@@ -63,6 +63,7 @@ Concrete rules for non-1:1 account models, immutable identity keys, symmetric at
   - **Anti-Scamicry & Path to Safety:** Send 100% of auth, recovery, and security emails from **exact first-party domains** (zero 3rd-party click-tracking redirectors), avoid artificial urgency ("act in 2h!"), and mirror every security notice inside the bookmarked authenticated dashboard.
   - **NEAT + SPRUCE Warnings & Forcing Functions:** Interrupt only when architecturally **N**ecessary; **E**xplain via **SPRUCE** (*Source, Process, Risk, Unique user knowledge, Choices, Evidence*); make **A**ctionable; **T**est in **both benign AND malicious** habituated scenarios. Gate destructive admin/ops actions behind a **Forcing Function** (typing exact target cluster/tenant slug + 500ms focus-steal guard, never reflexive `y`/`--yes`).
 - **5W1H Configuration & Extrinsic Enforcement UX:** Expose dry-run **"Effective Permissions / View As"** previews and change diffs; enforce **extrinsic** policies (e.g., "block user") centrally across **all** channels (REST, SSE, WebSockets, background jobs); choose clean permission precedence early (precedence models are path-dependent and nearly impossible to migrate post-launch).
+- **Accessible Security & Auth UX (UK Equality Act 2010 / EU EAA -> WCAG 2.2 AA):** Keep authentication, MFA, recovery, consent, and security warning flows compliant with **WCAG 2.2 AA** so users with visual, motor, or cognitive disabilities are never forced onto weaker fallback paths or locked out.
 
 ---
 

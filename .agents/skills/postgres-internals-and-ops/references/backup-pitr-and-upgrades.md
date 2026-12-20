@@ -2,7 +2,8 @@
 
 ## 1. Crash Recovery, Backup Myths & Backup Strategy Matrix
 
-- **Core Axiom:** Plan the **recovery** (RPO, RTO, granularity, cross-version need) first, then pick the backup topology. Combine automated off-host physical backups (cluster durability + PITR) with logical dumps when selective or cross-version extraction is needed. **"A backup that is not automated and restore-tested is no backup at all."**
+- **Core Axiom:** Plan the **recovery** (RPO, RTO, granularity, cross-version need) first, then pick the backup topology. A **recovery artifact must match its restore contract** (physical vs. logical, full vs. **differential** vs. incremental, consistent snapshot). Combine automated off-host **immutable/separate-account** physical backups (WORM/Object Lock so a compromised primary account cannot wipe backups) with logical dumps when selective or cross-version extraction is needed. Alert explicitly on **missed, delayed, or failed backup runs and failed restore drills**. **"A backup that is not automated and restore-tested is no backup at all."**
+- **Replication Is Movement/Synchronization, NOT Backup:** Physical replicas & delayed standbys propagate `DROP TABLE`, bad `UPDATE`s, and corruption; backup is isolated point-in-time recovery storage. Provision DB, WAL, and outbox/queue disks for **worst-case full backlog**, never steady-state empty queues.
 - **Why RAID, Filesystem Snapshots & Replicas Are NOT Backups:**
   - **RAID1/5/6/10** mirrors filesystem and database corruption byte-for-byte onto every redundant disk.
   - **Filesystem / VM / block snapshots** cannot safely back up a running PostgreSQL cluster unless cleanly shut down OR wrapped in `pg_backup_start()`/`pg_backup_stop()` on one persistent session — and are **unsafe across multiple tablespaces** unless guaranteed atomic across every volume simultaneously. Never restore a snapshot on top of a running `PGDATA`!
@@ -28,6 +29,11 @@
   - `pg_restore -t tbl` restores table data **without indexes, constraints, triggers, or grants**. Recover complete table definitions using TOC filtering (`pg_restore -l`/`-L`) or `--section=pre-data` -> data -> `--section=post-data` via a scratch database, verifying all constraints/indexes/grants afterward.
 - **Logical Restore Memory & Post-Restore Rules:** Under `pg_restore -j N`, each worker can allocate `maintenance_work_mem` for index builds -> verify **`shared_buffers + (jobs * maintenance_work_mem)`** fits RAM without swapping; raise `max_wal_size`/`wal_buffers`; **always run `vacuumdb --all --analyze-in-stages` immediately after restore** (and re-enable autovacuum if paused).
 - **Mandatory Automated Backup Restore Drills:** Enable `data_checksums = on` (default on in **PG 18** `initdb`), and automate periodic isolated restore drills: (1) copy base backup to test host, (2) validate manifest checksums with **`pg_verifybackup`**, (3) stage WAL and verify parseability with **`pg_waldump`**, (4) start PostgreSQL to consistent recovery state, (5) verify page/index integrity via **`amcheck`** (`bt_index_check`/`verify_heapam`), offline **`pg_checksums -D <restored_dir>`** (`recovery_target = 'immediate'` + `recovery_target_action = 'shutdown'`), or `pageinspect`.
+- **Cryptographic Backup Security, Compromise Recovery & Crypto-Shredding:**
+  - **Signed Backups:** `pg_verifybackup` SHA-256 manifests catch accidental bit rot only — sign backup manifests/archives cryptographically (separate signing key/HSM) and **verify signatures before every restore** so an attacker modifying both archive and manifest is rejected.
+  - **Tainted Backups & Partial-Restore Splicing:** Record compromise **inflection timestamps**; skip tainted backups taken during the intrusion window and splice clean pre-compromise base snapshots with verified post-remediation deltas where full PITR rollback is unacceptable. Track any **isolated compromised DB** retained for forensics as **bounded remediation debt** with a hard expiry — never leave it running indefinitely.
+  - **Crypto-Shredding & Erasure Law:** Wrap sensitive rows/blobs with per-tenant/per-subject Data Encryption Keys (**DEKs**) stored in KMS; destroying the DEK on statutory erasure ensures immutable historical backups can **never resurrect deleted rows** on restore. Track key ID (`kid`) per row so **key rotation** rolls out via chunked `SKIP LOCKED` background re-encryption.
+  - **Encryption Migration Trade-Off:** Transparent disk encryption (TDE) leaves SQL migrations unaffected (but does **not** stop SQLi or logical dumps); app-level column encryption protects backups/DBAs at the cost of complicating SQL-level transform backfills, unique/range indexes, and key-rotation rewrites.
 
 ---
 
@@ -39,6 +45,7 @@
   - Keep **`recovery_target_action = 'pause'`** (default) so the recovered cluster opens read-only for operator verification before calling `pg_promote()` (rather than immediately promoting and incrementing the 32-bit timeline).
 - **Staging Archive-Clobber Guard:** Before starting ANY restored backup on a staging/DR host, **force `archive_command = false`** (and audit `postgresql.conf`, `conf.d/`, and `postgresql.auto.conf`) so the restored instance can NEVER push diverged WAL into the production archive bucket!
 - **No Backward Target Edits Mid-Replay:** Recovery targets are not hot-reloaded; if replay already passed a newly edited `recovery_target_xid` or `recovery_target_name`, PostgreSQL will blow past it to the end of WAL (re-applying the accidental `DROP`!). Always restore fresh from the base backup when moving a target backward.
+- **PITR vs. Snapshot CoW Contention:** Running storage-level CoW snapshots during peak WAL/checkpoint spikes triggers severe copy-on-write IOPS contention and latency cliffs; schedule heavy base backups/snapshots off-peak or offload physical backups to a standby.
 
 ---
 
@@ -60,6 +67,7 @@
   4. **Drain in-flight WAL:** Wait until subscriber replay LSN catches up to publisher `pg_current_wal_lsn()`!
   5. **Synchronize ALL sequences:** Copy `last_value` and `is_called` (plus safety offset) for every `IDENTITY`/`SERIAL` sequence to the new server (logical replication skips sequences!).
   6. Drop subscription, verify stats (`ANALYZE`), repoint PgBouncer `[databases]` + `RELOAD`, and `RESUME`.
+  - **Live Cross-Engine / Cross-Host Zero-Downtime Parity Gate:** Before any cutover, run continuous **shadow reads / dual-write parity checks** (row counts, aggregate checksums, sampled row hashes) until drift stays zero across a full business window, keeping rollback read-ready until post-cutover stability holds.
 
 ---
 
@@ -67,7 +75,7 @@
 
 | Temptation / Bug | Exact Failure Trace | Sound Fix |
 |---|---|---|
-| Relying on RAID1, VM snapshots, delayed replicas, or backups stored inside `PGDATA` | RAID mirrors corruption; multi-tablespace snapshots tear WAL/data; replicas replicate `DROP TABLE`; disk failure destroys `PGDATA` + local backups together. | Automate off-host physical backups + continuous WAL PITR via pgBackRest/Barman + periodic isolated restore drills. |
+| Relying on RAID1, VM snapshots, delayed replicas, or backups stored inside `PGDATA` | RAID mirrors corruption; multi-tablespace snapshots tear WAL/data; replicas replicate `DROP TABLE`; disk failure destroys `PGDATA` + local backups together. | Automate off-host separate-account immutable physical backups + continuous WAL PITR + backup-failure alerts + signed restore drills. |
 | Mixing `pg_dump` with WAL archives for PITR, or running `pg_restore -t tbl` for recovery | `pg_dump` is logical and incompatible with WAL replay; `pg_restore -t` omits indexes, constraints, triggers & grants -> prod seq-scan outage. | Use physical base backups + WAL for PITR; restore dropped tables via TOC `-l`/`-L` or `--section=pre-data`/data/`post-data` through a scratch DB. |
 | Starting a restored backup on staging without disabling `archive_command` | Restored cluster inherits prod `archive_command` -> pushes diverged WAL into production's archive bucket, corrupting PITR. | Force `archive_command = false` and audit `postgresql.conf`/`conf.d`/`postgresql.auto.conf` before startup. |
 | Editing PITR `recovery_target_xid`/`name` backward mid-replay without fresh restore | Replay already passed new target -> target never matches -> replays all the way to end of WAL (re-applying the `DROP TABLE`!). | Always restore fresh from base backup when moving a recovery target backward; keep `recovery_target_action = 'pause'`. |

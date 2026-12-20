@@ -16,7 +16,8 @@ Uniform behavior across every resource multiplies predictability:
   - Method forbidden for a specific **instance** -> `403 Forbidden` (fixable missing scope or delegated permission), or **`404 Not Found`** when concealing existence of unauthorized private resources from probing callers.
   - Missing entity referenced inside a **request body** (e.g., `POST /transfers` with nonexistent `sourceAccountId`) -> **`400`/`422 Unprocessable Content`**, NEVER `404` (which claims `/transfers` does not exist).
   - Domain-state conflicts (uniqueness violation, deleting referenced parent, already deleted, invalid transition) -> **`409 Conflict`** (RFC 9110 §15.5.10). Reserve **`412 Precondition Failed`** (RFC 9110 §15.5.13) STRICTLY for a supplied HTTP conditional header (`If-Match`, `If-None-Match`, `If-Unmodified-Since`) evaluating false, and return **`428 Precondition Required`** (RFC 6585 §3) when `If-Match` is **required** and omitted.
-  - Unsupported request media type -> **`415 Unsupported Media Type`** (advertise accepted request formats via **`Accept-Post`** / **`Accept-Patch`** RFC 5789 — NEVER response `Accept`, which is a request-only header per RFC 9110 §12.5.1); unsupported response `Accept` / `Accept-Language` -> **`406 Not Acceptable`**; oversized body -> **`413 Content Too Large`**.
+  - Unsupported request media type -> **`415 Unsupported Media Type`** (advertise accepted request formats via **`Accept-Post`** / **`Accept-Patch`** RFC 5789 — NEVER response `Accept`, which is a request-only header per RFC 9110 §12.5.1); unsupported response `Accept` / `Accept-Language` -> **`406 Not Acceptable`**; oversized body -> **`413 Content Too Large`**. Separate invalid-message/syntactic protocol errors (`400`/`415`) from semantic domain errors (`409`/`422`).
+  - **Command consistency & async Sagas:** Commands MUST return authoritative strongly consistent state/feedback — **never read back from an eventually consistent projection**. Map multi-step async Sagas to `202 Accepted` LROs.
 - **Exhaustive validation, localization & `Prefer` (RFC 7240):**
   - Run all schema + business-rule checks in one pass and return an **exhaustive RFC 9457 `errors[]` list** with RFC 6901 slash-prefixed JSON Pointers (`"/amount/currency"`, `"/data/1/card"` — never `[1]` brackets) and allowed values so callers fix every issue in one round trip.
   - Support `Accept-Language` (with `q`-weights) ONLY for human-display labels/messages — **NEVER translate JSON property names or machine codes**.
@@ -49,7 +50,7 @@ Why `PATCH` is mandatory on evolving schemas: `PUT` causes **silent field clobbe
 
 - **Strict Server-Side Write Validation vs. Client Forward Compatibility (OWASP API3 / RFC 9413):**
   - Define **explicit per-endpoint immutable request/response DTOs** (never bind raw JSON directly onto persistence entities -> defeats BOPLA / Mass Assignment).
-  - **Clients reading responses** MUST ignore unknown fields (forward compatibility).
+  - **Clients reading responses** (and control-plane/management payloads) MUST ignore unknown fields (Tolerant Reader forward compatibility).
   - **Servers processing write DTOs** SHOULD reject unknown fields, wrong polymorphic-subtype fields, and invalid `fieldMask` paths with `400`/`422` (preventing silent no-ops on client typos and blocking mass-assignment probes). Explicitly document `OUTPUT_ONLY` fields (either rejected or ignored for round-trip GET->PATCH ergonomics) and reject attempts to mutate `IMMUTABLE` fields.
 - **Hard Array Rule:** **NEVER** allow addressing or mutating individual repeated-field items by positional index (`items[0]`) — list positions shift under concurrent writes. Replace list fields atomically, or promote items to a keyed map / sub-collection.
 
@@ -74,6 +75,7 @@ Why `PATCH` is mandatory on evolving schemas: `PUT` causes **silent field clobbe
 
 ### Anonymous Writes (`POST /{parent}/entries:write`, `:batchWrite`)
 - For unaddressable telemetry/analytics entries read only via aggregates: use `entry` (not `resource`), return empty body (`void`) with **`202 Accepted`** (eventual consistency), and **never create an LRO per write** (defeats storage/compute savings). Deduplicate via `Idempotency-Key` if retries can skew aggregates.
+- **Governed client-telemetry side-channel:** Treat RUM and mobile telemetry beacons as regulated ingress — they MUST NOT leak client identity/PII and are subject to the exact same consent, minimization, and scrubbing rules as server-side telemetry.
 
 ### Direct-to-Storage Import & Export (`POST /col:import`, `:export` -> LRO)
 - **Orthogonal config decoupling:** Separate transport (`DataSource` / `DataDestination`, polymorphic per storage system; read glob vs. write prefix) from format/transform (`InputConfig` / `OutputConfig`: format, compression, max file size).

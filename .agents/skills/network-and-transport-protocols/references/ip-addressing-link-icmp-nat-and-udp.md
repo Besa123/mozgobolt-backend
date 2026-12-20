@@ -7,7 +7,11 @@
   - Distinguish special-purpose blocks explicitly per **RFC 6890**: RFC 1918 private (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`), **RFC 6598 CGNAT (`100.64.0.0/10`)**, link-local (`169.254.0.0/16`, `fe80::/10` — mandatory for IPv6 NDP), loopback (`127.0.0.0/8`, `::1`), multicast (IPv6 has **no broadcast**), documentation, and **IPv4-mapped IPv6 (`::ffff:0:0/96`)**.
   - **Dual-stack ACL trap:** On Linux (`IPV6_V6ONLY = 0` default), a wildcard IPv6 listener accepts IPv4 peers as `::ffff:a.b.c.d`. Always canonicalize IPv4-mapped IPv6 addresses to native IPv4 before IP ACL, SSRF, or rate-limit evaluation — or bind separate IPv4/IPv6 sockets with `IPV6_V6ONLY = 1`.
   - Avoid MAC-derived EUI-64 IPv6 IIDs (hardware tracking); use **RFC 7217** opaque stable IIDs for servers and **RFC 8981** temporary addresses for clients.
-- **Anycast & Stateful TCP:** BGP Anycast routes packets to the topologically nearest PoP. Stateless UDP (DNS) tolerates route changes; **stateful TCP over plain Anycast breaks (`RST`/hangs)** when BGP flaps mid-flow unless terminated by state-aware L4 consistent-hash proxies (e.g., Maglev) or replicated connection state.
+- **Anycast, BGP Overlay Routing, L4 Load Balancing & Gray Packet Loss:**
+  - **BGP vs. CDN IXP overlays:** Public BGP optimizes **AS-path hop count** (policy/peering), not real latency or loss — latency-sensitive global traffic benefits from CDN/edge PoPs connected via IXP/private backbone overlays.
+  - **L4 VIP modes:** Standard L4 **NAT** VIPs rewrite both inbound and outbound packets through the LB; **Direct Server Return (DSR)** rewrites only L2 MAC/encapsulation so large egress responses return straight to clients bypassing the LB. Pair ECMP with consistent-hashing L4 nodes (e.g., Maglev) for stateful TCP.
+  - **Stateful TCP over Anycast:** Stateless UDP (DNS) tolerates route flaps; **stateful TCP over plain Anycast breaks (`RST`/hangs)** when BGP shifts mid-flow unless terminated by state-aware consistent-hash L4 proxies or replicated connection state.
+  - **Slow gray packet-loss failures:** Partial packet loss (e.g., 1–5% on one degraded switch link or ECMP bucket) collapses TCP throughput and tail latency without tripping binary L4 health checks — monitor per-AZ/per-flow retransmission rates and p99 latency, not just ping reachability.
 - **IPv4 & IPv6 Headers (RFC 8200, 6864, 5095, 3168, 9331):**
   - IPv4 header = `20–60 B` (per-hop checksum recalculated on TTL decrement; options punt packets to router slow path; filter IPv4 loose/strict source routing). 16-bit IPv4 Identification wraps rapidly at Gbps speeds (**RFC 4963/6864**) -> never allow high-rate IPv4 fragmentation.
   - IPv6 base header = fixed `40 B` (**no IP header checksum** -> L4 checksums mandatory!). Extension headers chain via `Next Header`; `Hop-by-Hop` must come first; **Routing Header Type 0 (RH0) is banned (RFC 5095)**.
@@ -18,7 +22,7 @@
   - 802.1Q VLAN tag: `-4 B` (`1,496 B` if switch doesn't support baby-giant `1,522 B` frames)
   - PPPoE + PPP: `-8 B` (`1,492 B`)
   - IP-in-IP / GRE: `-20..24 B`
-  - VXLAN / Geneve cloud VPC overlays: `-50..58 B`
+  - VXLAN / Geneve cloud VPC overlays: `-50..58 B` (Geneve outer IPv4+UDP+header = `36 B+` variable options, `+14 B` inner Ethernet = `50 B+`; VXLAN = `50 B`)
   - IPsec ESP / WireGuard VPN tunnels: `-60..80 B`
   - Clamp TCP MSS at tunnel/edge gateways (`MTU - 40` IPv4 / `MTU - 60` IPv6) and verify PMTUD end-to-end.
 - **Bridging, ARP & Neighbor Discovery:**
@@ -55,7 +59,7 @@
 - **IP Fragmentation Failure Mechanics:**
   - IPv4 allows in-path router fragmentation in 8-byte offset units (`1,480 B` on 1,500 B Ethernet -> `1,472 B` max UDP payload); IPv6 permits **source-only** fragmentation (`1,280 B` minimum MTU).
   - **Amplified loss & corruption:** Losing 1 fragment loses the entire datagram; reassembly timer (`30–60 s`) starts on the **first** arriving fragment and does NOT reset as later fragments arrive (ICMP Time Exceeded Code 1 sent only if offset-0 fragment arrived); 16-bit IPv4 ID wraps at Gbps rates causing silent cross-packet reassembly corruption (**RFC 4963**); overlapping fragments enable firewall/IDS evasion.
-  - **Rule:** Never rely on IP fragmentation — cap UDP payloads at **`<= 1,200 bytes`** (fits IPv6 1,280 B min MTU + headers; QUIC RFC 9000 baseline) and use **DPLPMTUD (RFC 8899)** to probe larger path MTUs safely without ICMP.
+  - **Rule:** Never rely on IP fragmentation — cap unprobed Internet UDP payloads at **`<= 1,200 bytes`** (fits IPv6 1,280 B min MTU + headers; QUIC RFC 9000 baseline; use **`<= 512 bytes`** for legacy pre-EDNS0 DNS / minimum-IPv4-`576 B` paths) and use **DPLPMTUD (RFC 8899)** to probe larger path MTUs safely without ICMP.
 - **UDP Server Socket Gotchas:**
   - **Silent truncation:** If `recv()` buffer < datagram size, Linux silently discards excess bytes unless `MSG_TRUNC` is passed/checked.
   - **Asynchronous ICMP errors:** Unconnected UDP sockets do NOT receive ICMP Port Unreachable (`ECONNREFUSED`); only `connect()`ed UDP sockets receive them.

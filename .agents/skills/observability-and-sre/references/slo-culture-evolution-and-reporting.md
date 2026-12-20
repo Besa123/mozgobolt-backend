@@ -24,6 +24,7 @@ Imperative discipline for adopting SLOs as an operating change, keeping definiti
 - **Correctness = validity + accuracy**; neither implies the other.
 - **Integrity** = trustworthiness under improper modification (lineage, retention, auditability). Combine periodic scans with on-access and transaction/attestation checks.
 - **Durability** = likelihood a known-healthy copy exists when accessed. Monitor P90-something replica-degraded residence time and its velocity; include metadata (keys, indices, preference graphs) in recovery planning.
+- **Bounded-Context (BC) Data Product SLAs & DPQ alerting:** monitor every BC-owned data product for **freshness**, **availability**, and **schema stability** at the producer boundary, and alert continuously on Data Product Quantum (DPQ) downtime, watermark gaps, and policy-compliance drift.
 
 ## Evolution: revisit triggers and change discipline
 
@@ -58,7 +59,7 @@ Keep one standardized, discoverable definition per SLO with these fields:
   1. **SLO status** — a Boolean/string "meeting / not meeting" current indicator (useful to dependent teams; "meeting" ≠ "nothing is wrong").
   2. **Error-budget status** — remaining budget against a defined window (rolling or fixed, fixed for reporting), reported as a point-in-time value AND a time series. Prefer time-based for humans ("17 minutes remaining").
   3. **Reliability burndown** — the flexible-window percentage of recent good vs bad events, reviewed in daily/weekly syncs (not an always-on screen).
-- **Dashboard protocol:** binary/string current status; SLI-violations graph; burndown graph; remaining-budget line + current numeric value (positive/negative); links to definitions; nonvisual access to the same data.
+- **Dashboard protocol & service operability scores:** maintain **audience-tailored dashboards-as-code (DSL)** (executive SLO status vs on-call triage vs deep subsystem view) with binary/string current status, SLI-violations graph, burndown graph, remaining-budget line + numeric value, links to definitions, and nonvisual access. Track **System Operability Scores** in the service catalog (SLO coverage, runbooks, dashboards, correlation/trace IDs, ownership) as a mandatory day-one production readiness gate.
 - **Host the public status page independently** of the infrastructure whose failure it must report.
 - **Weight error fractions by duration:** a period at error fraction p for duration d contributes `p × d` of unreliability (50% × 6 min = 3 min; 100% × 30 min = 30 min; sum arbitrary mixes).
 - **Never measure security by CVE count.** The easiest way to cut the count is to stop finding; disclose attacks/vulnerabilities and pair transparency with fast patching.

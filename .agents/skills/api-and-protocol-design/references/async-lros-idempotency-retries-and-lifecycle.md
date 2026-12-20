@@ -26,7 +26,7 @@ Split complex or scheduled async work into two distinct resources when configura
 3. **Immutable child `Execution` resource** (`/jobs/{id}/executions/{execId}`): when a job produces analytical/ephemeral output rather than mutating another resource, resolve the LRO to a read-only `Execution` resource embedding a **snapshot of the `Job` configuration** at run time. Expose `Get`, `List`, and optional `Delete` ONLY (never `Create`/`Update`) — decouples output retention from ephemeral LRO TTL.
 
 ## 3. Durable Atomic Idempotency & Request Deduplication
-Network failures cannot distinguish "request lost before arrival" from "response lost after commit." Every retry-sensitive non-idempotent mutation (`POST` creates, charges, dispatches, `:write`) MUST support explicit client-generated idempotency keys.
+Network failures cannot distinguish "request lost before arrival" from "response lost after commit." In distributed link models, **UDP is a fair-loss link** (drops/duplicates/reorders) and **TCP is a stubborn/reliable link strictly within one connection session** — TCP guarantees vanish across reconnects/timeouts, so **perfect-link semantics require application-level idempotency keys and deduplication**. Asymmetric link failures (`A -> B` delivers, `B -> A` drops) and network partitions also break **leaky abstractions** where remote RPCs masquerade as local method calls or iterators (always surface explicit RTT, timeout, and partial-failure semantics). Every retry-sensitive non-idempotent mutation (`POST` creates, charges, dispatches, `:write`) MUST support explicit client-generated idempotency keys.
 
 ### Mandatory Invariants (IETF `Idempotency-Key` Draft + PostgreSQL ACID)
 1. **Explicit client-generated random key:** Accept `Idempotency-Key` header (CSPRNG UUIDv4 / Crockford Base32, 128-bit; reject malformed keys with `400`).
@@ -41,6 +41,7 @@ Network failures cannot distinguish "request lost before arrival" from "response
 6. **Fresh per-attempt keys & TTL:** Decouple per-attempt idempotency keys from business paperwork references (e.g., invoice/order number). Use an explicit sliding or fixed retention window (e.g., 24 h for payments/orders; >= 5 min sliding for short-lived APIs).
 7. **Business-level duplicate-submit guard (complementary to `Idempotency-Key`):** When a UI retry generates a brand-new `Idempotency-Key` after an ambiguous error, optionally detect identical high-risk tuples (e.g., same `(source, destination, amount)` within 60 s) and return `409 Conflict` requiring explicit user confirmation override (`Confirm-Duplicate: true`). Never confuse this with technical `Idempotency-Key` replay (which MUST replay the exact original `201`/`200` response on completed match, NOT `409`).
 8. **Payment & external-PSP contract boundaries:** Serialize monetary `amount` as a decimal string in JSON; strictly separate untrusted browser redirect URLs (`returnUrl`) from signed server-to-server PSP webhooks + server-side status lookup.
+9. **Session-scoped RPC alternative (RIFL pattern):** For internal stateful RPCs, pair `(client_id, monotonic_seq)` with a **renewable client lease** (bounds completion-record GC lifetime) and an **atomic durable completion object** committed alongside the mutation — yields linearizable exactly-once RPC semantics aligned with RFC 9110 / RFC 9457 conflict responses.
 
 ## 4. Safe HTTP Retry Contracts (RFC 9110 §10.2.3)
 ### Retry Eligibility Matrix
@@ -49,6 +50,10 @@ Network failures cannot distinguish "request lost before arrival" from "response
 | **`408`, `421`, `425`, `429`, `503`** | **Generally safe to retry** (with backoff / `Retry-After`) | Request was rejected before business execution or explicitly deferred. |
 | **`500`, `502`, `504`**, connection reset / read timeout | **Conditional — ONLY if method is idempotent (`GET`/`HEAD`/`PUT`/`DELETE`) OR request carries a durable `Idempotency-Key`** | Outcome is ambiguous; server may have already committed before failing or timing out. |
 | **`400`, `401`, `403`, `404`, `405`, `409`, `412`, `415`, `422`, `501`** | **NEVER automatically retry** (until caller fixes request / refreshes auth / resolves precondition) | Permanent client/semantic error; retrying wastes capacity and risks lock/log floods. |
+
+- **Honest status codes drive breakers & alerts:** Return truthful `2xx`/`4xx`/`5xx` statuses — **never mask a backend outage or dependency failure as `200 { "error": ... }` or `404 Not Found`** (emit `500`/`503` RFC 9457; masking breaks upstream circuit breakers, triggers false deletes, and blinds `5xx` SLO alerts).
+- **Overload shedding, retry budgets & lame-duck draining:** When shedding load globally, reject excess traffic fast (avoid retrying into an already-overloaded dependency without explicit `Retry-After` / no-retry guidance) and cap client retry ratios with a **retry budget** (e.g., `<= 10%` of requests). Signal planned shutdowns via **lame-duck draining** (HTTP/2 `GOAWAY`, WS `1001`, health-check `503` / `Connection: close`) before closing listeners.
+- **Deadline propagation & early cancellation:** Propagate remaining caller timeout budget across HTTP/RPC hops (e.g., `grpc-timeout` or remaining-ms header) and cancel downstream work immediately when the client disconnects or the deadline expires.
 
 ### Backoff, Jitter & `Retry-After`
 - **Full Jitter exponential backoff:** `sleepMs = random(0, min(maxDelayMs, baseDelayMs * 2^attempt))` with strict `maxRetries` AND **caller deadline budget** (never sleep past remaining caller timeout).
