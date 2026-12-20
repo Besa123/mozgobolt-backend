@@ -4,8 +4,11 @@
 
 package com.mozgobolt.core.modules.plugin
 
+import com.mozgobolt.core.di.APP_LIFECYCLE_ATTRIBUTE
+import com.mozgobolt.core.di.ApplicationLifecycleState
 import io.ktor.client.request.get
 import io.ktor.client.request.post
+import io.ktor.client.statement.bodyAsText
 import io.ktor.http.HttpHeaders
 import io.ktor.http.HttpStatusCode
 import io.ktor.server.application.install
@@ -22,6 +25,7 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.runTest
 import kotlin.test.Test
@@ -214,6 +218,61 @@ class SseConventionsTest {
 
             assertEquals(HttpStatusCode.OK, getResponse.status)
             assertEquals(HttpStatusCode.MethodNotAllowed, postResponse.status)
+        }
+
+    @Test
+    fun `sseWithConventions emits reconnect and closes immediately when already draining`() =
+        testApplication {
+            val lifecycle = ApplicationLifecycleState().apply { markDraining() }
+            var handlerRan = false
+            application {
+                install(SSE)
+                attributes.put(APP_LIFECYCLE_ATTRIBUTE, lifecycle)
+                routing {
+                    route("/live") {
+                        sseWithConventions {
+                            handlerRan = true
+                            delay(30.seconds)
+                        }
+                    }
+                }
+            }
+
+            val body = client.get("/live").bodyAsText()
+
+            assertFalse(handlerRan)
+            assertTrue(body.contains("event: reconnect"))
+        }
+
+    @Test
+    fun `sseWithConventions emits reconnect and cancels active stream when drain starts`() =
+        testApplication {
+            val lifecycle = ApplicationLifecycleState().apply { markStarted() }
+            application {
+                install(SSE)
+                attributes.put(APP_LIFECYCLE_ATTRIBUTE, lifecycle)
+                routing {
+                    route("/live") {
+                        sseWithConventions {
+                            send(ServerSentEvent(data = "hello"))
+                            delay(30.seconds)
+                        }
+                    }
+                }
+            }
+
+            val body =
+                coroutineScope {
+                    val responseDeferred = async { client.get("/live").bodyAsText() }
+                    launch {
+                        delay(150)
+                        lifecycle.markDraining()
+                    }
+                    responseDeferred.await()
+                }
+
+            assertTrue(body.contains("data: hello"))
+            assertTrue(body.contains("event: reconnect"))
         }
 
     @Test

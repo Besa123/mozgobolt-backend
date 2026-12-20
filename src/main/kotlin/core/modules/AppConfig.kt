@@ -424,6 +424,29 @@ private fun AppConfig.Database.validateProductionSsl() {
     }
 }
 
+/** Validates migration-only database settings, enforcing SSL in production and paired credentials. */
+internal fun AppConfig.Database.validateForMigration(environment: String) {
+    val hasRuntimeUrl = url.isNotBlank()
+    val hasDirectUrl = directUrl.isNotBlank()
+    require(hasRuntimeUrl || hasDirectUrl) {
+        "DB_DIRECT_URL or DB_URL must be configured for --migrate-only"
+    }
+    val hasRuntimeUser = user.isNotBlank()
+    val hasMigrationUser = migrationUser.isNotBlank()
+    require(hasRuntimeUser || hasMigrationUser) {
+        "DB_MIGRATION_USER or DB_USER must be configured for --migrate-only"
+    }
+    require(migrationUser.isBlank() == migrationPassword.isBlank()) {
+        "DB_MIGRATION_USER and DB_MIGRATION_PASSWORD must either both be set or both be blank"
+    }
+    if (environment == PRODUCTION_ENVIRONMENT) {
+        val effectiveUrl = effectiveDirectUrl()
+        require(effectiveUrl.hasSslVerifyFullParam()) {
+            "Migration database URL must include query parameter sslmode=verify-full in production"
+        }
+    }
+}
+
 private fun String.hasSslVerifyFullParam(): Boolean {
     val query = substringAfter('?', missingDelimiterValue = "").substringBefore('#')
     if (query.isBlank()) return false

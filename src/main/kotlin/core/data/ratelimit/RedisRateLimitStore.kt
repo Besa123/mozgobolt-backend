@@ -27,8 +27,8 @@ import java.time.Duration as JavaDuration
 
 private val logger = KotlinLogging.logger {}
 private val REDIS_COMMAND_TIMEOUT = 2.seconds
-private const val RATE_LIMIT_KEY_PREFIX = "mozgobolt:rate-limits:v1:"
-private const val RATE_LIMIT_KEY_CONTEXT = "mozgobolt:rate-limits:v1"
+private const val RATE_LIMIT_KEY_PREFIX = "mozgobolt:rate-limits:v2:"
+private const val RATE_LIMIT_KEY_CONTEXT = "mozgobolt:rate-limits:v2"
 
 @Suppress("MultilineRawStringIndentation") // Lua ignores leading whitespace; keep the script as a constant.
 private const val RATE_LIMIT_SCRIPT =
@@ -36,36 +36,46 @@ private const val RATE_LIMIT_SCRIPT =
     local limit = tonumber(ARGV[1])
     local period = tonumber(ARGV[2])
     local weight = tonumber(ARGV[3])
+    if weight > limit then
+        return {0, 0, 0, period}
+    end
     local time = redis.call('TIME')
     local now = tonumber(time[1]) * 1000 + math.floor(tonumber(time[2]) / 1000)
-    local tokens = tonumber(redis.call('HGET', KEYS[1], 'tokens'))
-    local lastRefill = tonumber(redis.call('HGET', KEYS[1], 'lastRefill'))
+    local capacity = period * limit
+    local cost = period * weight
 
-    if tokens == nil or lastRefill == nil then
-        tokens = limit
-        lastRefill = now
-    elseif period - (now - lastRefill) <= 0 then
-        tokens = limit
-        lastRefill = now
+    local raw = redis.call('GET', KEYS[1])
+    local lastNow = now
+    local prevDebt = 0
+    if raw then
+        local sep = string.find(raw, ':', 1, true)
+        if sep then
+            lastNow = tonumber(string.sub(raw, 1, sep - 1)) or now
+            prevDebt = tonumber(string.sub(raw, sep + 1)) or 0
+        end
     end
 
-    local allowed = 0
-    local remaining = tokens
-    if weight <= limit and tokens - weight >= 0 then
-        remaining = tokens - weight
-        allowed = 1
+    local elapsed = math.max(0, now - lastNow)
+    local debt = math.max(0, prevDebt - elapsed * limit)
+    local newDebt = debt + cost
+
+    if newDebt > capacity then
+        local remaining = math.floor(math.max(0, (capacity - debt) / period))
+        local waitMs = math.max(1, math.ceil((newDebt - capacity) / limit))
+        local refillAt = now + math.ceil(debt / limit)
+        return {0, remaining, refillAt, waitMs}
     end
 
-    local refillAt = lastRefill + period
-    redis.call('HSET', KEYS[1], 'tokens', remaining, 'lastRefill', lastRefill)
-    redis.call('PEXPIRE', KEYS[1], period * 2)
+    local remaining = math.floor(math.max(0, (capacity - newDebt) / period))
+    local ttlMs = math.max(1, math.ceil(newDebt / limit))
+    redis.call('SET', KEYS[1], string.format('%.0f:%.0f', now, newDebt), 'PX', ttlMs)
 
-    return {allowed, math.floor(remaining), refillAt, math.max(0, refillAt - now)}
+    return {1, remaining, now + ttlMs, 0}
     """
 
 /**
- * Shares Ktor's fixed-window refill semantics across application instances using one atomic
- * Valkey/Redis script. Request identifiers use keyed hashes before they become Redis keys.
+ * Shares atomic GCRA (Generic Cell Rate Algorithm) rate-limit buckets across application instances
+ * using one Valkey/Redis script. Request identifiers use keyed hashes before they become Redis keys.
  */
 class RedisRateLimitStore(
     redisUri: String,

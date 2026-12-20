@@ -146,6 +146,7 @@ private suspend fun respondRateLimited(
     call: ApplicationCall,
     status: HttpStatusCode,
 ) {
+    if (call.attributes.getOrNull(PROBLEM_RESPONSE_SENT_ATTRIBUTE) == true) return
     if (call.response.headers[HttpHeaders.RetryAfter] != null) {
         appendIetfRateLimitHeaders(call)
         call.respondProblem(

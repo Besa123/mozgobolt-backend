@@ -125,7 +125,7 @@ class SyncHintOutboxWorker(
         return deliveries.size
     }
 
-    private suspend fun deliver(delivery: SyncHintOutboxDelivery) =
+    private suspend fun deliver(delivery: SyncHintOutboxDelivery): Unit =
         withCorrelationIdMdc(parseCorrelationIdOrWarn(delivery.id, delivery.correlationId)) {
             deliverAttempt(delivery)
         }

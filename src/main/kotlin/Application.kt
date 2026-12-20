@@ -5,6 +5,8 @@
 package com.mozgobolt
 
 import com.mozgobolt.core.database.DatabaseFactory.runFlywayMigration
+import com.mozgobolt.core.di.APP_LIFECYCLE_ATTRIBUTE
+import com.mozgobolt.core.di.ApplicationLifecycleState
 import com.mozgobolt.core.di.configureDatabaseRecoveryHealthCollector
 import com.mozgobolt.core.di.configureDependencyInjection
 import com.mozgobolt.core.di.configureIdempotencyRetentionPurger
@@ -31,6 +33,8 @@ import java.util.TimeZone
 /** Installs application dependencies, plugins, routes, migrations, and background workers. */
 fun Application.rootModule() {
     TimeZone.setDefault(TimeZone.getTimeZone("UTC"))
+    val lifecycleState = ApplicationLifecycleState()
+    attributes.put(APP_LIFECYCLE_ATTRIBUTE, lifecycleState)
     configureDependencyInjection()
 
     val appConfig: AppConfig by dependencies
@@ -57,4 +61,5 @@ fun Application.rootModule() {
 
     configureVehicleLocationHubMaintenance()
     configureVehiclePingIdleFlowSweeper()
+    lifecycleState.markStarted()
 }

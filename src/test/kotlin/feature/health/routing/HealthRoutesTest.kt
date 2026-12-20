@@ -5,6 +5,8 @@
 package com.mozgobolt.feature.health.routing
 
 import com.mozgobolt.core.data.messaging.NoOpMessageRelay
+import com.mozgobolt.core.di.APP_LIFECYCLE_ATTRIBUTE
+import com.mozgobolt.core.di.ApplicationLifecycleState
 import com.mozgobolt.core.di.MESSAGE_RELAY_ATTRIBUTE
 import com.mozgobolt.core.domain.messaging.MessageRelay
 import io.ktor.client.request.get
@@ -119,6 +121,62 @@ class HealthRoutesTest {
             val response = withTimeout(5.seconds) { client.get("/ready") }
 
             assertEquals(HttpStatusCode.ServiceUnavailable, response.status)
+        }
+
+    @Test
+    fun `startup reports unavailable before boot completes and ok after`() =
+        testApplication {
+            val lifecycle = ApplicationLifecycleState()
+            application {
+                install(ContentNegotiation) { json() }
+                attributes.put(APP_LIFECYCLE_ATTRIBUTE, lifecycle)
+                routing { infrastructureRoutes(checkDatabaseReady = { true }) }
+            }
+
+            val beforeStart = client.get("/startup")
+            assertEquals(HttpStatusCode.ServiceUnavailable, beforeStart.status)
+            assertTrue(beforeStart.bodyAsText().contains("STARTING"))
+
+            lifecycle.markStarted()
+            val afterStart = client.get("/startup")
+            assertEquals(HttpStatusCode.OK, afterStart.status)
+        }
+
+    @Test
+    fun `ready reports starting before boot and draining takes precedence over starting`() =
+        testApplication {
+            val lifecycle = ApplicationLifecycleState()
+            application {
+                install(ContentNegotiation) { json() }
+                attributes.put(APP_LIFECYCLE_ATTRIBUTE, lifecycle)
+                routing { infrastructureRoutes(checkDatabaseReady = { error("lifecycle must short-circuit probe") }) }
+            }
+
+            val beforeStart = client.get("/ready")
+            assertEquals(HttpStatusCode.ServiceUnavailable, beforeStart.status)
+            assertTrue(beforeStart.bodyAsText().contains("STARTING"))
+
+            lifecycle.markDraining()
+            val draining = client.get("/ready")
+            assertEquals(HttpStatusCode.ServiceUnavailable, draining.status)
+            assertTrue(draining.bodyAsText().contains("SERVER_DRAINING"))
+        }
+
+    @Test
+    fun `ready reports server draining immediately without probing dependencies`() =
+        testApplication {
+            val lifecycle = ApplicationLifecycleState().apply { markStarted() }
+            application {
+                install(ContentNegotiation) { json() }
+                attributes.put(APP_LIFECYCLE_ATTRIBUTE, lifecycle)
+                routing { infrastructureRoutes(checkDatabaseReady = { error("draining must short-circuit probe") }) }
+            }
+
+            lifecycle.markDraining()
+            val response = client.get("/ready")
+
+            assertEquals(HttpStatusCode.ServiceUnavailable, response.status)
+            assertTrue(response.bodyAsText().contains("SERVER_DRAINING"))
         }
 
     @Test

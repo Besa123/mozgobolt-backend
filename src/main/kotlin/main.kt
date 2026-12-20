@@ -4,10 +4,16 @@
 
 package com.mozgobolt
 
+import com.mozgobolt.core.database.DatabaseFactory.runFlywayMigration
+import com.mozgobolt.core.modules.AppConfig
+import com.mozgobolt.core.modules.validateForMigration
 import io.github.cdimascio.dotenv.dotenv
 import io.ktor.server.netty.EngineMain
+import java.util.TimeZone
 
-/** Loads optional environment-file values and starts the Ktor engine. */
+private const val MIGRATE_ONLY_FLAG = "--migrate-only"
+
+/** Loads optional environment-file values and either runs Flyway migrations or starts Ktor. */
 fun main(args: Array<String>) {
     dotenv {
         ignoreIfMissing = true
@@ -17,5 +23,28 @@ fun main(args: Array<String>) {
         }
     }
 
+    if (MIGRATE_ONLY_FLAG in args) {
+        TimeZone.setDefault(TimeZone.getTimeZone("UTC"))
+        runFlywayMigration(loadMigrationDatabaseConfig())
+        return
+    }
+
     EngineMain.main(args)
+}
+
+internal fun loadMigrationDatabaseConfig(
+    readSetting: (String) -> String = { key -> System.getenv(key) ?: System.getProperty(key).orEmpty() },
+): AppConfig.Database {
+    val environment = readSetting("ENVIRONMENT").trim().ifBlank { "local" }
+    val dbConfig =
+        AppConfig.Database(
+            url = readSetting("DB_URL").trim(),
+            user = readSetting("DB_USER").trim(),
+            password = readSetting("DB_PASSWORD"),
+            directUrl = readSetting("DB_DIRECT_URL").trim(),
+            migrationUser = readSetting("DB_MIGRATION_USER").trim(),
+            migrationPassword = readSetting("DB_MIGRATION_PASSWORD"),
+        )
+    dbConfig.validateForMigration(environment)
+    return dbConfig
 }

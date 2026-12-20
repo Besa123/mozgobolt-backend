@@ -12,9 +12,16 @@ import com.mozgobolt.core.domain.pagination.PaginationCursorCodec
 import com.mozgobolt.core.domain.pagination.PaginationCursorContext
 import com.mozgobolt.core.modules.plugin.BodyLimit
 import com.mozgobolt.core.modules.plugin.RequestTimeout
+import com.mozgobolt.core.modules.plugin.UPLOAD_BYTES_LIMIT
+import com.mozgobolt.core.modules.plugin.UPLOAD_KIB_MAX_PER_WINDOW
+import com.mozgobolt.core.modules.plugin.UPLOAD_KIB_WINDOW
 import com.mozgobolt.core.modules.plugin.UPLOAD_LIMIT
+import com.mozgobolt.core.modules.plugin.WeightedRateLimitPolicy
+import com.mozgobolt.core.modules.plugin.bytesToRateLimitKib
+import com.mozgobolt.core.modules.plugin.consumeWeightedRateLimit
 import com.mozgobolt.core.modules.plugin.limitedFileUploadPost
 import com.mozgobolt.core.modules.plugin.limitedPost
+import com.mozgobolt.core.modules.plugin.readFileSizeBytes
 import com.mozgobolt.core.modules.plugin.validatedPatch
 import com.mozgobolt.core.modules.plugin.validatedPost
 import com.mozgobolt.core.routing.dto.response.idempotentProblem
@@ -38,7 +45,6 @@ import com.mozgobolt.feature.vehicle.domain.model.VehicleError
 import com.mozgobolt.feature.vehicle.routing.dto.request.CreateVehicleRequestDto
 import com.mozgobolt.feature.vehicle.routing.dto.request.UpdateVehicleRequestDto
 import com.mozgobolt.feature.vehicle.routing.dto.request.toDomain
-import com.mozgobolt.feature.vehicle.routing.dto.response.CompanyVehicleResponseDto
 import com.mozgobolt.feature.vehicle.routing.dto.response.toResponseDto
 import com.mozgobolt.feature.vehicleAssignment.domain.VehicleAssignmentService
 import io.ktor.http.ContentDisposition
@@ -52,7 +58,6 @@ import io.ktor.server.response.respondBytes
 import io.ktor.server.routing.Route
 import io.ktor.server.routing.RoutingContext
 import io.ktor.server.routing.get
-import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import java.nio.file.Path
 
@@ -281,6 +286,16 @@ private suspend fun RoutingContext.handleUploadVehiclePicture(
     val vehicleId =
         call.parameters["id"]?.toLongOrNull()
             ?: return call.respondProblem(status = HttpStatusCode.BadRequest, code = INVALID_VEHICLE_ID)
+    val uploadBudget =
+        WeightedRateLimitPolicy(
+            bucket = UPLOAD_BYTES_LIMIT,
+            limit = UPLOAD_KIB_MAX_PER_WINDOW,
+            window = UPLOAD_KIB_WINDOW,
+        )
+    val fileSizeBytes = readFileSizeBytes(file)
+    if (!consumeWeightedRateLimit(call, uploadBudget, weight = bytesToRateLimitKib(fileSizeBytes))) {
+        return
+    }
 
     val uploadResult =
         vehicleService.uploadVehiclePicture(

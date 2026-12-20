@@ -4,8 +4,11 @@
 
 package com.mozgobolt.core.modules.plugin
 
+import com.mozgobolt.core.di.APP_LIFECYCLE_ATTRIBUTE
+import com.mozgobolt.core.di.ApplicationLifecycleState
 import com.mozgobolt.core.routing.dto.response.respondProblem
 import com.mozgobolt.core.utility.functions.currentUserIdOrNull
+import com.mozgobolt.core.utility.functions.runSuspendCatching
 import io.ktor.http.ContentType
 import io.ktor.http.HttpHeaders
 import io.ktor.http.HttpMethod
@@ -21,10 +24,13 @@ import io.ktor.server.routing.method
 import io.ktor.server.sse.SSE
 import io.ktor.server.sse.SSEServerContent
 import io.ktor.server.sse.ServerSSESession
+import io.ktor.sse.ServerSentEvent
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.random.Random
@@ -117,8 +123,55 @@ fun Route.sseWithConventions(handler: suspend ServerSSESession.() -> Unit) {
                 call.response.header(HttpHeaders.Connection, "keep-alive")
             }
             call.response.header(SSE_HEADER_ACCEL_BUFFERING, SSE_VALUE_ACCEL_BUFFERING)
-            call.respondServerContent(SSEServerContent(call, handler))
+            val lifecycle = call.application.attributes.getOrNull(APP_LIFECYCLE_ATTRIBUTE)
+            call.respondServerContent(
+                SSEServerContent(call) {
+                    if (lifecycle == null) {
+                        handler()
+                    } else {
+                        runSseUntilDrain(this, lifecycle, handler)
+                    }
+                },
+            )
         }
+    }
+}
+
+private val DRAIN_RECONNECT_TIMEOUT = 2.seconds
+
+private suspend fun runSseUntilDrain(
+    session: ServerSSESession,
+    lifecycle: ApplicationLifecycleState,
+    handler: suspend ServerSSESession.() -> Unit,
+) {
+    if (lifecycle.isDraining) {
+        sendDrainReconnectBestEffort(session)
+        return
+    }
+    coroutineScope {
+        val sessionJob = launch { session.handler() }
+        val drainWatcher =
+            launch {
+                lifecycle.drainingFlow.first { it }
+                try {
+                    withTimeoutOrNull(DRAIN_RECONNECT_TIMEOUT) {
+                        sendDrainReconnectBestEffort(session)
+                    }
+                } finally {
+                    sessionJob.cancel()
+                }
+            }
+        try {
+            sessionJob.join()
+        } finally {
+            drainWatcher.cancel()
+        }
+    }
+}
+
+private suspend fun sendDrainReconnectBestEffort(session: ServerSSESession) {
+    runSuspendCatching {
+        session.send(ServerSentEvent(event = SSE_EVENT_RECONNECT, retry = defaultSseRetryMillis()))
     }
 }
 

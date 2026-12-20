@@ -68,7 +68,7 @@ class RedisRateLimitStoreRealRedisCompatibleTest {
                         )
                         assertFalse(
                             container
-                                .execInContainer(server.cliCommand, "--raw", "KEYS", "mozgobolt:rate-limits:v1:*")
+                                .execInContainer(server.cliCommand, "--raw", "KEYS", "mozgobolt:rate-limits:v2:*")
                                 .stdout
                                 .contains("198.51.100.10"),
                             "Redis keys must not contain raw source IPs on ${server.name}",
@@ -80,6 +80,7 @@ class RedisRateLimitStoreRealRedisCompatibleTest {
                         assertIs<RateLimiter.State.Exhausted>(shortWindowB.tryConsume())
                         delay(300.milliseconds)
                         assertIs<RateLimiter.State.Available>(shortWindowB.tryConsume())
+                        assertWeightedGcraConcurrency(storeA, storeB, server.name)
                     } finally {
                         storeA.stop()
                         storeB.stop()
@@ -87,4 +88,25 @@ class RedisRateLimitStoreRealRedisCompatibleTest {
                 }
             }
         }
+
+    private suspend fun assertWeightedGcraConcurrency(
+        storeA: RedisRateLimitStore,
+        storeB: RedisRateLimitStore,
+        serverName: String,
+    ) {
+        val weightedA = storeA.rateLimiter("telemetry-points-limit", "user:42", 50, 60.seconds)
+        val weightedB = storeB.rateLimiter("telemetry-points-limit", "user:42", 50, 60.seconds)
+        val weightedResults =
+            coroutineScope {
+                (0 until 50)
+                    .map { index ->
+                        async(Dispatchers.IO) {
+                            val limiter = if (index % 2 == 0) weightedA else weightedB
+                            limiter.tryConsume(10)
+                        }
+                    }.awaitAll()
+            }
+        assertEquals(5, weightedResults.count { it is RateLimiter.State.Available }, serverName)
+        assertEquals(45, weightedResults.count { it is RateLimiter.State.Exhausted }, serverName)
+    }
 }

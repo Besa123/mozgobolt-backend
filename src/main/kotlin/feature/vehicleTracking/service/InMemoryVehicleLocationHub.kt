@@ -23,6 +23,8 @@ import kotlin.time.TimeSource
 
 internal const val LIVE_LOCATION_STALE_AFTER_MILLIS = 5 * 60 * 1000L
 internal const val LIVE_LOCATION_STALE_AFTER_NANOS = LIVE_LOCATION_STALE_AFTER_MILLIS * 1_000_000L
+internal const val ASSIGNMENT_FENCE_RETENTION_MILLIS = 24 * 60 * 60 * 1000L
+internal const val ASSIGNMENT_FENCE_RETENTION_NANOS = ASSIGNMENT_FENCE_RETENTION_MILLIS * 1_000_000L
 
 /** Owns latest live locations, assignment fences, and their H3 index. */
 @Suppress("TooManyFunctions") // Read, write, and reconciliation transitions share one stateLock.
@@ -447,6 +449,20 @@ class InMemoryVehicleLocationHub(
             if (removePubliclyVisibleVehicleLocked(observed.update)) {
                 nearbySubscribers.publishOfflineLocked(observed.update)
             }
+        }
+    }
+
+    /** Evicts expired assignment fences for vehicles absent from [latestByVehicleId]. Called off hot paths. */
+    fun sweepExpiredFences(nowNanos: Long = TimeSource.Monotonic.markNow().let { System.nanoTime() }) {
+        synchronized(stateLock) {
+            sweepExpiredFencesLocked(nowNanos)
+        }
+    }
+
+    internal fun sweepExpiredFencesLocked(nowNanos: Long) {
+        assignmentFences.entries.removeIf { (vehicleId, fence) ->
+            !latestByVehicleId.containsKey(vehicleId) &&
+                nowNanos - fence.updatedAtNanos >= ASSIGNMENT_FENCE_RETENTION_NANOS
         }
     }
 }

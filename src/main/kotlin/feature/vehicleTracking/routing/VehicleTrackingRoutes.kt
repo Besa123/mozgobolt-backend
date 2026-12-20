@@ -13,6 +13,11 @@ import com.mozgobolt.core.modules.plugin.RequestTimeout
 import com.mozgobolt.core.modules.plugin.SSE_EVENT_RECONNECT
 import com.mozgobolt.core.modules.plugin.SSE_HEARTBEAT_PERIOD
 import com.mozgobolt.core.modules.plugin.SseConnectionLimiter
+import com.mozgobolt.core.modules.plugin.TELEMETRY_POINTS_LIMIT
+import com.mozgobolt.core.modules.plugin.TELEMETRY_POINTS_MAX_PER_WINDOW
+import com.mozgobolt.core.modules.plugin.TELEMETRY_POINTS_WINDOW
+import com.mozgobolt.core.modules.plugin.WeightedRateLimitPolicy
+import com.mozgobolt.core.modules.plugin.consumeWeightedRateLimit
 import com.mozgobolt.core.modules.plugin.defaultSseRetryMillis
 import com.mozgobolt.core.modules.plugin.enforceSseConnectionLimit
 import com.mozgobolt.core.modules.plugin.runSseCollectionWithReconnectWarning
@@ -53,7 +58,6 @@ import io.ktor.sse.ServerSentEvent
 import kotlinx.coroutines.flow.onEach
 import kotlinx.coroutines.flow.takeWhile
 import kotlinx.coroutines.withTimeoutOrNull
-import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import java.time.Instant
 import kotlin.time.Duration
@@ -107,6 +111,15 @@ private fun Route.vehicleTrackingTelemetryRoute(
         val sessionFamilyId = call.currentTokenFamilyIdOrNull() ?: return@validatedPost call.respondUnauthorized()
 
         val points = request.points.map { it.toDomain() }
+        val telemetryBudget =
+            WeightedRateLimitPolicy(
+                bucket = TELEMETRY_POINTS_LIMIT,
+                limit = TELEMETRY_POINTS_MAX_PER_WINDOW,
+                window = TELEMETRY_POINTS_WINDOW,
+            )
+        if (!consumeWeightedRateLimit(call, telemetryBudget, weight = points.size)) {
+            return@validatedPost
+        }
 
         idempotent(
             idempotencyStore,

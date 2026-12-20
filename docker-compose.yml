@@ -29,6 +29,17 @@ services:
   app:
     build:
       context: .
+    init: true
+    stop_grace_period: 30s
+    read_only: true
+    tmpfs:
+      # Omit noexec: com.uber:h3 extracts libh3-java.so into java.io.tmpdir (/tmp) at boot;
+      # size 256m accommodates concurrent BodyLimit.LARGE (5 MiB) upload temp files.
+      - /tmp:rw,nosuid,nodev,size=256m
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
     environment:
       ENVIRONMENT: local
       HOST: 0.0.0.0

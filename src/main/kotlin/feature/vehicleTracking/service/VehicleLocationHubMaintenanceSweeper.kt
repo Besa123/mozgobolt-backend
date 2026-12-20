@@ -52,6 +52,7 @@ class VehicleLocationHubMaintenanceSweeper(
                     delay(sweepInterval)
                     runSuspendCatching {
                         hub.sweepStaleLocations()
+                        hub.sweepExpiredFences()
                     }.onError { failure ->
                         logger.error(failure) { "Failed to sweep vehicle-location hub state; retrying next interval" }
                     }

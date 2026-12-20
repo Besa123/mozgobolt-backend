@@ -246,6 +246,7 @@ private fun Application.configureApplicationShutdown(
     createdDatabase: AtomicReference<Database?>,
 ) {
     monitor.subscribe(ApplicationStopping) {
+        attributes.getOrNull(APP_LIFECYCLE_ATTRIBUTE)?.markDraining()
         runBlocking {
             val stopped = withTimeoutOrNull(BACKGROUND_SHUTDOWN_TIMEOUT) { backgroundScope.cancelAndJoin() }
             if (stopped == null) logger.error { "Background workers did not stop before the shutdown timeout" }

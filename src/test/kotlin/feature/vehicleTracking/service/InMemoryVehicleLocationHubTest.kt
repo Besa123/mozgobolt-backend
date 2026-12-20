@@ -1212,6 +1212,37 @@ class InMemoryVehicleLocationHubTest {
 
             assertEquals(setOf(2L), mapAfterStall, "vehicle 1 left, so the stalled consumer must not keep showing it")
         }
+
+    @Test
+    fun `sweepExpiredFencesLocked retains recent or active fences and evicts expired inactive ones`() {
+        val hub = InMemoryVehicleLocationHub(FakeCellIndexer())
+        val baseNanos = 1_000_000_000L
+        val oldFence =
+            InMemoryVehicleLocationHub.AssignmentFence(
+                assignmentId = 10L,
+                isEnded = true,
+                updatedAtNanos = baseNanos,
+                sharesLocationWithCustomers = null,
+                lastLocationSequence = 3L,
+            )
+        val recentFence =
+            oldFence.copy(
+                assignmentId = 11L,
+                updatedAtNanos = baseNanos + ASSIGNMENT_FENCE_RETENTION_NANOS,
+            )
+        val activeVehicleUpdate = update(vehicleId = 3, latitude = 10.0, longitude = 10.0, assignmentId = 12L)
+        hub.publish(activeVehicleUpdate)
+        synchronized(hub.stateLock) {
+            hub.assignmentFences[1L] = oldFence
+            hub.assignmentFences[2L] = recentFence
+            hub.assignmentFences[3L] = oldFence.copy(assignmentId = 12L)
+            hub.sweepExpiredFencesLocked(baseNanos + ASSIGNMENT_FENCE_RETENTION_NANOS + 1L)
+        }
+
+        assertEquals(false, hub.assignmentFences.containsKey(1L))
+        assertEquals(true, hub.assignmentFences.containsKey(2L))
+        assertEquals(true, hub.assignmentFences.containsKey(3L))
+    }
 }
 
 // Far more events than the old fixed 64-slot subscriber buffer could hold.

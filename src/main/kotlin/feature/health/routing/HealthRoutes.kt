@@ -5,6 +5,7 @@
 package com.mozgobolt.feature.health.routing
 
 import com.mozgobolt.core.database.TransactionalRunner
+import com.mozgobolt.core.di.APP_LIFECYCLE_ATTRIBUTE
 import com.mozgobolt.core.di.MESSAGE_RELAY_ATTRIBUTE
 import com.mozgobolt.core.modules.plugin.RATE_LIMIT_STORE_ATTRIBUTE
 import com.mozgobolt.core.routing.dto.response.ProblemDetails
@@ -60,23 +61,46 @@ fun Route.infrastructureRoutes(checkDatabaseReady: suspend () -> Boolean) {
         )
     }
 
+    get("/startup") {
+        val lifecycle = call.application.attributes.getOrNull(APP_LIFECYCLE_ATTRIBUTE)
+        if (lifecycle == null || lifecycle.isStarted) {
+            call.respond(HttpStatusCode.OK, mapOf(STATUS_KEY to "started"))
+        } else {
+            call.respondProblem(status = HttpStatusCode.ServiceUnavailable, code = "STARTING")
+        }
+    }
+
     get("/ready") {
-        val isDatabaseReady = probeDatabaseReadiness(checkDatabaseReady)
-        val isSharedRateLimitStoreReady = probeSharedRateLimitStore(call)
-        val attributes = call.application.attributes
-        val isMessageRelayReady = attributes.getOrNull(MESSAGE_RELAY_ATTRIBUTE)?.isReady ?: true
-        val isApplicationReady = isDatabaseReady && isSharedRateLimitStoreReady && isMessageRelayReady
-        if (isApplicationReady) {
+        val lifecycle = call.application.attributes.getOrNull(APP_LIFECYCLE_ATTRIBUTE)
+        val unavailableCode =
+            when {
+                lifecycle?.isDraining == true -> "SERVER_DRAINING"
+                lifecycle != null && !lifecycle.isStarted -> "STARTING"
+                else -> probeDependencyUnavailableCode(call, checkDatabaseReady)
+            }
+        if (unavailableCode == null) {
             call.respond(HttpStatusCode.OK, mapOf(STATUS_KEY to "ready"))
         } else {
-            val code =
-                when {
-                    !isDatabaseReady -> "DATABASE_UNAVAILABLE"
-                    !isSharedRateLimitStoreReady -> "RATE_LIMIT_STORE_UNAVAILABLE"
-                    else -> "MESSAGE_RELAY_UNAVAILABLE"
-                }
-            call.respondProblem(status = HttpStatusCode.ServiceUnavailable, code = code)
+            call.respondProblem(status = HttpStatusCode.ServiceUnavailable, code = unavailableCode)
         }
+    }
+}
+
+private suspend fun probeDependencyUnavailableCode(
+    call: ApplicationCall,
+    checkDatabaseReady: suspend () -> Boolean,
+): String? {
+    val isDatabaseReady = probeDatabaseReadiness(checkDatabaseReady)
+    val isSharedRateLimitStoreReady = probeSharedRateLimitStore(call)
+    val messageRelay =
+        call.application.attributes
+            .getOrNull(MESSAGE_RELAY_ATTRIBUTE)
+    val isMessageRelayReady = messageRelay?.isReady != false
+    return when {
+        !isDatabaseReady -> "DATABASE_UNAVAILABLE"
+        !isSharedRateLimitStoreReady -> "RATE_LIMIT_STORE_UNAVAILABLE"
+        !isMessageRelayReady -> "MESSAGE_RELAY_UNAVAILABLE"
+        else -> null
     }
 }
 
