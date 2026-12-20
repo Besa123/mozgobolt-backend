@@ -57,7 +57,8 @@ Concrete rules for non-1:1 account models, immutable identity keys, symmetric at
   2. *Distracting Information* -> hide/de-emphasize spoofable lookalikes (display names/avatars) beside verified claims.
   3. *Underspecified Trust Bootstraps* -> specify root CA/IdP trust explicitly.
   4. *Fuzzy Comparison* -> humans miss interior swaps in long hex fingerprints; automate via WebAuthn/OIDC/mTLS or use short chunked SAS wordlists / 4–5 char groups.
-  5. *Cognitive/Behavioral Walk* + social-engineering triggers (*Distraction, Social Compliance, Herd, Dishonesty, Kindness, Need & Greed, Time/Urgency*).
+  5. *Cognitive/Behavioral Walk* -> trace real user mental models and error paths step by step.
+  6. *Social-Engineering Triggers* -> audit exposure to *Distraction, Social Compliance, Herd, Dishonesty, Kindness, Need & Greed, and Time/Urgency*.
 - **Conditioned-Safe Ceremonies (CSCs), Anti-Scamicry & Warnings:**
   - **CSCs:** Condition *only safe rules* + >=1 *immunizing rule* (e.g., origin-bound Passkeys); never rely on voluntary unconditioned human steps.
   - **Anti-Scamicry & Path to Safety:** Send 100% of auth, recovery, and security emails from **exact first-party domains** (zero 3rd-party click-tracking redirectors), avoid artificial urgency ("act in 2h!"), and mirror every security notice inside the bookmarked authenticated dashboard.

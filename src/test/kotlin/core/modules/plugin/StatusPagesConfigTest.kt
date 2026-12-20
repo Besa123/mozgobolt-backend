@@ -246,4 +246,25 @@ class StatusPagesConfigTest {
             assertFalse(body.contains("password"), "the response must not leak the exception message: $body")
             assertFalse(body.contains("Str0ngPass1"), "the response must not leak the exception message: $body")
         }
+
+    @Test
+    fun `a 429 status without Retry-After is normalized to problem json with default Retry-After`() =
+        testApplication {
+            application {
+                install(ContentNegotiation) { json() }
+                configureStatusPages()
+                routing {
+                    get("/rate-limited-no-header") {
+                        call.respond(HttpStatusCode.TooManyRequests)
+                    }
+                }
+            }
+
+            val response = client.get("/rate-limited-no-header")
+
+            assertEquals(HttpStatusCode.TooManyRequests, response.status)
+            assertEquals(PROBLEM_JSON_CONTENT_TYPE, response.contentType())
+            assertEquals("60", response.headers["Retry-After"])
+            assertEquals("RATE_LIMITED", Json.decodeFromString<ProblemDetails>(response.bodyAsText()).code)
+        }
 }

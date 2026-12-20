@@ -96,11 +96,16 @@ private suspend fun probeDependencyUnavailableCode(
         call.application.attributes
             .getOrNull(MESSAGE_RELAY_ATTRIBUTE)
     val isMessageRelayReady = messageRelay?.isReady != false
-    return when {
-        !isDatabaseReady -> "DATABASE_UNAVAILABLE"
-        !isSharedRateLimitStoreReady -> "RATE_LIMIT_STORE_UNAVAILABLE"
-        !isMessageRelayReady -> "MESSAGE_RELAY_UNAVAILABLE"
-        else -> null
+    val failureReason =
+        when {
+            !isDatabaseReady -> "DATABASE_UNAVAILABLE"
+            !isSharedRateLimitStoreReady -> "RATE_LIMIT_STORE_UNAVAILABLE"
+            !isMessageRelayReady -> "MESSAGE_RELAY_UNAVAILABLE"
+            else -> null
+        }
+    return failureReason?.let { reason ->
+        logger.warn { "Readiness probe failed: $reason" }
+        "NOT_READY"
     }
 }
 

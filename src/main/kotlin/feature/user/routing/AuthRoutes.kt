@@ -61,7 +61,6 @@ import io.ktor.server.response.respond
 import io.ktor.server.routing.Route
 import io.ktor.server.routing.get
 import io.ktor.server.routing.route
-import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 
 fun Route.authRoutes(
@@ -298,10 +297,17 @@ private fun Route.authPublicRoutes(
                                     PasswordResetError.USER_NOT_FOUND,
                                     -> HttpStatusCode.BadRequest
                                 }
+                            val responseHeaders =
+                                if (error == PasswordResetError.ACCOUNT_LOCKED) {
+                                    mapOf(HttpHeaders.RetryAfter to "60")
+                                } else {
+                                    emptyMap()
+                                }
                             idempotentProblem(
                                 statusCode = status,
                                 code = error.name,
                                 shouldCacheResponse = error != PasswordResetError.PASSWORD_CHECK_UNAVAILABLE,
+                                responseHeaders = responseHeaders,
                             )
                         },
                     )

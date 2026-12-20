@@ -228,9 +228,13 @@ class JwtTokenManager(
             jwt: AppConfig.Jwt,
             tokenHashKey: String,
             clock: Clock = Clock.systemUTC(),
+            runtimeEnvironment: String = "local",
         ): JwtTokenManager {
             require(tokenHashKey.isNotBlank()) { "TOKEN_HMAC_KEY must not be blank" }
             if (jwt.privateKey.isBlank()) {
+                check(runtimeEnvironment != "production") {
+                    "JWT_PRIVATE_KEY and JWT_PUBLIC_KEY must be configured in production"
+                }
                 require(jwt.secret.isNotBlank()) {
                     "Either JWT_PRIVATE_KEY or JWT_SECRET must be configured"
                 }

@@ -807,6 +807,13 @@ class JwtTokenManagerTest {
         assertFailsWith<IllegalArgumentException> {
             JwtTokenManager.fromConfig(config, tokenHashKey = "   ")
         }
+        assertFailsWith<IllegalStateException> {
+            JwtTokenManager.fromConfig(
+                jwt = config.copy(privateKey = "", publicKey = "", secret = UUID.randomUUID().toString()),
+                tokenHashKey = tokenHashKey,
+                runtimeEnvironment = "production",
+            )
+        }
     }
 
     private fun craftEd25519Token(

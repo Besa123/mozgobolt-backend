@@ -25,6 +25,7 @@ import kotlinx.coroutines.withTimeout
 import java.sql.SQLException
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 import kotlin.time.Duration.Companion.seconds
 
@@ -65,8 +66,10 @@ class HealthRoutesTest {
 
             val response = client.get("/ready")
 
+            val body = response.bodyAsText()
             assertEquals(HttpStatusCode.ServiceUnavailable, response.status)
-            assertTrue(response.bodyAsText().contains("DATABASE_UNAVAILABLE"))
+            assertTrue(body.contains("NOT_READY"))
+            assertFalse(body.contains("DATABASE_UNAVAILABLE"))
         }
 
     @Test
@@ -79,8 +82,10 @@ class HealthRoutesTest {
 
             val response = client.get("/ready")
 
+            val body = response.bodyAsText()
             assertEquals(HttpStatusCode.ServiceUnavailable, response.status)
-            assertTrue(response.bodyAsText().contains("DATABASE_UNAVAILABLE"))
+            assertTrue(body.contains("NOT_READY"))
+            assertFalse(body.contains("DATABASE_UNAVAILABLE"))
         }
 
     @Test
@@ -99,8 +104,10 @@ class HealthRoutesTest {
 
             val response = client.get("/ready")
 
+            val body = response.bodyAsText()
             assertEquals(HttpStatusCode.ServiceUnavailable, response.status)
-            assertTrue(response.bodyAsText().contains("MESSAGE_RELAY_UNAVAILABLE"))
+            assertTrue(body.contains("NOT_READY"))
+            assertFalse(body.contains("MESSAGE_RELAY_UNAVAILABLE"))
         }
 
     @Test

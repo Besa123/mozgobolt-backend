@@ -142,19 +142,25 @@ private fun StatusPagesConfig.configureExceptionHandlers() {
     }
 }
 
+private const val DEFAULT_RETRY_AFTER_SECONDS = "60"
+
 private suspend fun respondRateLimited(
     call: ApplicationCall,
     status: HttpStatusCode,
 ) {
-    if (call.attributes.getOrNull(PROBLEM_RESPONSE_SENT_ATTRIBUTE) == true) return
-    if (call.response.headers[HttpHeaders.RetryAfter] != null) {
-        appendIetfRateLimitHeaders(call)
-        call.respondProblem(
-            status = status,
-            code = "RATE_LIMITED",
-            detail = "Too many requests; try again later",
-        )
+    val isAlreadyProblemJson =
+        call.attributes.getOrNull(PROBLEM_RESPONSE_SENT_ATTRIBUTE) == true ||
+            call.response.headers[HttpHeaders.ContentType]?.startsWith("application/problem+json") == true
+    if (isAlreadyProblemJson) return
+    if (call.response.headers[HttpHeaders.RetryAfter] == null) {
+        call.response.headers.append(HttpHeaders.RetryAfter, DEFAULT_RETRY_AFTER_SECONDS)
     }
+    appendIetfRateLimitHeaders(call)
+    call.respondProblem(
+        status = status,
+        code = "RATE_LIMITED",
+        detail = "Too many requests; try again later",
+    )
 }
 
 private suspend fun respondUnsupportedMediaType(call: ApplicationCall) {

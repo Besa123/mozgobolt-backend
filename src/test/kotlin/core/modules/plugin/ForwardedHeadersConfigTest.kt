@@ -19,6 +19,7 @@ import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertNotNull
+import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
 class ForwardedHeadersConfigTest {
@@ -184,17 +185,15 @@ class ForwardedHeadersConfigTest {
     }
 
     @Test
-    fun `extraction preserves original non-mapped IPv6 and hostname values`() {
+    fun `extraction canonicalizes non-mapped IPv6 and rejects non-IP hostname values`() {
         val matcher = TrustedProxyMatcher(setOf("10.0.0.0/8"))
 
         assertEquals(
-            "2001:db8::1",
+            "2001:db8:0:0:0:0:0:1",
             extractClientIpFromXForwardedFor(listOf("2001:db8::1, 10.0.0.1"), matcher),
         )
-        assertEquals(
-            "edge.example",
-            extractClientIpFromXForwardedFor(listOf("edge.example, 10.0.0.1"), matcher),
-        )
+        assertNull(extractClientIpFromXForwardedFor(listOf("edge.example, 10.0.0.1"), matcher))
+        assertNull(extractClientIpFromXForwardedFor(listOf("spoofed-rate-limit-key, 10.0.0.1"), matcher))
     }
 
     @Test

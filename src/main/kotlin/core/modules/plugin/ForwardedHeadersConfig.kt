@@ -30,12 +30,6 @@ internal fun canonicalizeIpOrNull(raw: String): String? {
     return InetAddress.getByAddress(addressBytes).hostAddress
 }
 
-private fun canonicalizeMappedIpv4OrOriginal(raw: String): String {
-    val addressBytes = parseIpBytesOrNull(raw) ?: return raw
-    val isMappedIpv4 = ':' in raw && addressBytes.size == IPV4_BYTE_COUNT
-    return if (isMappedIpv4) addressBytes.toDottedDecimal() else raw
-}
-
 private fun parseIpBytesOrNull(raw: String): ByteArray? {
     val parsed = parseIpOrNull(raw) ?: return null
     if (parsed.size == IPV6_BYTE_COUNT && parsed.isIpv4Mapped()) {
@@ -59,9 +53,6 @@ private fun ByteArray.isIpv4Mapped(): Boolean {
             this[IPV4_MAPPED_FLAG_OFFSET + 1].toInt() and FULL_BYTE_MASK == FULL_BYTE_MASK
     return hasZeroPrefix && hasMappedFlag
 }
-
-private fun ByteArray.toDottedDecimal(): String =
-    joinToString(".") { byte -> (byte.toInt() and FULL_BYTE_MASK).toString() }
 
 internal class TrustedProxyMatcher(
     entries: Set<String>,
@@ -179,12 +170,12 @@ internal fun extractClientIpFromXForwardedFor(
     if (chain.isEmpty()) return null
 
     // Walk right-to-left: skip trusted proxies appending to the right, and return the first
-    // untrusted client IP so a client cannot spoof entries on the left.
+    // untrusted client IP literal so a client cannot spoof entries or arbitrary rate-limit keys.
     for (index in chain.indices.reversed()) {
         val candidate = chain[index]
         if (!trustedProxies.matches(candidate)) {
-            return canonicalizeMappedIpv4OrOriginal(candidate)
+            return canonicalizeIpOrNull(candidate)
         }
     }
-    return canonicalizeMappedIpv4OrOriginal(chain.first())
+    return canonicalizeIpOrNull(chain.first())
 }

@@ -169,6 +169,7 @@ private fun Application.configureSecurityDependencies(
         JwtTokenManager.fromConfig(
             jwt = appConfig.jwt,
             tokenHashKey = tokenHmacKey,
+            runtimeEnvironment = runtimeEnvironment,
         )
 
     dependencies {
