@@ -72,10 +72,10 @@ unverified claims; produce an evidence-backed `REVIEW_REPORT`.
      (`safe-refactoring`), zero weakened assertions or skipped Docker tests counted as green,
      real-PostgreSQL proof for DB changes, runtime-generated test tokens, K1 compatibility for
      `detekt 1.23.8`, zero lazy complexity `@Suppress`.
-   - **Modernization Program Guardrails (`docs/modernization-plan.md`, when active):** verify the
-     slice stays strictly within approved scope, respects the V1 lock phase rule (clean-slate V1
-     only in Segment 1; forward-only `V2..VN` afterward), preserves Chesterton's Fence ADRs, and
-     flags any unrecorded HTTP/SSE wire change for the Frontend Contract Change Ledger.
+   - **Docs & ADR Guardrails (`docs/README.md`):** verify the slice stays strictly within approved
+     scope, follows the forward-only Flyway workflow (`CLAUDE.md`), preserves accepted ADRs in
+     `docs/adr/`, updates `docs/runbooks/` when operational controls change, and avoids scattering
+     one-off docs into root or flat `docs/`.
 
 ## SEVERITY_CONTRACT
 - `CRITICAL`: wrong behavior, silent data corruption/loss, security/privacy/DLP leak, race/write

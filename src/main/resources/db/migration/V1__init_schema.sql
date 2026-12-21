@@ -649,3 +649,72 @@ CREATE TRIGGER users_vehicle_locations_cleanup
 BEFORE DELETE ON users
 FOR EACH ROW
 EXECUTE FUNCTION cleanup_vehicle_locations_for_user_delete();
+
+-- Append-only security audit trail (P0-5): intentionally ZERO foreign keys so account/company
+-- deletion never cascades away or is blocked by historical audit evidence.
+CREATE TABLE IF NOT EXISTS security_audit_log (
+    id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    actor_user_id BIGINT NULL,
+    occurred_at TIMESTAMPTZ NOT NULL,
+    event_type TEXT COLLATE "C" NOT NULL,
+    outcome TEXT COLLATE "C" NOT NULL,
+    actor_role TEXT COLLATE "C" NULL,
+    session_id TEXT COLLATE "C" NULL,
+    request_id TEXT COLLATE "C" NULL,
+    target_type TEXT COLLATE "C" NULL,
+    target_id TEXT COLLATE "C" NULL,
+    changed_fields TEXT NULL,
+    reason_code TEXT COLLATE "C" NULL,
+    source_ip_hash TEXT COLLATE "C" NULL,
+    CONSTRAINT security_audit_log_event_type_check CHECK (
+        event_type IN (
+            'LOGIN_SUCCEEDED',
+            'LOGIN_FAILED',
+            'TOKEN_REFRESHED',
+            'TOKEN_REFRESH_REUSE_DETECTED',
+            'LOGOUT',
+            'PASSWORD_RESET_REQUESTED',
+            'PASSWORD_RESET_COMPLETED',
+            'EMAIL_VERIFICATION_COMPLETED',
+            'ACCOUNT_DELETED',
+            'ROLE_CHANGED',
+            'PERMISSION_CHANGED',
+            'ADMIN_ACTION',
+            'CONFIG_CHANGED'
+        )
+    ),
+    CONSTRAINT security_audit_log_outcome_check CHECK (outcome IN ('SUCCEEDED', 'DENIED', 'FAILED')),
+    CONSTRAINT security_audit_log_event_type_length_check CHECK (char_length(event_type) <= 64),
+    CONSTRAINT security_audit_log_outcome_length_check CHECK (char_length(outcome) <= 16),
+    CONSTRAINT security_audit_log_actor_role_length_check CHECK (char_length(actor_role) <= 32),
+    CONSTRAINT security_audit_log_session_id_length_check CHECK (char_length(session_id) <= 128),
+    CONSTRAINT security_audit_log_request_id_check CHECK (
+        request_id IS NULL OR (
+            char_length(request_id) <= 128
+            AND btrim(request_id) <> ''
+            AND request_id !~ '[[:cntrl:]]'
+        )
+    ),
+    CONSTRAINT security_audit_log_target_type_length_check CHECK (char_length(target_type) <= 64),
+    CONSTRAINT security_audit_log_target_id_length_check CHECK (char_length(target_id) <= 128),
+    CONSTRAINT security_audit_log_reason_code_length_check CHECK (char_length(reason_code) <= 64),
+    CONSTRAINT security_audit_log_source_ip_hash_length_check CHECK (char_length(source_ip_hash) <= 64)
+);
+CREATE INDEX security_audit_log_occurred_at_id_idx ON security_audit_log (occurred_at, id);
+CREATE INDEX security_audit_log_actor_user_id_occurred_at_idx ON security_audit_log (actor_user_id, occurred_at);
+CREATE INDEX security_audit_log_event_type_occurred_at_idx ON security_audit_log (event_type, occurred_at);
+
+CREATE OR REPLACE FUNCTION prevent_security_audit_log_mutation()
+RETURNS TRIGGER
+LANGUAGE plpgsql
+AS $$
+BEGIN
+    RAISE EXCEPTION
+        USING ERRCODE = '42501',
+              MESSAGE = 'security_audit_log is append-only; UPDATE and DELETE are forbidden';
+END;
+$$;
+CREATE TRIGGER security_audit_log_append_only
+BEFORE UPDATE OR DELETE ON security_audit_log
+FOR EACH ROW
+EXECUTE FUNCTION prevent_security_audit_log_mutation();

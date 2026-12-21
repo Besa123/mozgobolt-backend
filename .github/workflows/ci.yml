@@ -65,6 +65,9 @@ jobs:
       - name: Static analysis (detekt)
         run: ./gradlew detekt detektMain detektTest --console=plain
 
+      - name: Validate production AppConfig rules (P0-10)
+        run: ./gradlew test --tests "com.mozgobolt.core.modules.AppConfigValidationTest" --console=plain
+
       - name: Test and generate coverage reports
         run: ./gradlew test koverXmlReport koverHtmlReport --console=plain
 

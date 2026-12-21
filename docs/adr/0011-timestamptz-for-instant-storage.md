@@ -1,6 +1,6 @@
 # ADR 0011: TIMESTAMPTZ and InstantTimestamptzColumnType for instant storage
 
-**Status:** Accepted (supersedes [ADR 0010](0010-utc-policy-for-timestamp-storage.md))
+**Status:** Accepted (replaced the naive `TIMESTAMP` UTC policy from former ADR 0010)
 
 ## Context
 

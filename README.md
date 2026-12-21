@@ -7,15 +7,15 @@ for local setup and the checks a PR needs to pass.
 
 ## Stack
 
-- **Kotlin** 2.4.21 / **JVM** 21, **Ktor** 3.6.1 (Netty engine)
-- **PostgreSQL** via **Exposed** (ORM) + **HikariCP** (connection pooling) + **Flyway** (migrations, run automatically
-  on startup)
+- **Kotlin** 2.5.0 / **JVM** 21, **Ktor** 3.6.3 (Netty engine), **kotlinx-coroutines** 1.11.0
+- **PostgreSQL 18** via **Exposed** 1.6.2 + **HikariCP** 7.1.0 + **Flyway** 13.15.0 (migrations run automatically on startup)
+- **Valkey / Redis** via **Lettuce** 7.9.0.RELEASE (multi-instance Pub/Sub relay + rate limiting)
 - **JWT** auth (access + refresh tokens, refresh-token family rotation with theft detection in
   `feature/user/service/UserServiceI.kt`)
 - Structured JSON request logs (Logback + Logstash encoder) include request IDs and authenticated user IDs. Production
   writes to stdout and rolling files under `LOG_DIR` (default `./logs`); request logs omit IPs, user agents, device IDs,
   request bodies, emails, and tokens.
-- **Resilience4j** retry + circuit-breaker around external API calls (see `core/resilience/`)
+- **Resilience4j** 2.4.0 retry + circuit-breaker + time-limiter around external calls (see `core/resilience/`)
 - **detekt** + **ktlint** (zero-tolerance, gated in CI) + **Kover** line and branch coverage reporting and gates
 
 ## Features
@@ -98,6 +98,10 @@ alongside rather than replacing v1.
 `src/main/resources/openapi/documentation.json`) — the source of truth for exact endpoints and payloads. See
 [Features](#features) above for the areas covered.
 
-## Contributing
+## Documentation
 
-See [CONTRIBUTING.md](CONTRIBUTING.md) for the full local-setup and pre-PR checklist.
+See [docs/README.md](docs/README.md) for the full map:
+- [docs/runbooks/](docs/runbooks/) — backup/PITR, incident response, release, secrets rotation, Postgres & realtime checklists
+- [docs/adr/](docs/adr/README.md) — accepted Architecture Decision Records
+- [SECURITY.md](SECURITY.md) — vulnerability reporting policy
+- [CONTRIBUTING.md](CONTRIBUTING.md) — full local-setup and pre-PR checklist

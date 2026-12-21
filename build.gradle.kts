@@ -119,6 +119,7 @@ exposed {
     migrations {
         tablesPackages.set(
             listOf(
+                "com.mozgobolt.core.data.audit.database",
                 "com.mozgobolt.core.data.idempotency.database",
                 "com.mozgobolt.feature.company.data.database",
                 "com.mozgobolt.feature.companyFavorite.data.database",

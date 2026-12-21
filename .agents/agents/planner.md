@@ -41,15 +41,10 @@ into an executable, invariant-first `TECHNICAL_PLAN`.
 
 ## PROTOCOL
 1. **Intake & Exact Skill Loading:**
-   - Read `AGENTS.md`, `CLAUDE.md`, and `.agents/rules/local-gradle-validation.md` if absent.
-   - IF executing a segment of `docs/modernization-plan.md` -> read `docs/modernization-plan.md`
-     first, obey its 6-stage protocol strictly, open **EVERY `references/*.md`** of that segment's
-     primary skills (fan out parallel `codebase-researcher` subagents if >10 references so zero
-     references are skimmed), and emit the mandatory **Reference-by-Reference Coverage Matrix**
-     before proposing slices.
-   - Otherwise, select and open ONLY the directly relevant `SKILL.md`s and targeted
+   - Read `AGENTS.md`, `CLAUDE.md`, `docs/README.md`, and `.agents/rules/local-gradle-validation.md` if absent.
+   - Select and open ONLY the directly relevant `SKILL.md`s and targeted
      `references/*.md` slices from the live `<skills>` registry (always calibrate `RISK_TIER` via
-     `testing-craft`).
+     `testing-craft`). For Tier 3 or multi-feature work, verify affected ADRs in `docs/adr/`.
 2. **Precedent, ADR & Impact Scan:**
    - Restate the observable behavior / invariant delta in 1–2 lines.
    - Trace affected `core/` + `feature/<name>/` packages, Exposed `Table` objects, Flyway

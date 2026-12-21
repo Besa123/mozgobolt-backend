@@ -40,7 +40,7 @@ freshness gauges, and a way to attribute every metric to the running build. This
 
 - `user_email_outbox`, `sync_hint_outbox` and `vehicle_location_history_outbox` gain a nullable
   `correlation_id` column (folded into pre-launch `V1__init_schema.sql`; see
-  `docs/postgres-ops-and-admin-checklist.md` §6 for the `V1` lock policy).
+  `docs/runbooks/postgres-ops-and-admin-checklist.md` §6 for the `V1` lock policy).
 - Worker logs and request logs now share one `requestId` correlation key for outbox-attributable work.
 - The auth-journey SLI metric, burn-rate alerts, and data-safety alerts live under `monitoring/`
   and are mounted into the local Compose Prometheus service.

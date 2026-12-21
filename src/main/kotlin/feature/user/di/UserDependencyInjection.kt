@@ -4,9 +4,11 @@
 
 package com.mozgobolt.feature.user.di
 
+import com.mozgobolt.core.data.audit.ExposedSecurityAuditLog
 import com.mozgobolt.core.data.idempotency.deleteIdempotencyKeysForPrincipalInCurrentTransaction
 import com.mozgobolt.core.data.idempotency.userPrincipalScope
 import com.mozgobolt.core.database.TransactionalRunner
+import com.mozgobolt.core.domain.audit.SecurityAuditLog
 import com.mozgobolt.core.domain.email.EmailService
 import com.mozgobolt.core.domain.security.AccessTokenSessionValidator
 import com.mozgobolt.core.modules.AppConfig
@@ -143,6 +145,7 @@ private fun DependencyRegistry.registerOutboxWorkers() {
 }
 
 private fun DependencyRegistry.registerAccountServices() {
+    provide<SecurityAuditLog> { ExposedSecurityAuditLog() }
     provide<PreparedAccountOperations> {
         PreparedAccountOperationsI(
             userRepository = resolve<UserRepository>(),
@@ -174,6 +177,7 @@ private fun DependencyRegistry.registerAccountServices() {
             idempotencyEraser = { userId ->
                 deleteIdempotencyKeysForPrincipalInCurrentTransaction(userPrincipalScope(userId))
             },
+            auditLog = resolve<SecurityAuditLog>(),
         )
     }
     provide<UserService> {
@@ -189,6 +193,7 @@ private fun DependencyRegistry.registerAccountServices() {
             tx = resolve<TransactionalRunner>(),
             revocationBus = resolve<SessionRevocationBus>(),
             preparedAccountOperations = resolve(),
+            auditLog = resolve<SecurityAuditLog>(),
         )
     }
 }

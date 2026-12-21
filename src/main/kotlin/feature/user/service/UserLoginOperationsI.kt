@@ -6,6 +6,10 @@ package com.mozgobolt.feature.user.service
 
 import com.mozgobolt.core.database.TransactionalRunner
 import com.mozgobolt.core.domain.AppResult
+import com.mozgobolt.core.domain.audit.SecurityAuditEntry
+import com.mozgobolt.core.domain.audit.SecurityAuditEventType
+import com.mozgobolt.core.domain.audit.SecurityAuditLog
+import com.mozgobolt.core.domain.audit.SecurityAuditOutcome
 import com.mozgobolt.core.domain.security.PasswordService
 import com.mozgobolt.core.domain.security.TokenManager
 import com.mozgobolt.core.domain.validation.EmailValidator
@@ -48,6 +52,7 @@ internal class UserLoginOperationsI(
     private val tokenManager: TokenManager,
     private val emailValidator: EmailValidator,
     private val tx: TransactionalRunner,
+    private val auditLog: SecurityAuditLog? = null,
 ) {
     private val dummyPasswordHashMutex = Mutex()
 
@@ -71,6 +76,7 @@ internal class UserLoginOperationsI(
 
             is LoginReservation.AlreadyLocked -> {
                 verifyDummyPassword(password)
+                recordLoginFailure(userId = reservation.userId, reasonCode = "ACCOUNT_LOCKED")
                 logger.warn { "Login attempt on locked account: ${reservation.userId}" }
                 AppResult.Error(LoginError.ACCOUNT_LOCKED)
             }
@@ -117,6 +123,7 @@ internal class UserLoginOperationsI(
         }
 
         if (reserved.reservedLockedUntil != null) {
+            recordLoginFailure(userId = reserved.userId, reasonCode = "ACCOUNT_LOCKED")
             logger.warn {
                 "Account ${reserved.userId} locked until ${reserved.reservedLockedUntil} " +
                     "after ${reserved.reservedAttempts} failed attempts"
@@ -124,7 +131,28 @@ internal class UserLoginOperationsI(
             return AppResult.Error(LoginError.ACCOUNT_LOCKED)
         }
 
+        recordLoginFailure(userId = reserved.userId, reasonCode = "INVALID_CREDENTIALS")
         return AppResult.Error(LoginError.INVALID_CREDENTIALS)
+    }
+
+    private suspend fun recordLoginFailure(
+        userId: Long,
+        reasonCode: String,
+    ) {
+        val log = auditLog ?: return
+        tx.transactional {
+            log.appendInCurrentTransaction(
+                SecurityAuditEntry(
+                    occurredAt = userRepository.currentDatabaseTime(),
+                    eventType = SecurityAuditEventType.LOGIN_FAILED,
+                    outcome = SecurityAuditOutcome.FAILED,
+                    actorUserId = userId,
+                    targetType = "USER",
+                    targetId = userId.toString(),
+                    reasonCode = reasonCode,
+                ),
+            )
+        }
     }
 
     private suspend fun verifyDummyPassword(password: String) {
@@ -188,6 +216,18 @@ internal class UserLoginOperationsI(
                 familyId = familyId,
                 issuedAt = issuedAt,
             )
+        auditLog?.appendInCurrentTransaction(
+            SecurityAuditEntry(
+                occurredAt = issuedAt,
+                eventType = SecurityAuditEventType.LOGIN_SUCCEEDED,
+                outcome = SecurityAuditOutcome.SUCCEEDED,
+                actorUserId = currentUser.id,
+                actorRole = currentUser.role.name,
+                sessionId = familyId,
+                targetType = "USER",
+                targetId = currentUser.id.toString(),
+            ),
+        )
         return AppResult.Success(AuthResponse(accessToken = accessToken, refreshToken = refreshToken.token))
     }
 }

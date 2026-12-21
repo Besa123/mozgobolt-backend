@@ -113,7 +113,7 @@ flowchart LR
 1. **TLS & Ingress (`P1`):** Operators MUST terminate TLS 1.3 at ingress, set `TRUSTED_PROXIES`, and block direct internet access to Ktor (`8080`), PostgreSQL (`5432`), Valkey (`6379`), and ClamAV (`3310`).
 2. **Secrets & Key Rotation:** Operators MUST supply distinct `>= 32`-byte secrets via a secrets manager (never `.env` in VCS) and rotate `JWT_PRIVATE_KEY`/`JWT_KEY_ID` (via `JWT_VERIFICATION_PUBLIC_KEYS`) and `EMAIL_OUTBOX_KEY` (via `EMAIL_OUTBOX_PREVIOUS_KEYS`) on schedule.
 3. **`security.txt` Maintenance:** Update `Contact`, `Canonical`, and annual `Expires` in `src/main/resources/well-known/security.txt` before production launch.
-4. **Database Least Privilege:** Follow `docs/postgres-ops-and-admin-checklist.md` to split `DB_MIGRATION_USER` (DDL owner) from `DB_USER` (DML-only runtime role).
+4. **Database Least Privilege:** Follow `docs/runbooks/postgres-ops-and-admin-checklist.md` to split `DB_MIGRATION_USER` (DDL owner) from `DB_USER` (DML-only runtime role).
 
 ### Explicit Non-Requirements
 - **Client-Side DRM / Anti-Tamper:** Mobile/web clients are untrusted; all authorization, geofence evaluation, rate limiting, and anti-spoofing plausibility checks execute server-side.

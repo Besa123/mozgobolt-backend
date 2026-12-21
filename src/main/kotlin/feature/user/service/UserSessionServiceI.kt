@@ -6,6 +6,10 @@ package com.mozgobolt.feature.user.service
 
 import com.mozgobolt.core.database.TransactionalRunner
 import com.mozgobolt.core.domain.AppResult
+import com.mozgobolt.core.domain.audit.SecurityAuditEntry
+import com.mozgobolt.core.domain.audit.SecurityAuditEventType
+import com.mozgobolt.core.domain.audit.SecurityAuditLog
+import com.mozgobolt.core.domain.audit.SecurityAuditOutcome
 import com.mozgobolt.core.domain.security.PasswordService
 import com.mozgobolt.feature.sync.domain.SyncService
 import com.mozgobolt.feature.user.domain.UserRepository
@@ -15,6 +19,7 @@ import com.mozgobolt.feature.vehicleAssignment.domain.VehicleAssignmentSessionTe
 import org.postgresql.util.PSQLException
 import java.sql.SQLException
 
+@Suppress("LongParameterList") // Explicit ports for one transactional user-session boundary.
 class UserSessionServiceI(
     private val userRepository: UserRepository,
     private val passwordService: PasswordService,
@@ -24,6 +29,7 @@ class UserSessionServiceI(
     private val tx: TransactionalRunner,
     private val revocationBus: SessionRevocationBus? = null,
     private val idempotencyEraser: (suspend (userId: Long) -> Unit)? = null,
+    private val auditLog: SecurityAuditLog? = null,
 ) : UserSessionService {
     override suspend fun logoutUser(
         userId: Long,
@@ -31,8 +37,20 @@ class UserSessionServiceI(
     ) {
         val endedAssignment =
             tx.transactional {
-                userRepository.findUserByIdForUpdate(userId) ?: return@transactional null
+                val user = userRepository.findUserByIdForUpdate(userId) ?: return@transactional null
                 userRepository.revokeTokenFamily(familyId)
+                auditLog?.appendInCurrentTransaction(
+                    SecurityAuditEntry(
+                        occurredAt = userRepository.currentDatabaseTime(),
+                        eventType = SecurityAuditEventType.LOGOUT,
+                        outcome = SecurityAuditOutcome.SUCCEEDED,
+                        actorUserId = userId,
+                        actorRole = user.role.name,
+                        sessionId = familyId,
+                        targetType = "USER",
+                        targetId = userId.toString(),
+                    ),
+                )
                 vehicleAssignmentSessionTerminator.endActiveAssignmentForSession(userId, familyId)
             }
         revocationBus?.notifyFamilyRevoked(userId, familyId)
@@ -42,8 +60,20 @@ class UserSessionServiceI(
     override suspend fun logoutAllSessions(userId: Long) {
         val endedAssignment =
             tx.transactional {
-                userRepository.findUserByIdForUpdate(userId) ?: return@transactional null
+                val user = userRepository.findUserByIdForUpdate(userId) ?: return@transactional null
                 userRepository.revokeAllTokensForUser(userId)
+                auditLog?.appendInCurrentTransaction(
+                    SecurityAuditEntry(
+                        occurredAt = userRepository.currentDatabaseTime(),
+                        eventType = SecurityAuditEventType.LOGOUT,
+                        outcome = SecurityAuditOutcome.SUCCEEDED,
+                        actorUserId = userId,
+                        actorRole = user.role.name,
+                        targetType = "USER",
+                        targetId = userId.toString(),
+                        reasonCode = "ALL_SESSIONS",
+                    ),
+                )
                 vehicleAssignmentSessionTerminator.endActiveAssignmentForVendor(userId)
             }
         revocationBus?.notifyUserRevoked(userId)
@@ -84,6 +114,18 @@ class UserSessionServiceI(
                     }
                     // idempotency_keys has no FK to users; erase cached response bodies in the same TX.
                     idempotencyEraser?.invoke(userId)
+                    // security_audit_log has no FK to users; record permanent deletion atomically.
+                    auditLog?.appendInCurrentTransaction(
+                        SecurityAuditEntry(
+                            occurredAt = userRepository.currentDatabaseTime(),
+                            eventType = SecurityAuditEventType.ACCOUNT_DELETED,
+                            outcome = SecurityAuditOutcome.SUCCEEDED,
+                            actorUserId = userId,
+                            actorRole = currentUser.role.name,
+                            targetType = "USER",
+                            targetId = userId.toString(),
+                        ),
+                    )
                     // The deleted user's sync rows cascade; preserve tombstones for surviving company members.
                     if (syncChanges.isNotEmpty()) syncService.recordChanges(syncChanges)
 

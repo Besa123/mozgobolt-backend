@@ -56,7 +56,7 @@ When auditing or hardening a backend repository, **strictly split deliverables**
    - Flyway SQL migrations (`SET LOCAL lock_timeout`, explicit index names + `CREATE INDEX CONCURRENTLY`, `NOT VALID` + `VALIDATE CONSTRAINT`, `CREATE STATISTICS`, `EXCLUDE USING gist`, `ALTER TABLE ... SET (fillfactor=..., autovacuum_*=..., vacuum_truncate=...)`, `SET STORAGE external`, `text_pattern_ops`, `jsonb_path_ops`, `BRIN minmax-multi` + `autosummarize`, partial `GiST`).
    - Exposed/DAO SQL queries (ban `SELECT *`, explicit `ORDER BY`, `NOT EXISTS`, canonical `ORDER BY pk ASC FOR NO KEY UPDATE`, `FOR UPDATE SKIP LOCKED`, `pg_advisory_xact_lock*`, `STABLE PARALLEL SAFE` UDFs, `40001`/`40P01` retries, bounded retry backoff on retryable SQLSTATEs only).
    - HikariCP/JDBC pool configuration (`statement_timeout`, `lock_timeout`, `idle_in_transaction_session_timeout`, tight pool sizing aligned with PgBouncer, granular `application_name`, TLS `sslmode=verify-full`).
-2. **Emit / update `docs/postgres-ops-and-admin-checklist.md` — (B) DB-Admin / Cloud-Console / IaC Controls:**
+2. **Emit / update `docs/runbooks/postgres-ops-and-admin-checklist.md` — (B) DB-Admin / Cloud-Console / IaC Controls:**
    Use this exact concise checklist structure (only checking items verified in IaC/Terraform/Docker configs; never paste real credentials/secrets — use `<placeholder>` or `TODO`):
 
 ```markdown

@@ -6,6 +6,7 @@ package com.mozgobolt.feature.user.service
 
 import com.mozgobolt.core.database.TransactionalRunner
 import com.mozgobolt.core.domain.AppResult
+import com.mozgobolt.core.domain.audit.SecurityAuditLog
 import com.mozgobolt.core.domain.patch.PatchField
 import com.mozgobolt.core.domain.security.PasswordService
 import com.mozgobolt.core.domain.security.SecureTokenGenerator
@@ -121,6 +122,7 @@ class UserServiceI(
             tx = tx,
             revocationBus = revocationBus,
         ),
+    private val auditLog: SecurityAuditLog? = null,
 ) : UserService {
     private val contactInfoUpdater = UserContactInfoUpdater(userRepository, syncService, tx)
 
@@ -131,6 +133,7 @@ class UserServiceI(
             tokenManager = tokenManager,
             emailValidator = emailValidator,
             tx = tx,
+            auditLog = auditLog,
         )
 
     override suspend fun createUser(

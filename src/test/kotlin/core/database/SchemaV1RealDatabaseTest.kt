@@ -771,6 +771,7 @@ class SchemaV1RealDatabaseTest {
                 "password_reset_tokens",
                 "proximity_notifications",
                 "refresh_tokens",
+                "security_audit_log",
                 "sync_events",
                 "sync_hint_outbox",
                 "user_email_outbox",
@@ -801,7 +802,7 @@ class SchemaV1RealDatabaseTest {
         assertEquals(
             expectedIdentityTables,
             actualIdentityTables,
-            "All 16 surrogate-PK tables must use BIGINT GENERATED ALWAYS AS IDENTITY",
+            "All 17 surrogate-PK tables must use BIGINT GENERATED ALWAYS AS IDENTITY",
         )
         val syncEventEntityIdType =
             queryStrings(

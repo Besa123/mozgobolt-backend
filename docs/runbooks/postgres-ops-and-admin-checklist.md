@@ -98,6 +98,27 @@ application source code and Flyway migrations.
     `pg_stat_user_tables` dead tuples / HOT ratio (`n_tup_hot_upd / n_tup_upd`), `pg_stat_database`
     deadlocks & temp-file spills, and replication lag (when read replicas are added).
 
+## 6. Append-Only Security Audit & RLS Pilot (`P0-5` / `P0-7`)
+
+- **Audit trail (`security_audit_log`):**
+  - Grant runtime role `SELECT, INSERT` only on `security_audit_log` (and `USAGE, SELECT` on its
+    identity sequence); **revoke `UPDATE, DELETE, TRUNCATE`** in addition to the database trigger
+    raising SQLSTATE `42501`.
+- **RLS pilot (`vehicles`):**
+  - Create the runtime role with `NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS` (password:
+    `# TODO: supply via secrets manager locally`).
+  - Before enabling `ENABLE` + `FORCE ROW LEVEL SECURITY` on `vehicles` in production, ensure every
+    buyer discovery query uses an explicit read policy or dedicated read view, and company-scoped
+    writes call `setTenantCompanyIdInCurrentTransaction(companyId)` inside `tx.transactional { }`.
+  - Fail-closed policy template:
+    ```sql
+    ALTER TABLE vehicles ENABLE ROW LEVEL SECURITY;
+    ALTER TABLE vehicles FORCE ROW LEVEL SECURITY;
+    CREATE POLICY vehicles_company_isolation ON vehicles
+        USING (company_id = NULLIF(current_setting('app.current_company_id', true), '')::BIGINT)
+        WITH CHECK (company_id = NULLIF(current_setting('app.current_company_id', true), '')::BIGINT);
+    ```
+
 ## 6. Schema Migration Discipline (Pre-Launch Greenfield vs. Post-Launch `V1` Lock)
 
 - **Pre-launch greenfield phase (current):** Nothing is live in production yet, so schema hardening

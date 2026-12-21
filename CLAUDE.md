@@ -4,12 +4,7 @@ Idiomatic modern Kotlin, not Java-style. Clean Architecture, SOLID, DRY, YAGNI.
 
 ## Agent Secrets, Credentials & Memory Hygiene — non-negotiable
 
-Corporate DLP scans agent tool inputs, tool outputs, and session logs. Follow these rules strictly in every task:
-
-- **Never read, search, print, or edit secret-bearing files or live environment variables:** do not open, grep, print, or modify `.env`, `.env.*`, `secrets.properties`, `*.jks`, `*.keystore`, `*.pem`, `*.key`, `*.p12`, or any credential file, and do not dump environment variables (`env`, `printenv`, `export`, `set`). Read `AppConfig` to inspect expected config key names instead.
-- **Never hardcode credential-, key-, or token-shaped literals — not even dummy or test values:** do not invent, paste, or echo signing strings, auth headers, mock passwords, placeholder API keys, or fake session/refresh strings in code, tests, configs, docs, tool prompts, or replies. **Write a `TODO` for the user to fill in instead** (e.g., `TODO("User to supply locally")` in Kotlin or `# TODO: fill in locally` in config/docs) and tell the user where to fill the gap. Where a test only needs an arbitrary runtime value, generate an ephemeral value at runtime (e.g., `UUID.randomUUID().toString()` or `SecureRandom`) rather than a hardcoded literal; when unsure, default to a `TODO`.
-- **Do not copy existing sensitive-looking literals into edit patches unnecessarily:** when editing files (especially auth tests) that already contain credential- or token-looking fixtures, keep `old_string`/`new_string` context tight so those literals are not needlessly included in tool inputs unless explicitly replacing them with a `TODO` or runtime generator.
-- **Never write credentials or env values to agent memory, artifacts, commits, or PRs:** never persist real or fake credentials, keys, auth headers, or env contents into memory files (`MEMORY.md`, auto-memory, notes, scratch files), commit messages, or PRs. If a real credential appears in tool output, stop immediately without repeating it and notify the user.
+Follow [AGENTS.md](AGENTS.md) strictly (no reading secret files/env vars, no hardcoded credential/token literals even in tests — use runtime `UUID`/`SecureRandom` or `TODO`, never store credentials in memory/commits/PRs).
 
 ## Patterns
 
@@ -128,3 +123,10 @@ verify it.
   user (canonical source-IP fallback).
 - Refresh-token reuse invalidates the whole family — do not simplify to single-token revocation
   (`feature/user/service/UserServiceI.kt`).
+
+## Documentation Map
+
+- Use [docs/README.md](docs/README.md) as the single index. Do not scatter one-off briefs or plans into root or flat `docs/`.
+- Operational runbooks & DB/infra checklists live under `docs/runbooks/`.
+- Accepted ADRs live under `docs/adr/` (indexed in `docs/adr/README.md`).
+- Keep `docs/threat-model-and-sdr.md`, `docs/data-retention-and-erasure-matrix.md`, and `docs/backend-engineering-playbook.md` at `docs/` top level.
