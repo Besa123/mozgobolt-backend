@@ -48,6 +48,7 @@ private const val KEEP_ALIVE_INTERVAL_SECONDS = 10L
 private const val KEEP_ALIVE_COUNT = 3
 private const val TCP_USER_TIMEOUT_SECONDS = 30L
 private const val COMMAND_TIMEOUT_SECONDS = 5L
+private const val MAX_REQUEST_QUEUE_SIZE = 2_048
 
 /**
  * Redis Pub/Sub-backed [MessageRelay]. Uses two separate connections — one dedicated to
@@ -63,8 +64,13 @@ private const val COMMAND_TIMEOUT_SECONDS = 5L
 class RedisMessageRelay(
     private val redisUri: String,
 ) : MessageRelay {
+    @Volatile
     private var client: RedisClient? = null
+
+    @Volatile
     private var publishConnection: StatefulRedisConnection<String, String>? = null
+
+    @Volatile
     private var subscribeConnection: StatefulRedisPubSubConnection<String, String>? = null
     private val subscribedChannels = ConcurrentHashMap.newKeySet<String>()
     private val subscriptionReadiness = ConcurrentHashMap<String, CompletableDeferred<Unit>>()
@@ -72,6 +78,7 @@ class RedisMessageRelay(
     override val isReady: Boolean
         get() = publishConnection?.isOpen == true && subscribeConnection?.isOpen == true
 
+    @Synchronized
     override fun start() {
         check(client == null) { "RedisMessageRelay.start() may only be called once" }
         val newClient = RedisClient.create(redisUri)
@@ -82,12 +89,15 @@ class RedisMessageRelay(
             client = newClient
             publishConnection = newPublishConnection
             subscribeConnection = newSubscribeConnection
-        } catch (failure: RedisException) {
+        } catch (
+            @Suppress("TooGenericExceptionCaught") failure: Throwable,
+        ) {
             newClient.shutdown()
             throw failure
         }
     }
 
+    @Synchronized
     override fun stop() {
         val publish = publishConnection
         val subscribe = subscribeConnection
@@ -179,8 +189,12 @@ class RedisMessageRelay(
             commands.subscribe(channel).awaitFirstOrNull()
             readiness.complete(Unit)
         } catch (failure: CancellationException) {
+            subscribedChannels.remove(channel)
+            subscriptionReadiness.remove(channel, readiness)
             throw failure
         } catch (failure: RedisException) {
+            subscribedChannels.remove(channel)
+            subscriptionReadiness.remove(channel, readiness)
             readiness.completeExceptionally(failure)
             throw failure
         }
@@ -224,6 +238,7 @@ class RedisMessageRelay(
         return ClientOptions
             .builder()
             .autoReconnect(true)
+            .requestQueueSize(MAX_REQUEST_QUEUE_SIZE)
             .socketOptions(socketOptionsBuilder.build())
             .timeoutOptions(timeoutOptions)
             .build()

@@ -9,7 +9,6 @@ import com.mozgobolt.feature.vehiclePing.domain.model.VehiclePingNotification
 import kotlinx.coroutines.channels.BufferOverflow
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableSharedFlow
-import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.flow.flow
 
 private const val BROADCAST_BUFFER_CAPACITY = 64
@@ -52,9 +51,8 @@ class InMemoryVehiclePingHub : VehiclePingHub {
         // No-op if this vendor has never subscribed — nothing to create a flow for yet, and
         // nothing durable backs a ping, so a vendor who isn't connected right now simply misses
         // it (see VehiclePingHub's kdoc).
-        synchronized(channelsLock) {
-            channels[vendorUserId]?.run { flow.tryEmit(notification) }
-        }
+        val channel = synchronized(channelsLock) { channels[vendorUserId] }
+        channel?.run { flow.tryEmit(notification) }
     }
 
     override fun subscribe(vendorUserId: Long): Flow<VehiclePingNotification> =
@@ -71,6 +69,9 @@ class InMemoryVehiclePingHub : VehiclePingHub {
             } finally {
                 synchronized(channelsLock) {
                     channel.subscriberCount--
+                    if (channel.subscriberCount == 0 && channels[vendorUserId] === channel) {
+                        channels.remove(vendorUserId)
+                    }
                 }
             }
         }

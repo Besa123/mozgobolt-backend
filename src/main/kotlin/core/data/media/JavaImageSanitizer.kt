@@ -13,6 +13,8 @@ import io.github.oshai.kotlinlogging.KotlinLogging
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import net.coobird.thumbnailator.Thumbnails
 import java.awt.Color
@@ -59,7 +61,9 @@ class JavaImageSanitizer(
             }
         }
 
-    private fun sanitizeImageInputStream(stream: ImageInputStream): AppResult<SanitizedImage, ImageSanitizationError> {
+    private suspend fun sanitizeImageInputStream(
+        stream: ImageInputStream,
+    ): AppResult<SanitizedImage, ImageSanitizationError> {
         val reader =
             ImageIO.getImageReaders(stream).asSequence().firstOrNull()
                 ?: return AppResult.Error(ImageSanitizationError.UNSUPPORTED_FORMAT)
@@ -72,14 +76,21 @@ class JavaImageSanitizer(
         }
     }
 
-    private fun sanitizeWithReader(reader: ImageReader): AppResult<SanitizedImage, ImageSanitizationError> {
+    @Suppress("RedundantSuspendModifier") // currentCoroutineContext() is a suspend intrinsic missed by Detekt K1.
+    private suspend fun sanitizeWithReader(reader: ImageReader): AppResult<SanitizedImage, ImageSanitizationError> {
         if (reader.formatName.uppercase() !in ALLOWED_FORMATS) {
             return AppResult.Error(ImageSanitizationError.UNSUPPORTED_FORMAT)
         }
 
         return when (val decoded = decodeWithinBudget(reader)) {
-            is AppResult.Error -> decoded
-            is AppResult.Success -> AppResult.Success(reencode(decoded.data))
+            is AppResult.Error -> {
+                decoded
+            }
+
+            is AppResult.Success -> {
+                currentCoroutineContext().ensureActive()
+                AppResult.Success(reencode(decoded.data))
+            }
         }
     }
 

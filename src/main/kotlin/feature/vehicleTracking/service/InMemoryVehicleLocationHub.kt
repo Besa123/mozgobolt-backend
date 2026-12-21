@@ -453,7 +453,7 @@ class InMemoryVehicleLocationHub(
     }
 
     /** Evicts expired assignment fences for vehicles absent from [latestByVehicleId]. Called off hot paths. */
-    fun sweepExpiredFences(nowNanos: Long = TimeSource.Monotonic.markNow().let { System.nanoTime() }) {
+    fun sweepExpiredFences(nowNanos: Long = System.nanoTime()) {
         synchronized(stateLock) {
             sweepExpiredFencesLocked(nowNanos)
         }

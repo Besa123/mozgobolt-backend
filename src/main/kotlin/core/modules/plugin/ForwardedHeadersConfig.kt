@@ -40,8 +40,14 @@ private fun parseIpBytesOrNull(raw: String): ByteArray? {
 
 private fun parseIpOrNull(raw: String): ByteArray? {
     val cleaned = raw.trim().removePrefix("[").removeSuffix("]")
-    val hasNonHexLetter = cleaned.any { ch -> ch.isLetter() && ch.lowercaseChar() !in 'a'..'f' }
-    if (cleaned.isEmpty() || hasNonHexLetter) return null
+    if (cleaned.isEmpty()) return null
+    val isValidLiteral =
+        if (':' in cleaned) {
+            cleaned.all { ch -> ch.isDigit() || ch.lowercaseChar() in 'a'..'f' || ch == ':' || ch == '.' }
+        } else {
+            '.' in cleaned && cleaned.all { ch -> ch.isDigit() || ch == '.' }
+        }
+    if (!isValidLiteral) return null
     return runCatching { InetAddress.getByName(cleaned).address }.getOrNull()
 }
 

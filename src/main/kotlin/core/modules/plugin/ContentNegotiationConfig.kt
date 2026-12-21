@@ -12,11 +12,13 @@ import io.ktor.server.plugins.contentnegotiation.ContentNegotiation
 import kotlinx.serialization.json.Json
 
 private val MERGE_PATCH_CONTENT_TYPE = ContentType("application", "merge-patch+json")
+private const val PRODUCTION_ENVIRONMENT = "production"
 
 fun Application.configureContentNegotiation() {
+    val env = environment.config.propertyOrNull("ktor.environment")?.getString() ?: "local"
     val appJson =
         Json {
-            prettyPrint = true
+            prettyPrint = env != PRODUCTION_ENVIRONMENT
             ignoreUnknownKeys = false
         }
     install(ContentNegotiation) {

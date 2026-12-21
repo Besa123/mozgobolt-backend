@@ -36,6 +36,12 @@ data class RuntimeCapacityConfig(
     /** Maximum simultaneous CPU-bound image-processing operations for this backend process. */
     val imageProcessingConcurrency: Int = DEFAULT_CPU_BOUND_CONCURRENCY,
 ) {
+    init {
+        require(databasePoolSize > 0) { "databasePoolSize must be greater than zero" }
+        require(passwordHashConcurrency > 0) { "passwordHashConcurrency must be greater than zero" }
+        require(imageProcessingConcurrency > 0) { "imageProcessingConcurrency must be greater than zero" }
+    }
+
     /** Shared defaults for runtime-capacity configuration. */
     companion object {
         /** HikariCP's default maximum pool size. */
@@ -57,9 +63,9 @@ data class RuntimeCapacityConfig(
 @Suppress("InjectDispatcher") // Dispatchers are created at the application infrastructure boundary.
 fun RuntimeCapacityConfig.createDispatchers(): RuntimeExecutionDispatchers =
     RuntimeExecutionDispatchers(
-        database = Dispatchers.IO.limitedParallelism(databasePoolSize),
-        passwordHashing = Dispatchers.Default.limitedParallelism(passwordHashConcurrency),
-        imageProcessing = Dispatchers.Default.limitedParallelism(imageProcessingConcurrency),
+        database = Dispatchers.IO.limitedParallelism(databasePoolSize, "db"),
+        passwordHashing = Dispatchers.IO.limitedParallelism(passwordHashConcurrency, "argon2"),
+        imageProcessing = Dispatchers.IO.limitedParallelism(imageProcessingConcurrency, "image-io"),
     )
 
 /** Dispatcher views created from [RuntimeCapacityConfig] for one application instance. */

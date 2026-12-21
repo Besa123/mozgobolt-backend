@@ -9,10 +9,11 @@ import io.github.resilience4j.circuitbreaker.CircuitBreaker
 import io.github.resilience4j.kotlin.bulkhead.executeSuspendFunction
 import io.github.resilience4j.kotlin.circuitbreaker.executeSuspendFunction
 import io.github.resilience4j.kotlin.retry.executeSuspendFunction
-import io.github.resilience4j.kotlin.timelimiter.executeSuspendFunction
 import io.github.resilience4j.retry.Retry
 import io.github.resilience4j.timelimiter.TimeLimiter
+import kotlinx.coroutines.withTimeoutOrNull
 import java.time.Duration
+import kotlin.time.Duration.Companion.milliseconds
 
 /**
  * Applies one dependency's resilience controls in a deliberate order:
@@ -49,7 +50,7 @@ class ResiliencePolicy(
             retry?.executeSuspendFunction(block) ?: block()
         }
         val timeLimited: suspend () -> T = {
-            timeLimiter?.executeSuspendFunction(retrying) ?: retrying()
+            timeLimiter?.let { limiter -> executeTimeLimited(limiter, retrying) } ?: retrying()
         }
         val circuitProtected: suspend () -> T = {
             circuitBreaker.executeSuspendFunction(timeLimited)
@@ -57,4 +58,27 @@ class ResiliencePolicy(
 
         return bulkhead?.executeSuspendFunction(circuitProtected) ?: circuitProtected()
     }
+}
+
+private object TimeLimiterSentinel
+
+private suspend fun <T> executeTimeLimited(
+    timeLimiter: TimeLimiter,
+    block: suspend () -> T,
+): T {
+    // Only convert an inner deadline expiry into TimeoutException so outer cancellation propagates intact.
+    val timeoutMillis = timeLimiter.timeLimiterConfig.timeoutDuration.toMillis()
+    val outcome =
+        withTimeoutOrNull(timeoutMillis.milliseconds) {
+            val result: Any? = block()
+            result ?: TimeLimiterSentinel
+        }
+    if (outcome === null) {
+        val timeoutException = TimeLimiter.createdTimeoutExceptionWithName(timeLimiter.name, null)
+        timeLimiter.onError(timeoutException)
+        throw timeoutException
+    }
+    timeLimiter.onSuccess()
+    @Suppress("UNCHECKED_CAST")
+    return if (outcome === TimeLimiterSentinel) null as T else outcome as T
 }

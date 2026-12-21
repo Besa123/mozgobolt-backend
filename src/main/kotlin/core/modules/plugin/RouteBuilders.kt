@@ -28,10 +28,12 @@ import java.nio.charset.StandardCharsets
 import java.nio.file.Files
 import java.nio.file.Path
 import java.nio.file.attribute.PosixFilePermissions
+import kotlin.time.Duration.Companion.seconds
 
 private val logger = KotlinLogging.logger {}
 
 private const val UPLOAD_READ_CHUNK_SIZE = 8192
+private val CLEANUP_TIMEOUT = 2.seconds
 private const val UPLOAD_TEMP_FILE_PREFIX = "mozgobolt-upload-"
 private const val UPLOAD_TEMP_FILE_SUFFIX = ".tmp"
 private const val OWNER_READ_WRITE_PERMISSIONS = "rw-------"
@@ -165,8 +167,10 @@ private suspend fun RoutingContext.handleFileUpload(
             }
         }
     } finally {
-        withContext(NonCancellable + ioDispatcher) {
-            state.cleanupTempFiles()
+        withContext(NonCancellable) {
+            withTimeout(CLEANUP_TIMEOUT) {
+                withContext(ioDispatcher) { state.cleanupTempFiles() }
+            }
         }
     }
 }
@@ -324,7 +328,11 @@ private suspend fun streamBoundedFilePart(
         return bytesWritten
     } finally {
         output?.let { stream ->
-            withContext(NonCancellable + ioDispatcher) { stream.close() }
+            withContext(NonCancellable) {
+                withTimeout(CLEANUP_TIMEOUT) {
+                    withContext(ioDispatcher) { stream.close() }
+                }
+            }
         }
     }
 }

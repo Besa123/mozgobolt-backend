@@ -18,7 +18,8 @@ COPY --chown=10001:10001 docker/java.security /app/java.security
 
 ENV HOST=0.0.0.0 \
     PORT=8080 \
-    JAVA_TOOL_OPTIONS="-Duser.timezone=UTC -Djava.security.properties=/app/java.security"
+    MALLOC_ARENA_MAX=2 \
+    JAVA_TOOL_OPTIONS="-Duser.timezone=UTC -Djava.security.properties=/app/java.security -XX:InitialRAMPercentage=65.0 -XX:MaxRAMPercentage=65.0 -XX:MaxMetaspaceSize=256m -XX:+ExitOnOutOfMemoryError -XX:+HeapDumpOnOutOfMemoryError -XX:HeapDumpPath=/tmp/heapdump.hprof -Xlog:gc*,safepoint:stderr:time,uptime,level,tags"
 
 EXPOSE 8080
 STOPSIGNAL SIGTERM

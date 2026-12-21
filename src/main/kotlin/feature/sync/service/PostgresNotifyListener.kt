@@ -5,7 +5,7 @@
 package com.mozgobolt.feature.sync.service
 
 import com.mozgobolt.core.utility.ApplicationBackgroundScope
-import com.mozgobolt.core.utility.functions.runSuspendCatching
+import com.mozgobolt.core.utility.functions.runSyncCatching
 import com.mozgobolt.feature.sync.data.repository.SYNC_NOTIFY_CHANNEL
 import com.mozgobolt.feature.sync.domain.SyncEventHub
 import io.github.oshai.kotlinlogging.KotlinLogging
@@ -26,6 +26,7 @@ import kotlinx.coroutines.runInterruptible
 import org.postgresql.PGConnection
 import java.sql.Connection
 import java.sql.DriverManager
+import java.util.Properties
 import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.Duration.Companion.seconds
 
@@ -33,9 +34,31 @@ private val logger = KotlinLogging.logger {}
 
 // Bound JDBC's blocking notification wait so application shutdown can join the listener promptly.
 private val POLL_TIMEOUT_MILLIS = 1.seconds.inWholeMilliseconds.toInt()
+private const val NOTIFY_CONNECT_TIMEOUT_SECONDS = "5"
+private const val NOTIFY_SOCKET_TIMEOUT_SECONDS = "15"
+private const val NOTIFY_CANCEL_TIMEOUT_SECONDS = "5"
+private const val NOTIFY_APPLICATION_NAME = "mozgobolt-notify-listener"
 private val INITIAL_RECONNECT_DELAY = 1.seconds
 private val MAX_RECONNECT_DELAY = 30.seconds
 private const val RECONNECT_BACKOFF_MULTIPLIER = 2.0
+
+private fun openNotifyConnection(
+    dbUrl: String,
+    dbUser: String,
+    dbPassword: String,
+): Connection {
+    val properties =
+        Properties().apply {
+            setProperty("user", dbUser)
+            setProperty("password", dbPassword)
+            setProperty("connectTimeout", NOTIFY_CONNECT_TIMEOUT_SECONDS)
+            setProperty("socketTimeout", NOTIFY_SOCKET_TIMEOUT_SECONDS)
+            setProperty("cancelSignalTimeout", NOTIFY_CANCEL_TIMEOUT_SECONDS)
+            setProperty("tcpKeepAlive", "true")
+            setProperty("ApplicationName", NOTIFY_APPLICATION_NAME)
+        }
+    return DriverManager.getConnection(dbUrl, properties)
+}
 
 class PostgresNotifyListener(
     private val dbUrl: String,
@@ -44,7 +67,7 @@ class PostgresNotifyListener(
     private val syncEventHub: SyncEventHub,
     private val backgroundScope: ApplicationBackgroundScope,
     private val wakeOutbox: () -> Unit = {},
-    private val openConnection: () -> Connection = { DriverManager.getConnection(dbUrl, dbUser, dbPassword) },
+    private val openConnection: () -> Connection = { openNotifyConnection(dbUrl, dbUser, dbPassword) },
     private val reconnectIntervalFunction: IntervalFunction =
         IntervalFunction.ofExponentialRandomBackoff(
             INITIAL_RECONNECT_DELAY.inWholeMilliseconds,
@@ -86,9 +109,11 @@ class PostgresNotifyListener(
 
     private fun connect(): Flow<String> =
         flow {
-            val connection = openConnection()
+            val connection = runInterruptible(ioDispatcher) { openConnection() }
             try {
-                connection.createStatement().use { it.execute("LISTEN $SYNC_NOTIFY_CHANNEL") }
+                runInterruptible(ioDispatcher) {
+                    connection.createStatement().use { it.execute("LISTEN $SYNC_NOTIFY_CHANNEL") }
+                }
                 consecutiveFailures = 0
                 logger.info { "Postgres NOTIFY listener connected (LISTEN $SYNC_NOTIFY_CHANNEL)" }
 
@@ -99,7 +124,8 @@ class PostgresNotifyListener(
                     notifications?.forEach { emit(it.parameter) }
                 }
             } finally {
-                runSuspendCatching { connection.close() }
+                // runSuspendCatching checks ensureActive() before running, which would leak the socket on cancel.
+                runSyncCatching { connection.close() }
             }
         }
 
