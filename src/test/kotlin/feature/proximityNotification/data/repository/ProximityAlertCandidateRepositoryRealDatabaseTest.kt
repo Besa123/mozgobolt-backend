@@ -24,6 +24,8 @@ import kotlinx.coroutines.withTimeoutOrNull
 import org.jetbrains.exposed.v1.jdbc.insertAndGetId
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFalse
+import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
@@ -110,7 +112,7 @@ class ProximityAlertCandidateRepositoryRealDatabaseTest {
     }
 
     @Test
-    fun `candidate recheck serializes with unfavorite and rejects stale candidates`() {
+    fun `candidate recheck does not lock companies FOR SHARE and rejects candidates after unfavorite`() {
         skipIfNoDocker()
 
         withRealDatabase { _, tx ->
@@ -171,15 +173,30 @@ class ProximityAlertCandidateRepositoryRealDatabaseTest {
                     }
                 assertEquals(setOf(savedLocationId), withTimeout(5_000) { ready.await() })
 
+                // Without FOR SHARE on companies, concurrent company updates must proceed immediately.
+                val renamedCompany =
+                    withTimeout(2_000) {
+                        tx.transactional {
+                            companyRepository.rename(
+                                companyId = companyId,
+                                newName = "Renamed Without FOR SHARE Block",
+                                expectedVersion = 1L,
+                            )
+                        }
+                    }
+                assertNotNull(renamedCompany)
+
                 val unfavorite =
                     async(Dispatchers.IO) {
                         favoriteService.unfavoriteCompany(userId = 1, companyId = companyId)
                     }
-                try {
-                    assertNull(withTimeoutOrNull(250) { unfavorite.await() })
-                } finally {
-                    release.complete(Unit)
-                }
+                // FOR KEY SHARE OF company_favorites must serialize unfavorite until claim commits.
+                assertNull(
+                    withTimeoutOrNull(250) { unfavorite.await() },
+                    "unfavoriteCompany must block while claim holds FOR KEY SHARE OF company_favorites",
+                )
+                assertFalse(unfavorite.isCompleted)
+                release.complete(Unit)
 
                 assertEquals(setOf(savedLocationId), claim.await())
                 unfavorite.await().fold(

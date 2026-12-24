@@ -19,6 +19,7 @@ import com.mozgobolt.feature.vehicle.data.repository.VehicleRepositoryI
 import com.mozgobolt.feature.vehicleAssignment.data.database.VehicleAssignmentsTable
 import com.mozgobolt.feature.vehicleAssignment.data.repository.VehicleAssignmentRepositoryI
 import com.mozgobolt.feature.vehicleAssignment.domain.VehicleAssignmentService
+import com.mozgobolt.feature.vehicleAssignment.domain.VehicleAssignmentTelemetryPort
 import com.mozgobolt.feature.vehicleAssignment.domain.model.TelemetrySequenceReservation
 import com.mozgobolt.feature.vehicleAssignment.link
 import com.mozgobolt.feature.vehicleAssignment.service.VehicleAssignmentServiceI
@@ -34,12 +35,18 @@ import com.mozgobolt.feature.vehicleTracking.domain.model.TelemetryError
 import com.mozgobolt.feature.vehicleTracking.domain.model.TelemetryPoint
 import com.mozgobolt.feature.vehicleTracking.domain.model.VehicleLiveEvent
 import com.mozgobolt.feature.vehicleTracking.domain.model.VehicleLocationUpdate
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.emptyFlow
+import kotlinx.coroutines.runBlocking
 import org.jetbrains.exposed.v1.core.eq
 import org.jetbrains.exposed.v1.jdbc.selectAll
 import java.time.Duration
 import java.time.Instant
+import java.util.UUID
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
@@ -119,6 +126,7 @@ class VehicleTrackingServiceRealDatabaseTest {
                     outbox = outbox,
                     proximityAlertService = RecordingProximityAlertService(),
                     tx = tx,
+                    vehicleAssignmentTelemetry = assignmentService,
                 )
             val point =
                 TelemetryPoint(
@@ -215,6 +223,7 @@ class VehicleTrackingServiceRealDatabaseTest {
                     outbox = outbox,
                     proximityAlertService = proximityAlertService,
                     tx = tx,
+                    vehicleAssignmentTelemetry = assignmentService,
                 )
             val recordedAt = assignment.startedAt.plusSeconds(1)
 
@@ -325,6 +334,7 @@ class VehicleTrackingServiceRealDatabaseTest {
                     outbox = outbox,
                     proximityAlertService = proximityAlertService,
                     tx = tx,
+                    vehicleAssignmentTelemetry = racingAssignmentService,
                 )
 
             val result =
@@ -408,6 +418,7 @@ class VehicleTrackingServiceRealDatabaseTest {
                     outbox = FailingAfterOutboxInsert(VehicleLocationHistoryOutboxRepositoryI()),
                     proximityAlertService = RecordingProximityAlertService(),
                     tx = tx,
+                    vehicleAssignmentTelemetry = assignmentService,
                 )
 
             assertFailsWith<IllegalStateException> {
@@ -438,10 +449,121 @@ class VehicleTrackingServiceRealDatabaseTest {
         }
     }
 
+    @Test
+    fun `concurrent duplicate clientEventId batches serialize on assignment lock without burning sequence gaps`() {
+        skipIfNoDocker()
+
+        withRealDatabase { _, tx ->
+            val companyRepository = CompanyRepositoryI()
+            val membershipRepository = CompanyMembershipRepositoryI()
+            val vehicleRepository = VehicleRepositoryI()
+            val assignmentRepository = VehicleAssignmentRepositoryI()
+            val vehicleId =
+                tx.transactional {
+                    val company =
+                        companyRepository.create(
+                            name = "Sequence gap test company",
+                            inviteCode = SecureTokenGenerator.generate(CompanyConstraints.INVITE_CODE_BYTE_LENGTH),
+                        )
+                    membershipRepository.addIfAbsent(company.id, 1, CompanyRole.ADMIN)
+                    checkNotNull(vehicleRepository.create(company.id, "Sequence van", "SEQ-001")).id
+                }
+            val sessionFamilyId = UUID.randomUUID().toString()
+            val assignmentService =
+                VehicleAssignmentServiceI(
+                    vehicleAssignmentRepository = assignmentRepository,
+                    companyRepository = companyRepository,
+                    vehicleRepository = vehicleRepository,
+                    membershipRepository = membershipRepository,
+                    syncService = FakeSyncService(),
+                    hub = NoOpVehicleLocationHub(),
+                    tx = tx,
+                )
+            val assignment =
+                assignmentService
+                    .link(
+                        vendorUserId = 1,
+                        vehicleId = vehicleId,
+                        sessionFamilyId = sessionFamilyId,
+                        shareLocationWithCustomers = false,
+                        expectedCurrentAssignmentId = null,
+                    ).fold(
+                        onSuccess = { it },
+                        onError = { fail("shift start failed: $it") },
+                    )
+            val firstEnqueueStarted = CompletableDeferred<Unit>()
+            val releaseFirstEnqueue = CompletableDeferred<Unit>()
+            val realOutbox = VehicleLocationHistoryOutboxRepositoryI()
+            val blockingOutbox =
+                object : VehicleLocationHistoryOutboxRepository by realOutbox {
+                    override suspend fun enqueue(updates: List<VehicleLocationUpdate>) {
+                        if (updates.isNotEmpty() && firstEnqueueStarted.complete(Unit)) {
+                            releaseFirstEnqueue.await()
+                        }
+                        realOutbox.enqueue(updates)
+                    }
+                }
+            val service =
+                VehicleTrackingServiceI(
+                    vehicleAssignmentService = assignmentService,
+                    vehicleRepository = vehicleRepository,
+                    cellIndexer = H3CellIndexer(),
+                    hub = NoOpVehicleLocationHub(),
+                    outbox = blockingOutbox,
+                    proximityAlertService = RecordingProximityAlertService(),
+                    tx = tx,
+                    vehicleAssignmentTelemetry = assignmentService,
+                )
+            val sharedEventIds = List(5) { UUID.randomUUID() }
+            val points =
+                sharedEventIds.mapIndexed { idx, eventId ->
+                    TelemetryPoint(
+                        latitude = 47.4979 + idx * 0.0001,
+                        longitude = 19.0402,
+                        recordedAt = assignment.startedAt.plusSeconds(idx.toLong() + 1L),
+                        clientEventId = eventId,
+                        clientSequence = idx.toLong() + 1L,
+                    )
+                }
+
+            runBlocking {
+                coroutineScope {
+                    val first =
+                        async(Dispatchers.IO) {
+                            service.prepareTelemetry(1, sessionFamilyId, points)
+                        }
+                    firstEnqueueStarted.await()
+                    val duplicate =
+                        async(Dispatchers.IO) {
+                            service.prepareTelemetry(1, sessionFamilyId, points)
+                        }
+                    // Give the duplicate batch time to reach the assignment FOR NO KEY UPDATE lock.
+                    kotlinx.coroutines.delay(100)
+                    releaseFirstEnqueue.complete(Unit)
+
+                    val firstPlan = first.await().fold(onSuccess = { it }, onError = { fail("first failed: $it") })
+                    val dupPlan = duplicate.await().fold(onSuccess = { it }, onError = { fail("dup failed: $it") })
+                    assertEquals(5, firstPlan.updates.size)
+                    assertEquals(0, dupPlan.updates.size)
+                }
+            }
+
+            val finalSeq =
+                tx.transactional {
+                    VehicleAssignmentsTable
+                        .selectAll()
+                        .where { VehicleAssignmentsTable.id eq assignment.id }
+                        .single()[VehicleAssignmentsTable.lastLocationSequence]
+                }
+            assertEquals(5L, finalSeq, "duplicate concurrent retry must not burn sequence numbers")
+        }
+    }
+
     private class ReapBeforeRecordingTelemetry(
-        private val delegate: VehicleAssignmentService,
+        private val delegate: VehicleAssignmentServiceI,
         private val reaper: VehicleAssignmentStaleSessionReaper,
-    ) : VehicleAssignmentService by delegate {
+    ) : VehicleAssignmentService by delegate,
+        VehicleAssignmentTelemetryPort {
         var endedAssignments = 0
             private set
         var endedAssignmentId: Long? = null
@@ -456,6 +578,16 @@ class VehicleTrackingServiceRealDatabaseTest {
             endedAssignments = reaper.expireStaleAssignments()
             if (endedAssignments > 0) endedAssignmentId = assignmentId
             return delegate.recordTelemetryReceived(assignmentId, vendorUserId, sessionFamilyId, receivedAt)
+        }
+
+        override suspend fun lockActiveAssignmentForTelemetry(
+            assignmentId: Long,
+            vendorUserId: Long,
+            sessionFamilyId: String,
+        ): Boolean {
+            endedAssignments = reaper.expireStaleAssignments()
+            if (endedAssignments > 0) endedAssignmentId = assignmentId
+            return delegate.lockActiveAssignmentForTelemetry(assignmentId, vendorUserId, sessionFamilyId)
         }
 
         override suspend fun reserveTelemetrySequences(

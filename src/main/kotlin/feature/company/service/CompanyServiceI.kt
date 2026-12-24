@@ -5,6 +5,8 @@
 package com.mozgobolt.feature.company.service
 
 import com.mozgobolt.core.database.TransactionalRunner
+import com.mozgobolt.core.database.setSystemRlsScopeInCurrentTransaction
+import com.mozgobolt.core.database.setTenantCompanyIdInCurrentTransaction
 import com.mozgobolt.core.domain.AppResult
 import com.mozgobolt.core.domain.audit.SecurityAuditEntry
 import com.mozgobolt.core.domain.audit.SecurityAuditEventType
@@ -63,6 +65,7 @@ class CompanyServiceI(
         val trimmedName = name.trim()
 
         return tx.transactional {
+            setSystemRlsScopeInCurrentTransaction()
             if (membershipRepository.countCompaniesForUserForUpdate(creatorUserId) >=
                 CompanyConstraints.MAX_COMPANIES_PER_USER
             ) {
@@ -73,6 +76,7 @@ class CompanyServiceI(
                     name = trimmedName,
                     inviteCode = SecureTokenGenerator.generate(CompanyConstraints.INVITE_CODE_BYTE_LENGTH),
                 )
+            setTenantCompanyIdInCurrentTransaction(company.id)
             // No race to guard here (unlike joinCompany): this is a brand-new company id that
             // nothing else could possibly reference yet, so the first membership insert can never
             // collide with a concurrent one.
@@ -104,6 +108,7 @@ class CompanyServiceI(
         companyId: Long,
     ): AppResult<CompanyDetail, CompanyError> =
         tx.transactional {
+            setTenantCompanyIdInCurrentTransaction(companyId)
             val membership = membershipRepository.find(companyId, userId)
             val company = membership?.let { companyRepository.findById(companyId) }
             when {
@@ -119,12 +124,13 @@ class CompanyServiceI(
         inviteCode: String,
     ): AppResult<Company, CompanyError> =
         tx.transactional {
+            setSystemRlsScopeInCurrentTransaction()
             val companyFoundByInviteCode = companyRepository.findByInviteCode(inviteCode)
             if (companyFoundByInviteCode == null) {
                 recordInvalidInviteAttempt(userId)
                 return@transactional AppResult.Error(CompanyError.INVALID_INVITE_CODE)
             }
-            // Acquire users FOR NO KEY UPDATE before companies FOR UPDATE (users -> companies order).
+            // Acquire users FOR NO KEY UPDATE before companies FOR NO KEY UPDATE (users -> companies order).
             if (membershipRepository.countCompaniesForUserForUpdate(userId) >=
                 CompanyConstraints.MAX_COMPANIES_PER_USER
             ) {
@@ -139,6 +145,7 @@ class CompanyServiceI(
                 return@transactional AppResult.Error(CompanyError.INVALID_INVITE_CODE)
             }
 
+            setTenantCompanyIdInCurrentTransaction(company.id)
             // insertIgnore-backed: the actual guard against a double-submitted join racing itself
             // is the DB's UNIQUE(company_id, user_id) index. The company-row lock serializes this
             // use with invite-code rotation, and the code is rechecked after acquiring that lock.
@@ -179,6 +186,7 @@ class CompanyServiceI(
         val trimmedName = newName.trim()
 
         return tx.transactional {
+            setTenantCompanyIdInCurrentTransaction(companyId)
             requireAdmin(adminUserId, companyId)?.let { return@transactional it }
             if (companyRepository.findByIdForUpdate(companyId) == null) {
                 return@transactional AppResult.Error(CompanyError.COMPANY_NOT_FOUND)
@@ -211,10 +219,11 @@ class CompanyServiceI(
     ): AppResult<Unit, CompanyError> {
         val (result, endedAssignments) =
             tx.transactional {
+                setTenantCompanyIdInCurrentTransaction(companyId)
                 requireAdmin(adminUserId, companyId)?.let {
                     return@transactional it to emptyList<VehicleAssignment>()
                 }
-                if (companyRepository.findByIdForUpdate(companyId) == null) {
+                if (companyRepository.findByIdForDelete(companyId) == null) {
                     return@transactional AppResult.Error(CompanyError.COMPANY_NOT_FOUND) to
                         emptyList<VehicleAssignment>()
                 }
@@ -272,6 +281,7 @@ class CompanyServiceI(
         companyId: Long,
     ): AppResult<Company, CompanyError> =
         tx.transactional {
+            setTenantCompanyIdInCurrentTransaction(companyId)
             requireAdmin(adminUserId, companyId)?.let { return@transactional it }
             if (companyRepository.findByIdForUpdate(companyId) == null) {
                 return@transactional AppResult.Error(CompanyError.COMPANY_NOT_FOUND)
@@ -311,6 +321,7 @@ class CompanyServiceI(
         companyId: Long,
     ): AppResult<String, CompanyError> =
         tx.transactional {
+            setTenantCompanyIdInCurrentTransaction(companyId)
             when (val lookup = companyRepository.findInviteCodeWithMemberRole(companyId, adminUserId)) {
                 CompanyInviteLookup.CompanyNotFound -> {
                     AppResult.Error(CompanyError.NOT_A_MEMBER)

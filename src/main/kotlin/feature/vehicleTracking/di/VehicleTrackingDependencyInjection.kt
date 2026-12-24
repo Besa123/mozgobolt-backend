@@ -5,6 +5,7 @@
 package com.mozgobolt.feature.vehicleTracking.di
 
 import com.mozgobolt.core.database.TransactionalRunner
+import com.mozgobolt.core.di.MaintenanceDataSource
 import com.mozgobolt.core.domain.messaging.MessageRelay
 import com.mozgobolt.core.modules.metrics.PrometheusMetrics
 import com.mozgobolt.core.modules.plugin.exemptFromRequestTimeout
@@ -13,6 +14,7 @@ import com.mozgobolt.core.utility.ApplicationBackgroundScope
 import com.mozgobolt.feature.proximityNotification.domain.ProximityAlertService
 import com.mozgobolt.feature.vehicle.domain.VehicleRepository
 import com.mozgobolt.feature.vehicleAssignment.domain.VehicleAssignmentService
+import com.mozgobolt.feature.vehicleAssignment.domain.VehicleAssignmentTelemetryPort
 import com.mozgobolt.feature.vehicleTracking.data.repository.PostgresVehicleLocationPartitionManager
 import com.mozgobolt.feature.vehicleTracking.data.repository.VehicleLocationHistoryOutboxRepositoryI
 import com.mozgobolt.feature.vehicleTracking.data.repository.VehicleLocationRepositoryI
@@ -92,13 +94,14 @@ private fun DependencyRegistry.registerTrackingCoreDependencies() {
             metrics = resolve<VehicleTrackingMetrics>(),
             wakeHistoryOutbox = resolve<VehicleLocationHistoryOutboxWorker>()::wake,
             locationRepository = resolve<VehicleLocationRepository>(),
+            vehicleAssignmentTelemetry = resolve<VehicleAssignmentTelemetryPort>(),
         )
     }
 }
 
 private fun DependencyRegistry.registerTrackingWorkerDependencies() {
     provide<VehicleLocationPartitionManager> {
-        PostgresVehicleLocationPartitionManager(dataSource = resolve())
+        PostgresVehicleLocationPartitionManager(dataSource = resolve<MaintenanceDataSource>().dataSource)
     }
 
     provide<VehicleLocationHistoryOutboxWorker> {

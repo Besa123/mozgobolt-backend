@@ -4,12 +4,14 @@
 
 package com.mozgobolt.feature.user.data.repository
 
+import com.mozgobolt.core.database.DEFAULT_PURGE_BATCH_SIZE
 import com.mozgobolt.core.database.PostgresDatabaseClock
+import com.mozgobolt.core.database.deleteChunkedBatchByLongId
+import com.mozgobolt.core.database.drainChunkedDeletes
 import com.mozgobolt.feature.user.data.database.EmailVerificationTokenEntity
 import com.mozgobolt.feature.user.data.database.EmailVerificationTokensTable
 import com.mozgobolt.feature.user.data.database.PasswordResetTokenEntity
 import com.mozgobolt.feature.user.data.database.PasswordResetTokensTable
-import com.mozgobolt.feature.user.data.database.RefreshTokenEntity
 import com.mozgobolt.feature.user.data.database.RefreshTokensTable
 import com.mozgobolt.feature.user.data.database.UserEntity
 import com.mozgobolt.feature.user.data.database.UsersTable
@@ -21,10 +23,12 @@ import com.mozgobolt.feature.user.domain.model.User
 import com.mozgobolt.feature.user.domain.model.UserContactInfo
 import com.mozgobolt.feature.user.domain.model.UserRole
 import com.mozgobolt.feature.user.domain.model.VerificationTokenRecord
+import org.jetbrains.exposed.v1.core.Op
 import org.jetbrains.exposed.v1.core.ResultRow
 import org.jetbrains.exposed.v1.core.SortOrder
 import org.jetbrains.exposed.v1.core.and
 import org.jetbrains.exposed.v1.core.booleanLiteral
+import org.jetbrains.exposed.v1.core.dao.id.LongIdTable
 import org.jetbrains.exposed.v1.core.eq
 import org.jetbrains.exposed.v1.core.greater
 import org.jetbrains.exposed.v1.core.inList
@@ -34,32 +38,73 @@ import org.jetbrains.exposed.v1.core.lowerCase
 import org.jetbrains.exposed.v1.core.plus
 import org.jetbrains.exposed.v1.core.vendors.ForUpdateOption
 import org.jetbrains.exposed.v1.jdbc.deleteWhere
+import org.jetbrains.exposed.v1.jdbc.insert
 import org.jetbrains.exposed.v1.jdbc.insertIgnore
 import org.jetbrains.exposed.v1.jdbc.select
-import org.jetbrains.exposed.v1.jdbc.selectAll
 import org.jetbrains.exposed.v1.jdbc.update
 import java.time.Instant
 import java.util.Locale
+
+private val USER_COLUMNS =
+    listOf(
+        UsersTable.id,
+        UsersTable.email,
+        UsersTable.name,
+        UsersTable.passwordHash,
+        UsersTable.role,
+        UsersTable.phoneNumber,
+        UsersTable.phoneNumberVisible,
+        UsersTable.whatsappNumber,
+        UsersTable.whatsappVisible,
+        UsersTable.viberNumber,
+        UsersTable.viberVisible,
+        UsersTable.messengerUsername,
+        UsersTable.messengerVisible,
+        UsersTable.failedLoginAttempts,
+        UsersTable.lockedUntil,
+        UsersTable.isEmailVerified,
+        UsersTable.version,
+    )
+
+private val VERIFICATION_TOKEN_COLUMNS =
+    listOf(
+        EmailVerificationTokensTable.id,
+        EmailVerificationTokensTable.userId,
+        EmailVerificationTokensTable.token,
+        EmailVerificationTokensTable.expiresAt,
+        EmailVerificationTokensTable.used,
+    )
+
+private val PASSWORD_RESET_TOKEN_COLUMNS =
+    listOf(
+        PasswordResetTokensTable.id,
+        PasswordResetTokensTable.userId,
+        PasswordResetTokensTable.token,
+        PasswordResetTokensTable.expiresAt,
+        PasswordResetTokensTable.used,
+        PasswordResetTokensTable.usedAt,
+        PasswordResetTokensTable.createdAt,
+    )
 
 @Suppress("TooManyFunctions")
 class UserRepositoryI : UserRepository {
     override suspend fun findUser(email: String): User? =
         UsersTable
-            .selectAll()
+            .select(USER_COLUMNS)
             .where { UsersTable.email eq email }
             .singleOrNull()
             ?.toUser()
 
     override suspend fun findUserById(userId: Long): User? =
         UsersTable
-            .selectAll()
+            .select(USER_COLUMNS)
             .where { UsersTable.id eq userId }
             .singleOrNull()
             ?.toUser()
 
     override suspend fun findUserByEmailForUpdate(email: String): User? =
         UsersTable
-            .selectAll()
+            .select(USER_COLUMNS)
             .where { UsersTable.email.lowerCase() eq email.lowercase(Locale.ROOT) }
             .forUpdate(ForUpdateOption.PostgreSQL.ForNoKeyUpdate())
             .singleOrNull()
@@ -67,9 +112,17 @@ class UserRepositoryI : UserRepository {
 
     override suspend fun findUserByIdForUpdate(userId: Long): User? =
         UsersTable
-            .selectAll()
+            .select(USER_COLUMNS)
             .where { UsersTable.id eq userId }
-            .forUpdate()
+            .forUpdate(ForUpdateOption.PostgreSQL.ForNoKeyUpdate())
+            .singleOrNull()
+            ?.toUser()
+
+    override suspend fun findUserByIdForDelete(userId: Long): User? =
+        UsersTable
+            .select(USER_COLUMNS)
+            .where { UsersTable.id eq userId }
+            .forUpdate(ForUpdateOption.PostgreSQL.ForUpdate())
             .singleOrNull()
             ?.toUser()
 
@@ -77,18 +130,28 @@ class UserRepositoryI : UserRepository {
 
     override suspend fun deleteUser(userId: Long): Boolean = UsersTable.deleteWhere { UsersTable.id eq userId } == 1
 
-    @Suppress("SqlInjection")
+    override suspend fun purgeExpiredAuthenticationTokensBatch(
+        databaseNow: Instant,
+        oneTimeTokenRetentionCutoff: Instant,
+        limit: Int,
+    ): Int =
+        purgeExpiredAuthenticationTokensInChunks(
+            databaseNow = databaseNow,
+            oneTimeTokenRetentionCutoff = oneTimeTokenRetentionCutoff,
+            limit = limit,
+        )
+
     override suspend fun purgeExpiredAuthenticationTokens(
         databaseNow: Instant,
         oneTimeTokenRetentionCutoff: Instant,
     ): Int =
-        RefreshTokensTable.deleteWhere { RefreshTokensTable.familyExpiresAt lessEq databaseNow } +
-            EmailVerificationTokensTable.deleteWhere {
-                EmailVerificationTokensTable.expiresAt less oneTimeTokenRetentionCutoff
-            } +
-            PasswordResetTokensTable.deleteWhere {
-                PasswordResetTokensTable.expiresAt less oneTimeTokenRetentionCutoff
-            }
+        drainChunkedDeletes(DEFAULT_PURGE_BATCH_SIZE) {
+            purgeExpiredAuthenticationTokensBatch(
+                databaseNow = databaseNow,
+                oneTimeTokenRetentionCutoff = oneTimeTokenRetentionCutoff,
+                limit = DEFAULT_PURGE_BATCH_SIZE,
+            )
+        }
 
     override suspend fun createUser(
         email: String,
@@ -115,7 +178,7 @@ class UserRepositoryI : UserRepository {
 
         return inserted.takeIf { it > 0 }?.let {
             UsersTable
-                .selectAll()
+                .select(USER_COLUMNS)
                 .where { UsersTable.email eq email }
                 .single()
                 .toUser()
@@ -133,13 +196,13 @@ class UserRepositoryI : UserRepository {
             "Refresh-token expiry must not exceed its family expiry"
         }
 
-        RefreshTokenEntity.new {
-            this.user = UserEntity[userId]
-            this.token = token
-            this.familyId = familyId
-            this.createdAt = PostgresDatabaseClock.now()
-            this.expiresAt = tokenExpiresAt
-            this.familyExpiresAt = familyExpiresAt
+        RefreshTokensTable.insert {
+            it[RefreshTokensTable.userId] = userId
+            it[RefreshTokensTable.token] = token
+            it[RefreshTokensTable.familyId] = familyId
+            it[RefreshTokensTable.createdAt] = PostgresDatabaseClock.now()
+            it[RefreshTokensTable.expiresAt] = tokenExpiresAt
+            it[RefreshTokensTable.familyExpiresAt] = familyExpiresAt
         }
     }
 
@@ -148,56 +211,10 @@ class UserRepositoryI : UserRepository {
         token: String,
     ): TokenValidationResult = validateAndRevokeRefreshToken(userId, listOf(token))
 
-    @Suppress("ReturnCount")
     override suspend fun validateAndRevokeRefreshToken(
         userId: Long,
         candidateTokenHashes: List<String>,
-    ): TokenValidationResult {
-        val distinctHashes = candidateTokenHashes.distinct()
-        if (distinctHashes.isEmpty()) return TokenValidationResult.NotFound
-
-        val now = PostgresDatabaseClock.now()
-        val tokenCondition =
-            if (distinctHashes.size == 1) {
-                RefreshTokensTable.token eq distinctHashes.single()
-            } else {
-                RefreshTokensTable.token inList distinctHashes
-            }
-        val tokenRow =
-            RefreshTokenEntity
-                .find { (RefreshTokensTable.userId eq userId) and tokenCondition }
-                .firstOrNull()
-                ?: return TokenValidationResult.NotFound
-
-        val isTokenAndFamilyUnexpired =
-            tokenRow.expiresAt.isAfter(now) && tokenRow.familyExpiresAt.isAfter(now)
-        if (!isTokenAndFamilyUnexpired) {
-            return TokenValidationResult.NotFound
-        }
-
-        if (tokenRow.isRevoked) {
-            return TokenValidationResult.AlreadyRevoked(familyId = tokenRow.familyId)
-        }
-
-        val updated =
-            RefreshTokensTable.update(
-                where = {
-                    (RefreshTokensTable.id eq tokenRow.id.value) and
-                        (RefreshTokensTable.isRevoked eq false)
-                },
-            ) {
-                it[isRevoked] = true
-            }
-
-        if (updated == 0) {
-            return TokenValidationResult.AlreadyRevoked(familyId = tokenRow.familyId)
-        }
-
-        return TokenValidationResult.Valid(
-            familyId = tokenRow.familyId,
-            familyExpiresAt = tokenRow.familyExpiresAt,
-        )
-    }
+    ): TokenValidationResult = validateAndRevokeRefreshTokenDsl(userId, candidateTokenHashes)
 
     override suspend fun activeTokenFamilyExpiresAt(
         userId: Long,
@@ -286,7 +303,7 @@ class UserRepositoryI : UserRepository {
 
     override suspend fun findVerificationToken(token: String): VerificationTokenRecord? =
         EmailVerificationTokensTable
-            .selectAll()
+            .select(VERIFICATION_TOKEN_COLUMNS)
             .where { EmailVerificationTokensTable.token eq token }
             .singleOrNull()
             ?.toVerificationTokenRecord()
@@ -354,7 +371,7 @@ class UserRepositoryI : UserRepository {
 
     override suspend fun findPasswordResetToken(token: String): PasswordResetToken? =
         PasswordResetTokensTable
-            .selectAll()
+            .select(PASSWORD_RESET_TOKEN_COLUMNS)
             .where { PasswordResetTokensTable.token eq token }
             .singleOrNull()
             ?.toPasswordResetToken()
@@ -425,16 +442,101 @@ class UserRepositoryI : UserRepository {
     }
 }
 
+private fun purgeExpiredAuthenticationTokensInChunks(
+    databaseNow: Instant,
+    oneTimeTokenRetentionCutoff: Instant,
+    limit: Int,
+): Int {
+    require(limit > 0) { "Authentication token purge limit must be positive, got $limit" }
+    val targets =
+        listOf<Pair<LongIdTable, () -> Op<Boolean>>>(
+            RefreshTokensTable to { RefreshTokensTable.familyExpiresAt lessEq databaseNow },
+            EmailVerificationTokensTable to {
+                EmailVerificationTokensTable.expiresAt less oneTimeTokenRetentionCutoff
+            },
+            PasswordResetTokensTable to {
+                PasswordResetTokensTable.expiresAt less oneTimeTokenRetentionCutoff
+            },
+        )
+    var totalDeleted = 0
+    for ((table, condition) in targets) {
+        val remaining = limit - totalDeleted
+        if (remaining <= 0) break
+        totalDeleted += deleteChunkedBatchByLongId(table = table, batchLimit = remaining, condition = condition)
+    }
+    return totalDeleted
+}
+
+@Suppress("ReturnCount")
+private fun validateAndRevokeRefreshTokenDsl(
+    userId: Long,
+    candidateTokenHashes: List<String>,
+): TokenValidationResult {
+    val distinctHashes = candidateTokenHashes.distinct()
+    if (distinctHashes.isEmpty()) return TokenValidationResult.NotFound
+
+    val now = PostgresDatabaseClock.now()
+    val tokenCondition =
+        if (distinctHashes.size == 1) {
+            RefreshTokensTable.token eq distinctHashes.single()
+        } else {
+            RefreshTokensTable.token inList distinctHashes
+        }
+    val tokenRow =
+        RefreshTokensTable
+            .select(
+                RefreshTokensTable.id,
+                RefreshTokensTable.familyId,
+                RefreshTokensTable.expiresAt,
+                RefreshTokensTable.familyExpiresAt,
+                RefreshTokensTable.isRevoked,
+            ).where { (RefreshTokensTable.userId eq userId) and tokenCondition }
+            .limit(1)
+            .singleOrNull()
+            ?: return TokenValidationResult.NotFound
+
+    val tokenExpiresAt = tokenRow[RefreshTokensTable.expiresAt]
+    val familyExpiresAt = tokenRow[RefreshTokensTable.familyExpiresAt]
+    val familyId = tokenRow[RefreshTokensTable.familyId]
+    val isTokenAndFamilyUnexpired = tokenExpiresAt.isAfter(now) && familyExpiresAt.isAfter(now)
+    if (!isTokenAndFamilyUnexpired) {
+        return TokenValidationResult.NotFound
+    }
+
+    if (tokenRow[RefreshTokensTable.isRevoked]) {
+        return TokenValidationResult.AlreadyRevoked(familyId = familyId)
+    }
+
+    val updated =
+        RefreshTokensTable.update(
+            where = {
+                (RefreshTokensTable.id eq tokenRow[RefreshTokensTable.id].value) and
+                    (RefreshTokensTable.isRevoked eq false)
+            },
+        ) {
+            it[RefreshTokensTable.isRevoked] = true
+        }
+
+    if (updated == 0) {
+        return TokenValidationResult.AlreadyRevoked(familyId = familyId)
+    }
+
+    return TokenValidationResult.Valid(
+        familyId = familyId,
+        familyExpiresAt = familyExpiresAt,
+    )
+}
+
 private fun findVerificationTokenInList(hashes: List<String>): VerificationTokenRecord? =
     EmailVerificationTokensTable
-        .selectAll()
+        .select(VERIFICATION_TOKEN_COLUMNS)
         .where { EmailVerificationTokensTable.token inList hashes }
         .firstOrNull()
         ?.toVerificationTokenRecord()
 
 private fun findPasswordResetTokenInList(hashes: List<String>): PasswordResetToken? =
     PasswordResetTokensTable
-        .selectAll()
+        .select(PASSWORD_RESET_TOKEN_COLUMNS)
         .where { PasswordResetTokensTable.token inList hashes }
         .firstOrNull()
         ?.toPasswordResetToken()

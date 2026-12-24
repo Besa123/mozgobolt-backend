@@ -4,7 +4,10 @@
 
 package com.mozgobolt.feature.user.service
 
+import com.mozgobolt.core.database.DEFAULT_MAX_PURGE_BATCHES_PER_TICK
+import com.mozgobolt.core.database.DEFAULT_PURGE_BATCH_SIZE
 import com.mozgobolt.core.database.TransactionalRunner
+import com.mozgobolt.core.database.drainChunkedBatchesAcrossTransactions
 import com.mozgobolt.core.utility.ApplicationBackgroundScope
 import com.mozgobolt.core.utility.functions.runSuspendCatching
 import com.mozgobolt.feature.user.domain.UserEmailOutboxRepository
@@ -30,11 +33,15 @@ class UserSecurityDataRetentionPurger(
     private val tx: TransactionalRunner,
     private val backgroundScope: ApplicationBackgroundScope,
     private val checkInterval: Duration = DEFAULT_PURGE_CHECK_INTERVAL,
+    private val batchSize: Int = DEFAULT_PURGE_BATCH_SIZE,
+    private val maxBatchesPerRun: Int = DEFAULT_MAX_PURGE_BATCHES_PER_TICK,
 ) {
     init {
         require(checkInterval.isFinite() && checkInterval > Duration.ZERO) {
             "User security data purge interval must be finite and positive"
         }
+        require(batchSize > 0) { "User security data purge batch size must be positive" }
+        require(maxBatchesPerRun > 0) { "User security data purge max batches per run must be positive" }
     }
 
     private var job: Job? = null
@@ -63,12 +70,38 @@ class UserSecurityDataRetentionPurger(
         job = null
     }
 
-    suspend fun purge(): Int =
-        tx.transactional {
-            val databaseNow = userRepository.currentDatabaseTime()
-            val oneTimeTokenRetentionCutoff =
-                databaseNow.minus(ONE_TIME_TOKEN_RETENTION_PERIOD.toJavaDuration())
-            userRepository.purgeExpiredAuthenticationTokens(databaseNow, oneTimeTokenRetentionCutoff) +
-                emailOutboxRepository.purgeExpired(databaseNow)
-        }
+    suspend fun purge(): Int {
+        val (databaseNow, firstTokens, firstOutbox) =
+            tx.transactional {
+                val now = userRepository.currentDatabaseTime()
+                val cutoff = now.minus(ONE_TIME_TOKEN_RETENTION_PERIOD.toJavaDuration())
+                Triple(
+                    now,
+                    userRepository.purgeExpiredAuthenticationTokensBatch(now, cutoff, batchSize),
+                    emailOutboxRepository.purgeExpiredBatch(now, batchSize),
+                )
+            }
+        val tokenCutoff = databaseNow.minus(ONE_TIME_TOKEN_RETENTION_PERIOD.toJavaDuration())
+        val totalTokens =
+            drainChunkedBatchesAcrossTransactions(
+                batchLimit = batchSize,
+                maxBatches = maxBatchesPerRun,
+                firstBatchCount = firstTokens,
+            ) {
+                tx.transactional {
+                    userRepository.purgeExpiredAuthenticationTokensBatch(databaseNow, tokenCutoff, batchSize)
+                }
+            }
+        val totalOutbox =
+            drainChunkedBatchesAcrossTransactions(
+                batchLimit = batchSize,
+                maxBatches = maxBatchesPerRun,
+                firstBatchCount = firstOutbox,
+            ) {
+                tx.transactional {
+                    emailOutboxRepository.purgeExpiredBatch(databaseNow, batchSize)
+                }
+            }
+        return totalTokens + totalOutbox
+    }
 }

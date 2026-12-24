@@ -26,6 +26,7 @@ import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertTrue
 import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.Duration.Companion.seconds
 
@@ -69,6 +70,19 @@ class VehicleLocationHistoryOutboxWorkerTest {
                     .asSequence()
                     .filter { !it.failed && it.nextAttemptAt <= now }
                     .take(limit)
+                    .map { VehicleLocationHistoryOutboxPoint(it.id, it.update, it.attemptCount) }
+                    .toList()
+            }
+
+        override suspend fun claimByIds(
+            ids: Collection<Long>,
+            now: Instant,
+        ): List<VehicleLocationHistoryOutboxPoint> =
+            synchronized(lock) {
+                val idSet = ids.toSet()
+                pending
+                    .asSequence()
+                    .filter { !it.failed && it.nextAttemptAt <= now && it.id in idSet }
                     .map { VehicleLocationHistoryOutboxPoint(it.id, it.update, it.attemptCount) }
                     .toList()
             }
@@ -163,9 +177,25 @@ class VehicleLocationHistoryOutboxWorkerTest {
     }
 
     private class ImmediateTransactionalRunner : TransactionalRunner {
-        override suspend fun <T> transactional(block: suspend () -> T): T = block()
+        val savepointsPerTransaction = mutableListOf<Int>()
+        private var currentTxSavepoints = 0
 
-        override suspend fun <T> transactionalWithOutcome(block: suspend () -> TransactionOutcome<T>): T = block().value
+        override suspend fun <T> transactional(block: suspend () -> T): T {
+            currentTxSavepoints = 0
+            return try {
+                block()
+            } finally {
+                savepointsPerTransaction += currentTxSavepoints
+            }
+        }
+
+        override suspend fun <T> savepoint(block: suspend () -> T): T {
+            currentTxSavepoints++
+            return block()
+        }
+
+        override suspend fun <T> transactionalWithOutcome(block: suspend () -> TransactionOutcome<T>): T =
+            transactional { block().value }
     }
 
     @Test
@@ -376,6 +406,76 @@ class VehicleLocationHistoryOutboxWorkerTest {
                 assertEquals(null, worker.processBatchOnce())
                 assertEquals(0.0, processingLag.value())
                 assertEquals(0.0, eventTimeLag.value())
+            } finally {
+                backgroundScope.cancel()
+            }
+        }
+
+    @Test
+    fun `poisoned batch caps savepoints per tx and resolves remaining points in micro-transactions`() =
+        runBlocking {
+            val outbox = FakeHistoryOutbox()
+            val poisonedSequences = (1L..64L).filter { it % 2L == 0L || it <= 8L }.toSet()
+            val persistedSequences = CopyOnWriteArrayList<Long>()
+            val repository =
+                object : VehicleLocationRepository {
+                    override suspend fun findLiveStateSnapshot(staleAfter: Duration): VehicleLocationStateSnapshot =
+                        error("not exercised")
+
+                    override suspend fun insertAll(updates: List<VehicleLocationUpdate>) = error("not exercised")
+
+                    override suspend fun insertAllForCurrentReferences(updates: List<VehicleLocationUpdate>): Int {
+                        if (updates.any { it.locationSequence in poisonedSequences }) {
+                            throw SQLException("simulated constraint violation", "23514")
+                        }
+                        persistedSequences.addAll(updates.map(VehicleLocationUpdate::locationSequence))
+                        return 0
+                    }
+
+                    override suspend fun purgeOlderThan(cutoff: Instant): Int = 0
+                }
+            val updates =
+                (1L..64L).map { seq ->
+                    VehicleLocationUpdate(
+                        vehicleId = 7L,
+                        vendorUserId = 1L,
+                        latitude = 47.4979,
+                        longitude = 19.0402,
+                        recordedAt = Instant.EPOCH.plusSeconds(seq),
+                        receivedAt = Instant.EPOCH.plusSeconds(seq),
+                        cellId = CellId("test-cell"),
+                        locationSequence = seq,
+                    )
+                }
+            outbox.enqueue(updates)
+            val tx = ImmediateTransactionalRunner()
+            val backgroundScope = ApplicationBackgroundScope()
+            val worker =
+                VehicleLocationHistoryOutboxWorker(
+                    outbox = outbox,
+                    repository = repository,
+                    tx = tx,
+                    backgroundScope = backgroundScope,
+                    batchSize = 64,
+                )
+
+            try {
+                assertEquals(64, worker.processBatchOnce())
+                val maxSavepoints = tx.savepointsPerTransaction.maxOrNull() ?: 0
+                assertTrue(
+                    maxSavepoints <= MAX_SAVEPOINTS_PER_TRANSACTION,
+                    "Expected <= $MAX_SAVEPOINTS_PER_TRANSACTION savepoints per TX, got ${tx.savepointsPerTransaction}",
+                )
+                assertTrue(
+                    tx.savepointsPerTransaction.size > 2,
+                    "Expected micro-transaction fallback to split poisoned batch across multiple TXs",
+                )
+                assertEquals(poisonedSequences.size, outbox.failedCount())
+                assertEquals(poisonedSequences.size, outbox.pendingCount())
+                assertEquals(
+                    (1L..64L).filterNot { it in poisonedSequences },
+                    persistedSequences.sorted(),
+                )
             } finally {
                 backgroundScope.cancel()
             }

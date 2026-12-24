@@ -48,6 +48,16 @@ interface VehicleAssignmentCommandRepository {
     ): Boolean = false
 
     /**
+     * Acquires a `FOR NO KEY UPDATE` lock on the active assignment row if it is still active,
+     * owned by [vendorUserId], and bound to [sessionFamilyId] (or unbound).
+     */
+    suspend fun lockActiveAssignmentForTelemetry(
+        assignmentId: Long,
+        vendorUserId: Long,
+        sessionFamilyId: String,
+    ): Boolean = true
+
+    /**
      * Atomically reserves a contiguous, assignment-scoped sequence range for accepted points.
      * The persistence implementation uses PostgreSQL time for [TelemetrySequenceReservation.receivedAt].
      */

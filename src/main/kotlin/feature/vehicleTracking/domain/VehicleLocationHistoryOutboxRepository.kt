@@ -28,6 +28,15 @@ interface VehicleLocationHistoryOutboxRepository {
         limit: Int,
     ): List<VehicleLocationHistoryOutboxPoint>
 
+    /**
+     * Re-claims a bounded subset of due points by [ids] using `SKIP LOCKED` for micro-transaction
+     * isolation when an outer batch exceeds its savepoint budget.
+     */
+    suspend fun claimByIds(
+        ids: Collection<Long>,
+        now: Instant,
+    ): List<VehicleLocationHistoryOutboxPoint> = emptyList()
+
     /** Removes points that were persisted or rejected as stale by the history repository. */
     suspend fun deleteProcessed(ids: Collection<Long>): Int
 
@@ -44,6 +53,12 @@ interface VehicleLocationHistoryOutboxRepository {
         failedAt: Instant,
         failureType: String,
     ): Boolean
+
+    /** Deletes up to [limit] staged points for sessions that ended before [cutoff]. */
+    suspend fun purgeOlderThanBatch(
+        cutoff: Instant,
+        limit: Int = 1_000,
+    ): Int = purgeOlderThan(cutoff)
 
     /** Deletes staged points for sessions that ended before [cutoff]. */
     suspend fun purgeOlderThan(cutoff: Instant): Int

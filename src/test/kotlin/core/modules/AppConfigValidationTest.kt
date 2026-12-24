@@ -56,12 +56,13 @@ class AppConfigValidationTest {
         objectStorage: AppConfig.ObjectStorage = AppConfig.ObjectStorage(),
         databaseUrl: String = "jdbc:postgresql://localhost:5432/app?sslmode=verify-full",
         databaseDirectUrl: String = "",
-        migrationUser: String = "",
-        migrationPassword: String = "",
+        migrationUser: String = "flyway_migrator",
+        migrationPassword: String = newSecret(),
         statementTimeoutMs: Int = 15_000,
         lockTimeoutMs: Int = 3_000,
         idleInTransactionTimeoutMs: Int = 30_000,
         transactionTimeoutMs: Int = 60_000,
+        retention: AppConfig.Retention = AppConfig.Retention(),
     ): AppConfig =
         AppConfig(
             baseUrl = baseUrl,
@@ -108,6 +109,7 @@ class AppConfigValidationTest {
             objectStorage = objectStorage,
             redis = AppConfig.Redis(url = redisUrl),
             metrics = metrics,
+            retention = retention,
         )
 
     @Test
@@ -427,8 +429,8 @@ class AppConfigValidationTest {
     }
 
     @Test
-    fun `migration credentials must be both blank or both non-blank`() {
-        validProdConfig(migrationUser = "", migrationPassword = "").validateForEnvironment("production")
+    fun `migration credentials must be paired in local and distinct from runtime user in production`() {
+        validProdConfig(migrationUser = "", migrationPassword = "").validateForEnvironment("local")
         validProdConfig(migrationUser = "flyway_migrator", migrationPassword = newSecret())
             .validateForEnvironment("production")
 
@@ -439,6 +441,35 @@ class AppConfigValidationTest {
         assertFailsWith<IllegalArgumentException> {
             validProdConfig(migrationUser = "", migrationPassword = newSecret())
                 .validateForEnvironment("production")
+        }
+        assertFailsWith<IllegalArgumentException> {
+            validProdConfig(migrationUser = "", migrationPassword = "").validateForEnvironment("production")
+        }
+        assertFailsWith<IllegalArgumentException> {
+            validProdConfig(migrationUser = "app", migrationPassword = newSecret())
+                .validateForEnvironment("production")
+        }
+        assertFailsWith<IllegalArgumentException> {
+            validProdConfig(migrationUser = " APP ", migrationPassword = newSecret())
+                .validateForEnvironment("production")
+        }
+    }
+
+    @Test
+    fun `retention day settings must be positive in every environment`() {
+        listOf("local", "production").forEach { env ->
+            assertFailsWith<IllegalArgumentException> {
+                validProdConfig(retention = AppConfig.Retention(syncEventsRetentionDays = 0))
+                    .validateForEnvironment(env)
+            }
+            assertFailsWith<IllegalArgumentException> {
+                validProdConfig(retention = AppConfig.Retention(proximityNotificationsRetentionDays = -1))
+                    .validateForEnvironment(env)
+            }
+            assertFailsWith<IllegalArgumentException> {
+                validProdConfig(retention = AppConfig.Retention(securityAuditLogRetentionDays = 0))
+                    .validateForEnvironment(env)
+            }
         }
     }
 

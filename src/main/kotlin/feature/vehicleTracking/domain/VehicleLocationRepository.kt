@@ -32,6 +32,15 @@ interface VehicleLocationRepository {
     suspend fun insertAllForCurrentReferences(updates: List<VehicleLocationUpdate>): Int
 
     /**
+     * Deletes up to [limit] rows whose driving session ended before [cutoff], plus any unassigned
+     * row whose `recordedAt` is before [cutoff]. Returns the number of rows deleted in this batch.
+     */
+    suspend fun purgeOlderThanBatch(
+        cutoff: Instant,
+        limit: Int = 1_000,
+    ): Int = purgeOlderThan(cutoff)
+
+    /**
      * Deletes every row whose driving session ended before [cutoff], plus (defensively) any row
      * with no `assignmentId` at all — shouldn't occur given ingestion's own guarantee that a
      * point is never accepted without an active assignment, but falls back to the row's own
@@ -40,6 +49,13 @@ interface VehicleLocationRepository {
      * its points are. Returns the number of rows deleted.
      */
     suspend fun purgeOlderThan(cutoff: Instant): Int
+
+    /**
+     * Deletes up to [batchLimit] `vehicle_locations` rows (both assigned and unassigned) for the
+     * next queued deleted user in `user_location_erasure_queue`, removing the queue entry once 0
+     * rows remain. Returns the number of deleted rows, or `null` when the queue is empty.
+     */
+    suspend fun eraseNextQueuedUserLocationsBatch(batchLimit: Int = 1_000): Int? = null
 
     /** Returns the subset of [keys] that already exist in persisted location history. */
     suspend fun findExistingIdempotencyKeys(keys: Set<UUID>): Set<UUID> = emptySet()

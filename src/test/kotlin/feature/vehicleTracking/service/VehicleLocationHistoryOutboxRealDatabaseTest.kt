@@ -23,7 +23,9 @@ import kotlinx.coroutines.withTimeout
 import org.jetbrains.exposed.v1.core.and
 import org.jetbrains.exposed.v1.core.eq
 import org.jetbrains.exposed.v1.core.isNotNull
+import org.jetbrains.exposed.v1.core.statements.StatementType
 import org.jetbrains.exposed.v1.jdbc.selectAll
+import org.jetbrains.exposed.v1.jdbc.transactions.TransactionManager
 import org.jetbrains.exposed.v1.jdbc.update
 import java.sql.SQLException
 import java.time.Instant
@@ -254,6 +256,82 @@ class VehicleLocationHistoryOutboxRealDatabaseTest {
             assertEquals(
                 0L,
                 harness.tx.transactional { VehicleLocationHistoryOutboxTable.selectAll().count() },
+            )
+        }
+    }
+
+    private class PgErrorOnPoisonedSequencesRepository(
+        private val delegate: VehicleLocationRepository,
+        private val poisonedSequences: Set<Long>,
+    ) : VehicleLocationRepository by delegate {
+        override suspend fun insertAllForCurrentReferences(updates: List<VehicleLocationUpdate>): Int {
+            if (updates.any { it.locationSequence in poisonedSequences }) {
+                TransactionManager.current().exec(
+                    stmt =
+                        """
+                        DO $$
+                        BEGIN
+                            RAISE EXCEPTION 'poisoned batch constraint violation' USING ERRCODE = '22003';
+                        END
+                        $$;
+                        """.trimIndent(),
+                    explicitStatementType = StatementType.OTHER,
+                )
+            }
+            return delegate.insertAllForCurrentReferences(updates)
+        }
+    }
+
+    @Test
+    fun `poisoned batch exceeding savepoint budget falls back via claimByIds micro-transactions in PostgreSQL`() {
+        skipIfNoDocker()
+
+        withRealVehicleTrackingDatabase { harness ->
+            val vehicleId = harness.seedVehicle()
+            val startedAt = Instant.now().minusSeconds(10)
+            val assignmentId = harness.seedActiveAssignment(vehicleId, startedAt)
+            val updates = updates(vehicleId, assignmentId, startedAt, pointCount = 40)
+            val poisonedSequences = (1L..40L step 4).toSet()
+            val healthySequences = (1L..40L).toSet() - poisonedSequences
+            val outbox = harness.historyOutboxRepository
+            harness.tx.transactional { outbox.enqueue(updates) }
+
+            val worker =
+                VehicleLocationHistoryOutboxWorker(
+                    outbox = outbox,
+                    repository = PgErrorOnPoisonedSequencesRepository(harness.locationRepository, poisonedSequences),
+                    tx = harness.tx,
+                    backgroundScope = ApplicationBackgroundScope(),
+                    batchSize = 40,
+                )
+
+            assertEquals(40, worker.processBatchOnce())
+
+            val persistedSequences =
+                harness.tx.transactional {
+                    VehicleLocationsTable
+                        .selectAll()
+                        .where { VehicleLocationsTable.assignmentId eq assignmentId }
+                        .map { it[VehicleLocationsTable.locationSequence] }
+                        .toSet()
+                }
+            assertEquals(healthySequences, persistedSequences)
+
+            val failedSequences =
+                harness.tx.transactional {
+                    VehicleLocationHistoryOutboxTable
+                        .selectAll()
+                        .where {
+                            (VehicleLocationHistoryOutboxTable.assignmentId eq assignmentId) and
+                                VehicleLocationHistoryOutboxTable.failedAt.isNotNull()
+                        }.map { it[VehicleLocationHistoryOutboxTable.locationSequence] }
+                        .toSet()
+                }
+            assertEquals(poisonedSequences, failedSequences)
+
+            assertFalse(
+                harness.tx.transactional { outbox.claimBatch(outbox.currentDatabaseTime(), limit = 50).isNotEmpty() },
+                "all healthy rows must be deleted and poisoned rows dead-lettered",
             )
         }
     }

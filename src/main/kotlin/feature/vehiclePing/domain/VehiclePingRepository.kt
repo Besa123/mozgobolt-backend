@@ -25,6 +25,12 @@ interface VehiclePingRepository {
         sentAt: Instant,
     ): VehiclePing
 
+    /** Removes up to [limit] ping-state rows older than [cutoff] and returns the number removed. */
+    suspend fun purgeOlderThanBatch(
+        cutoff: Instant,
+        limit: Int = 1_000,
+    ): Int = purgeOlderThan(cutoff)
+
     /** Removes ping-state rows older than [cutoff] and returns the number removed. */
     suspend fun purgeOlderThan(cutoff: Instant): Int
 }

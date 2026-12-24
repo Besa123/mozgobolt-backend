@@ -25,6 +25,7 @@ import com.mozgobolt.feature.vehicle.data.repository.VehicleRepositoryI
 import com.mozgobolt.feature.vehicleAssignment.data.database.VehicleAssignmentsTable
 import com.mozgobolt.feature.vehicleAssignment.data.repository.VehicleAssignmentRepositoryI
 import com.mozgobolt.feature.vehiclePing.data.database.VehiclePingsTable
+import com.mozgobolt.feature.vehicleTracking.data.database.UserLocationErasureQueueTable
 import com.mozgobolt.feature.vehicleTracking.data.database.VehicleLocationsTable
 import com.mozgobolt.feature.vehicleTracking.data.repository.VehicleLocationRepositoryI
 import com.mozgobolt.feature.vehicleTracking.domain.model.VehicleLocationUpdate
@@ -294,6 +295,27 @@ class UserRelationshipRealDatabaseTest {
         assertTrue(tx.transactional { syncRepository.findSince(userId = 1, cursor = 0, limit = 10).events }.isEmpty())
         assertEquals(1, tx.transactional { syncRepository.findSince(userId = 2, cursor = 0, limit = 10).events.size })
 
+        val queuedUserIdsBeforeDrain =
+            tx.transactional {
+                UserLocationErasureQueueTable
+                    .selectAll()
+                    .map { row -> row[UserLocationErasureQueueTable.userId] }
+            }
+        assertEquals(
+            listOf(1L),
+            queuedUserIdsBeforeDrain,
+            "user deletion must enqueue the deleted user ID into user_location_erasure_queue in O(1)",
+        )
+
+        val vehicleLocationRepository = VehicleLocationRepositoryI()
+        while (tx.transactional { vehicleLocationRepository.eraseNextQueuedUserLocationsBatch() } != null) {
+            // Drain chunked async location erasure.
+        }
+        assertEquals(
+            0L,
+            tx.transactional { UserLocationErasureQueueTable.selectAll().count() },
+        )
+
         val remainingLocationOwners =
             tx.transactional {
                 VehicleLocationsTable
@@ -304,9 +326,9 @@ class UserRelationshipRealDatabaseTest {
                     .toSet()
             }
         assertEquals(
-            setOf(null to null, 2L to null),
+            setOf(2L to null),
             remainingLocationOwners,
-            "unassigned telemetry must survive with the deleted vendor set to null; assigned telemetry cascades",
+            "async GDPR erasure must remove all deleted-user telemetry while retaining other users' rows",
         )
     }
 

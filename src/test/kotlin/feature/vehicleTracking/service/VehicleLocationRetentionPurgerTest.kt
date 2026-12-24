@@ -83,6 +83,7 @@ class VehicleLocationRetentionPurgerTest {
             private set
         var throwOnNextPurge: Throwable? = null
         var deletedCountToReturn = 0
+        val queuedErasureBatches = ArrayDeque<Int>()
 
         override suspend fun findLiveStateSnapshot(staleAfter: Duration): VehicleLocationStateSnapshot =
             error("not exercised by this test")
@@ -101,6 +102,9 @@ class VehicleLocationRetentionPurgerTest {
             purgeCutoffs += cutoff
             return deletedCountToReturn
         }
+
+        override suspend fun eraseNextQueuedUserLocationsBatch(batchLimit: Int): Int? =
+            if (queuedErasureBatches.isEmpty()) null else queuedErasureBatches.removeFirst()
     }
 
     private class FakeHistoryOutbox(
@@ -278,5 +282,30 @@ class VehicleLocationRetentionPurgerTest {
             val expectedPartitionCutoff = databaseTime.minus(PARTITION_RETENTION_PERIOD.toJavaDuration())
             assertEquals(null, ensureAnchors.first())
             assertEquals(expectedPartitionCutoff, dropCutoffs.first())
+        }
+
+    @Test
+    fun `drainUserErasureQueue drains all queued batches in separate transactions until empty`() =
+        runBlocking {
+            val repository = FakeVehicleLocationRepository()
+            repository.queuedErasureBatches.addAll(listOf(1_000, 250))
+            val outbox = FakeHistoryOutbox(Instant.EPOCH)
+            val tx = CountingTransactionalRunner()
+            val backgroundScope = ApplicationBackgroundScope()
+            val purger =
+                VehicleLocationRetentionPurger(
+                    repository = repository,
+                    outbox = outbox,
+                    tx = tx,
+                    backgroundScope = backgroundScope,
+                )
+
+            try {
+                assertEquals(1_250, purger.drainUserErasureQueue())
+                // Two non-null batches + one trailing null check = 3 transactions.
+                assertEquals(3, tx.callCount)
+            } finally {
+                backgroundScope.cancel()
+            }
         }
 }

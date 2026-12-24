@@ -4,7 +4,10 @@
 
 package com.mozgobolt.feature.vehicleTracking.data.repository
 
+import com.mozgobolt.core.database.DEFAULT_PURGE_BATCH_SIZE
 import com.mozgobolt.core.database.PostgresDatabaseClock
+import com.mozgobolt.core.database.deleteChunkedBatchByLongId
+import com.mozgobolt.core.database.drainChunkedDeletes
 import com.mozgobolt.core.observability.currentCorrelationId
 import com.mozgobolt.feature.vehicleAssignment.data.database.VehicleAssignmentsTable
 import com.mozgobolt.feature.vehicleTracking.data.database.VehicleLocationHistoryOutboxTable
@@ -13,6 +16,7 @@ import com.mozgobolt.feature.vehicleTracking.domain.VehicleLocationHistoryOutbox
 import com.mozgobolt.feature.vehicleTracking.domain.VehicleLocationHistoryOutboxRepository
 import com.mozgobolt.feature.vehicleTracking.domain.model.CellId
 import com.mozgobolt.feature.vehicleTracking.domain.model.VehicleLocationUpdate
+import org.jetbrains.exposed.v1.core.ResultRow
 import org.jetbrains.exposed.v1.core.SortOrder
 import org.jetbrains.exposed.v1.core.and
 import org.jetbrains.exposed.v1.core.eq
@@ -34,6 +38,7 @@ import java.time.Instant
 import java.util.UUID
 
 private const val OUTBOX_MUTATION_BATCH_SIZE = 500
+private const val MAX_OUTBOX_ROWS_PER_INSERT = 1_000
 
 class VehicleLocationHistoryOutboxRepositoryI : VehicleLocationHistoryOutboxRepository {
     override suspend fun currentDatabaseTime(): Instant = PostgresDatabaseClock.now()
@@ -43,27 +48,29 @@ class VehicleLocationHistoryOutboxRepositoryI : VehicleLocationHistoryOutboxRepo
 
         val databaseNow = currentDatabaseTime()
         val correlationId = currentCorrelationId()?.value
-        VehicleLocationHistoryOutboxTable.batchInsert(
-            data = updates,
-            ignore = true,
-            shouldReturnGeneratedValues = false,
-            useMultiRowValues = true,
-        ) { update ->
-            this[VehicleLocationHistoryOutboxTable.vehicleId] = update.vehicleId
-            this[VehicleLocationHistoryOutboxTable.vendorUserId] = update.vendorUserId
-            this[VehicleLocationHistoryOutboxTable.assignmentId] =
-                checkNotNull(update.assignmentId) { "Persisted telemetry must reference its assignment" }
-            this[VehicleLocationHistoryOutboxTable.latitude] = BigDecimal.valueOf(update.latitude)
-            this[VehicleLocationHistoryOutboxTable.longitude] = BigDecimal.valueOf(update.longitude)
-            this[VehicleLocationHistoryOutboxTable.recordedAt] = update.recordedAt
-            this[VehicleLocationHistoryOutboxTable.receivedAt] = update.receivedAt
-            this[VehicleLocationHistoryOutboxTable.locationSequence] = update.locationSequence
-            this[VehicleLocationHistoryOutboxTable.cellId] = update.cellId.value
-            this[VehicleLocationHistoryOutboxTable.idempotencyKey] = update.idempotencyKey.toString()
-            this[VehicleLocationHistoryOutboxTable.createdAt] = databaseNow
-            this[VehicleLocationHistoryOutboxTable.correlationId] = correlationId
-            this[VehicleLocationHistoryOutboxTable.attemptCount] = 0
-            this[VehicleLocationHistoryOutboxTable.nextAttemptAt] = databaseNow
+        updates.asSequence().chunked(MAX_OUTBOX_ROWS_PER_INSERT).forEach { batch ->
+            VehicleLocationHistoryOutboxTable.batchInsert(
+                data = batch,
+                ignore = true,
+                shouldReturnGeneratedValues = false,
+                useMultiRowValues = true,
+            ) { update ->
+                this[VehicleLocationHistoryOutboxTable.vehicleId] = update.vehicleId
+                this[VehicleLocationHistoryOutboxTable.vendorUserId] = update.vendorUserId
+                this[VehicleLocationHistoryOutboxTable.assignmentId] =
+                    checkNotNull(update.assignmentId) { "Persisted telemetry must reference its assignment" }
+                this[VehicleLocationHistoryOutboxTable.latitude] = BigDecimal.valueOf(update.latitude)
+                this[VehicleLocationHistoryOutboxTable.longitude] = BigDecimal.valueOf(update.longitude)
+                this[VehicleLocationHistoryOutboxTable.recordedAt] = update.recordedAt
+                this[VehicleLocationHistoryOutboxTable.receivedAt] = update.receivedAt
+                this[VehicleLocationHistoryOutboxTable.locationSequence] = update.locationSequence
+                this[VehicleLocationHistoryOutboxTable.cellId] = update.cellId.value
+                this[VehicleLocationHistoryOutboxTable.idempotencyKey] = update.idempotencyKey.toString()
+                this[VehicleLocationHistoryOutboxTable.createdAt] = databaseNow
+                this[VehicleLocationHistoryOutboxTable.correlationId] = correlationId
+                this[VehicleLocationHistoryOutboxTable.attemptCount] = 0
+                this[VehicleLocationHistoryOutboxTable.nextAttemptAt] = databaseNow
+            }
         }
     }
 
@@ -74,21 +81,8 @@ class VehicleLocationHistoryOutboxRepositoryI : VehicleLocationHistoryOutboxRepo
         require(limit > 0) { "History outbox claim limit must be positive" }
 
         return VehicleLocationHistoryOutboxTable
-            .select(
-                VehicleLocationHistoryOutboxTable.id,
-                VehicleLocationHistoryOutboxTable.vehicleId,
-                VehicleLocationHistoryOutboxTable.vendorUserId,
-                VehicleLocationHistoryOutboxTable.assignmentId,
-                VehicleLocationHistoryOutboxTable.latitude,
-                VehicleLocationHistoryOutboxTable.longitude,
-                VehicleLocationHistoryOutboxTable.recordedAt,
-                VehicleLocationHistoryOutboxTable.receivedAt,
-                VehicleLocationHistoryOutboxTable.locationSequence,
-                VehicleLocationHistoryOutboxTable.cellId,
-                VehicleLocationHistoryOutboxTable.idempotencyKey,
-                VehicleLocationHistoryOutboxTable.correlationId,
-                VehicleLocationHistoryOutboxTable.attemptCount,
-            ).where {
+            .select(OUTBOX_CLAIM_COLUMNS)
+            .where {
                 (VehicleLocationHistoryOutboxTable.nextAttemptAt lessEq now) and
                     VehicleLocationHistoryOutboxTable.failedAt.isNull()
             }.orderBy(
@@ -100,27 +94,51 @@ class VehicleLocationHistoryOutboxRepositoryI : VehicleLocationHistoryOutboxRepo
                     mode = ForUpdateOption.PostgreSQL.MODE.SKIP_LOCKED,
                     VehicleLocationHistoryOutboxTable,
                 ),
-            ).map { row ->
-                VehicleLocationHistoryOutboxPoint(
-                    id = row[VehicleLocationHistoryOutboxTable.id].value,
-                    update =
-                        VehicleLocationUpdate(
-                            vehicleId = row[VehicleLocationHistoryOutboxTable.vehicleId],
-                            vendorUserId = row[VehicleLocationHistoryOutboxTable.vendorUserId],
-                            latitude = row[VehicleLocationHistoryOutboxTable.latitude].toDouble(),
-                            longitude = row[VehicleLocationHistoryOutboxTable.longitude].toDouble(),
-                            recordedAt = row[VehicleLocationHistoryOutboxTable.recordedAt],
-                            cellId = CellId(row[VehicleLocationHistoryOutboxTable.cellId]),
-                            assignmentId = row[VehicleLocationHistoryOutboxTable.assignmentId],
-                            idempotencyKey = UUID.fromString(row[VehicleLocationHistoryOutboxTable.idempotencyKey]),
-                            locationSequence = row[VehicleLocationHistoryOutboxTable.locationSequence],
-                            receivedAt = row[VehicleLocationHistoryOutboxTable.receivedAt],
-                        ),
-                    attemptCount = row[VehicleLocationHistoryOutboxTable.attemptCount],
-                    correlationId = row[VehicleLocationHistoryOutboxTable.correlationId],
-                )
-            }
+            ).map { row -> row.toOutboxPoint() }
     }
+
+    override suspend fun claimByIds(
+        ids: Collection<Long>,
+        now: Instant,
+    ): List<VehicleLocationHistoryOutboxPoint> {
+        val distinctIds = ids.distinct()
+        if (distinctIds.isEmpty()) return emptyList()
+        return distinctIds.chunked(OUTBOX_MUTATION_BATCH_SIZE).flatMap { idBatch ->
+            VehicleLocationHistoryOutboxTable
+                .select(OUTBOX_CLAIM_COLUMNS)
+                .where {
+                    (VehicleLocationHistoryOutboxTable.id inList idBatch) and
+                        (VehicleLocationHistoryOutboxTable.nextAttemptAt lessEq now) and
+                        VehicleLocationHistoryOutboxTable.failedAt.isNull()
+                }.orderBy(VehicleLocationHistoryOutboxTable.id to SortOrder.ASC)
+                .forUpdate(
+                    ForUpdateOption.PostgreSQL.ForUpdate(
+                        mode = ForUpdateOption.PostgreSQL.MODE.SKIP_LOCKED,
+                        VehicleLocationHistoryOutboxTable,
+                    ),
+                ).map { row -> row.toOutboxPoint() }
+        }
+    }
+
+    private fun ResultRow.toOutboxPoint(): VehicleLocationHistoryOutboxPoint =
+        VehicleLocationHistoryOutboxPoint(
+            id = this[VehicleLocationHistoryOutboxTable.id].value,
+            update =
+                VehicleLocationUpdate(
+                    vehicleId = this[VehicleLocationHistoryOutboxTable.vehicleId],
+                    vendorUserId = this[VehicleLocationHistoryOutboxTable.vendorUserId],
+                    latitude = this[VehicleLocationHistoryOutboxTable.latitude].toDouble(),
+                    longitude = this[VehicleLocationHistoryOutboxTable.longitude].toDouble(),
+                    recordedAt = this[VehicleLocationHistoryOutboxTable.recordedAt],
+                    cellId = CellId(this[VehicleLocationHistoryOutboxTable.cellId]),
+                    assignmentId = this[VehicleLocationHistoryOutboxTable.assignmentId],
+                    idempotencyKey = UUID.fromString(this[VehicleLocationHistoryOutboxTable.idempotencyKey]),
+                    locationSequence = this[VehicleLocationHistoryOutboxTable.locationSequence],
+                    receivedAt = this[VehicleLocationHistoryOutboxTable.receivedAt],
+                ),
+            attemptCount = this[VehicleLocationHistoryOutboxTable.attemptCount],
+            correlationId = this[VehicleLocationHistoryOutboxTable.correlationId],
+        )
 
     override suspend fun deleteProcessed(ids: Collection<Long>): Int =
         ids.chunked(OUTBOX_MUTATION_BATCH_SIZE).sumOf { idBatch ->
@@ -163,7 +181,10 @@ class VehicleLocationHistoryOutboxRepositoryI : VehicleLocationHistoryOutboxRepo
             it[VehicleLocationHistoryOutboxTable.lastFailureType] = failureType
         } == 1
 
-    override suspend fun purgeOlderThan(cutoff: Instant): Int {
+    override suspend fun purgeOlderThanBatch(
+        cutoff: Instant,
+        limit: Int,
+    ): Int {
         val staleAssignments =
             VehicleAssignmentsTable
                 .select(VehicleAssignmentsTable.id)
@@ -172,10 +193,15 @@ class VehicleLocationHistoryOutboxRepositoryI : VehicleLocationHistoryOutboxRepo
                         (VehicleAssignmentsTable.endedAt less cutoff)
                 }
 
-        return VehicleLocationHistoryOutboxTable.deleteWhere {
+        return deleteChunkedBatchByLongId(table = VehicleLocationHistoryOutboxTable, batchLimit = limit) {
             VehicleLocationHistoryOutboxTable.assignmentId inSubQuery staleAssignments
         }
     }
+
+    override suspend fun purgeOlderThan(cutoff: Instant): Int =
+        drainChunkedDeletes(DEFAULT_PURGE_BATCH_SIZE) {
+            purgeOlderThanBatch(cutoff = cutoff, limit = DEFAULT_PURGE_BATCH_SIZE)
+        }
 
     override suspend fun findOldestPendingTimestamps(): PendingOutboxTimestamps? {
         val oldestCreatedAt = VehicleLocationHistoryOutboxTable.createdAt.min()
@@ -204,5 +230,24 @@ class VehicleLocationHistoryOutboxRepositoryI : VehicleLocationHistoryOutboxRepo
             .select(VehicleLocationHistoryOutboxTable.idempotencyKey)
             .where { VehicleLocationHistoryOutboxTable.idempotencyKey inList keyStrings }
             .mapTo(HashSet()) { row -> UUID.fromString(row[VehicleLocationHistoryOutboxTable.idempotencyKey]) }
+    }
+
+    private companion object {
+        val OUTBOX_CLAIM_COLUMNS =
+            listOf(
+                VehicleLocationHistoryOutboxTable.id,
+                VehicleLocationHistoryOutboxTable.vehicleId,
+                VehicleLocationHistoryOutboxTable.vendorUserId,
+                VehicleLocationHistoryOutboxTable.assignmentId,
+                VehicleLocationHistoryOutboxTable.latitude,
+                VehicleLocationHistoryOutboxTable.longitude,
+                VehicleLocationHistoryOutboxTable.recordedAt,
+                VehicleLocationHistoryOutboxTable.receivedAt,
+                VehicleLocationHistoryOutboxTable.locationSequence,
+                VehicleLocationHistoryOutboxTable.cellId,
+                VehicleLocationHistoryOutboxTable.idempotencyKey,
+                VehicleLocationHistoryOutboxTable.correlationId,
+                VehicleLocationHistoryOutboxTable.attemptCount,
+            )
     }
 }

@@ -4,15 +4,18 @@
 
 package com.mozgobolt.feature.vehiclePing.data.repository
 
+import com.mozgobolt.core.database.ChunkedCtidPurgeTable
+import com.mozgobolt.core.database.DEFAULT_PURGE_BATCH_SIZE
+import com.mozgobolt.core.database.InstantTimestamptzColumnType
 import com.mozgobolt.core.database.PostgresDatabaseClock
+import com.mozgobolt.core.database.deleteChunkedBatchByCtid
+import com.mozgobolt.core.database.drainChunkedDeletes
 import com.mozgobolt.feature.vehiclePing.data.database.VehiclePingsTable
 import com.mozgobolt.feature.vehiclePing.data.mapper.toVehiclePing
 import com.mozgobolt.feature.vehiclePing.domain.VehiclePingRepository
 import com.mozgobolt.feature.vehiclePing.domain.model.VehiclePing
 import org.jetbrains.exposed.v1.core.and
 import org.jetbrains.exposed.v1.core.eq
-import org.jetbrains.exposed.v1.core.less
-import org.jetbrains.exposed.v1.jdbc.deleteWhere
 import org.jetbrains.exposed.v1.jdbc.select
 import org.jetbrains.exposed.v1.jdbc.selectAll
 import org.jetbrains.exposed.v1.jdbc.upsert
@@ -59,6 +62,19 @@ class VehiclePingRepositoryI : VehiclePingRepository {
             .toVehiclePing()
     }
 
+    override suspend fun purgeOlderThanBatch(
+        cutoff: Instant,
+        limit: Int,
+    ): Int =
+        deleteChunkedBatchByCtid(
+            table = ChunkedCtidPurgeTable.VEHICLE_PINGS,
+            wherePredicateSql = "sent_at < ?",
+            args = listOf(InstantTimestamptzColumnType() to cutoff),
+            batchLimit = limit,
+        )
+
     override suspend fun purgeOlderThan(cutoff: Instant): Int =
-        VehiclePingsTable.deleteWhere { VehiclePingsTable.sentAt less cutoff }
+        drainChunkedDeletes(DEFAULT_PURGE_BATCH_SIZE) {
+            purgeOlderThanBatch(cutoff = cutoff, limit = DEFAULT_PURGE_BATCH_SIZE)
+        }
 }

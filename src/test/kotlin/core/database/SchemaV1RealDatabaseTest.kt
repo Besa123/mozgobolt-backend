@@ -260,7 +260,53 @@ class SchemaV1RealDatabaseTest {
             assertSqlState(duplicateCaseEmailFailure, "23505")
 
             assertCompanyFavoritesCompositePk(tx)
+            assertEnumCheckConstraints(tx)
         }
+    }
+
+    private suspend fun assertEnumCheckConstraints(tx: TransactionalRunner) {
+        val companyId =
+            tx.transactional {
+                CompanyRepositoryI().create(name = "Enum Check Co", inviteCode = "ENUM0001").id
+            }
+        val badMembershipRoleFailure =
+            assertFails {
+                tx.transactional {
+                    execStatement(
+                        """
+                        INSERT INTO company_memberships (company_id, user_id, joined_at, "role")
+                        VALUES ($companyId, 1, now(), 'OWNER')
+                        """.trimIndent(),
+                    )
+                }
+            }
+        assertSqlState(badMembershipRoleFailure, "23514")
+
+        val badSyncEntityFailure =
+            assertFails {
+                tx.transactional {
+                    execStatement(
+                        """
+                        INSERT INTO sync_events (user_id, entity_id, occurred_at, entity_type, operation)
+                        VALUES (1, 1, now(), 'UNKNOWN_ENTITY', 'UPSERT')
+                        """.trimIndent(),
+                    )
+                }
+            }
+        assertSqlState(badSyncEntityFailure, "23514")
+
+        val badSyncOpFailure =
+            assertFails {
+                tx.transactional {
+                    execStatement(
+                        """
+                        INSERT INTO sync_events (user_id, entity_id, occurred_at, entity_type, operation)
+                        VALUES (1, 1, now(), 'COMPANY', 'ARCHIVE')
+                        """.trimIndent(),
+                    )
+                }
+            }
+        assertSqlState(badSyncOpFailure, "23514")
     }
 
     @Test
@@ -733,6 +779,7 @@ class SchemaV1RealDatabaseTest {
         listOf(
             "vehicle_locations_vehicle_id_idx",
             "vehicle_locations_vendor_user_id_idx",
+            "vehicle_locations_unassigned_recorded_at_idx",
             "vehicle_location_history_outbox_vehicle_id_idx",
             "vehicle_location_history_outbox_vendor_user_id_idx",
             "sync_hint_outbox_user_id_idx",
@@ -743,6 +790,7 @@ class SchemaV1RealDatabaseTest {
             "company_memberships_user_id_joined_at_id",
             "user_saved_locations_user_id_id",
             "vehicles_company_id_active_id_idx",
+            "sync_events_occurred_at_idx",
         ).forEach { expectedIndex ->
             assertTrue(expectedIndex in indexNames, "Missing expected index $expectedIndex")
         }

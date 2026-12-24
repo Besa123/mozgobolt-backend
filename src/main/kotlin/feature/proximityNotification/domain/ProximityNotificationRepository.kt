@@ -107,6 +107,12 @@ interface ProximityNotificationRepository {
         buyerUserId: Long,
         companyId: Long,
     ): Int
+
+    /** Deletes up to [limit] stale notification state rows older than [cutoff]. */
+    suspend fun purgeOlderThan(
+        cutoff: Instant,
+        limit: Int = 1_000,
+    ): Int = 0
 }
 
 /** A sequence-fence token scoped to one caller-owned transaction. */

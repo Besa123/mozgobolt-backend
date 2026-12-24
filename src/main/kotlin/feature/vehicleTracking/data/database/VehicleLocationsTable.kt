@@ -5,7 +5,6 @@
 package com.mozgobolt.feature.vehicleTracking.data.database
 
 import com.mozgobolt.core.database.timestamptz
-import com.mozgobolt.feature.user.data.database.UsersTable
 import com.mozgobolt.feature.vehicle.data.database.VehiclesTable
 import com.mozgobolt.feature.vehicleAssignment.data.database.VehicleAssignmentsTable
 import com.mozgobolt.feature.vehicleTracking.domain.model.GeoBounds
@@ -29,14 +28,8 @@ data object VehicleLocationsTable : LongIdTable("vehicle_locations") {
             onUpdate = ReferenceOption.RESTRICT,
         )
 
-    // The V1 user-delete trigger removes assigned rows and nulls only unassigned history.
-    val vendorUserId =
-        long("vendor_user_id")
-            .references(
-                UsersTable.id,
-                onDelete = ReferenceOption.NO_ACTION,
-                onUpdate = ReferenceOption.RESTRICT,
-            ).nullable()
+    // Intentionally carries no FK to users so user deletion enqueues O(1) async erasure.
+    val vendorUserId = long("vendor_user_id").nullable()
 
     // Which driving session this point was recorded during — backs VehicleLocationRepositoryI's
     // retention purge, which scopes its 30-day cutoff to a session's ended_at, not each row's own
@@ -82,6 +75,7 @@ data object VehicleLocationsTable : LongIdTable("vehicle_locations") {
             onDelete = ReferenceOption.CASCADE,
             onUpdate = ReferenceOption.RESTRICT,
         )
+        index("vehicle_locations_vendor_user_id_idx", false, vendorUserId)
         index(
             "vehicle_locations_assignment_recorded_at_idx",
             false,
@@ -96,6 +90,12 @@ data object VehicleLocationsTable : LongIdTable("vehicle_locations") {
             receivedAt,
             locationSequence,
             filterCondition = { assignmentId.isNotNull() },
+        )
+        index(
+            "vehicle_locations_unassigned_recorded_at_idx",
+            false,
+            recordedAt,
+            filterCondition = { assignmentId.isNull() },
         )
         uniqueIndex(
             assignmentId,

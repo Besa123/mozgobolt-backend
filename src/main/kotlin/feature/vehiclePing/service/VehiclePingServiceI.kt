@@ -5,6 +5,7 @@
 package com.mozgobolt.feature.vehiclePing.service
 
 import com.mozgobolt.core.database.TransactionalRunner
+import com.mozgobolt.core.database.setSystemRlsScopeInCurrentTransaction
 import com.mozgobolt.core.domain.AppResult
 import com.mozgobolt.core.domain.push.PUSH_DATA_KEY_LATITUDE
 import com.mozgobolt.core.domain.push.PUSH_DATA_KEY_LONGITUDE
@@ -68,6 +69,7 @@ class VehiclePingServiceI(
 
         val result: AppResult<VehiclePingOutcome, PingError> =
             tx.transactional {
+                setSystemRlsScopeInCurrentTransaction()
                 // This stable parent-row lock serializes cooldown checks even before a ping row
                 // exists, and shares the vehicle lock used by assignment/archive mutations.
                 val vehicle =

@@ -7,6 +7,7 @@ package com.mozgobolt.feature.proximityNotification.service
 import com.mozgobolt.core.database.TransactionOutcome
 import com.mozgobolt.core.database.TransactionSavepointFailure
 import com.mozgobolt.core.database.TransactionalRunner
+import com.mozgobolt.core.database.setTenantCompanyIdInCurrentTransaction
 import com.mozgobolt.core.domain.push.PUSH_DATA_KEY_COMPANY_ID
 import com.mozgobolt.core.domain.push.PUSH_DATA_KEY_SAVED_LOCATION_ID
 import com.mozgobolt.core.domain.push.PUSH_DATA_KEY_TYPE
@@ -52,9 +53,10 @@ internal val PROXIMITY_NOTIFICATION_COOLDOWN = 30.minutes
  * company, and pushes "it's nearby" to anyone whose watched area the vehicle just entered.
  *
  * Candidate narrowing (see [evaluateBatch]) runs one indexed join query per batch, before any
- * distance math. Each state chunk then revalidates candidate IDs while holding the company row
- * lock shared with favorite mutations, so an unfavorite cannot recreate cleared proximity state.
- * A buyer who never favorited this company, or has no saved locations, is never even considered —
+ * distance math. Each state chunk then revalidates candidate IDs while holding `FOR KEY SHARE`
+ * locks on the matched `company_favorites` rows (never locking `companies`), so an unfavorite
+ * serializes and cannot recreate cleared proximity state. A buyer who never favorited this
+ * company, or has no saved locations, is never even considered —
  * this is deliberately not an H3-covering-cell index over saved locations, which would be solving
  * for a scale (many thousands of saved locations) this app doesn't have yet.
  *
@@ -98,7 +100,10 @@ class ProximityAlertServiceI(
         runSuspendCatching {
             val candidates =
                 measureProximityPhase(metrics::recordProximityCandidateLookup) {
-                    tx.transactional { candidateRepository.findSavedLocationsForCompany(batch.companyId) }
+                    tx.transactional {
+                        setTenantCompanyIdInCurrentTransaction(batch.companyId)
+                        candidateRepository.findSavedLocationsForCompany(batch.companyId)
+                    }
                 }
             if (candidates.isEmpty()) return@runSuspendCatching
             if (batch.points.isEmpty()) return@runSuspendCatching
@@ -164,6 +169,7 @@ class ProximityAlertServiceI(
         batch: ProximityAlertBatch,
         pointChunk: List<PointCandidatePartitions>,
     ): TransactionOutcome<PointChunkResult> {
+        setTenantCompanyIdInCurrentTransaction(batch.companyId)
         val candidateIds =
             pointChunk
                 .asSequence()

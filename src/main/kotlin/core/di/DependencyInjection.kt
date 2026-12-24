@@ -33,6 +33,7 @@ import com.mozgobolt.core.data.validator.StandardEmailValidator
 import com.mozgobolt.core.data.validator.StandardPasswordValidator
 import com.mozgobolt.core.database.DatabaseFactory.createDatabase
 import com.mozgobolt.core.database.DatabaseFactory.createHikariDataSource
+import com.mozgobolt.core.database.DatabaseFactory.createMaintenanceDataSource
 import com.mozgobolt.core.database.ExposedTransactionalRunner
 import com.mozgobolt.core.database.TransactionalRunner
 import com.mozgobolt.core.database.toSessionTimeouts
@@ -72,6 +73,7 @@ import com.mozgobolt.feature.vehicle.di.configureVehicleDependencyInjection
 import com.mozgobolt.feature.vehicleAssignment.di.configureVehicleAssignmentDependencyInjection
 import com.mozgobolt.feature.vehiclePing.di.configureVehiclePingDependencyInjection
 import com.mozgobolt.feature.vehicleTracking.di.configureVehicleTrackingDependencyInjection
+import com.zaxxer.hikari.HikariDataSource
 import io.github.oshai.kotlinlogging.KotlinLogging
 import io.ktor.server.application.Application
 import io.ktor.server.application.ApplicationStopped
@@ -98,6 +100,10 @@ private val BACKGROUND_SHUTDOWN_TIMEOUT = 4.seconds
 private val logger = KotlinLogging.logger {}
 internal val MESSAGE_RELAY_ATTRIBUTE = AttributeKey<MessageRelay>("message-relay")
 
+internal data class MaintenanceDataSource(
+    val dataSource: HikariDataSource,
+)
+
 fun Application.configureDependencyInjection() {
     val appConfig: AppConfig = property("app")
     val runtimeEnvironment = environment.config.propertyOrNull("ktor.environment")?.getString() ?: "local"
@@ -107,14 +113,48 @@ fun Application.configureDependencyInjection() {
     val prometheusMetrics = PrometheusMetrics(appConfig.metrics.enabled)
     val resiliencePolicies = ExternalServiceResiliencePolicies.create()
     val createdDatabase = AtomicReference<Database?>()
+    val createdMaintenanceDataSource = AtomicReference<HikariDataSource?>()
 
     // Register before Ktor DI so workers stop and history flushes before DI closes owned resources.
-    configureApplicationShutdown(backgroundScope, createdDatabase)
+    configureApplicationShutdown(backgroundScope, createdDatabase, createdMaintenanceDataSource)
 
     configureExternalServiceDependencyInjection(appConfig, runtimeEnvironment, resiliencePolicies)
-    configureDatabaseDependencies(appConfig, runtimeDispatchers.database, createdDatabase)
+    configureDatabaseDependencies(
+        appConfig = appConfig,
+        databaseDispatcher = runtimeDispatchers.database,
+        createdDatabase = createdDatabase,
+        createdMaintenanceDataSource = createdMaintenanceDataSource,
+    )
     configureSecurityDependencies(appConfig, runtimeEnvironment, runtimeDispatchers)
+    configureSecurityAuditDependencyInjection(appConfig)
+    configureCorePlatformDependencies(
+        appConfig = appConfig,
+        backgroundScope = backgroundScope,
+        prometheusMetrics = prometheusMetrics,
+        resiliencePolicies = resiliencePolicies,
+        runtimeDispatchers = runtimeDispatchers,
+    )
 
+    configureAuthDependencyInjection()
+    configureSyncDependencyInjection()
+    configureCompanyDependencyInjection()
+    configureCompanyFavoriteDependencyInjection()
+    configureSavedLocationDependencyInjection()
+    configureVehicleDependencyInjection()
+    configureVehicleAssignmentDependencyInjection()
+    configureDeviceInstallationDependencyInjection()
+    configureProximityNotificationDependencyInjection()
+    configureVehicleTrackingDependencyInjection()
+    configureVehiclePingDependencyInjection()
+}
+
+private fun Application.configureCorePlatformDependencies(
+    appConfig: AppConfig,
+    backgroundScope: ApplicationBackgroundScope,
+    prometheusMetrics: PrometheusMetrics,
+    resiliencePolicies: ExternalServiceResiliencePolicies,
+    runtimeDispatchers: RuntimeExecutionDispatchers,
+) {
     dependencies {
         provide<AppConfig> { appConfig }
         provide<ApplicationBackgroundScope> { backgroundScope }
@@ -132,9 +172,7 @@ fun Application.configureDependencyInjection() {
                 databaseDispatcher = runtimeDispatchers.database,
             )
         }
-
         provide<ImageSanitizer> { JavaImageSanitizer(appConfig.media, runtimeDispatchers.imageProcessing) }
-
         provide<MessageRelay> {
             appConfig.redis.url
                 .takeIf { it.isNotBlank() }
@@ -142,18 +180,6 @@ fun Application.configureDependencyInjection() {
                 ?: NoOpMessageRelay()
         }
     }
-
-    configureAuthDependencyInjection()
-    configureSyncDependencyInjection()
-    configureCompanyDependencyInjection()
-    configureCompanyFavoriteDependencyInjection()
-    configureSavedLocationDependencyInjection()
-    configureVehicleDependencyInjection()
-    configureVehicleAssignmentDependencyInjection()
-    configureDeviceInstallationDependencyInjection()
-    configureProximityNotificationDependencyInjection()
-    configureVehicleTrackingDependencyInjection()
-    configureVehiclePingDependencyInjection()
 }
 
 private fun Application.configureSecurityDependencies(
@@ -184,6 +210,7 @@ private fun Application.configureSecurityDependencies(
                 database = resolve(),
                 fingerprintSecret = fingerprintSecret,
                 transactionDispatcher = runtimeDispatchers.database,
+                sessionTimeouts = appConfig.database.toSessionTimeouts(),
             )
         }
         provide<IdempotencyRetentionPurger> {
@@ -216,12 +243,18 @@ private fun Application.configureDatabaseDependencies(
     appConfig: AppConfig,
     databaseDispatcher: kotlinx.coroutines.CoroutineDispatcher,
     createdDatabase: AtomicReference<Database?>,
+    createdMaintenanceDataSource: AtomicReference<HikariDataSource?>,
 ) {
     dependencies {
         provide<DataSource> {
             createHikariDataSource(
                 config = appConfig.database,
                 poolSize = appConfig.runtimeCapacity.databasePoolSize,
+            )
+        }
+        provide<MaintenanceDataSource> {
+            MaintenanceDataSource(
+                createMaintenanceDataSource(appConfig.database).also(createdMaintenanceDataSource::set),
             )
         }
 
@@ -247,6 +280,7 @@ private fun Application.configureDatabaseDependencies(
 private fun Application.configureApplicationShutdown(
     backgroundScope: ApplicationBackgroundScope,
     createdDatabase: AtomicReference<Database?>,
+    createdMaintenanceDataSource: AtomicReference<HikariDataSource?>,
 ) {
     monitor.subscribe(ApplicationStopping) {
         attributes.getOrNull(APP_LIFECYCLE_ATTRIBUTE)?.markDraining()
@@ -257,19 +291,9 @@ private fun Application.configureApplicationShutdown(
     }
     monitor.subscribe(ApplicationStopped) {
         createdDatabase.getAndSet(null)?.let(TransactionManager::closeAndUnregister)
+        createdMaintenanceDataSource.getAndSet(null)?.close()
     }
 }
-
-private fun createPasswordBreachChecker(
-    appConfig: AppConfig,
-    resiliencePolicies: ExternalServiceResiliencePolicies,
-): PasswordBreachChecker =
-    if (appConfig.security.shouldCheckPasswordBreach) {
-        HibpPasswordBreachCheckerI(resilience = resiliencePolicies.passwordBreach)
-    } else {
-        logger.warn { "Password breach checking is disabled by configuration" }
-        PasswordBreachChecker { AppResult.Success(false) }
-    }
 
 private fun Application.configureExternalServiceDependencyInjection(
     appConfig: AppConfig,
@@ -288,7 +312,12 @@ private fun DependencyRegistry.registerEmailAndBreachDependencies(
     resiliencePolicies: ExternalServiceResiliencePolicies,
 ) {
     provide<PasswordBreachChecker> {
-        createPasswordBreachChecker(appConfig, resiliencePolicies)
+        if (appConfig.security.shouldCheckPasswordBreach) {
+            HibpPasswordBreachCheckerI(resilience = resiliencePolicies.passwordBreach)
+        } else {
+            logger.warn { "Password breach checking is disabled by configuration" }
+            PasswordBreachChecker { AppResult.Success(false) }
+        }
     }
 
     provide<EmailService> {

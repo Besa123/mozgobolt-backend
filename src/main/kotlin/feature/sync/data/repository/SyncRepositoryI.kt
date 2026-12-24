@@ -18,15 +18,22 @@ import org.jetbrains.exposed.v1.core.VarCharColumnType
 import org.jetbrains.exposed.v1.core.and
 import org.jetbrains.exposed.v1.core.eq
 import org.jetbrains.exposed.v1.core.greater
+import org.jetbrains.exposed.v1.core.inSubQuery
+import org.jetbrains.exposed.v1.core.less
 import org.jetbrains.exposed.v1.core.statements.StatementType
+import org.jetbrains.exposed.v1.jdbc.deleteWhere
 import org.jetbrains.exposed.v1.jdbc.insert
+import org.jetbrains.exposed.v1.jdbc.select
 import org.jetbrains.exposed.v1.jdbc.selectAll
 import org.jetbrains.exposed.v1.jdbc.transactions.TransactionManager
+import java.time.Instant
 
 const val SYNC_NOTIFY_CHANNEL = "sync_events"
 internal const val SYNC_USER_LOCK_NAMESPACE = 0x4D5A4254L
 
 class SyncRepositoryI : SyncRepository {
+    override suspend fun currentDatabaseTime(): Instant = PostgresDatabaseClock.now()
+
     @Suppress("CommandInjection", "SqlInjection")
     override suspend fun record(
         userId: Long,
@@ -102,5 +109,18 @@ class SyncRepositoryI : SyncRepository {
         val nextCursor = pageEvents.lastOrNull()?.id ?: cursor
 
         return SyncPage(events = pageEvents, nextCursor = nextCursor, hasMore = hasMore)
+    }
+
+    override suspend fun purgeOlderThan(
+        cutoff: Instant,
+        limit: Int,
+    ): Int {
+        require(limit > 0) { "Sync purge limit must be positive, got $limit" }
+        val batchIds =
+            SyncEventsTable
+                .select(SyncEventsTable.id)
+                .where { SyncEventsTable.occurredAt less cutoff }
+                .limit(limit)
+        return SyncEventsTable.deleteWhere { SyncEventsTable.id inSubQuery batchIds }
     }
 }

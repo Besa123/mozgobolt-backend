@@ -16,6 +16,7 @@ import org.jetbrains.exposed.v1.core.JoinType
 import org.jetbrains.exposed.v1.core.and
 import org.jetbrains.exposed.v1.core.eq
 import org.jetbrains.exposed.v1.core.plus
+import org.jetbrains.exposed.v1.core.vendors.ForUpdateOption
 import org.jetbrains.exposed.v1.jdbc.deleteWhere
 import org.jetbrains.exposed.v1.jdbc.select
 import org.jetbrains.exposed.v1.jdbc.selectAll
@@ -75,7 +76,15 @@ class CompanyRepositoryI : CompanyRepository {
         CompaniesTable
             .selectAll()
             .where { CompaniesTable.id eq companyId }
-            .forUpdate()
+            .forUpdate(ForUpdateOption.PostgreSQL.ForNoKeyUpdate())
+            .singleOrNull()
+            ?.toCompany()
+
+    override suspend fun findByIdForDelete(companyId: Long): Company? =
+        CompaniesTable
+            .selectAll()
+            .where { CompaniesTable.id eq companyId }
+            .forUpdate(ForUpdateOption.PostgreSQL.ForUpdate())
             .singleOrNull()
             ?.toCompany()
 

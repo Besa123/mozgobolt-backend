@@ -4,6 +4,7 @@
 
 package com.mozgobolt.feature.vehicleTracking.data.repository
 
+import kotlinx.coroutines.runBlocking
 import java.lang.reflect.Proxy
 import java.sql.Connection
 import java.sql.PreparedStatement
@@ -19,60 +20,64 @@ import kotlin.test.assertSame
 
 class VehicleLocationPartitionMaintenanceTest {
     @Test
-    fun `dropExpiredPartitions preserves primary failure when restoreAutoCommit also fails`() {
-        val primaryFailure = SQLException("partition query failed")
-        val restoreFailure = SQLException("connection is dead")
-        val dataSource =
-            failingRestoreDataSource(
-                primaryFailure = primaryFailure,
-                restoreFailure = restoreFailure,
-            )
-
-        val actual =
-            assertFailsWith<SQLException> {
-                VehicleLocationPartitionMaintenance.dropExpiredPartitions(
-                    dataSource = dataSource,
-                    retentionCutoff = Instant.parse("2026-01-01T00:00:00Z"),
+    fun `dropExpiredPartitions preserves primary failure when restoreAutoCommit also fails`() =
+        runBlocking {
+            val primaryFailure = SQLException("partition query failed")
+            val restoreFailure = SQLException("connection is dead")
+            val dataSource =
+                failingRestoreDataSource(
+                    primaryFailure = primaryFailure,
+                    restoreFailure = restoreFailure,
                 )
-            }
 
-        assertSame(primaryFailure, actual)
-        assertEquals(listOf(restoreFailure), actual.suppressed.toList())
-    }
+            val actual =
+                assertFailsWith<SQLException> {
+                    VehicleLocationPartitionMaintenance.dropExpiredPartitions(
+                        dataSource = dataSource,
+                        retentionCutoff = Instant.parse("2026-01-01T00:00:00Z"),
+                    )
+                }
+
+            assertSame(primaryFailure, actual)
+            assertEquals(listOf(restoreFailure), actual.suppressed.toList())
+        }
 
     @Test
-    fun `dropExpiredPartitions issues FINALIZE for detach_pending partitions and CONCURRENTLY otherwise`() {
-        val executedDdl = mutableListOf<String>()
-        val dataSource =
-            recordingDataSource(
-                rows =
-                    listOf(
-                        "vehicle_locations_p_20250106" to true,
-                        "vehicle_locations_p_20250113" to false,
-                    ),
-                executedDdl = executedDdl,
-            )
+    fun `dropExpiredPartitions issues FINALIZE for detach_pending partitions and CONCURRENTLY otherwise`() =
+        runBlocking {
+            val executedDdl = mutableListOf<String>()
+            val dataSource =
+                recordingDataSource(
+                    rows =
+                        listOf(
+                            "vehicle_locations_p_20250106" to true,
+                            "vehicle_locations_p_20250113" to false,
+                        ),
+                    executedDdl = executedDdl,
+                )
 
-        val dropped =
-            VehicleLocationPartitionMaintenance.dropExpiredPartitions(
-                dataSource = dataSource,
-                retentionCutoff = Instant.parse("2026-02-01T00:00:00Z"),
-            )
+            val dropped =
+                VehicleLocationPartitionMaintenance.dropExpiredPartitions(
+                    dataSource = dataSource,
+                    retentionCutoff = Instant.parse("2026-02-01T00:00:00Z"),
+                )
 
-        assertEquals(
-            listOf("vehicle_locations_p_20250106", "vehicle_locations_p_20250113"),
-            dropped,
-        )
-        assertEquals(
-            listOf(
-                "ALTER TABLE vehicle_locations DETACH PARTITION vehicle_locations_p_20250106 FINALIZE",
-                "DROP TABLE IF EXISTS vehicle_locations_p_20250106",
-                "ALTER TABLE vehicle_locations DETACH PARTITION vehicle_locations_p_20250113 CONCURRENTLY",
-                "DROP TABLE IF EXISTS vehicle_locations_p_20250113",
-            ),
-            executedDdl,
-        )
-    }
+            assertEquals(
+                listOf("vehicle_locations_p_20250106", "vehicle_locations_p_20250113"),
+                dropped,
+            )
+            assertEquals(
+                listOf(
+                    "SET lock_timeout = '5s'; SET statement_timeout = '60s'",
+                    "ALTER TABLE vehicle_locations DETACH PARTITION vehicle_locations_p_20250106 FINALIZE",
+                    "DROP TABLE IF EXISTS vehicle_locations_p_20250106",
+                    "ALTER TABLE vehicle_locations DETACH PARTITION vehicle_locations_p_20250113 CONCURRENTLY",
+                    "DROP TABLE IF EXISTS vehicle_locations_p_20250113",
+                    "RESET lock_timeout; RESET statement_timeout",
+                ),
+                executedDdl,
+            )
+        }
 
     private fun failingRestoreDataSource(
         primaryFailure: SQLException,
@@ -122,6 +127,7 @@ class VehicleLocationPartitionMaintenanceTest {
             when (methodName) {
                 "getAutoCommit", "isClosed" -> false
                 "setAutoCommit" -> if (args?.firstOrNull() == false) throw restoreFailure else Unit
+                "createStatement" -> recordingStatement(mutableListOf())
                 "prepareStatement" -> preparedStatement
                 "close" -> Unit
                 else -> error("Unexpected Connection call: $methodName")

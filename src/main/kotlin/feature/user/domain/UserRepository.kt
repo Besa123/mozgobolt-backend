@@ -24,14 +24,27 @@ interface UserRepository {
     /** Reads and locks the account row by email for a related mutation in the same transaction. */
     suspend fun findUserByEmailForUpdate(email: String): User?
 
-    /** Reads and locks the current account row for a related mutation in the same transaction. */
+    /** Reads and locks the current account row (`FOR NO KEY UPDATE`) for a non-delete mutation. */
     suspend fun findUserByIdForUpdate(userId: Long): User?
+
+    /** Reads and locks the current account row (`FOR UPDATE`) for account deletion. */
+    suspend fun findUserByIdForDelete(userId: Long): User? = findUserByIdForUpdate(userId)
 
     /** Returns the authoritative database time; call within the transaction that evaluates time-sensitive state. */
     suspend fun currentDatabaseTime(): Instant
 
     /** Deletes the account and returns whether a row was removed. */
     suspend fun deleteUser(userId: Long): Boolean
+
+    /**
+     * Removes up to [limit] expired refresh tokens and sufficiently old one-time tokens using
+     * [databaseNow]; returns rows removed in this batch.
+     */
+    suspend fun purgeExpiredAuthenticationTokensBatch(
+        databaseNow: Instant,
+        oneTimeTokenRetentionCutoff: Instant,
+        limit: Int = 1_000,
+    ): Int = purgeExpiredAuthenticationTokens(databaseNow, oneTimeTokenRetentionCutoff)
 
     /**
      * Removes expired refresh tokens and sufficiently old one-time tokens using [databaseNow];

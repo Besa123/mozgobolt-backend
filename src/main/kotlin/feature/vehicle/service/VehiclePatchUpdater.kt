@@ -5,6 +5,7 @@
 package com.mozgobolt.feature.vehicle.service
 
 import com.mozgobolt.core.database.TransactionalRunner
+import com.mozgobolt.core.database.setTenantCompanyIdInCurrentTransaction
 import com.mozgobolt.core.domain.AppResult
 import com.mozgobolt.core.domain.media.ImageStorage
 import com.mozgobolt.core.domain.patch.PatchField
@@ -49,6 +50,7 @@ internal class VehiclePatchUpdater(
 
         val (result, pictureKeyToDelete) =
             tx.transactional {
+                setTenantCompanyIdInCurrentTransaction(companyId)
                 findEditableVehicle(adminUserId, companyId, vehicleId).fold(
                     onError = { AppResult.Error<VehicleError>(it) to null },
                     onSuccess = { existing ->

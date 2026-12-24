@@ -11,6 +11,7 @@ import com.mozgobolt.feature.user.data.database.UsersTable
 import org.jetbrains.exposed.v1.core.ReferenceOption
 import org.jetbrains.exposed.v1.core.dao.id.EntityID
 import org.jetbrains.exposed.v1.core.dao.id.LongIdTable
+import org.jetbrains.exposed.v1.core.inList
 import org.jetbrains.exposed.v1.dao.LongEntity
 import org.jetbrains.exposed.v1.dao.LongEntityClass
 
@@ -36,6 +37,9 @@ data object CompanyMembershipsTable : LongIdTable("company_memberships") {
         uniqueIndex(companyId, userId)
         index(false, companyId, joinedAt, id)
         index(false, userId, joinedAt, id)
+        check("company_memberships_role_check") {
+            role inList CompanyRole.entries
+        }
     }
 }
 

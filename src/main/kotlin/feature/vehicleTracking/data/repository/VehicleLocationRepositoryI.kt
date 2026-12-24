@@ -4,10 +4,14 @@
 
 package com.mozgobolt.feature.vehicleTracking.data.repository
 
+import com.mozgobolt.core.database.DEFAULT_PURGE_BATCH_SIZE
+import com.mozgobolt.core.database.InstantTimestamptzColumnType
 import com.mozgobolt.core.database.PostgresDatabaseClock
+import com.mozgobolt.core.database.drainChunkedDeletes
 import com.mozgobolt.feature.user.data.database.UsersTable
 import com.mozgobolt.feature.vehicle.data.database.VehiclesTable
 import com.mozgobolt.feature.vehicleAssignment.data.database.VehicleAssignmentsTable
+import com.mozgobolt.feature.vehicleTracking.data.database.UserLocationErasureQueueTable
 import com.mozgobolt.feature.vehicleTracking.data.database.VehicleLocationHistoryOutboxTable
 import com.mozgobolt.feature.vehicleTracking.data.database.VehicleLocationsTable
 import com.mozgobolt.feature.vehicleTracking.domain.VehicleLocationRepository
@@ -18,20 +22,24 @@ import com.mozgobolt.feature.vehicleTracking.domain.model.GeoBounds
 import com.mozgobolt.feature.vehicleTracking.domain.model.VehicleLocationStateSnapshot
 import com.mozgobolt.feature.vehicleTracking.domain.model.VehicleLocationUpdate
 import com.mozgobolt.feature.vehicleTracking.service.H3CellIndexer
+import org.jetbrains.exposed.v1.core.IntegerColumnType
+import org.jetbrains.exposed.v1.core.LongColumnType
 import org.jetbrains.exposed.v1.core.ResultRow
 import org.jetbrains.exposed.v1.core.SortOrder
 import org.jetbrains.exposed.v1.core.and
+import org.jetbrains.exposed.v1.core.eq
 import org.jetbrains.exposed.v1.core.greaterEq
 import org.jetbrains.exposed.v1.core.inList
 import org.jetbrains.exposed.v1.core.inSubQuery
 import org.jetbrains.exposed.v1.core.isNotNull
 import org.jetbrains.exposed.v1.core.isNull
-import org.jetbrains.exposed.v1.core.less
 import org.jetbrains.exposed.v1.core.lessEq
-import org.jetbrains.exposed.v1.core.or
+import org.jetbrains.exposed.v1.core.statements.StatementType
+import org.jetbrains.exposed.v1.core.vendors.ForUpdateOption
 import org.jetbrains.exposed.v1.jdbc.batchInsert
 import org.jetbrains.exposed.v1.jdbc.deleteWhere
 import org.jetbrains.exposed.v1.jdbc.select
+import org.jetbrains.exposed.v1.jdbc.transactions.TransactionManager
 import java.math.BigDecimal
 import java.time.Duration
 import java.time.Instant
@@ -333,6 +341,8 @@ class VehicleLocationRepositoryI : VehicleLocationRepository {
                 UsersTable
                     .select(UsersTable.id)
                     .where { UsersTable.id inList vendorUserIds }
+                    .orderBy(UsersTable.id to SortOrder.ASC)
+                    .forUpdate(ForUpdateOption.PostgreSQL.ForKeyShare())
                     .map { it[UsersTable.id].value }
                     .toSet()
             }
@@ -395,19 +405,125 @@ class VehicleLocationRepositoryI : VehicleLocationRepository {
             locationSequence >= 0 &&
             cellId.value.length <= H3CellIndexer.CELL_ADDRESS_MAX_LENGTH
 
-    override suspend fun purgeOlderThan(cutoff: Instant): Int {
-        val staleAssignments =
-            VehicleAssignmentsTable
-                .select(VehicleAssignmentsTable.id)
-                .where {
-                    VehicleAssignmentsTable.endedAt.isNotNull() and (VehicleAssignmentsTable.endedAt less cutoff)
-                }
+    override suspend fun purgeOlderThanBatch(
+        cutoff: Instant,
+        limit: Int,
+    ): Int = purgeVehicleLocationsOlderThanBatch(cutoff = cutoff, limit = limit)
 
-        // A future "retain this session" opt-out (e.g. a flag on vehicle_assignments) would just
-        // need one more AND clause here — not built yet, per product decision.
-        return VehicleLocationsTable.deleteWhere {
-            (assignmentId inSubQuery staleAssignments) or
-                (assignmentId.isNull() and (recordedAt less cutoff))
+    override suspend fun purgeOlderThan(cutoff: Instant): Int =
+        drainChunkedDeletes(DEFAULT_PURGE_BATCH_SIZE) {
+            purgeOlderThanBatch(cutoff = cutoff, limit = DEFAULT_PURGE_BATCH_SIZE)
         }
-    }
+
+    override suspend fun eraseNextQueuedUserLocationsBatch(batchLimit: Int): Int? =
+        eraseNextQueuedUserLocationsBatchInTx(batchLimit)
 }
+
+@Suppress("CommandInjection")
+private fun purgeVehicleLocationsOlderThanBatch(
+    cutoff: Instant,
+    limit: Int,
+): Int {
+    require(limit > 0) { "Vehicle location purge limit must be positive, got $limit" }
+    val sql =
+        """
+        WITH stale_assignments AS (
+            SELECT id
+            FROM vehicle_assignments
+            WHERE ended_at IS NOT NULL
+              AND ended_at < ?
+        ),
+        target AS (
+            SELECT id, received_at
+            FROM vehicle_locations
+            WHERE assignment_id IN (SELECT id FROM stale_assignments)
+               OR (assignment_id IS NULL AND recorded_at < ?)
+            LIMIT ?
+        ),
+        deleted AS (
+            DELETE FROM vehicle_locations AS vl
+            USING target
+            WHERE vl.id = target.id
+              AND vl.received_at = target.received_at
+            RETURNING 1
+        )
+        SELECT count(*) FROM deleted
+        """.trimIndent()
+    return checkNotNull(
+        TransactionManager.current().exec(
+            stmt = sql,
+            args =
+                listOf(
+                    InstantTimestamptzColumnType() to cutoff,
+                    InstantTimestamptzColumnType() to cutoff,
+                    IntegerColumnType() to limit,
+                ),
+            explicitStatementType = StatementType.SELECT,
+        ) { rs ->
+            if (rs.next()) rs.getInt(1) else 0
+        },
+    )
+}
+
+@Suppress("CommandInjection")
+private fun eraseNextQueuedUserLocationsBatchInTx(batchLimit: Int): Int? {
+    require(batchLimit > 0) { "User location erasure batch limit must be positive, got $batchLimit" }
+    val queuedUserId = claimNextQueuedErasureUserId() ?: return null
+    val deleteBatchSql =
+        """
+        WITH target AS (
+            SELECT id, received_at
+            FROM vehicle_locations
+            WHERE vendor_user_id = ?
+            LIMIT ?
+        ),
+        deleted AS (
+            DELETE FROM vehicle_locations AS vl
+            USING target
+            WHERE vl.id = target.id
+              AND vl.received_at = target.received_at
+            RETURNING 1
+        )
+        SELECT count(*) FROM deleted
+        """.trimIndent()
+    val deletedCount =
+        checkNotNull(
+            TransactionManager.current().exec(
+                stmt = deleteBatchSql,
+                args =
+                    listOf(
+                        LongColumnType() to queuedUserId,
+                        IntegerColumnType() to batchLimit,
+                    ),
+                explicitStatementType = StatementType.SELECT,
+            ) { rs ->
+                if (rs.next()) rs.getInt(1) else 0
+            },
+        )
+    if (deletedCount < batchLimit && !hasRemainingLocationsForVendor(queuedUserId)) {
+        UserLocationErasureQueueTable.deleteWhere { UserLocationErasureQueueTable.userId eq queuedUserId }
+    }
+    return deletedCount
+}
+
+private fun claimNextQueuedErasureUserId(): Long? =
+    UserLocationErasureQueueTable
+        .select(UserLocationErasureQueueTable.userId)
+        .orderBy(
+            UserLocationErasureQueueTable.requestedAt to SortOrder.ASC,
+            UserLocationErasureQueueTable.userId to SortOrder.ASC,
+        ).limit(1)
+        .forUpdate(
+            ForUpdateOption.PostgreSQL.ForUpdate(
+                mode = ForUpdateOption.PostgreSQL.MODE.SKIP_LOCKED,
+                UserLocationErasureQueueTable,
+            ),
+        ).singleOrNull()
+        ?.get(UserLocationErasureQueueTable.userId)
+
+private fun hasRemainingLocationsForVendor(vendorUserId: Long): Boolean =
+    VehicleLocationsTable
+        .select(VehicleLocationsTable.id)
+        .where { VehicleLocationsTable.vendorUserId eq vendorUserId }
+        .limit(1)
+        .singleOrNull() != null

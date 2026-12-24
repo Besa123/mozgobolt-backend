@@ -5,6 +5,7 @@
 package com.mozgobolt.core.data.idempotency
 
 import com.mozgobolt.core.data.idempotency.database.IdempotencyKeysTable
+import com.mozgobolt.core.database.SessionTimeouts
 import com.mozgobolt.core.domain.security.SecureTokenGenerator
 import com.mozgobolt.core.skipIfNoDocker
 import com.mozgobolt.core.withRealDatabase
@@ -634,4 +635,143 @@ class IdempotencyStoreRealDatabaseTest {
             }
         }
     }
+
+    @Test
+    fun `store applies SET LOCAL timeouts and rolls back handler DB writes when shouldCacheResponse is false`() {
+        skipIfNoDocker()
+
+        withRealDatabase { database, tx ->
+            val configuredTimeouts =
+                SessionTimeouts(
+                    statementTimeoutMs = 8_765,
+                    lockTimeoutMs = 1_432,
+                    idleInTransactionTimeoutMs = 19_876,
+                    transactionTimeoutMs = 45_432,
+                )
+            val store =
+                ExposedIdempotencyStore(
+                    database = database,
+                    fingerprintSecret = UUID.randomUUID().toString(),
+                    sessionTimeouts = configuredTimeouts,
+                )
+            val companyRepository = CompanyRepositoryI()
+            val executeScope = scopeFor("noncache-rollback-execute", routeTemplate = "/api/v1/companies")
+            val executeInviteCode = SecureTokenGenerator.generate(CompanyConstraints.INVITE_CODE_BYTE_LENGTH)
+            var observedTimeouts: Map<String, String>? = null
+
+            val executeOutcome =
+                store.execute(executeScope, store.hashFingerprint("execute-payload")) {
+                    observedTimeouts =
+                        mapOf(
+                            "statement_timeout" to showSetting("statement_timeout"),
+                            "lock_timeout" to showSetting("lock_timeout"),
+                            "idle_in_transaction_session_timeout" to
+                                showSetting("idle_in_transaction_session_timeout"),
+                            "transaction_timeout" to showSetting("transaction_timeout"),
+                        )
+                    companyRepository.create("Rolled Back Execute Co", executeInviteCode)
+                    IdempotentResult(
+                        statusCode = HttpStatusCode.ServiceUnavailable,
+                        body = """{"error":"TRANSIENT"}""",
+                        shouldCacheResponse = false,
+                    )
+                }
+
+            assertEquals(
+                HttpStatusCode.ServiceUnavailable,
+                assertIs<IdempotencyExecution.Completed>(executeOutcome).result.statusCode,
+            )
+            assertEquals(
+                mapOf(
+                    "statement_timeout" to "8765ms",
+                    "lock_timeout" to "1432ms",
+                    "idle_in_transaction_session_timeout" to "19876ms",
+                    "transaction_timeout" to "45432ms",
+                ),
+                observedTimeouts,
+            )
+            assertNull(
+                tx.transactional { companyRepository.findByInviteCode(executeInviteCode) },
+                "shouldCacheResponse=false in execute must roll back handler DB writes",
+            )
+            assertNull(store.find(executeScope))
+
+            val preparedScope = scopeFor("noncache-rollback-prepared", routeTemplate = "/api/v1/companies")
+            val preparedInviteCode = SecureTokenGenerator.generate(CompanyConstraints.INVITE_CODE_BYTE_LENGTH)
+            var preparedHandlerTimeouts: Map<String, String>? = null
+            val preparedOutcome =
+                store.executePrepared(
+                    scope = preparedScope,
+                    fingerprint = store.hashFingerprint("prepared-payload"),
+                    prepare = { "prepared-token" },
+                    handler = {
+                        preparedHandlerTimeouts =
+                            mapOf(
+                                "statement_timeout" to showSetting("statement_timeout"),
+                                "lock_timeout" to showSetting("lock_timeout"),
+                                "idle_in_transaction_session_timeout" to
+                                    showSetting("idle_in_transaction_session_timeout"),
+                                "transaction_timeout" to showSetting("transaction_timeout"),
+                            )
+                        companyRepository.create("Rolled Back Prepared Co", preparedInviteCode)
+                        IdempotentResult(
+                            statusCode = HttpStatusCode.ServiceUnavailable,
+                            body = """{"error":"TRANSIENT"}""",
+                            shouldCacheResponse = false,
+                        )
+                    },
+                )
+
+            assertEquals(
+                HttpStatusCode.ServiceUnavailable,
+                assertIs<IdempotencyExecution.Completed>(preparedOutcome).result.statusCode,
+            )
+            assertEquals(
+                mapOf(
+                    "statement_timeout" to "8765ms",
+                    "lock_timeout" to "1432ms",
+                    "idle_in_transaction_session_timeout" to "19876ms",
+                    "transaction_timeout" to "45432ms",
+                ),
+                preparedHandlerTimeouts,
+                "executePrepared handler must preserve sessionTimeouts.lockTimeoutMs instead of 2000ms",
+            )
+            assertNull(
+                tx.transactional { companyRepository.findByInviteCode(preparedInviteCode) },
+                "shouldCacheResponse=false in executePrepared must roll back handler DB writes",
+            )
+            assertNull(store.find(preparedScope), "PENDING claim must be removed after rollback")
+
+            // Pooled connections reused afterwards must NOT retain SET LOCAL custom timeouts.
+            repeat(4) {
+                val cleanTimeouts =
+                    suspendTransaction(db = database) {
+                        mapOf(
+                            "statement_timeout" to showSetting("statement_timeout"),
+                            "lock_timeout" to showSetting("lock_timeout"),
+                            "idle_in_transaction_session_timeout" to
+                                showSetting("idle_in_transaction_session_timeout"),
+                            "transaction_timeout" to showSetting("transaction_timeout"),
+                        )
+                    }
+                assertFalse(
+                    cleanTimeouts["lock_timeout"] == "1432ms" ||
+                        cleanTimeouts["statement_timeout"] == "8765ms",
+                    "SET LOCAL timeouts must not leak onto subsequent pooled transactions: $cleanTimeouts",
+                )
+            }
+        }
+    }
+
+    private fun showSetting(name: String): String =
+        checkNotNull(
+            TransactionManager
+                .current()
+                .exec(
+                    stmt = "SHOW $name",
+                    explicitStatementType = StatementType.SHOW,
+                ) { rs ->
+                    if (rs.next()) rs.getString(1) else null
+                },
+        )
 }

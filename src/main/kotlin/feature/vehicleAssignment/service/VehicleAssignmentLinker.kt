@@ -6,6 +6,8 @@ package com.mozgobolt.feature.vehicleAssignment.service
 
 import com.mozgobolt.core.database.TransactionOutcome
 import com.mozgobolt.core.database.TransactionalRunner
+import com.mozgobolt.core.database.setSystemRlsScopeInCurrentTransaction
+import com.mozgobolt.core.database.setTenantCompanyIdInCurrentTransaction
 import com.mozgobolt.core.domain.AppResult
 import com.mozgobolt.feature.company.domain.CompanyMembershipRepository
 import com.mozgobolt.feature.company.domain.CompanyRepository
@@ -137,9 +139,11 @@ internal class VehicleAssignmentLinker(
                 }
 
                 else -> {
-                    membershipRepository
-                        .findUserIdsForCompany(checkNotNull(previousState.previousCompanyId))
-                        .toSet()
+                    val previousCompanyId = checkNotNull(previousState.previousCompanyId)
+                    setTenantCompanyIdInCurrentTransaction(previousCompanyId)
+                    val members = membershipRepository.findUserIdsForCompany(previousCompanyId).toSet()
+                    setTenantCompanyIdInCurrentTransaction(vehicle.companyId)
+                    members
                 }
             }
         return LinkPreparation.Ready(
@@ -167,7 +171,10 @@ internal class VehicleAssignmentLinker(
         }
 
         val previousCompanyId =
-            assignment?.let { vehicleRepository.findById(it.vehicleId)?.companyId }
+            assignment?.let {
+                setSystemRlsScopeInCurrentTransaction()
+                vehicleRepository.findById(it.vehicleId)?.companyId
+            }
         if (assignment != null && previousCompanyId == null) {
             return AppResult.Error(VehicleAssignmentError.STALE_ASSIGNMENT)
         }
@@ -297,9 +304,11 @@ internal class VehicleAssignmentLinker(
         vehicleId: Long,
         previousCompanyId: Long?,
     ): AppResult<Vehicle, VehicleAssignmentError> {
+        setSystemRlsScopeInCurrentTransaction()
         val initialVehicle =
             vehicleRepository.findById(vehicleId)
                 ?: return AppResult.Error(VehicleAssignmentError.VEHICLE_NOT_FOUND)
+        setTenantCompanyIdInCurrentTransaction(initialVehicle.companyId)
         if (membershipRepository.find(initialVehicle.companyId, vendorUserId) == null) {
             return AppResult.Error(VehicleAssignmentError.FORBIDDEN)
         }

@@ -5,7 +5,14 @@
 package com.mozgobolt.core.data.idempotency
 
 import com.mozgobolt.core.data.idempotency.database.IdempotencyKeysTable
+import com.mozgobolt.core.database.ChunkedCtidPurgeTable
+import com.mozgobolt.core.database.DEFAULT_PURGE_BATCH_SIZE
+import com.mozgobolt.core.database.InstantTimestamptzColumnType
 import com.mozgobolt.core.database.PostgresDatabaseClock
+import com.mozgobolt.core.database.SessionTimeouts
+import com.mozgobolt.core.database.applyInCurrentTransaction
+import com.mozgobolt.core.database.deleteChunkedBatchByCtid
+import com.mozgobolt.core.database.drainChunkedBatchesAcrossTransactions
 import com.mozgobolt.core.utility.functions.runSuspendCatching
 import io.github.oshai.kotlinlogging.KotlinLogging
 import io.ktor.http.HttpStatusCode
@@ -19,12 +26,11 @@ import org.jetbrains.exposed.v1.core.LongColumnType
 import org.jetbrains.exposed.v1.core.Op
 import org.jetbrains.exposed.v1.core.and
 import org.jetbrains.exposed.v1.core.eq
-import org.jetbrains.exposed.v1.core.lessEq
 import org.jetbrains.exposed.v1.core.statements.StatementType
 import org.jetbrains.exposed.v1.jdbc.Database
 import org.jetbrains.exposed.v1.jdbc.deleteWhere
 import org.jetbrains.exposed.v1.jdbc.insertIgnore
-import org.jetbrains.exposed.v1.jdbc.selectAll
+import org.jetbrains.exposed.v1.jdbc.select
 import org.jetbrains.exposed.v1.jdbc.transactions.TransactionManager
 import org.jetbrains.exposed.v1.jdbc.transactions.suspendTransaction
 import org.jetbrains.exposed.v1.jdbc.update
@@ -60,6 +66,31 @@ private const val PRINCIPAL_SCOPE_MAX_LENGTH = 128
 private const val HTTP_METHOD_MAX_LENGTH = 16
 private const val ROUTE_TEMPLATE_MAX_LENGTH = 255
 private const val IDEMPOTENCY_KEY_MAX_LENGTH = 64
+private const val DEFAULT_STATEMENT_TIMEOUT_MS = 15_000
+private const val DEFAULT_LOCK_TIMEOUT_MS = 3_000
+private const val DEFAULT_IDLE_IN_TRANSACTION_TIMEOUT_MS = 30_000
+private const val DEFAULT_TRANSACTION_TIMEOUT_MS = 60_000
+private val DEFAULT_IDEMPOTENCY_SESSION_TIMEOUTS =
+    SessionTimeouts(
+        statementTimeoutMs = DEFAULT_STATEMENT_TIMEOUT_MS,
+        lockTimeoutMs = DEFAULT_LOCK_TIMEOUT_MS,
+        idleInTransactionTimeoutMs = DEFAULT_IDLE_IN_TRANSACTION_TIMEOUT_MS,
+        transactionTimeoutMs = DEFAULT_TRANSACTION_TIMEOUT_MS,
+    )
+private val IDEMPOTENCY_RECORD_COLUMNS =
+    listOf(
+        IdempotencyKeysTable.principalScope,
+        IdempotencyKeysTable.httpMethod,
+        IdempotencyKeysTable.routeTemplate,
+        IdempotencyKeysTable.idempotencyKey,
+        IdempotencyKeysTable.requestHash,
+        IdempotencyKeysTable.status,
+        IdempotencyKeysTable.statusCode,
+        IdempotencyKeysTable.responseBody,
+        IdempotencyKeysTable.responseHeaders,
+        IdempotencyKeysTable.createdAt,
+        IdempotencyKeysTable.expiresAt,
+    )
 const val USER_PRINCIPAL_SCOPE_PREFIX = "user:"
 
 /** Returns the canonical `principal_scope` value used for authenticated user idempotency rows. */
@@ -176,6 +207,7 @@ class ExposedIdempotencyStore(
     private val database: Database,
     private val fingerprintSecret: String,
     private val transactionDispatcher: CoroutineDispatcher = Dispatchers.IO,
+    private val sessionTimeouts: SessionTimeouts = DEFAULT_IDEMPOTENCY_SESSION_TIMEOUTS,
 ) : IdempotencyStore {
     init {
         require(fingerprintSecret.isNotBlank()) { "Idempotency fingerprint secret must not be blank" }
@@ -202,12 +234,18 @@ class ExposedIdempotencyStore(
         }
 
     override suspend fun purgeExpiredRecords(): Int =
-        withDatabaseTransaction {
-            val now = PostgresDatabaseClock.now()
-            // Both COMPLETED rows (expires_at = created_at + retention) and PENDING rows
-            // (expires_at = created_at + IDEMPOTENCY_LOCK_TIMEOUT_SECONDS) expire via expires_at,
-            // allowing PostgreSQL to satisfy the purge with idx_idempotency_keys_expires_at.
-            IdempotencyKeysTable.deleteWhere { IdempotencyKeysTable.expiresAt lessEq now }
+        drainChunkedBatchesAcrossTransactions(batchLimit = DEFAULT_PURGE_BATCH_SIZE) {
+            withDatabaseTransaction {
+                val now = PostgresDatabaseClock.now()
+                // Both COMPLETED rows (expires_at = created_at + retention) and PENDING rows
+                // (expires_at = created_at + IDEMPOTENCY_LOCK_TIMEOUT_SECONDS) expire via expires_at,
+                // allowing PostgreSQL to satisfy the purge with idx_idempotency_keys_expires_at.
+                deleteChunkedBatchByCtid(
+                    table = ChunkedCtidPurgeTable.IDEMPOTENCY_KEYS,
+                    wherePredicateSql = "expires_at <= ?",
+                    args = listOf(InstantTimestamptzColumnType() to now),
+                )
+            }
         }
 
     override suspend fun execute(
@@ -257,7 +295,7 @@ class ExposedIdempotencyStore(
                     }
                 check(updated == 1) { "Idempotency record disappeared before its response was stored" }
             } else {
-                deleteRecord(scope)
+                TransactionManager.current().rollback()
             }
 
             IdempotencyExecution.Completed(result = result, wasReplayed = false)
@@ -283,6 +321,10 @@ class ExposedIdempotencyStore(
                 when (val outcome = completeClaimedExecution(scope, fingerprint, claimToken) { handler(prepared) }) {
                     is ClaimCompletionOutcome.Resolved -> {
                         isClaimResolved = true
+                        outcome.execution
+                    }
+
+                    is ClaimCompletionOutcome.RolledBack -> {
                         outcome.execution
                     }
 
@@ -320,6 +362,10 @@ class ExposedIdempotencyStore(
 
     private sealed interface ClaimCompletionOutcome {
         data class Resolved(
+            val execution: IdempotencyExecution,
+        ) : ClaimCompletionOutcome
+
+        data class RolledBack(
             val execution: IdempotencyExecution,
         ) : ClaimCompletionOutcome
 
@@ -380,29 +426,30 @@ class ExposedIdempotencyStore(
             }
 
             val result = handler()
-            persistOrDeleteClaimedResult(scope, claimToken, result)
-            ClaimCompletionOutcome.Resolved(IdempotencyExecution.Completed(result = result, wasReplayed = false))
+            if (result.shouldCacheResponse) {
+                persistClaimedResult(scope, claimToken, result)
+                ClaimCompletionOutcome.Resolved(IdempotencyExecution.Completed(result = result, wasReplayed = false))
+            } else {
+                TransactionManager.current().rollback()
+                ClaimCompletionOutcome.RolledBack(IdempotencyExecution.Completed(result = result, wasReplayed = false))
+            }
         }
 
-    private fun persistOrDeleteClaimedResult(
+    private fun persistClaimedResult(
         scope: IdempotencyScope,
         claimToken: String,
         result: IdempotentResult,
     ) {
-        if (result.shouldCacheResponse) {
-            val completedAt = PostgresDatabaseClock.now()
-            val updated =
-                IdempotencyKeysTable.update(where = { matchesPendingClaim(scope, claimToken) }) {
-                    it[status] = IdempotencyStatus.COMPLETED
-                    it[statusCode] = result.statusCode.value
-                    it[responseBody] = result.body
-                    it[responseHeaders] = Json.encodeToString(result.responseHeaders)
-                    it[expiresAt] = completedAt.plus(IDEMPOTENCY_RESPONSE_RETENTION.toJavaDuration())
-                }
-            check(updated == 1) { "Idempotency claim disappeared before its response was stored" }
-        } else {
-            IdempotencyKeysTable.deleteWhere { matchesPendingClaim(scope, claimToken) }
-        }
+        val completedAt = PostgresDatabaseClock.now()
+        val updated =
+            IdempotencyKeysTable.update(where = { matchesPendingClaim(scope, claimToken) }) {
+                it[status] = IdempotencyStatus.COMPLETED
+                it[statusCode] = result.statusCode.value
+                it[responseBody] = result.body
+                it[responseHeaders] = Json.encodeToString(result.responseHeaders)
+                it[expiresAt] = completedAt.plus(IDEMPOTENCY_RESPONSE_RETENTION.toJavaDuration())
+            }
+        check(updated == 1) { "Idempotency claim disappeared before its response was stored" }
     }
 
     private suspend fun releasePreparedClaim(
@@ -416,12 +463,15 @@ class ExposedIdempotencyStore(
 
     private suspend fun <T> withDatabaseTransaction(block: suspend () -> T): T =
         withContext(transactionDispatcher) {
-            suspendTransaction(db = database) { block() }
+            suspendTransaction(db = database) {
+                sessionTimeouts.applyInCurrentTransaction()
+                block()
+            }
         }
 
     private fun findRecord(scope: IdempotencyScope): IdempotencyRecord? =
         IdempotencyKeysTable
-            .selectAll()
+            .select(IDEMPOTENCY_RECORD_COLUMNS)
             .where { matchesScope(scope) }
             .singleOrNull()
             ?.let { row ->
@@ -504,23 +554,28 @@ class ExposedIdempotencyStore(
         ) { resultSet ->
             resultSet.next()
         }
-        return try {
-            TransactionManager
-                .current()
-                .exec(
-                    stmt = "SELECT pg_advisory_xact_lock(?)",
-                    args = listOf(LongColumnType() to lockId),
-                    explicitStatementType = StatementType.SELECT,
-                ) { resultSet ->
-                    resultSet.next()
-                } == true
-        } catch (failure: SQLException) {
-            if (failure.sqlState == SQL_STATE_LOCK_NOT_AVAILABLE || failure.sqlState == SQL_STATE_QUERY_CANCELED) {
-                false
-            } else {
-                throw failure
+        val isAcquired =
+            try {
+                TransactionManager
+                    .current()
+                    .exec(
+                        stmt = "SELECT pg_advisory_xact_lock(?)",
+                        args = listOf(LongColumnType() to lockId),
+                        explicitStatementType = StatementType.SELECT,
+                    ) { resultSet ->
+                        resultSet.next()
+                    } == true
+            } catch (failure: SQLException) {
+                if (failure.sqlState == SQL_STATE_LOCK_NOT_AVAILABLE || failure.sqlState == SQL_STATE_QUERY_CANCELED) {
+                    false
+                } else {
+                    throw failure
+                }
             }
+        if (isAcquired) {
+            sessionTimeouts.applyInCurrentTransaction()
         }
+        return isAcquired
     }
 
     private fun advisoryLockIdFor(scope: IdempotencyScope): Long {

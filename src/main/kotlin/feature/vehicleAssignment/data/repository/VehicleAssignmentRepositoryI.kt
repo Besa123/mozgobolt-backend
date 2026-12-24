@@ -120,7 +120,7 @@ class VehicleAssignmentRepositoryI : VehicleAssignmentRepository {
             }.orderBy(VehicleAssignmentsTable.id to SortOrder.ASC)
             .limit(limit)
             .forUpdate(
-                ForUpdateOption.PostgreSQL.ForUpdate(
+                ForUpdateOption.PostgreSQL.ForNoKeyUpdate(
                     mode = ForUpdateOption.PostgreSQL.MODE.SKIP_LOCKED,
                     VehicleAssignmentsTable,
                 ),
@@ -212,6 +212,24 @@ class VehicleAssignmentRepositoryI : VehicleAssignmentRepository {
             }
         return updated == 1
     }
+
+    override suspend fun lockActiveAssignmentForTelemetry(
+        assignmentId: Long,
+        vendorUserId: Long,
+        sessionFamilyId: String,
+    ): Boolean =
+        VehicleAssignmentsTable
+            .select(VehicleAssignmentsTable.id)
+            .where {
+                (VehicleAssignmentsTable.id eq assignmentId) and
+                    (VehicleAssignmentsTable.vendorUserId eq vendorUserId) and
+                    (
+                        VehicleAssignmentsTable.sessionFamilyId.isNull() or
+                            (VehicleAssignmentsTable.sessionFamilyId eq sessionFamilyId)
+                    ) and
+                    VehicleAssignmentsTable.endedAt.isNull()
+            }.forUpdate(ForUpdateOption.PostgreSQL.ForNoKeyUpdate())
+            .singleOrNull() != null
 
     @Suppress("SqlInjection", "CommandInjection")
     override suspend fun reserveTelemetrySequences(

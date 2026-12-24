@@ -11,9 +11,12 @@ import com.mozgobolt.core.di.configureDatabaseRecoveryHealthCollector
 import com.mozgobolt.core.di.configureDependencyInjection
 import com.mozgobolt.core.di.configureIdempotencyRetentionPurger
 import com.mozgobolt.core.di.configureMessageRelay
+import com.mozgobolt.core.di.configureSecurityAuditLogRetentionPurger
 import com.mozgobolt.core.modules.AppConfig
 import com.mozgobolt.core.modules.configureModules
+import com.mozgobolt.feature.proximityNotification.di.configureProximityNotificationRetentionPurger
 import com.mozgobolt.feature.sync.di.configureSyncEventListener
+import com.mozgobolt.feature.sync.di.configureSyncEventRetentionPurger
 import com.mozgobolt.feature.user.di.configureAuthJourneyMetrics
 import com.mozgobolt.feature.user.di.configureSessionRevocationRelay
 import com.mozgobolt.feature.user.di.configureUserEmailOutboxWorker
@@ -45,10 +48,13 @@ fun Application.rootModule() {
     configureRouting()
 
     configureIdempotencyRetentionPurger()
+    configureSecurityAuditLogRetentionPurger()
     configureDatabaseRecoveryHealthCollector()
     configureUserEmailOutboxWorker()
     configureUserSecurityDataRetentionPurger()
     configureSyncEventListener()
+    configureSyncEventRetentionPurger()
+    configureProximityNotificationRetentionPurger()
     configureVehicleAssignmentStaleSessionReaper()
     configureVehicleLocationHistoryOutboxWorker()
     configureVehicleLocationRetentionPurger()

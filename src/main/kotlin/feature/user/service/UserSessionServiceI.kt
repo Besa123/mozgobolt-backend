@@ -5,6 +5,7 @@
 package com.mozgobolt.feature.user.service
 
 import com.mozgobolt.core.database.TransactionalRunner
+import com.mozgobolt.core.database.setSystemRlsScopeInCurrentTransaction
 import com.mozgobolt.core.domain.AppResult
 import com.mozgobolt.core.domain.audit.SecurityAuditEntry
 import com.mozgobolt.core.domain.audit.SecurityAuditEventType
@@ -196,8 +197,9 @@ class UserSessionServiceI(
         reserved: DeletionReservation.Reserved,
     ): Pair<AppResult<Unit, AccountDeletionError>, VehicleAssignment?> =
         tx.transactional {
+            setSystemRlsScopeInCurrentTransaction()
             val currentUser =
-                userRepository.findUserByIdForUpdate(userId)
+                userRepository.findUserByIdForDelete(userId)
                     ?: return@transactional AppResult.Error(AccountDeletionError.USER_NOT_FOUND) to null
             val databaseNow = userRepository.currentDatabaseTime()
             val rejectionReason = deletionRejectionReason(currentUser, reserved, databaseNow)

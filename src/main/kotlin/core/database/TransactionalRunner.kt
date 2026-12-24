@@ -134,6 +134,26 @@ fun AppConfig.Database.toSessionTimeouts(): SessionTimeouts =
         transactionTimeoutMs = transactionTimeoutMs,
     )
 
+/** Applies `SET LOCAL` statement/lock/idle/transaction timeouts inside the active transaction. */
+@Suppress("CommandInjection")
+internal fun SessionTimeouts?.applyInCurrentTransaction() {
+    // The SQL text is a fixed parameterized statement; every timeout is a bound argument.
+    val timeouts = this ?: return
+    TransactionManager.current().exec(
+        stmt = SET_SESSION_TIMEOUTS_SQL,
+        args =
+            listOf(
+                VarCharColumnType() to "${timeouts.statementTimeoutMs}ms",
+                VarCharColumnType() to "${timeouts.lockTimeoutMs}ms",
+                VarCharColumnType() to "${timeouts.idleInTransactionTimeoutMs}ms",
+                VarCharColumnType() to "${timeouts.transactionTimeoutMs}ms",
+            ),
+        explicitStatementType = StatementType.SELECT,
+    ) { resultSet ->
+        resultSet.next()
+    }
+}
+
 /** Implements [TransactionalRunner] with Exposed's coroutine-aware JDBC transaction. */
 class ExposedTransactionalRunner(
     private val database: Database,
@@ -146,7 +166,7 @@ class ExposedTransactionalRunner(
         withContext(databaseDispatcher) {
             val isOuterTransaction = TransactionManager.currentOrNull() == null
             suspendTransaction(db = database) {
-                if (isOuterTransaction) applySessionTimeouts()
+                if (isOuterTransaction) sessionTimeouts.applyInCurrentTransaction()
                 block()
             }
         }
@@ -198,7 +218,7 @@ class ExposedTransactionalRunner(
                 transactionIsolation = Connection.TRANSACTION_REPEATABLE_READ,
                 readOnly = true,
             ) {
-                if (isOuterTransaction) applySessionTimeouts()
+                if (isOuterTransaction) sessionTimeouts.applyInCurrentTransaction()
                 block()
             }
         }
@@ -207,7 +227,7 @@ class ExposedTransactionalRunner(
         withContext(databaseDispatcher) {
             val isOuterTransaction = TransactionManager.currentOrNull() == null
             suspendTransaction(db = database) {
-                if (isOuterTransaction) applySessionTimeouts()
+                if (isOuterTransaction) sessionTimeouts.applyInCurrentTransaction()
                 when (val outcome = block()) {
                     is TransactionOutcome.Commit -> {
                         outcome.value
@@ -220,25 +240,6 @@ class ExposedTransactionalRunner(
                 }
             }
         }
-
-    @Suppress("CommandInjection")
-    private fun applySessionTimeouts() {
-        // The SQL text is a fixed parameterized statement; every timeout is a bound argument.
-        val timeouts = sessionTimeouts ?: return
-        TransactionManager.current().exec(
-            stmt = SET_SESSION_TIMEOUTS_SQL,
-            args =
-                listOf(
-                    VarCharColumnType() to "${timeouts.statementTimeoutMs}ms",
-                    VarCharColumnType() to "${timeouts.lockTimeoutMs}ms",
-                    VarCharColumnType() to "${timeouts.idleInTransactionTimeoutMs}ms",
-                    VarCharColumnType() to "${timeouts.transactionTimeoutMs}ms",
-                ),
-            explicitStatementType = StatementType.SELECT,
-        ) { resultSet ->
-            resultSet.next()
-        }
-    }
 
     @Suppress("TooGenericExceptionCaught")
     private fun rollbackToSavepoint(

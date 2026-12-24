@@ -5,6 +5,8 @@
 package com.mozgobolt.feature.vehicleAssignment.service
 
 import com.mozgobolt.core.database.TransactionalRunner
+import com.mozgobolt.core.database.setSystemRlsScopeInCurrentTransaction
+import com.mozgobolt.core.database.setTenantCompanyIdInCurrentTransaction
 import com.mozgobolt.core.domain.AppResult
 import com.mozgobolt.feature.company.domain.CompanyMembershipRepository
 import com.mozgobolt.feature.company.domain.CompanyRepository
@@ -19,6 +21,7 @@ import com.mozgobolt.feature.vehicle.domain.model.Vehicle
 import com.mozgobolt.feature.vehicleAssignment.domain.VehicleAssignmentRepository
 import com.mozgobolt.feature.vehicleAssignment.domain.VehicleAssignmentService
 import com.mozgobolt.feature.vehicleAssignment.domain.VehicleAssignmentSessionTerminator
+import com.mozgobolt.feature.vehicleAssignment.domain.VehicleAssignmentTelemetryPort
 import com.mozgobolt.feature.vehicleAssignment.domain.model.ActiveVehicleAssignment
 import com.mozgobolt.feature.vehicleAssignment.domain.model.TelemetrySequenceReservation
 import com.mozgobolt.feature.vehicleAssignment.domain.model.VehicleAssignment
@@ -35,7 +38,8 @@ class VehicleAssignmentServiceI(
     private val hub: VehicleLocationHub,
     private val tx: TransactionalRunner,
 ) : VehicleAssignmentService,
-    VehicleAssignmentSessionTerminator {
+    VehicleAssignmentSessionTerminator,
+    VehicleAssignmentTelemetryPort {
     private val assignmentLinker =
         VehicleAssignmentLinker(
             assignmentRepository = vehicleAssignmentRepository,
@@ -93,15 +97,25 @@ class VehicleAssignmentServiceI(
         vendorUserId: Long,
         vehicleId: Long,
     ): Pair<Vehicle, VehicleAssignment>? {
-        val initial = vehicleAssignmentRepository.findActiveForVendor(vendorUserId) ?: return null
-        if (initial.vehicleId != vehicleId) return null
+        val initial =
+            vehicleAssignmentRepository
+                .findActiveForVendor(vendorUserId)
+                ?.takeIf { it.vehicleId == vehicleId }
+                ?: return null
+        setSystemRlsScopeInCurrentTransaction()
         val initialVehicle = vehicleRepository.findById(initial.vehicleId) ?: return null
-        if (companyRepository.findByIdForUpdate(initialVehicle.companyId) == null) return null
-        val active = vehicleAssignmentRepository.findActiveForVendor(vendorUserId) ?: return null
-        if (active.id != initial.id) return null
-        val vehicle = vehicleRepository.findByIdForUpdate(active.vehicleId) ?: return null
-        if (vehicle.companyId != initialVehicle.companyId) return null
-        return vehicle to active
+        setTenantCompanyIdInCurrentTransaction(initialVehicle.companyId)
+        val active =
+            companyRepository.findByIdForUpdate(initialVehicle.companyId)?.let {
+                vehicleAssignmentRepository.findActiveForVendor(vendorUserId)?.takeIf { it.id == initial.id }
+            }
+        val vehicle =
+            active?.let { currentActive ->
+                vehicleRepository
+                    .findByIdForUpdate(currentActive.vehicleId)
+                    ?.takeIf { it.companyId == initialVehicle.companyId }
+            }
+        return vehicle?.let { it to checkNotNull(active) }
     }
 
     @Suppress("ReturnCount")
@@ -111,10 +125,12 @@ class VehicleAssignmentServiceI(
     ): AppResult<Unit, VehicleAssignmentError> {
         val (result, endedAssignment) =
             tx.transactional {
+                setSystemRlsScopeInCurrentTransaction()
                 val initialVehicle =
                     vehicleRepository.findById(vehicleId)
                         ?: return@transactional AppResult.Error(VehicleAssignmentError.VEHICLE_NOT_FOUND) to null
 
+                setTenantCompanyIdInCurrentTransaction(initialVehicle.companyId)
                 if (companyRepository.findByIdForUpdate(initialVehicle.companyId) == null) {
                     return@transactional AppResult.Error(VehicleAssignmentError.VEHICLE_NOT_FOUND) to null
                 }
@@ -157,6 +173,7 @@ class VehicleAssignmentServiceI(
         companyId: Long,
     ): VehicleAssignment? =
         tx.transactional {
+            setTenantCompanyIdInCurrentTransaction(companyId)
             if (companyRepository.findByIdForUpdate(companyId) == null) return@transactional null
 
             // A vendor can only ever have ONE active assignment at a time, globally (the DB's
@@ -173,6 +190,7 @@ class VehicleAssignmentServiceI(
 
     override suspend fun endAllActiveAssignmentsForCompany(companyId: Long): List<VehicleAssignment> =
         tx.transactional {
+            setTenantCompanyIdInCurrentTransaction(companyId)
             if (companyRepository.findByIdForUpdate(companyId) == null) return@transactional emptyList()
 
             val activeAssignments =
@@ -200,10 +218,16 @@ class VehicleAssignmentServiceI(
     }
 
     override suspend fun findAllForCompany(companyId: Long): List<VehicleAssignment> =
-        tx.transactional { vehicleAssignmentRepository.findAllForCompany(companyId) }
+        tx.transactional {
+            setTenantCompanyIdInCurrentTransaction(companyId)
+            vehicleAssignmentRepository.findAllForCompany(companyId)
+        }
 
     override suspend fun findActiveForCompany(companyId: Long): List<VehicleAssignment> =
-        tx.transactional { vehicleAssignmentRepository.findActiveForCompany(companyId) }
+        tx.transactional {
+            setTenantCompanyIdInCurrentTransaction(companyId)
+            vehicleAssignmentRepository.findActiveForCompany(companyId)
+        }
 
     override fun notifyEndedAssignments(assignments: List<VehicleAssignment>) {
         assignments.distinctBy(VehicleAssignment::id).forEach { assignment ->
@@ -227,6 +251,7 @@ class VehicleAssignmentServiceI(
         sessionFamilyId: String?,
     ): ActiveVehicleAssignment? =
         tx.transactional {
+            setSystemRlsScopeInCurrentTransaction()
             val active = vehicleAssignmentRepository.findActiveForVendor(vendorUserId) ?: return@transactional null
             vehicleAssignmentRepository
                 .findActiveDetailsForVendor(vendorUserId)
@@ -252,6 +277,19 @@ class VehicleAssignmentServiceI(
                 vendorUserId = vendorUserId,
                 sessionFamilyId = sessionFamilyId,
                 receivedAt = receivedAt,
+            )
+        }
+
+    override suspend fun lockActiveAssignmentForTelemetry(
+        assignmentId: Long,
+        vendorUserId: Long,
+        sessionFamilyId: String,
+    ): Boolean =
+        tx.transactional {
+            vehicleAssignmentRepository.lockActiveAssignmentForTelemetry(
+                assignmentId = assignmentId,
+                vendorUserId = vendorUserId,
+                sessionFamilyId = sessionFamilyId,
             )
         }
 
@@ -298,18 +336,43 @@ class VehicleAssignmentServiceI(
         vendorUserId: Long,
         sessionFamilyId: String?,
     ): Pair<Vehicle, VehicleAssignment>? {
-        val initial = vehicleAssignmentRepository.findActiveForVendor(vendorUserId) ?: return null
-        if (isSessionMismatch(sessionFamilyId, initial.sessionFamilyId)) return null
+        val initial =
+            vehicleAssignmentRepository
+                .findActiveForVendor(vendorUserId)
+                ?.takeIf { !isSessionMismatch(sessionFamilyId, it.sessionFamilyId) }
+                ?: return null
+        setSystemRlsScopeInCurrentTransaction()
         val initialVehicle = vehicleRepository.findById(initial.vehicleId) ?: return null
-        if (companyRepository.findByIdForUpdate(initialVehicle.companyId) == null) return null
-
-        val vehicle = vehicleRepository.findByIdForUpdate(initial.vehicleId) ?: return null
-        if (vehicle.companyId != initialVehicle.companyId) return null
-        val active = vehicleAssignmentRepository.findActiveForVendor(vendorUserId) ?: return null
-        if (active.id != initial.id || active.vehicleId != vehicle.id) return null
-        if (isSessionMismatch(sessionFamilyId, active.sessionFamilyId)) return null
-        return vehicle to active
+        setTenantCompanyIdInCurrentTransaction(initialVehicle.companyId)
+        val vehicle =
+            companyRepository.findByIdForUpdate(initialVehicle.companyId)?.let {
+                vehicleRepository
+                    .findByIdForUpdate(initial.vehicleId)
+                    ?.takeIf { it.companyId == initialVehicle.companyId }
+            }
+        val active =
+            vehicle?.let { currentVehicle ->
+                vehicleAssignmentRepository.findActiveForVendor(vendorUserId)?.takeIf { candidate ->
+                    matchesExpectedAssignment(
+                        candidate = candidate,
+                        initial = initial,
+                        vehicle = currentVehicle,
+                        sessionFamilyId = sessionFamilyId,
+                    )
+                }
+            }
+        return active?.let { checkNotNull(vehicle) to it }
     }
+
+    private fun matchesExpectedAssignment(
+        candidate: VehicleAssignment,
+        initial: VehicleAssignment,
+        vehicle: Vehicle,
+        sessionFamilyId: String?,
+    ): Boolean =
+        candidate.id == initial.id &&
+            candidate.vehicleId == vehicle.id &&
+            !isSessionMismatch(sessionFamilyId, candidate.sessionFamilyId)
 
     private fun isSessionMismatch(
         expectedSessionFamilyId: String?,

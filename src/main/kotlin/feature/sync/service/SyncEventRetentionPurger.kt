@@ -1,0 +1,86 @@
+/*
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+package com.mozgobolt.feature.sync.service
+
+import com.mozgobolt.core.database.DEFAULT_MAX_PURGE_BATCHES_PER_TICK
+import com.mozgobolt.core.database.DEFAULT_PURGE_BATCH_SIZE
+import com.mozgobolt.core.database.TransactionalRunner
+import com.mozgobolt.core.database.drainChunkedBatchesAcrossTransactions
+import com.mozgobolt.core.utility.ApplicationBackgroundScope
+import com.mozgobolt.core.utility.functions.runSuspendCatching
+import com.mozgobolt.feature.sync.domain.SyncRepository
+import io.github.oshai.kotlinlogging.KotlinLogging
+import kotlinx.coroutines.CoroutineName
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import kotlin.time.Duration
+import kotlin.time.Duration.Companion.days
+import kotlin.time.Duration.Companion.hours
+import kotlin.time.toJavaDuration
+
+private val logger = KotlinLogging.logger {}
+private val DEFAULT_PURGE_CHECK_INTERVAL = 24.hours
+internal const val DEFAULT_SYNC_EVENT_RETENTION_DAYS = 30
+
+/**
+ * Purges expired `sync_events` rows in bounded chunked transactions (default 30-day retention).
+ */
+class SyncEventRetentionPurger(
+    private val repository: SyncRepository,
+    private val tx: TransactionalRunner,
+    private val backgroundScope: ApplicationBackgroundScope,
+    private val checkInterval: Duration = DEFAULT_PURGE_CHECK_INTERVAL,
+    private val retentionPeriod: Duration = DEFAULT_SYNC_EVENT_RETENTION_DAYS.days,
+    private val batchSize: Int = DEFAULT_PURGE_BATCH_SIZE,
+    private val maxBatchesPerRun: Int = DEFAULT_MAX_PURGE_BATCHES_PER_TICK,
+) {
+    init {
+        require(checkInterval.isFinite() && checkInterval > Duration.ZERO) {
+            "Sync event purge interval must be finite and positive"
+        }
+        require(retentionPeriod.isFinite() && retentionPeriod > Duration.ZERO) {
+            "Sync event retention period must be finite and positive"
+        }
+        require(batchSize > 0) { "Sync event purge batch size must be positive" }
+        require(maxBatchesPerRun > 0) { "Sync event purge max batches per run must be positive" }
+    }
+
+    private var job: Job? = null
+
+    @Synchronized
+    fun start() {
+        if (job?.isActive == true) return
+
+        job =
+            backgroundScope.launch(CoroutineName("sync-event-retention-purger")) {
+                while (isActive) {
+                    delay(checkInterval)
+                    runSuspendCatching { purge() }
+                        .onError { failure ->
+                            logger.error(failure) { "Failed to purge expired sync events; retrying next interval" }
+                        }
+                }
+            }
+    }
+
+    @Synchronized
+    fun stop() {
+        job?.cancel()
+        job = null
+    }
+
+    suspend fun purge(): Int =
+        drainChunkedBatchesAcrossTransactions(
+            batchLimit = batchSize,
+            maxBatches = maxBatchesPerRun,
+        ) {
+            tx.transactional {
+                val cutoff = repository.currentDatabaseTime().minus(retentionPeriod.toJavaDuration())
+                repository.purgeOlderThan(cutoff = cutoff, limit = batchSize)
+            }
+        }
+}

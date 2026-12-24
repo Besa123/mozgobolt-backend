@@ -34,8 +34,10 @@ object DatabaseFactory {
     private const val DEFAULT_POOL_NAME = "MozgoBolt-Pool"
     private const val FLYWAY_APPLICATION_NAME = "mozgobolt-flyway"
     private const val FLYWAY_POOL_NAME = "MozgoBolt-Flyway-Pool"
-    private const val FLYWAY_POOL_SIZE = 2
-    private const val FLYWAY_STATEMENT_TIMEOUT_MS = 60_000
+    private const val MAINTENANCE_APPLICATION_NAME = "mozgobolt-maintenance"
+    private const val MAINTENANCE_POOL_NAME = "MozgoBolt-Maintenance-Pool"
+    private const val MAINTENANCE_POOL_SIZE = 2
+    private const val MAINTENANCE_STATEMENT_TIMEOUT_MS = 60_000
     private const val DEFAULT_MAX_ATTEMPTS = 1
     private const val DEFAULT_QUERY_TIMEOUT_SECONDS = 15
     private const val WARN_LONG_QUERIES_DURATION_MS = 500L
@@ -106,7 +108,6 @@ object DatabaseFactory {
                 addDataSourceProperty("connectTimeout", CONNECT_TIMEOUT_SECONDS)
                 addDataSourceProperty("cancelSignalTimeout", CANCEL_SIGNAL_TIMEOUT_SECONDS)
                 addDataSourceProperty("socketTimeout", socketTimeoutSeconds.toString())
-                connectionInitSql = buildSessionTimeoutsSql(config)
             }
 
         return HikariDataSource(hikariConfig).also {
@@ -153,18 +154,9 @@ object DatabaseFactory {
     }
 
     fun runFlywayMigration(config: AppConfig.Database) {
-        val migrationConfig =
-            config.copy(
-                url = config.effectiveDirectUrl(),
-                user = config.effectiveMigrationUser(),
-                password = config.effectiveMigrationPassword(),
-                statementTimeoutMs = maxOf(config.statementTimeoutMs, FLYWAY_STATEMENT_TIMEOUT_MS),
-                idleInTransactionTimeoutMs = maxOf(config.idleInTransactionTimeoutMs, FLYWAY_STATEMENT_TIMEOUT_MS),
-                transactionTimeoutMs = maxOf(config.transactionTimeoutMs, FLYWAY_STATEMENT_TIMEOUT_MS),
-            )
         createHikariDataSource(
-            config = migrationConfig,
-            poolSize = FLYWAY_POOL_SIZE,
+            config = config.toMaintenanceDatabaseConfig(),
+            poolSize = MAINTENANCE_POOL_SIZE,
             applicationName = FLYWAY_APPLICATION_NAME,
             poolName = FLYWAY_POOL_NAME,
         ).use { dataSource ->
@@ -172,12 +164,22 @@ object DatabaseFactory {
         }
     }
 
-    private fun buildSessionTimeoutsSql(config: AppConfig.Database): String =
-        listOf(
-            "SET statement_timeout = '${config.statementTimeoutMs}ms'",
-            "SET lock_timeout = '${config.lockTimeoutMs}ms'",
-            "SET idle_in_transaction_session_timeout = '${config.idleInTransactionTimeoutMs}ms'",
-            "SET transaction_timeout = '${config.transactionTimeoutMs}ms'",
-            "COMMIT",
-        ).joinToString(separator = "; ")
+    /** Creates a small direct-URL pool using migration credentials for out-of-band DDL maintenance. */
+    fun createMaintenanceDataSource(config: AppConfig.Database): HikariDataSource =
+        createHikariDataSource(
+            config = config.toMaintenanceDatabaseConfig(),
+            poolSize = MAINTENANCE_POOL_SIZE,
+            applicationName = MAINTENANCE_APPLICATION_NAME,
+            poolName = MAINTENANCE_POOL_NAME,
+        )
+
+    private fun AppConfig.Database.toMaintenanceDatabaseConfig(): AppConfig.Database =
+        copy(
+            url = effectiveDirectUrl(),
+            user = effectiveMigrationUser(),
+            password = effectiveMigrationPassword(),
+            statementTimeoutMs = maxOf(statementTimeoutMs, MAINTENANCE_STATEMENT_TIMEOUT_MS),
+            idleInTransactionTimeoutMs = maxOf(idleInTransactionTimeoutMs, MAINTENANCE_STATEMENT_TIMEOUT_MS),
+            transactionTimeoutMs = maxOf(transactionTimeoutMs, MAINTENANCE_STATEMENT_TIMEOUT_MS),
+        )
 }

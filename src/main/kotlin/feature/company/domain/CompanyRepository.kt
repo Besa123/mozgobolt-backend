@@ -41,10 +41,13 @@ interface CompanyRepository {
     ): CompanyInviteLookup = error("findInviteCodeWithMemberRole not implemented")
 
     /**
-     * Reads and locks the company row for the remainder of the caller's transaction.
+     * Reads and locks the company row (`FOR NO KEY UPDATE`) for the remainder of the caller's transaction.
      * Membership mutations use this stable row to serialize company-wide invariants.
      */
     suspend fun findByIdForUpdate(companyId: Long): Company?
+
+    /** Reads and locks the company row (`FOR UPDATE`) for company deletion. */
+    suspend fun findByIdForDelete(companyId: Long): Company? = findByIdForUpdate(companyId)
 
     /** Replaces a company's name when its version matches [expectedVersion], returning the updated record. */
     suspend fun rename(

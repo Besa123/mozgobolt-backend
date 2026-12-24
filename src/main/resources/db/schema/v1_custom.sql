@@ -18,6 +18,48 @@ CREATE INDEX IF NOT EXISTS vehicles_company_id_active_id_idx
     ON vehicles (company_id, id)
     WHERE archived_at IS NULL;
 
+ALTER TABLE company_memberships ENABLE ROW LEVEL SECURITY;
+ALTER TABLE company_memberships FORCE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS company_memberships_tenant_isolation ON company_memberships;
+CREATE POLICY company_memberships_tenant_isolation ON company_memberships
+    USING (
+        current_setting('app.rls_scope', true) = 'system'
+        OR CASE
+            WHEN current_setting('app.rls_scope', true) = 'company'
+                THEN company_id = NULLIF(current_setting('app.current_company_id', true), '')::BIGINT
+            ELSE false
+        END
+    )
+    WITH CHECK (
+        current_setting('app.rls_scope', true) = 'system'
+        OR CASE
+            WHEN current_setting('app.rls_scope', true) = 'company'
+                THEN company_id = NULLIF(current_setting('app.current_company_id', true), '')::BIGINT
+            ELSE false
+        END
+    );
+
+ALTER TABLE vehicles ENABLE ROW LEVEL SECURITY;
+ALTER TABLE vehicles FORCE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS vehicles_tenant_isolation ON vehicles;
+CREATE POLICY vehicles_tenant_isolation ON vehicles
+    USING (
+        current_setting('app.rls_scope', true) = 'system'
+        OR CASE
+            WHEN current_setting('app.rls_scope', true) = 'company'
+                THEN company_id = NULLIF(current_setting('app.current_company_id', true), '')::BIGINT
+            ELSE false
+        END
+    )
+    WITH CHECK (
+        current_setting('app.rls_scope', true) = 'system'
+        OR CASE
+            WHEN current_setting('app.rls_scope', true) = 'company'
+                THEN company_id = NULLIF(current_setting('app.current_company_id', true), '')::BIGINT
+            ELSE false
+        END
+    );
+
 ALTER TABLE user_email_outbox SET (
     fillfactor = 80,
     autovacuum_vacuum_scale_factor = 0.05,
@@ -38,6 +80,9 @@ CREATE STATISTICS IF NOT EXISTS vehicle_assignments_vehicle_vendor_ended_stats
 CREATE UNIQUE INDEX IF NOT EXISTS vehicle_locations_assignment_id_location_sequence_unique
     ON vehicle_locations (assignment_id, location_sequence, received_at)
     WHERE (vehicle_locations.assignment_id IS NOT NULL) AND (vehicle_locations.location_sequence > 0);
+CREATE INDEX IF NOT EXISTS vehicle_locations_unassigned_recorded_at_idx
+    ON vehicle_locations (recorded_at)
+    WHERE vehicle_locations.assignment_id IS NULL;
 CREATE INDEX IF NOT EXISTS vehicle_locations_received_at_brin_idx
     ON vehicle_locations USING brin (received_at timestamptz_minmax_multi_ops)
     WITH (pages_per_range = 32, autosummarize = on);
@@ -197,19 +242,118 @@ RETURNS TRIGGER
 LANGUAGE plpgsql
 AS $$
 BEGIN
-    DELETE FROM vehicle_locations
-    WHERE vendor_user_id = OLD.id
-      AND assignment_id IS NOT NULL;
-
-    UPDATE vehicle_locations
-    SET vendor_user_id = NULL
-    WHERE vendor_user_id = OLD.id
-      AND assignment_id IS NULL;
+    INSERT INTO user_location_erasure_queue (user_id)
+    VALUES (OLD.id)
+    ON CONFLICT (user_id) DO NOTHING;
 
     RETURN OLD;
 END;
 $$;
 CREATE TRIGGER users_vehicle_locations_cleanup
-BEFORE DELETE ON users
+AFTER DELETE ON users
 FOR EACH ROW
 EXECUTE FUNCTION cleanup_vehicle_locations_for_user_delete();
+
+CREATE INDEX IF NOT EXISTS security_audit_log_occurred_at_brin_idx
+    ON security_audit_log USING brin (occurred_at timestamptz_minmax_multi_ops)
+    WITH (pages_per_range = 32, autosummarize = on);
+
+CREATE OR REPLACE FUNCTION ensure_security_audit_log_partition_for(target_ts TIMESTAMPTZ)
+RETURNS TEXT
+LANGUAGE plpgsql
+AS $$
+DECLARE
+    month_start_utc TIMESTAMP;
+    month_end_utc TIMESTAMP;
+    partition_name TEXT;
+BEGIN
+    month_start_utc := date_trunc('month', target_ts AT TIME ZONE 'UTC');
+    month_end_utc := month_start_utc + INTERVAL '1 month';
+    partition_name := 'security_audit_log_p_' || to_char(month_start_utc, 'YYYYMM');
+
+    PERFORM pg_advisory_xact_lock(hashtext('security_audit_log_partition'), hashtext(partition_name));
+
+    EXECUTE format(
+        'CREATE TABLE IF NOT EXISTS %I PARTITION OF security_audit_log FOR VALUES FROM (%L) TO (%L)',
+        partition_name,
+        to_char(month_start_utc, 'YYYY-MM-DD"T"HH24:MI:SS"Z"'),
+        to_char(month_end_utc, 'YYYY-MM-DD"T"HH24:MI:SS"Z"')
+    );
+
+    RETURN partition_name;
+END;
+$$;
+
+CREATE OR REPLACE FUNCTION ensure_security_audit_log_partitions(
+    anchor_ts TIMESTAMPTZ DEFAULT now(),
+    months_back INT DEFAULT 1,
+    months_ahead INT DEFAULT 3
+)
+RETURNS INT
+LANGUAGE plpgsql
+AS $$
+DECLARE
+    anchor_month_utc TIMESTAMP;
+    target_month_utc TIMESTAMP;
+    target_partition_name TEXT;
+    created_count INT := 0;
+    month_offset INT;
+BEGIN
+    IF months_back < 0 THEN
+        RAISE EXCEPTION 'months_back must be non-negative, got %', months_back;
+    END IF;
+    IF months_ahead < 0 THEN
+        RAISE EXCEPTION 'months_ahead must be non-negative, got %', months_ahead;
+    END IF;
+
+    anchor_month_utc := date_trunc('month', anchor_ts AT TIME ZONE 'UTC');
+
+    FOR month_offset IN -months_back..months_ahead LOOP
+        target_month_utc := anchor_month_utc + make_interval(months => month_offset);
+        target_partition_name := 'security_audit_log_p_' || to_char(target_month_utc, 'YYYYMM');
+        IF to_regclass(format('%I', target_partition_name)) IS NULL THEN
+            PERFORM ensure_security_audit_log_partition_for(target_month_utc AT TIME ZONE 'UTC');
+            created_count := created_count + 1;
+        END IF;
+    END LOOP;
+
+    RETURN created_count;
+END;
+$$;
+
+CREATE OR REPLACE FUNCTION list_expired_security_audit_log_partitions(
+    cutoff_ts TIMESTAMPTZ DEFAULT (now() - INTERVAL '365 days')
+)
+RETURNS TABLE (partition_name TEXT, upper_bound TIMESTAMPTZ, detach_pending BOOLEAN)
+LANGUAGE sql
+STABLE
+AS $$
+    SELECT
+        child.relname::TEXT AS partition_name,
+        substring(pg_get_expr(child.relpartbound, child.oid) FROM 'TO \(''([^'']+)''\)')::TIMESTAMPTZ AS upper_bound,
+        inh.inhdetachpending AS detach_pending
+    FROM pg_inherits AS inh
+    INNER JOIN pg_class AS child ON child.oid = inh.inhrelid
+    WHERE inh.inhparent = 'security_audit_log'::regclass
+      AND child.relispartition
+      AND pg_get_expr(child.relpartbound, child.oid) ~ 'TO \(''[^'']+''\)'
+      AND substring(pg_get_expr(child.relpartbound, child.oid) FROM 'TO \(''([^'']+)''\)')::TIMESTAMPTZ <= cutoff_ts
+    ORDER BY inh.inhdetachpending DESC, upper_bound ASC, partition_name ASC;
+$$;
+
+SELECT ensure_security_audit_log_partitions(now(), 1, 3);
+
+CREATE OR REPLACE FUNCTION prevent_security_audit_log_mutation()
+RETURNS TRIGGER
+LANGUAGE plpgsql
+AS $$
+BEGIN
+    RAISE EXCEPTION
+        USING ERRCODE = '42501',
+              MESSAGE = 'security_audit_log is append-only; UPDATE and DELETE are forbidden';
+END;
+$$;
+CREATE TRIGGER security_audit_log_append_only
+BEFORE UPDATE OR DELETE ON security_audit_log
+FOR EACH ROW
+EXECUTE FUNCTION prevent_security_audit_log_mutation();

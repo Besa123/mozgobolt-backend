@@ -4,6 +4,7 @@
 
 package com.mozgobolt.feature.user.service
 
+import com.mozgobolt.core.database.setSystemRlsScopeInCurrentTransaction
 import com.mozgobolt.feature.company.domain.CompanyMembershipRepository
 import com.mozgobolt.feature.sync.domain.model.SyncChange
 import com.mozgobolt.feature.sync.domain.model.SyncEntityType
@@ -20,6 +21,7 @@ internal class AccountDeletionSyncChangePlannerI(
     private val vehicleRepository: VehicleRepository,
 ) {
     suspend fun plan(userId: Long): List<SyncChange> {
+        setSystemRlsScopeInCurrentTransaction()
         val memberships = membershipRepository.findCompanySummariesForUser(userId)
         val assignments = vehicleAssignmentRepository.findAllForVendor(userId)
         val companyIdsByVehicleId =

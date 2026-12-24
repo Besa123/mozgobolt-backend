@@ -87,9 +87,56 @@ class DatabaseFactoryRealDatabaseTest {
                     assertEquals("5", dataSource.dataSourceProperties.getProperty("connectTimeout"))
                     assertEquals("5", dataSource.dataSourceProperties.getProperty("cancelSignalTimeout"))
                     assertEquals("22", dataSource.dataSourceProperties.getProperty("socketTimeout"))
+                    assertEquals(null, dataSource.connectionInitSql)
                     assertCustomPoolLeakDetection(dbConfig)
-                    verifyConfiguredRuntime(dataSource)
+                    assertMaintenanceDataSource(dbConfig)
+                    verifyConfiguredRuntime(dataSource, dbConfig)
                 }
+        }
+    }
+
+    private fun assertMaintenanceDataSource(dbConfig: AppConfig.Database) {
+        DatabaseFactory.createMaintenanceDataSource(dbConfig).use { maintenancePool ->
+            assertEquals("MozgoBolt-Maintenance-Pool", maintenancePool.poolName)
+            assertEquals(2, maintenancePool.maximumPoolSize)
+            assertEquals("mozgobolt-maintenance", maintenancePool.dataSourceProperties.getProperty("ApplicationName"))
+            assertEquals("70", maintenancePool.dataSourceProperties.getProperty("socketTimeout"))
+            assertEquals(null, maintenancePool.connectionInitSql)
+
+            val (activeSettings, postResetSettings) =
+                PartitionMaintenanceSupport.withAutoCommitConnection(maintenancePool) { connection ->
+                    connection.createStatement().use { statement ->
+                        val lockTimeout =
+                            statement.executeQuery("SHOW lock_timeout").use { rs ->
+                                check(rs.next())
+                                rs.getString(1)
+                            }
+                        val statementTimeout =
+                            statement.executeQuery("SHOW statement_timeout").use { rs ->
+                                check(rs.next())
+                                rs.getString(1)
+                            }
+                        lockTimeout to statementTimeout
+                    }
+                } to
+                    maintenancePool.connection.use { connection ->
+                        connection.createStatement().use { statement ->
+                            val lockTimeout =
+                                statement.executeQuery("SHOW lock_timeout").use { rs ->
+                                    check(rs.next())
+                                    rs.getString(1)
+                                }
+                            val statementTimeout =
+                                statement.executeQuery("SHOW statement_timeout").use { rs ->
+                                    check(rs.next())
+                                    rs.getString(1)
+                                }
+                            lockTimeout to statementTimeout
+                        }
+                    }
+
+            assertEquals("5s" to "1min", activeSettings)
+            assertEquals("0" to "0", postResetSettings)
         }
     }
 
@@ -105,9 +152,12 @@ class DatabaseFactoryRealDatabaseTest {
             }
     }
 
-    private fun verifyConfiguredRuntime(dataSource: HikariDataSource) {
+    private fun verifyConfiguredRuntime(
+        dataSource: HikariDataSource,
+        dbConfig: AppConfig.Database,
+    ) {
         val database = DatabaseFactory.createDatabase(dataSource, queryTimeoutSeconds = 12)
-        val tx = ExposedTransactionalRunner(database)
+        val tx = ExposedTransactionalRunner(database, sessionTimeouts = dbConfig.toSessionTimeouts())
         try {
             runBlocking { verifyTransactionSettingsAndRetries(database, tx) }
             assertReadyEndpoint(tx)

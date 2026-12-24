@@ -27,6 +27,7 @@ import com.mozgobolt.feature.sync.routing.SYNC_LIVE_PATH
 import com.mozgobolt.feature.sync.service.FcmSyncHintTransport
 import com.mozgobolt.feature.sync.service.InMemorySyncEventHub
 import com.mozgobolt.feature.sync.service.PostgresNotifyListener
+import com.mozgobolt.feature.sync.service.SyncEventRetentionPurger
 import com.mozgobolt.feature.sync.service.SyncHintOutboxWorker
 import com.mozgobolt.feature.sync.service.SyncServiceI
 import io.ktor.server.application.Application
@@ -34,6 +35,7 @@ import io.ktor.server.application.ApplicationStopped
 import io.ktor.server.plugins.di.dependencies
 import io.ktor.server.plugins.di.provide
 import io.ktor.server.plugins.di.resolve
+import kotlin.time.Duration.Companion.days
 
 fun Application.configureSyncDependencyInjection() {
     exemptFromRequestTimeout("$API_V1_PREFIX$SYNC_LIVE_PATH")
@@ -50,6 +52,32 @@ fun Application.configureSyncDependencyInjection() {
                 syncHintDeliveryTargets = resolve<AppConfig>().syncHintDeliveryTargets(),
             )
         }
+        provide<SyncEventRetentionPurger> {
+            SyncEventRetentionPurger(
+                repository = resolve<SyncRepository>(),
+                tx = resolve(),
+                backgroundScope = resolve<ApplicationBackgroundScope>(),
+                retentionPeriod = resolve<AppConfig>().retention.syncEventsRetentionDays.days,
+            )
+        }
+        provide<PostgresNotifyListener> {
+            val appConfig = resolve<AppConfig>()
+            PostgresNotifyListener(
+                dbUrl = appConfig.database.effectiveDirectUrl(),
+                dbUser = appConfig.database.user,
+                dbPassword = appConfig.database.password,
+                syncEventHub = resolve<SyncEventHub>(),
+                backgroundScope = resolve<ApplicationBackgroundScope>(),
+                wakeOutbox = resolve<SyncHintOutboxWorker>()::wake,
+            )
+        }
+    }
+
+    configureSyncHintTransportDependencies()
+}
+
+private fun Application.configureSyncHintTransportDependencies() {
+    dependencies {
         provide<PubNubSyncService> {
             val config = resolve<AppConfig>().pubNub
             if (config.enabled) {
@@ -72,18 +100,6 @@ fun Application.configureSyncDependencyInjection() {
                         pubNubSyncService = resolve<PubNubSyncService>(),
                     ),
                 backgroundScope = resolve<ApplicationBackgroundScope>(),
-            )
-        }
-
-        provide<PostgresNotifyListener> {
-            val appConfig = resolve<AppConfig>()
-            PostgresNotifyListener(
-                dbUrl = appConfig.database.effectiveDirectUrl(),
-                dbUser = appConfig.database.user,
-                dbPassword = appConfig.database.password,
-                syncEventHub = resolve<SyncEventHub>(),
-                backgroundScope = resolve<ApplicationBackgroundScope>(),
-                wakeOutbox = resolve<SyncHintOutboxWorker>()::wake,
             )
         }
     }
@@ -117,4 +133,9 @@ fun Application.configureSyncEventListener() {
         outboxWorker.stop()
         pubNubSyncService.close()
     }
+}
+
+fun Application.configureSyncEventRetentionPurger() {
+    val purger: SyncEventRetentionPurger by dependencies
+    purger.start()
 }

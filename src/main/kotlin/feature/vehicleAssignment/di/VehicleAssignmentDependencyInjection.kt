@@ -13,6 +13,7 @@ import com.mozgobolt.feature.vehicleAssignment.data.repository.VehicleAssignment
 import com.mozgobolt.feature.vehicleAssignment.domain.VehicleAssignmentRepository
 import com.mozgobolt.feature.vehicleAssignment.domain.VehicleAssignmentService
 import com.mozgobolt.feature.vehicleAssignment.domain.VehicleAssignmentSessionTerminator
+import com.mozgobolt.feature.vehicleAssignment.domain.VehicleAssignmentTelemetryPort
 import com.mozgobolt.feature.vehicleAssignment.service.VehicleAssignmentServiceI
 import com.mozgobolt.feature.vehicleAssignment.service.VehicleAssignmentStaleSessionReaper
 import com.mozgobolt.feature.vehicleTracking.domain.VehicleLocationHub
@@ -27,6 +28,7 @@ fun Application.configureVehicleAssignmentDependencyInjection() {
         provide<VehicleAssignmentServiceI>(::VehicleAssignmentServiceI)
         provide<VehicleAssignmentService> { resolve<VehicleAssignmentServiceI>() }
         provide<VehicleAssignmentSessionTerminator> { resolve<VehicleAssignmentServiceI>() }
+        provide<VehicleAssignmentTelemetryPort> { resolve<VehicleAssignmentServiceI>() }
         provide<VehicleAssignmentStaleSessionReaper> {
             VehicleAssignmentStaleSessionReaper(
                 vehicleAssignmentRepository = resolve<VehicleAssignmentRepository>(),

@@ -5,6 +5,7 @@
 package com.mozgobolt.feature.vehicleAssignment.service
 
 import com.mozgobolt.core.database.TransactionalRunner
+import com.mozgobolt.core.database.setSystemRlsScopeInCurrentTransaction
 import com.mozgobolt.core.utility.ApplicationBackgroundScope
 import com.mozgobolt.core.utility.functions.runSuspendCatching
 import com.mozgobolt.feature.company.domain.CompanyMembershipRepository
@@ -105,6 +106,7 @@ class VehicleAssignmentStaleSessionReaper(
     private suspend fun reapNextBatch(): ReapBatch {
         val batch =
             tx.transactional {
+                setSystemRlsScopeInCurrentTransaction()
                 val staleCutoff =
                     vehicleAssignmentRepository
                         .currentDatabaseTime()

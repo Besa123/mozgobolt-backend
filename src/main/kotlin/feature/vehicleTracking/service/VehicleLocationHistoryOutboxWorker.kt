@@ -6,6 +6,7 @@ package com.mozgobolt.feature.vehicleTracking.service
 
 import com.mozgobolt.core.database.TransactionSavepointFailure
 import com.mozgobolt.core.database.TransactionalRunner
+import com.mozgobolt.core.database.setSystemRlsScopeInCurrentTransaction
 import com.mozgobolt.core.observability.CorrelationId
 import com.mozgobolt.core.observability.withCorrelationIdMdc
 import com.mozgobolt.core.resilience.outboxRetryDelayMillis
@@ -42,6 +43,8 @@ private val logger = KotlinLogging.logger {}
 private val DEFAULT_POLL_INTERVAL = 250.milliseconds
 private val DEFAULT_LAG_SAMPLE_INTERVAL = 15.seconds
 private const val DEFAULT_BATCH_SIZE = 1_000
+internal const val MAX_SAVEPOINTS_PER_TRANSACTION = 16
+internal const val HISTORY_OUTBOX_MICRO_BATCH_SIZE = 8
 private const val MAX_FAILURE_TYPE_LENGTH = 100
 private const val PG_CHECK_VIOLATION_SQL_STATE = "23514"
 private const val MISSING_PARTITION_ERROR_FRAGMENT = "no partition of relation"
@@ -51,6 +54,10 @@ private const val MILLIS_PER_SECOND = 1_000.0
  * Copies durable staged telemetry into `vehicle_locations`. Each claimed batch and its history
  * writes share one PostgreSQL transaction; a process crash releases its row locks and leaves the
  * outbox points available for another app instance.
+ *
+ * Savepoints per transaction are capped at [MAX_SAVEPOINTS_PER_TRANSACTION] (well below PostgreSQL's
+ * 64 cached subtransaction IDs); poisoned batches exceeding the budget fall back to independent
+ * micro-transactions of at most [HISTORY_OUTBOX_MICRO_BATCH_SIZE] rows.
  */
 class VehicleLocationHistoryOutboxWorker(
     private val outbox: VehicleLocationHistoryOutboxRepository,
@@ -64,25 +71,6 @@ class VehicleLocationHistoryOutboxWorker(
     private val lagSampleInterval: Duration = DEFAULT_LAG_SAMPLE_INTERVAL,
     private val retryDelayMillis: (Int) -> Long = { attempt -> outboxRetryDelayMillis(attempt) },
 ) {
-    private data class FlushSummary(
-        val persistedPoints: Int = 0,
-        val skippedPoints: Int = 0,
-        val retryingPoints: Int = 0,
-        val failedPoints: Int = 0,
-        val missingPartitionAnchors: Set<Instant> = emptySet(),
-    )
-
-    private data class FlushResult(
-        val claimedPoints: Int,
-        val summary: FlushSummary,
-        val elapsedNanos: Long,
-    )
-
-    private data class ClaimedBatch(
-        val pointCount: Int,
-        val summary: FlushSummary,
-    )
-
     private var job: Job? = null
     private val wakeups = Channel<Unit>(Channel.CONFLATED)
     private var lastLagSampleAt: TimeSource.Monotonic.ValueTimeMark? = null
@@ -97,15 +85,6 @@ class VehicleLocationHistoryOutboxWorker(
         }
     }
 
-    private operator fun FlushSummary.plus(other: FlushSummary): FlushSummary =
-        FlushSummary(
-            persistedPoints = persistedPoints + other.persistedPoints,
-            skippedPoints = skippedPoints + other.skippedPoints,
-            retryingPoints = retryingPoints + other.retryingPoints,
-            failedPoints = failedPoints + other.failedPoints,
-            missingPartitionAnchors = missingPartitionAnchors + other.missingPartitionAnchors,
-        )
-
     @Synchronized
     fun start() {
         if (job?.isActive == true) return
@@ -113,21 +92,7 @@ class VehicleLocationHistoryOutboxWorker(
         job =
             backgroundScope.launch(CoroutineName("vehicle-location-history-outbox-worker")) {
                 while (isActive) {
-                    runSuspendCatching { processBatchOnce() }
-                        .foldSuspend(
-                            onSuccess = { claimedPoints ->
-                                if (claimedPoints == null) {
-                                    withTimeoutOrNull(pollInterval) { wakeups.receive() }
-                                }
-                            },
-                            onError = { failure ->
-                                logger.warn {
-                                    "Vehicle location history outbox poll failed " +
-                                        "(${failure.javaClass.simpleName}); retrying"
-                                }
-                                withTimeoutOrNull(pollInterval) { wakeups.receive() }
-                            },
-                        )
+                    runPollIteration()
                 }
             }
     }
@@ -146,6 +111,7 @@ class VehicleLocationHistoryOutboxWorker(
         val startedAt = TimeSource.Monotonic.markNow()
         val claimedBatch =
             tx.transactional {
+                setSystemRlsScopeInCurrentTransaction()
                 val now = outbox.currentDatabaseTime()
                 val points = outbox.claimBatch(now = now, limit = batchSize)
                 if (points.isEmpty()) {
@@ -153,28 +119,70 @@ class VehicleLocationHistoryOutboxWorker(
                 } else {
                     ClaimedBatch(
                         pointCount = points.size,
-                        summary = persistClaimedPoints(points, now),
+                        summary = persistClaimedPoints(points, now, SavepointBudget()),
                     )
                 }
             }
         sampleOutboxLagIfDue()
         if (claimedBatch == null) return null
 
+        val resolvedSummary = resolveDeferredPoints(claimedBatch.summary)
         val result =
             FlushResult(
                 claimedPoints = claimedBatch.pointCount,
-                summary = claimedBatch.summary,
+                summary = resolvedSummary,
                 elapsedNanos = startedAt.elapsedNow().inWholeNanoseconds,
             )
-        ensureMissingPartitionsOutsideTransaction(claimedBatch.summary.missingPartitionAnchors)
+        ensureMissingPartitionsOutsideTransaction(resolvedSummary.missingPartitionAnchors)
         recordResult(result)
         return result.claimedPoints
+    }
+
+    private suspend fun runPollIteration() {
+        runSuspendCatching { processBatchOnce() }
+            .foldSuspend(
+                onSuccess = { claimedPoints ->
+                    if (claimedPoints == null) {
+                        withTimeoutOrNull(pollInterval) { wakeups.receive() }
+                    }
+                },
+                onError = { failure ->
+                    logger.warn {
+                        "Vehicle location history outbox poll failed (${failure.javaClass.simpleName}); retrying"
+                    }
+                    withTimeoutOrNull(pollInterval) { wakeups.receive() }
+                },
+            )
+    }
+
+    private suspend fun resolveDeferredPoints(summary: FlushSummary): FlushSummary {
+        if (summary.deferredPointIds.isEmpty()) return summary
+        var combined = summary.copy(deferredPointIds = emptyList())
+        summary.deferredPointIds.chunked(HISTORY_OUTBOX_MICRO_BATCH_SIZE).forEach { chunkIds ->
+            val microSummary =
+                tx.transactional {
+                    setSystemRlsScopeInCurrentTransaction()
+                    val now = outbox.currentDatabaseTime()
+                    val reClaimed = outbox.claimByIds(chunkIds, now)
+                    if (reClaimed.isEmpty()) {
+                        FlushSummary()
+                    } else {
+                        persistClaimedPoints(reClaimed, now, SavepointBudget())
+                    }
+                }
+            combined += microSummary.copy(deferredPointIds = emptyList())
+        }
+        return combined
     }
 
     private suspend fun persistClaimedPoints(
         points: List<VehicleLocationHistoryOutboxPoint>,
         databaseNow: Instant,
+        budget: SavepointBudget,
     ): FlushSummary {
+        if (!budget.tryConsume()) {
+            return FlushSummary(deferredPointIds = points.map(VehicleLocationHistoryOutboxPoint::id))
+        }
         val result =
             runSuspendCatching {
                 tx.savepoint {
@@ -189,49 +197,66 @@ class VehicleLocationHistoryOutboxWorker(
                 FlushSummary(persistedPoints = points.size - skippedPoints, skippedPoints = skippedPoints)
             },
             onError = { failure ->
-                if (failure is TransactionSavepointFailure) throw failure
-                if (failure !is SQLException && failure !is ExposedSQLException) throw failure
-
-                val failureType = failure.javaClass.simpleName.take(MAX_FAILURE_TYPE_LENGTH)
-                when {
-                    failure.isPermanentRowFailure() && points.size > 1 -> {
-                        val midpoint = points.size / 2
-                        persistClaimedPoints(points.subList(0, midpoint), databaseNow) +
-                            persistClaimedPoints(points.subList(midpoint, points.size), databaseNow)
-                    }
-
-                    failure.isPermanentRowFailure() -> {
-                        markSinglePointFailed(points.single(), databaseNow, failureType)
-                    }
-
-                    else -> {
-                        val maxAttemptCount = points.maxOf(VehicleLocationHistoryOutboxPoint::attemptCount)
-                        // This outbox increments attempt_count in scheduleRetry, so the first retry
-                        // sees a stored count of 0. Normalize to the helper's 1-based attempt input.
-                        val nextAttemptAt = databaseNow.plusMillis(retryDelayMillis(maxAttemptCount + 1))
-                        val scheduled =
-                            outbox.scheduleRetry(
-                                ids = points.map(VehicleLocationHistoryOutboxPoint::id),
-                                nextAttemptAt = nextAttemptAt,
-                                failureType = failureType,
-                            )
-                        check(scheduled == points.size) {
-                            "Claimed history outbox points changed before retry scheduling"
-                        }
-                        val missingAnchors =
-                            if (failure.isMissingPartitionFailure()) {
-                                points.map { point -> utcIsoWeekStart(point.update.receivedAt) }.toSet()
-                            } else {
-                                emptySet()
-                            }
-                        FlushSummary(
-                            retryingPoints = points.size,
-                            missingPartitionAnchors = missingAnchors,
-                        )
-                    }
-                }
+                handleInsertFailure(points, databaseNow, budget, failure)
             },
         )
+    }
+
+    private suspend fun handleInsertFailure(
+        points: List<VehicleLocationHistoryOutboxPoint>,
+        databaseNow: Instant,
+        budget: SavepointBudget,
+        failure: Throwable,
+    ): FlushSummary {
+        if (failure is TransactionSavepointFailure) throw failure
+        if (failure !is SQLException && failure !is ExposedSQLException) throw failure
+
+        val failureType = failure.javaClass.simpleName.take(MAX_FAILURE_TYPE_LENGTH)
+        return when {
+            failure.isPermanentRowFailure() && points.size > 1 -> {
+                if (budget.remaining <= 0) {
+                    FlushSummary(deferredPointIds = points.map(VehicleLocationHistoryOutboxPoint::id))
+                } else {
+                    val midpoint = points.size / 2
+                    persistClaimedPoints(points.subList(0, midpoint), databaseNow, budget) +
+                        persistClaimedPoints(points.subList(midpoint, points.size), databaseNow, budget)
+                }
+            }
+
+            failure.isPermanentRowFailure() -> {
+                markSinglePointFailed(points.single(), databaseNow, failureType)
+            }
+
+            else -> {
+                scheduleBatchRetry(points, databaseNow, failure, failureType)
+            }
+        }
+    }
+
+    private suspend fun scheduleBatchRetry(
+        points: List<VehicleLocationHistoryOutboxPoint>,
+        databaseNow: Instant,
+        failure: Throwable,
+        failureType: String,
+    ): FlushSummary {
+        val maxAttemptCount = points.maxOf(VehicleLocationHistoryOutboxPoint::attemptCount)
+        // This outbox increments attempt_count in scheduleRetry, so the first retry
+        // sees a stored count of 0. Normalize to the helper's 1-based attempt input.
+        val nextAttemptAt = databaseNow.plusMillis(retryDelayMillis(maxAttemptCount + 1))
+        val scheduled =
+            outbox.scheduleRetry(
+                ids = points.map(VehicleLocationHistoryOutboxPoint::id),
+                nextAttemptAt = nextAttemptAt,
+                failureType = failureType,
+            )
+        check(scheduled == points.size) { "Claimed history outbox points changed before retry scheduling" }
+        val missingAnchors =
+            if (failure.isMissingPartitionFailure()) {
+                points.map { point -> utcIsoWeekStart(point.update.receivedAt) }.toSet()
+            } else {
+                emptySet()
+            }
+        return FlushSummary(retryingPoints = points.size, missingPartitionAnchors = missingAnchors)
     }
 
     private suspend fun markSinglePointFailed(
@@ -287,29 +312,73 @@ class VehicleLocationHistoryOutboxWorker(
                 outbox.currentDatabaseTime() to outbox.findOldestPendingTimestamps()
             }
         lastLagSampleAt = TimeSource.Monotonic.markNow()
-        recordOutboxLag(now, oldest)
+        recordOutboxLag(metrics, now, oldest)
     }
+}
 
-    private fun recordOutboxLag(
-        now: Instant,
-        oldest: PendingOutboxTimestamps?,
-    ) {
-        if (oldest == null) {
-            metrics.updateHistoryOutboxLag(
-                processingLagSeconds = 0.0,
-                eventTimeLagSeconds = 0.0,
-            )
-            return
-        }
-        val processingLagSeconds =
-            JavaDuration.between(oldest.oldestCreatedAt, now).toMillis().coerceAtLeast(0L) / MILLIS_PER_SECOND
-        val eventTimeLagSeconds =
-            JavaDuration.between(oldest.oldestRecordedAt, now).toMillis().coerceAtLeast(0L) / MILLIS_PER_SECOND
-        metrics.updateHistoryOutboxLag(
-            processingLagSeconds = processingLagSeconds,
-            eventTimeLagSeconds = eventTimeLagSeconds,
-        )
+private class SavepointBudget(
+    initialRemaining: Int = MAX_SAVEPOINTS_PER_TRANSACTION,
+) {
+    var remaining: Int = initialRemaining
+        private set
+
+    fun tryConsume(): Boolean {
+        if (remaining <= 0) return false
+        remaining--
+        return true
     }
+}
+
+private data class FlushSummary(
+    val persistedPoints: Int = 0,
+    val skippedPoints: Int = 0,
+    val retryingPoints: Int = 0,
+    val failedPoints: Int = 0,
+    val missingPartitionAnchors: Set<Instant> = emptySet(),
+    val deferredPointIds: List<Long> = emptyList(),
+)
+
+private data class FlushResult(
+    val claimedPoints: Int,
+    val summary: FlushSummary,
+    val elapsedNanos: Long,
+)
+
+private data class ClaimedBatch(
+    val pointCount: Int,
+    val summary: FlushSummary,
+)
+
+private operator fun FlushSummary.plus(other: FlushSummary): FlushSummary =
+    FlushSummary(
+        persistedPoints = persistedPoints + other.persistedPoints,
+        skippedPoints = skippedPoints + other.skippedPoints,
+        retryingPoints = retryingPoints + other.retryingPoints,
+        failedPoints = failedPoints + other.failedPoints,
+        missingPartitionAnchors = missingPartitionAnchors + other.missingPartitionAnchors,
+        deferredPointIds = deferredPointIds + other.deferredPointIds,
+    )
+
+private fun recordOutboxLag(
+    metrics: VehicleTrackingMetrics,
+    now: Instant,
+    oldest: PendingOutboxTimestamps?,
+) {
+    if (oldest == null) {
+        metrics.updateHistoryOutboxLag(
+            processingLagSeconds = 0.0,
+            eventTimeLagSeconds = 0.0,
+        )
+        return
+    }
+    val processingLagSeconds =
+        JavaDuration.between(oldest.oldestCreatedAt, now).toMillis().coerceAtLeast(0L) / MILLIS_PER_SECOND
+    val eventTimeLagSeconds =
+        JavaDuration.between(oldest.oldestRecordedAt, now).toMillis().coerceAtLeast(0L) / MILLIS_PER_SECOND
+    metrics.updateHistoryOutboxLag(
+        processingLagSeconds = processingLagSeconds,
+        eventTimeLagSeconds = eventTimeLagSeconds,
+    )
 }
 
 private fun utcIsoWeekStart(instant: Instant): Instant =

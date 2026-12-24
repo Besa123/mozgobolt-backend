@@ -4,7 +4,10 @@
 
 package com.mozgobolt.feature.user.data.repository
 
+import com.mozgobolt.core.database.DEFAULT_PURGE_BATCH_SIZE
 import com.mozgobolt.core.database.PostgresDatabaseClock
+import com.mozgobolt.core.database.deleteChunkedBatchByLongId
+import com.mozgobolt.core.database.drainChunkedDeletes
 import com.mozgobolt.core.observability.currentCorrelationId
 import com.mozgobolt.feature.user.data.database.EmailVerificationTokensTable
 import com.mozgobolt.feature.user.data.database.PasswordResetTokensTable
@@ -77,8 +80,18 @@ class UserEmailOutboxRepositoryI(
         }
     }
 
+    override suspend fun purgeExpiredBatch(
+        now: Instant,
+        limit: Int,
+    ): Int =
+        deleteChunkedBatchByLongId(table = UserEmailOutboxTable, batchLimit = limit) {
+            UserEmailOutboxTable.expiresAt less now
+        }
+
     override suspend fun purgeExpired(now: Instant): Int =
-        UserEmailOutboxTable.deleteWhere { UserEmailOutboxTable.expiresAt less now }
+        drainChunkedDeletes(DEFAULT_PURGE_BATCH_SIZE) {
+            purgeExpiredBatch(now = now, limit = DEFAULT_PURGE_BATCH_SIZE)
+        }
 
     override suspend fun claimBatch(
         now: Instant,

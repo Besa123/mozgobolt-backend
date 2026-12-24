@@ -4,7 +4,10 @@
 
 package com.mozgobolt.feature.vehiclePing.service
 
+import com.mozgobolt.core.database.DEFAULT_MAX_PURGE_BATCHES_PER_TICK
+import com.mozgobolt.core.database.DEFAULT_PURGE_BATCH_SIZE
 import com.mozgobolt.core.database.TransactionalRunner
+import com.mozgobolt.core.database.drainChunkedBatchesAcrossTransactions
 import com.mozgobolt.core.utility.ApplicationBackgroundScope
 import com.mozgobolt.core.utility.functions.runSuspendCatching
 import com.mozgobolt.feature.vehiclePing.domain.VehiclePingRepository
@@ -27,6 +30,8 @@ class VehiclePingRetentionPurger(
     private val backgroundScope: ApplicationBackgroundScope,
     private val checkInterval: Duration = DEFAULT_PURGE_CHECK_INTERVAL,
     private val retentionPeriod: Duration = PING_COOLDOWN,
+    private val batchSize: Int = DEFAULT_PURGE_BATCH_SIZE,
+    private val maxBatchesPerRun: Int = DEFAULT_MAX_PURGE_BATCHES_PER_TICK,
 ) {
     init {
         require(checkInterval.isFinite() && checkInterval > Duration.ZERO) {
@@ -35,6 +40,8 @@ class VehiclePingRetentionPurger(
         require(retentionPeriod.isFinite() && retentionPeriod > Duration.ZERO) {
             "Vehicle-ping retention period must be finite and positive"
         }
+        require(batchSize > 0) { "Vehicle-ping purge batch size must be positive" }
+        require(maxBatchesPerRun > 0) { "Vehicle-ping purge max batches per run must be positive" }
     }
 
     private var job: Job? = null
@@ -62,8 +69,13 @@ class VehiclePingRetentionPurger(
     }
 
     suspend fun purge(): Int =
-        tx.transactional {
-            val cutoff = repository.currentDatabaseTime().minus(retentionPeriod.toJavaDuration())
-            repository.purgeOlderThan(cutoff)
+        drainChunkedBatchesAcrossTransactions(
+            batchLimit = batchSize,
+            maxBatches = maxBatchesPerRun,
+        ) {
+            tx.transactional {
+                val cutoff = repository.currentDatabaseTime().minus(retentionPeriod.toJavaDuration())
+                repository.purgeOlderThanBatch(cutoff = cutoff, limit = batchSize)
+            }
         }
 }

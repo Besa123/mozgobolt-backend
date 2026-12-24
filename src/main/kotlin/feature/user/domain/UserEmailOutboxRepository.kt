@@ -28,6 +28,12 @@ interface UserEmailOutboxRepository {
         type: UserEmailType,
     )
 
+    /** Removes up to [limit] expired outbox records and returns the number removed. */
+    suspend fun purgeExpiredBatch(
+        now: Instant,
+        limit: Int = 1_000,
+    ): Int = purgeExpired(now)
+
     /** Removes expired outbox records and returns the number removed. */
     suspend fun purgeExpired(now: Instant): Int
 

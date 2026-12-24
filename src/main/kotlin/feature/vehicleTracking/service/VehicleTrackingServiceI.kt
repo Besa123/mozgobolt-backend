@@ -5,6 +5,7 @@
 package com.mozgobolt.feature.vehicleTracking.service
 
 import com.mozgobolt.core.database.TransactionalRunner
+import com.mozgobolt.core.database.setSystemRlsScopeInCurrentTransaction
 import com.mozgobolt.core.domain.AppResult
 import com.mozgobolt.core.utility.functions.runSuspendCatching
 import com.mozgobolt.feature.proximityNotification.domain.ProximityAlertService
@@ -12,6 +13,7 @@ import com.mozgobolt.feature.proximityNotification.domain.model.ProximityAlertBa
 import com.mozgobolt.feature.proximityNotification.domain.model.ProximityAlertPoint
 import com.mozgobolt.feature.vehicle.domain.VehicleRepository
 import com.mozgobolt.feature.vehicleAssignment.domain.VehicleAssignmentService
+import com.mozgobolt.feature.vehicleAssignment.domain.VehicleAssignmentTelemetryPort
 import com.mozgobolt.feature.vehicleAssignment.domain.model.VehicleAssignment
 import com.mozgobolt.feature.vehicleTracking.domain.CellIndexer
 import com.mozgobolt.feature.vehicleTracking.domain.GpsPlausibility
@@ -46,6 +48,8 @@ class VehicleTrackingServiceI(
     private val metrics: VehicleTrackingMetrics = NoOpVehicleTrackingMetrics,
     private val wakeHistoryOutbox: () -> Unit = {},
     private val locationRepository: VehicleLocationRepository? = null,
+    private val vehicleAssignmentTelemetry: VehicleAssignmentTelemetryPort =
+        VehicleAssignmentTelemetryPort { _, _, _ -> true },
 ) : VehicleTrackingService {
     private data class TelemetryContext(
         val assignment: VehicleAssignment,
@@ -137,44 +141,53 @@ class VehicleTrackingServiceI(
         points: List<TelemetryPoint>,
     ): AppResult<TelemetryDispatchPlan, TelemetryError> {
         val context =
-            resolveTelemetryContext(vendorUserId, sessionFamilyId).fold(
-                onSuccess = { it },
-                onError = { return AppResult.Error(it) },
+            when (val contextResult = resolveTelemetryContext(vendorUserId, sessionFamilyId)) {
+                is AppResult.Error -> return contextResult
+                is AppResult.Success -> contextResult.data
+            }
+        // Lock the assignment row (FOR NO KEY UPDATE) before clientEventId deduplication so
+        // concurrent duplicate retries serialize and cannot burn sequence gaps.
+        val isLocked =
+            vehicleAssignmentTelemetry.lockActiveAssignmentForTelemetry(
+                assignmentId = context.assignment.id,
+                vendorUserId = vendorUserId,
+                sessionFamilyId = sessionFamilyId,
             )
+        if (!isLocked) {
+            return AppResult.Error(resolveAssignmentLockFailure(vendorUserId, context.assignment.id, sessionFamilyId))
+        }
         val requestReceivedAt = outbox.currentDatabaseTime()
-        val newPoints = filterExistingClientEventIds(points)
         val plausible =
             buildPlausibleUpdates(
                 assignment = context.assignment,
                 vendorUserId = vendorUserId,
-                points = newPoints,
+                points = filterExistingClientEventIds(points),
                 requestReceivedAt = requestReceivedAt,
             )
-        val dispatchUpdates =
-            reserveSequenceRange(
-                assignment = context.assignment,
-                vendorUserId = vendorUserId,
-                sessionFamilyId = sessionFamilyId,
-                updates = plausible.allUpdates,
-            ).fold(
-                onSuccess = { it },
-                onError = { return AppResult.Error(it) },
-            )
-        val dispatchLiveUpdates =
-            dispatchUpdates
-                .takeLast(plausible.liveUpdates.size)
-                .filter(VehicleLocationUpdate::isFreshAtReceipt)
-
-        outbox.enqueue(dispatchUpdates)
-        return AppResult.Success(
-            TelemetryDispatchPlan(
-                vehicleId = context.assignment.vehicleId,
-                assignmentId = context.assignment.id,
-                companyId = context.companyId,
-                sharesLocationWithCustomers = context.assignment.sharesLocationWithCustomers,
-                updates = dispatchUpdates,
-                liveUpdates = dispatchLiveUpdates,
-            ),
+        return reserveSequenceRange(
+            assignment = context.assignment,
+            vendorUserId = vendorUserId,
+            sessionFamilyId = sessionFamilyId,
+            updates = plausible.allUpdates,
+        ).foldSuspend(
+            onError = { AppResult.Error(it) },
+            onSuccess = { dispatchUpdates ->
+                val dispatchLiveUpdates =
+                    dispatchUpdates
+                        .takeLast(plausible.liveUpdates.size)
+                        .filter(VehicleLocationUpdate::isFreshAtReceipt)
+                outbox.enqueue(dispatchUpdates)
+                AppResult.Success(
+                    TelemetryDispatchPlan(
+                        vehicleId = context.assignment.vehicleId,
+                        assignmentId = context.assignment.id,
+                        companyId = context.companyId,
+                        sharesLocationWithCustomers = context.assignment.sharesLocationWithCustomers,
+                        updates = dispatchUpdates,
+                        liveUpdates = dispatchLiveUpdates,
+                    ),
+                )
+            },
         )
     }
 
@@ -197,6 +210,7 @@ class VehicleTrackingServiceI(
     ): AppResult<TelemetryContext, TelemetryError> {
         val assignmentAndCompany =
             tx.transactional {
+                setSystemRlsScopeInCurrentTransaction()
                 vehicleAssignmentService.findActiveForVendor(vendorUserId)?.let { assignment ->
                     assignment to vehicleRepository.findById(assignment.vehicleId)?.companyId
                 }
@@ -313,16 +327,7 @@ class VehicleTrackingServiceI(
                 vendorUserId = vendorUserId,
                 sessionFamilyId = sessionFamilyId,
                 pointCount = updates.size,
-            ) ?: run {
-                val currentAssignment = vehicleAssignmentService.findActiveForVendor(vendorUserId)
-                return AppResult.Error(
-                    if (isOwnedByAnotherSession(currentAssignment, assignment.id, sessionFamilyId)) {
-                        TelemetryError.SHIFT_OWNED_BY_ANOTHER_SESSION
-                    } else {
-                        TelemetryError.NOT_LINKED_TO_VEHICLE
-                    },
-                )
-            }
+            ) ?: return AppResult.Error(resolveAssignmentLockFailure(vendorUserId, assignment.id, sessionFamilyId))
 
         return AppResult.Success(
             updates.mapIndexed { index, update ->
@@ -374,6 +379,19 @@ class VehicleTrackingServiceI(
                     )
                 }
             }
+        }
+    }
+
+    private suspend fun resolveAssignmentLockFailure(
+        vendorUserId: Long,
+        expectedAssignmentId: Long,
+        sessionFamilyId: String,
+    ): TelemetryError {
+        val currentAssignment = vehicleAssignmentService.findActiveForVendor(vendorUserId)
+        return if (isOwnedByAnotherSession(currentAssignment, expectedAssignmentId, sessionFamilyId)) {
+            TelemetryError.SHIFT_OWNED_BY_ANOTHER_SESSION
+        } else {
+            TelemetryError.NOT_LINKED_TO_VEHICLE
         }
     }
 

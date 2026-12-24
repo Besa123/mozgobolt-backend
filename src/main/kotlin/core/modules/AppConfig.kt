@@ -39,6 +39,7 @@ data class AppConfig(
     val redis: Redis = Redis(),
     val runtimeCapacity: RuntimeCapacityConfig = RuntimeCapacityConfig(),
     val metrics: Metrics = Metrics(),
+    val retention: Retention = Retention(),
 ) {
     @Serializable
     data class Database(
@@ -162,6 +163,13 @@ data class AppConfig(
     data class Redis(
         val url: String = "",
     )
+
+    @Serializable
+    data class Retention(
+        val syncEventsRetentionDays: Int = 30,
+        val proximityNotificationsRetentionDays: Int = 30,
+        val securityAuditLogRetentionDays: Int = 365,
+    )
 }
 
 fun AppConfig.validateForEnvironment(environment: String) {
@@ -177,6 +185,15 @@ fun AppConfig.validateForEnvironment(environment: String) {
     require(clamAv.timeoutMs in 1L..Int.MAX_VALUE.toLong()) {
         "CLAMAV_TIMEOUT_MS must be between 1 and ${Int.MAX_VALUE} milliseconds"
     }
+    require(retention.syncEventsRetentionDays > 0) {
+        "RETENTION_SYNC_EVENTS_DAYS must be greater than zero"
+    }
+    require(retention.proximityNotificationsRetentionDays > 0) {
+        "RETENTION_PROXIMITY_NOTIFICATIONS_DAYS must be greater than zero"
+    }
+    require(retention.securityAuditLogRetentionDays > 0) {
+        "RETENTION_SECURITY_AUDIT_LOG_DAYS must be greater than zero"
+    }
     database.validateTimeoutsAndMigrationCredentials()
 
     if (pubNub.enabled) {
@@ -188,6 +205,7 @@ fun AppConfig.validateForEnvironment(environment: String) {
     if (environment != PRODUCTION_ENVIRONMENT) return
 
     database.validateProductionSsl()
+    database.validateProductionMigrationRole()
     jwt.validateProductionKeys()
     ProductionConfigValidator.validateSecurity(
         security = security,
@@ -451,6 +469,18 @@ private fun AppConfig.Database.validateProductionSsl() {
         require(directUrl.hasSslVerifyFullParam()) {
             "DB_DIRECT_URL must include query parameter sslmode=verify-full when set in production"
         }
+    }
+}
+
+private fun AppConfig.Database.validateProductionMigrationRole() {
+    require(migrationUser.isNotBlank()) {
+        "DB_MIGRATION_USER must be configured in production"
+    }
+    require(migrationPassword.isNotBlank()) {
+        "DB_MIGRATION_PASSWORD must be configured in production"
+    }
+    require(migrationUser.trim().lowercase(Locale.ROOT) != user.trim().lowercase(Locale.ROOT)) {
+        "DB_MIGRATION_USER must differ from DB_USER in production so runtime queries cannot bypass RLS"
     }
 }
 

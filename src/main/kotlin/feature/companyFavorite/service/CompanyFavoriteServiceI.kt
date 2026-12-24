@@ -5,6 +5,7 @@
 package com.mozgobolt.feature.companyFavorite.service
 
 import com.mozgobolt.core.database.TransactionalRunner
+import com.mozgobolt.core.database.setTenantCompanyIdInCurrentTransaction
 import com.mozgobolt.core.domain.AppResult
 import com.mozgobolt.core.domain.pagination.IdKeysetCursor
 import com.mozgobolt.core.domain.pagination.MAX_ALLOWED_PAGE_SIZE
@@ -68,6 +69,7 @@ class CompanyFavoriteServiceI(
         companyId: Long,
     ): AppResult<Unit, CompanyFavoriteError> =
         tx.transactional {
+            setTenantCompanyIdInCurrentTransaction(companyId)
             companyRepository.findById(companyId)
                 ?: return@transactional AppResult.Error(CompanyFavoriteError.COMPANY_NOT_FOUND)
 

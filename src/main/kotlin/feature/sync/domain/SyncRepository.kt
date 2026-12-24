@@ -8,9 +8,13 @@ import com.mozgobolt.feature.sync.domain.model.SyncEntityType
 import com.mozgobolt.feature.sync.domain.model.SyncEvent
 import com.mozgobolt.feature.sync.domain.model.SyncOperation
 import com.mozgobolt.feature.sync.domain.model.SyncPage
+import java.time.Instant
 
 /** Persistence operations for the synchronization change log. */
 interface SyncRepository {
+    /** Returns PostgreSQL's authoritative time within the caller's active transaction. */
+    suspend fun currentDatabaseTime(): Instant = Instant.now()
+
     /** Persists a single entity change and returns its generated event. */
     suspend fun record(
         userId: Long,
@@ -26,4 +30,10 @@ interface SyncRepository {
         cursor: Long,
         limit: Int,
     ): SyncPage
+
+    /** Deletes up to [limit] sync events older than [cutoff] and returns the number removed. */
+    suspend fun purgeOlderThan(
+        cutoff: Instant,
+        limit: Int = 1_000,
+    ): Int = 0
 }

@@ -5,6 +5,7 @@
 package com.mozgobolt.feature.proximityNotification.data.repository
 
 import com.mozgobolt.core.database.PostgresDatabaseClock
+import com.mozgobolt.core.database.deleteChunkedBatchByLongId
 import com.mozgobolt.feature.proximityNotification.data.database.ProximityNotificationsTable
 import com.mozgobolt.feature.proximityNotification.domain.ProximityChunkSequenceFence
 import com.mozgobolt.feature.proximityNotification.domain.ProximityNotificationClaimResult
@@ -24,8 +25,10 @@ import org.jetbrains.exposed.v1.core.eq
 import org.jetbrains.exposed.v1.core.inList
 import org.jetbrains.exposed.v1.core.inSubQuery
 import org.jetbrains.exposed.v1.core.isNull
+import org.jetbrains.exposed.v1.core.less
 import org.jetbrains.exposed.v1.core.lessEq
 import org.jetbrains.exposed.v1.core.or
+import org.jetbrains.exposed.v1.core.vendors.ForUpdateOption
 import org.jetbrains.exposed.v1.jdbc.batchInsert
 import org.jetbrains.exposed.v1.jdbc.deleteWhere
 import org.jetbrains.exposed.v1.jdbc.insertIgnore
@@ -293,6 +296,14 @@ class ProximityNotificationRepositoryI : ProximityNotificationRepository {
         }
     }
 
+    override suspend fun purgeOlderThan(
+        cutoff: Instant,
+        limit: Int,
+    ): Int =
+        deleteChunkedBatchByLongId(table = ProximityNotificationsTable, batchLimit = limit) {
+            ProximityNotificationsTable.lastAttemptedAt less cutoff
+        }
+
     private fun findRow(
         buyerUserId: Long,
         savedLocationId: Long,
@@ -306,7 +317,11 @@ class ProximityNotificationRepositoryI : ProximityNotificationRepository {
                     (ProximityNotificationsTable.savedLocationId eq savedLocationId) and
                     (ProximityNotificationsTable.vehicleId eq vehicleId)
             }.let { query ->
-                if (forUpdate) query.forUpdate().singleOrNull() else query.singleOrNull()
+                if (forUpdate) {
+                    query.forUpdate(ForUpdateOption.PostgreSQL.ForNoKeyUpdate()).singleOrNull()
+                } else {
+                    query.singleOrNull()
+                }
             }
 
     private fun ResultRow.toProximityNotificationRecord() =

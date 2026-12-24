@@ -5,6 +5,8 @@
 package com.mozgobolt.feature.company.service
 
 import com.mozgobolt.core.database.TransactionalRunner
+import com.mozgobolt.core.database.setSystemRlsScopeInCurrentTransaction
+import com.mozgobolt.core.database.setTenantCompanyIdInCurrentTransaction
 import com.mozgobolt.core.domain.AppResult
 import com.mozgobolt.core.domain.audit.SecurityAuditEntry
 import com.mozgobolt.core.domain.audit.SecurityAuditEventType
@@ -57,6 +59,7 @@ internal class CompanyMembershipOperations(
     ): AppResult<PageResult<CompanyMemberSummary>, CompanyError> {
         val boundedLimit = maxPageSize.coerceIn(1, MAX_ALLOWED_PAGE_SIZE)
         return tx.transactional {
+            setTenantCompanyIdInCurrentTransaction(companyId)
             val callerMembership =
                 membershipRepository.find(companyId, userId)
                     ?: return@transactional AppResult.Error(CompanyError.NOT_A_MEMBER)
@@ -90,6 +93,7 @@ internal class CompanyMembershipOperations(
     ): AppResult<PageResult<CompanyMembershipSummary>, CompanyError> {
         val boundedLimit = maxPageSize.coerceIn(1, MAX_ALLOWED_PAGE_SIZE)
         return tx.transactional {
+            setSystemRlsScopeInCurrentTransaction()
             AppResult.Success(
                 membershipRepository.findCompanySummariesPageForUser(
                     userId = userId,
@@ -108,6 +112,7 @@ internal class CompanyMembershipOperations(
         newRole: CompanyRole,
     ): AppResult<Unit, CompanyError> =
         tx.transactional {
+            setTenantCompanyIdInCurrentTransaction(companyId)
             membershipRepository.requireAdminError(adminUserId, companyId)?.let { return@transactional it }
             if (companyRepository.findByIdForUpdate(companyId) == null) {
                 return@transactional AppResult.Error(CompanyError.COMPANY_NOT_FOUND)
@@ -146,6 +151,7 @@ internal class CompanyMembershipOperations(
     ): AppResult<Unit, CompanyError> {
         val (result, endedAssignment) =
             tx.transactional {
+                setTenantCompanyIdInCurrentTransaction(companyId)
                 authorizeMembershipRemoval(companyId, targetUserId, requireAdminUserId)?.let {
                     return@transactional it to null
                 }

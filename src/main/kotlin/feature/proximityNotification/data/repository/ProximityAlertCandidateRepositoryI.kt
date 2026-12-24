@@ -12,6 +12,7 @@ import com.mozgobolt.feature.savedLocation.domain.model.UserSavedLocation
 import com.mozgobolt.feature.user.data.database.UsersTable
 import com.mozgobolt.feature.user.domain.model.UserRole
 import org.jetbrains.exposed.v1.core.JoinType
+import org.jetbrains.exposed.v1.core.SortOrder
 import org.jetbrains.exposed.v1.core.and
 import org.jetbrains.exposed.v1.core.eq
 import org.jetbrains.exposed.v1.core.inList
@@ -63,7 +64,6 @@ class ProximityAlertCandidateRepositoryI : ProximityAlertCandidateRepository {
             CompaniesTable
                 .select(CompaniesTable.id)
                 .where { CompaniesTable.id eq companyId }
-                .forUpdate(ForUpdateOption.PostgreSQL.ForShare)
                 .singleOrNull() != null
         if (!hasCompany) return emptySet()
 
@@ -87,7 +87,12 @@ class ProximityAlertCandidateRepositoryI : ProximityAlertCandidateRepository {
                         (CompanyFavoritesTable.companyId eq companyId) and
                             (UserSavedLocationsTable.id inList ids) and
                             (UsersTable.role eq UserRole.BUYER)
-                    }.map { row -> row[UserSavedLocationsTable.id].value }
+                    }.orderBy(
+                        CompanyFavoritesTable.userId to SortOrder.ASC,
+                        CompanyFavoritesTable.companyId to SortOrder.ASC,
+                        UserSavedLocationsTable.id to SortOrder.ASC,
+                    ).forUpdate(ForUpdateOption.PostgreSQL.ForKeyShare(ofTables = arrayOf(CompanyFavoritesTable)))
+                    .map { row -> row[UserSavedLocationsTable.id].value }
             }.toSet()
     }
 

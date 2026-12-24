@@ -18,7 +18,6 @@ import org.jetbrains.exposed.v1.core.plus
 import org.jetbrains.exposed.v1.jdbc.andWhere
 import org.jetbrains.exposed.v1.jdbc.deleteWhere
 import org.jetbrains.exposed.v1.jdbc.select
-import org.jetbrains.exposed.v1.jdbc.selectAll
 import org.jetbrains.exposed.v1.jdbc.upsert
 import java.nio.charset.StandardCharsets
 import java.time.Instant
@@ -28,6 +27,16 @@ import javax.crypto.spec.SecretKeySpec
 
 private const val HMAC_SHA256_ALGORITHM = "HmacSHA256"
 private const val INSTALLATION_HASH_DOMAIN = "mozgo-device-installation-v1:"
+private val DEVICE_INSTALLATION_COLUMNS =
+    listOf(
+        DeviceInstallationsTable.id,
+        DeviceInstallationsTable.userId,
+        DeviceInstallationsTable.installationId,
+        DeviceInstallationsTable.platform,
+        DeviceInstallationsTable.createdAt,
+        DeviceInstallationsTable.updatedAt,
+        DeviceInstallationsTable.registrationVersion,
+    )
 
 class DeviceInstallationRepositoryI(
     installationHashKey: String,
@@ -69,7 +78,7 @@ class DeviceInstallationRepositoryI(
 
         val registered =
             DeviceInstallationsTable
-                .selectAll()
+                .select(DEVICE_INSTALLATION_COLUMNS)
                 .where { DeviceInstallationsTable.installationIdHash eq installationIdHash }
                 .single()
                 .toDeviceInstallation()
@@ -79,7 +88,7 @@ class DeviceInstallationRepositoryI(
 
     override suspend fun findAllForUser(userId: Long): List<DeviceInstallation> =
         DeviceInstallationsTable
-            .selectAll()
+            .select(DEVICE_INSTALLATION_COLUMNS)
             .where { DeviceInstallationsTable.userId eq userId }
             .orderBy(DeviceInstallationsTable.id to SortOrder.ASC)
             .map { it.toDeviceInstallation() }
@@ -103,7 +112,7 @@ class DeviceInstallationRepositoryI(
 
         val query =
             DeviceInstallationsTable
-                .selectAll()
+                .select(DEVICE_INSTALLATION_COLUMNS)
                 .where {
                     (DeviceInstallationsTable.userId eq userId) and
                         (DeviceInstallationsTable.id lessEq throughId)

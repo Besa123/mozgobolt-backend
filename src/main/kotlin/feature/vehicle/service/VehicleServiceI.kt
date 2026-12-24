@@ -5,6 +5,8 @@
 package com.mozgobolt.feature.vehicle.service
 
 import com.mozgobolt.core.database.TransactionalRunner
+import com.mozgobolt.core.database.setSystemRlsScopeInCurrentTransaction
+import com.mozgobolt.core.database.setTenantCompanyIdInCurrentTransaction
 import com.mozgobolt.core.domain.AppResult
 import com.mozgobolt.core.domain.media.ImageSanitizer
 import com.mozgobolt.core.domain.media.ImageStorage
@@ -79,6 +81,7 @@ class VehicleServiceI(
         val trimmedPlate = licensePlate.trim()
 
         return tx.transactional {
+            setTenantCompanyIdInCurrentTransaction(companyId)
             requireAdminAccess(adminUserId, companyId)?.let {
                 return@transactional AppResult.Error(it)
             }
@@ -126,6 +129,7 @@ class VehicleServiceI(
     ): AppResult<PageResult<Vehicle>, VehicleError> {
         val boundedLimit = maxPageSize.coerceIn(1, MAX_ALLOWED_PAGE_SIZE)
         return tx.transactional {
+            setTenantCompanyIdInCurrentTransaction(companyId)
             membershipRepository.find(companyId, userId)
                 ?: return@transactional AppResult.Error(VehicleError.NOT_A_MEMBER)
 
@@ -135,6 +139,7 @@ class VehicleServiceI(
 
     override suspend fun findVehicle(vehicleId: Long): AppResult<Vehicle, VehicleError> =
         tx.transactional {
+            setSystemRlsScopeInCurrentTransaction()
             val vehicle = vehicleRepository.findById(vehicleId)
             if (vehicle == null || vehicle.archivedAt != null) {
                 AppResult.Error(VehicleError.VEHICLE_NOT_FOUND)
@@ -148,6 +153,7 @@ class VehicleServiceI(
         vehicleId: Long,
     ): AppResult<Vehicle, VehicleError> =
         tx.transactional {
+            setSystemRlsScopeInCurrentTransaction()
             val vehicle = vehicleRepository.findById(vehicleId)
             if (vehicle == null || vehicle.archivedAt != null) {
                 return@transactional AppResult.Error(VehicleError.VEHICLE_NOT_FOUND)
@@ -171,6 +177,7 @@ class VehicleServiceI(
     ): AppResult<Unit, VehicleError> {
         val (result, endedAssignment) =
             tx.transactional {
+                setTenantCompanyIdInCurrentTransaction(companyId)
                 requireAdminAccess(adminUserId, companyId)?.let {
                     return@transactional AppResult.Error(it) to null
                 }
@@ -263,7 +270,11 @@ class VehicleServiceI(
         vehicleId: Long,
         file: Path,
     ): AppResult<Vehicle, VehicleError> {
-        val precheckError = tx.transactional { checkCanUploadPicture(adminUserId, companyId, vehicleId) }
+        val precheckError =
+            tx.transactional {
+                setTenantCompanyIdInCurrentTransaction(companyId)
+                checkCanUploadPicture(adminUserId, companyId, vehicleId)
+            }
         precheckError?.let { return AppResult.Error(it) }
 
         virusScanner.scan(file).toVehicleErrorOrNull()?.let { return AppResult.Error(it) }
@@ -279,40 +290,18 @@ class VehicleServiceI(
 
         // Keep the new key if the transaction throws: a lost commit response makes it impossible
         // to know whether the database now points at this object.
-        val transactionResult =
-            runSuspendCatching {
-                tx.transactional {
-                    checkCanUploadPicture(adminUserId, companyId, vehicleId)?.let {
-                        return@transactional AppResult.Error(it) to null
-                    }
-                    val existing =
-                        vehicleRepository.findByIdForUpdate(vehicleId)
-                            ?: return@transactional AppResult.Error(VehicleError.VEHICLE_NOT_FOUND) to null
-                    val previousStorageKey = existing.pictureStorageKey
-                    val updated =
-                        vehicleRepository.updatePictureUrl(
-                            vehicleId = vehicleId,
-                            pictureUrl = pictureRoute(vehicleId),
-                            pictureStorageKey = newStorageKey,
-                        ) ?: return@transactional AppResult.Error(VehicleError.VEHICLE_NOT_FOUND) to null
-                    syncService.recordChanges(
-                        SyncChange.forUsers(
-                            userIds = membershipRepository.findUserIdsForCompany(companyId),
-                            entityType = SyncEntityType.VEHICLE,
-                            entityId = vehicleId,
-                            operation = SyncOperation.UPSERT,
-                        ),
-                    )
-
-                    AppResult.Success(updated) to previousStorageKey
-                }
-            }
-
         val (result, previousStorageKey) =
-            transactionResult.foldSuspend(
+            runSuspendCatching {
+                persistUploadedPicture(
+                    adminUserId = adminUserId,
+                    companyId = companyId,
+                    vehicleId = vehicleId,
+                    newStorageKey = newStorageKey,
+                )
+            }.foldSuspend(
                 onSuccess = { it },
                 onError = { failure ->
-                    deletePictureKeyIfUnreferenced(vehicleId, newStorageKey)
+                    deletePictureKeyIfUnreferenced(companyId, vehicleId, newStorageKey)
                     throw failure
                 },
             )
@@ -327,12 +316,50 @@ class VehicleServiceI(
         return result
     }
 
+    private suspend fun persistUploadedPicture(
+        adminUserId: Long,
+        companyId: Long,
+        vehicleId: Long,
+        newStorageKey: String,
+    ): Pair<AppResult<Vehicle, VehicleError>, String?> =
+        tx.transactional {
+            setTenantCompanyIdInCurrentTransaction(companyId)
+            checkCanUploadPicture(adminUserId, companyId, vehicleId)?.let {
+                return@transactional AppResult.Error(it) to null
+            }
+            val existing =
+                vehicleRepository.findByIdForUpdate(vehicleId)
+                    ?: return@transactional AppResult.Error(VehicleError.VEHICLE_NOT_FOUND) to null
+            val previousStorageKey = existing.pictureStorageKey
+            val updated =
+                vehicleRepository.updatePictureUrl(
+                    vehicleId = vehicleId,
+                    pictureUrl = pictureRoute(vehicleId),
+                    pictureStorageKey = newStorageKey,
+                ) ?: return@transactional AppResult.Error(VehicleError.VEHICLE_NOT_FOUND) to null
+            syncService.recordChanges(
+                SyncChange.forUsers(
+                    userIds = membershipRepository.findUserIdsForCompany(companyId),
+                    entityType = SyncEntityType.VEHICLE,
+                    entityId = vehicleId,
+                    operation = SyncOperation.UPSERT,
+                ),
+            )
+            AppResult.Success(updated) to previousStorageKey
+        }
+
     private suspend fun deletePictureKeyIfUnreferenced(
+        companyId: Long,
         vehicleId: Long,
         storageKey: String,
     ) {
         val currentStorageKeyResult =
-            runSuspendCatching { tx.transactional { vehicleRepository.findById(vehicleId)?.pictureStorageKey } }
+            runSuspendCatching {
+                tx.transactional {
+                    setTenantCompanyIdInCurrentTransaction(companyId)
+                    vehicleRepository.findById(vehicleId)?.pictureStorageKey
+                }
+            }
         val currentStorageKey =
             currentStorageKeyResult.fold(
                 onSuccess = { it },

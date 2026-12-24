@@ -18,12 +18,25 @@ import org.jetbrains.exposed.v1.core.greater
 import org.jetbrains.exposed.v1.core.inList
 import org.jetbrains.exposed.v1.core.isNull
 import org.jetbrains.exposed.v1.core.plus
+import org.jetbrains.exposed.v1.core.vendors.ForUpdateOption
 import org.jetbrains.exposed.v1.jdbc.andWhere
 import org.jetbrains.exposed.v1.jdbc.insertIgnore
 import org.jetbrains.exposed.v1.jdbc.select
-import org.jetbrains.exposed.v1.jdbc.selectAll
 import org.jetbrains.exposed.v1.jdbc.update
 import java.time.Instant
+
+private val VEHICLE_COLUMNS =
+    listOf(
+        VehiclesTable.id,
+        VehiclesTable.companyId,
+        VehiclesTable.label,
+        VehiclesTable.licensePlate,
+        VehiclesTable.pictureUrl,
+        VehiclesTable.pictureStorageKey,
+        VehiclesTable.createdAt,
+        VehiclesTable.archivedAt,
+        VehiclesTable.version,
+    )
 
 class VehicleRepositoryI : VehicleRepository {
     // insertIgnore (Postgres `ON CONFLICT DO NOTHING`), not a caught unique-constraint exception:
@@ -50,7 +63,7 @@ class VehicleRepositoryI : VehicleRepository {
 
     override suspend fun findById(vehicleId: Long): Vehicle? =
         VehiclesTable
-            .selectAll()
+            .select(VEHICLE_COLUMNS)
             .where { VehiclesTable.id eq vehicleId }
             .singleOrNull()
             ?.toVehicle()
@@ -66,15 +79,15 @@ class VehicleRepositoryI : VehicleRepository {
 
     override suspend fun findByIdForUpdate(vehicleId: Long): Vehicle? =
         VehiclesTable
-            .selectAll()
+            .select(VEHICLE_COLUMNS)
             .where { VehiclesTable.id eq vehicleId }
-            .forUpdate()
+            .forUpdate(ForUpdateOption.PostgreSQL.ForNoKeyUpdate())
             .singleOrNull()
             ?.toVehicle()
 
     override suspend fun findAllByCompany(companyId: Long): List<Vehicle> =
         VehiclesTable
-            .selectAll()
+            .select(VEHICLE_COLUMNS)
             .where { (VehiclesTable.companyId eq companyId) and VehiclesTable.archivedAt.isNull() }
             .orderBy(VehiclesTable.id to SortOrder.ASC)
             .map { it.toVehicle() }
@@ -86,7 +99,7 @@ class VehicleRepositoryI : VehicleRepository {
     ): PageResult<Vehicle> {
         val query =
             VehiclesTable
-                .selectAll()
+                .select(VEHICLE_COLUMNS)
                 .where { (VehiclesTable.companyId eq companyId) and VehiclesTable.archivedAt.isNull() }
         cursor?.let { seek ->
             query.andWhere { VehiclesTable.id greater seek.id }
@@ -111,7 +124,7 @@ class VehicleRepositoryI : VehicleRepository {
         licensePlate: String,
     ): Vehicle? =
         VehiclesTable
-            .selectAll()
+            .select(VEHICLE_COLUMNS)
             .where { (VehiclesTable.companyId eq companyId) and (VehiclesTable.licensePlate eq licensePlate) }
             .singleOrNull()
             ?.toVehicle()
