@@ -4,6 +4,8 @@
 
 package com.mozgobolt.core.data.idempotency
 
+import com.mozgobolt.core.modules.plugin.sourceIpRateLimitKey
+import com.mozgobolt.core.routing.dto.response.PROBLEM_RESPONSE_SENT_ATTRIBUTE
 import com.mozgobolt.core.routing.dto.response.respondProblem
 import com.mozgobolt.core.utility.functions.currentUserIdOrNull
 import com.mozgobolt.core.utility.functions.runSuspendCatching
@@ -31,7 +33,8 @@ import kotlinx.serialization.json.Json
 const val IDEMPOTENCY_KEY_HEADER = "Idempotency-Key"
 private const val MISSING_IDEMPOTENCY_KEY = "MISSING_IDEMPOTENCY_KEY"
 private const val INVALID_IDEMPOTENCY_KEY = "INVALID_IDEMPOTENCY_KEY"
-private const val ANON_PRINCIPAL_SCOPE = "anon"
+private const val ANON_PRINCIPAL_SCOPE_PREFIX = "anon:"
+private const val PRINCIPAL_SCOPE_MAX_LENGTH = 128
 private const val MAX_KEY_LENGTH = 64
 private val KEY_PATTERN = Regex("^[a-zA-Z0-9\\-_]+\\z")
 private val logger = KotlinLogging.logger {}
@@ -82,7 +85,7 @@ suspend fun RoutingContext.idempotent(
         }
 
         is KeyResolutionResult.Scoped -> {
-            val scope = buildIdempotencyScope(resolution.key)
+            val scope = buildIdempotencyScope(store, resolution.key)
             val fingerprintHash = store.hashFingerprint(requestFingerprint)
             respondIdempotencyExecution(store.execute(scope, fingerprintHash) { handler() })
         }
@@ -113,18 +116,15 @@ suspend fun <T> RoutingContext.idempotentPrepared(
         }
 
         is KeyResolutionResult.Scoped -> {
-            val scope = buildIdempotencyScope(resolution.key)
+            val scope = buildIdempotencyScope(store, resolution.key)
             val fingerprintHash = store.hashFingerprint(requestFingerprint)
-            store.findExecution(scope, fingerprintHash)?.let { existing ->
-                respondIdempotencyExecution(existing)
-                return
-            }
-
-            val prepared = prepare()
             respondIdempotencyExecution(
-                store.execute(scope, fingerprintHash) {
-                    handler(prepared)
-                },
+                store.executePrepared(
+                    scope = scope,
+                    fingerprint = fingerprintHash,
+                    prepare = { prepare() },
+                    handler = { prepared -> handler(prepared) },
+                ),
             )
         }
     }
@@ -170,9 +170,18 @@ internal fun validIdempotencyKeyOrNull(allValues: List<String>): String? {
     return rawKey.takeIf { it.length <= MAX_KEY_LENGTH && KEY_PATTERN.matches(it) }
 }
 
-private fun RoutingContext.buildIdempotencyScope(key: String): IdempotencyScope {
+private fun RoutingContext.buildIdempotencyScope(
+    store: IdempotencyStore,
+    key: String,
+): IdempotencyScope {
     val userId = call.currentUserIdOrNull()
-    val principalScope = if (userId != null) userPrincipalScope(userId) else ANON_PRINCIPAL_SCOPE
+    val principalScope =
+        if (userId != null) {
+            userPrincipalScope(userId)
+        } else {
+            val hashedIp = store.hashAnonPrincipal(call.sourceIpRateLimitKey())
+            "$ANON_PRINCIPAL_SCOPE_PREFIX$hashedIp".take(PRINCIPAL_SCOPE_MAX_LENGTH)
+        }
     return IdempotencyScope(
         principalScope = principalScope,
         httpMethod = call.request.httpMethod.value,
@@ -242,6 +251,9 @@ private suspend fun RoutingContext.respondIdempotentResult(
         .filterKeys { name -> !name.equals(HttpHeaders.ContentType, ignoreCase = true) }
         .forEach { (name, value) -> call.response.header(name, value) }
     result.runAfterCommitBestEffort()
+    if (responseContentType.match(ContentType.Application.ProblemJson)) {
+        call.attributes.put(PROBLEM_RESPONSE_SENT_ATTRIBUTE, true)
+    }
     if (result.body.isEmpty()) {
         call.respond(result.statusCode)
     } else {

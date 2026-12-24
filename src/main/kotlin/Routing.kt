@@ -44,6 +44,7 @@ import com.mozgobolt.feature.vehicleTracking.domain.VehicleTrackingService
 import com.mozgobolt.feature.vehicleTracking.routing.vehicleTrackingRoutes
 import io.ktor.server.application.Application
 import io.ktor.server.plugins.di.dependencies
+import io.ktor.server.routing.Route
 import io.ktor.server.routing.routing
 
 /** Resolves feature services and registers the application's HTTP routes. */
@@ -59,52 +60,101 @@ fun Application.configureRouting() {
         infrastructureRoutes(wiring.tx)
 
         apiV1 {
-            authRoutes(
-                userService = wiring.userService,
-                userSessionService = wiring.userSessionService,
-                idempotencyStore = wiring.idempotencyStore,
-                preparedAccountOperations = wiring.preparedAccountOperations,
-            )
-            syncRoutes(
-                syncService = wiring.syncService,
-                syncEventHub = wiring.syncEventHub,
-                accessTokenSessionValidator = wiring.accessTokenSessionValidator,
-                pubNubSyncService = wiring.pubNubSyncService,
-                sseLimiter = sseLimiter,
-            )
-            companyRoutes(wiring.companyService, wiring.idempotencyStore, wiring.paginationCursorCodec)
-            companyFavoriteRoutes(wiring.companyFavoriteService, wiring.paginationCursorCodec)
-            savedLocationRoutes(wiring.savedLocationService, wiring.idempotencyStore, wiring.paginationCursorCodec)
-            vehicleRoutes(
-                VehicleRouteDependencies(
-                    vehicleService = wiring.vehicleService,
-                    vehicleAssignmentService = wiring.vehicleAssignmentService,
-                    userService = wiring.userService,
-                    idempotencyStore = wiring.idempotencyStore,
-                    isUserEmailVerified = isUserEmailVerified,
-                    paginationCursorCodec = wiring.paginationCursorCodec,
-                ),
-            )
-            vehicleAssignmentRoutes(wiring.vehicleAssignmentService)
-            vehicleTrackingRoutes(
-                vehicleTrackingService = wiring.vehicleTrackingService,
-                hub = wiring.vehicleLocationHub,
-                accessTokenSessionValidator = wiring.accessTokenSessionValidator,
-                idempotencyStore = wiring.idempotencyStore,
+            configureFeatureRoutes(
+                wiring = wiring,
                 sseLimiter = sseLimiter,
                 isUserEmailVerified = isUserEmailVerified,
             )
-            vehiclePingRoutes(
-                vehiclePingService = wiring.vehiclePingService,
-                hub = wiring.vehiclePingHub,
-                idempotencyStore = wiring.idempotencyStore,
-                accessTokenSessionValidator = wiring.accessTokenSessionValidator,
-                sseLimiter = sseLimiter,
-                isUserEmailVerified = isUserEmailVerified,
-            )
-            deviceInstallationRoutes(wiring.deviceInstallationService)
         }
     }
+}
+
+private fun Route.configureFeatureRoutes(
+    wiring: RouteWiring,
+    sseLimiter: SseConnectionLimiter,
+    isUserEmailVerified: suspend (Long) -> Boolean,
+) {
+    configureAccountAndCatalogRoutes(wiring, isUserEmailVerified)
+    configureRealtimeAndFleetRoutes(wiring, sseLimiter, isUserEmailVerified)
+}
+
+private fun Route.configureAccountAndCatalogRoutes(
+    wiring: RouteWiring,
+    isUserEmailVerified: suspend (Long) -> Boolean,
+) {
+    authRoutes(
+        userService = wiring.userService,
+        userSessionService = wiring.userSessionService,
+        idempotencyStore = wiring.idempotencyStore,
+        preparedAccountOperations = wiring.preparedAccountOperations,
+        isUserEmailVerified = isUserEmailVerified,
+    )
+    companyRoutes(
+        companyService = wiring.companyService,
+        idempotencyStore = wiring.idempotencyStore,
+        paginationCursorCodec = wiring.paginationCursorCodec,
+        isUserEmailVerified = isUserEmailVerified,
+    )
+    companyFavoriteRoutes(
+        companyFavoriteService = wiring.companyFavoriteService,
+        paginationCursorCodec = wiring.paginationCursorCodec,
+        isUserEmailVerified = isUserEmailVerified,
+    )
+    savedLocationRoutes(
+        savedLocationService = wiring.savedLocationService,
+        idempotencyStore = wiring.idempotencyStore,
+        paginationCursorCodec = wiring.paginationCursorCodec,
+        isUserEmailVerified = isUserEmailVerified,
+    )
+    deviceInstallationRoutes(
+        deviceInstallationService = wiring.deviceInstallationService,
+        isUserEmailVerified = isUserEmailVerified,
+    )
+}
+
+private fun Route.configureRealtimeAndFleetRoutes(
+    wiring: RouteWiring,
+    sseLimiter: SseConnectionLimiter,
+    isUserEmailVerified: suspend (Long) -> Boolean,
+) {
+    syncRoutes(
+        syncService = wiring.syncService,
+        syncEventHub = wiring.syncEventHub,
+        accessTokenSessionValidator = wiring.accessTokenSessionValidator,
+        pubNubSyncService = wiring.pubNubSyncService,
+        isUserEmailVerified = isUserEmailVerified,
+        sseLimiter = sseLimiter,
+    )
+    vehicleRoutes(
+        VehicleRouteDependencies(
+            vehicleService = wiring.vehicleService,
+            vehicleAssignmentService = wiring.vehicleAssignmentService,
+            userService = wiring.userService,
+            idempotencyStore = wiring.idempotencyStore,
+            isUserEmailVerified = isUserEmailVerified,
+            paginationCursorCodec = wiring.paginationCursorCodec,
+        ),
+    )
+    vehicleAssignmentRoutes(
+        vehicleAssignmentService = wiring.vehicleAssignmentService,
+        isUserEmailVerified = isUserEmailVerified,
+    )
+    vehicleTrackingRoutes(
+        vehicleTrackingService = wiring.vehicleTrackingService,
+        hub = wiring.vehicleLocationHub,
+        accessTokenSessionValidator = wiring.accessTokenSessionValidator,
+        idempotencyStore = wiring.idempotencyStore,
+        sseLimiter = sseLimiter,
+        isUserEmailVerified = isUserEmailVerified,
+    )
+    vehiclePingRoutes(
+        vehiclePingService = wiring.vehiclePingService,
+        hub = wiring.vehiclePingHub,
+        idempotencyStore = wiring.idempotencyStore,
+        accessTokenSessionValidator = wiring.accessTokenSessionValidator,
+        sseLimiter = sseLimiter,
+        isUserEmailVerified = isUserEmailVerified,
+    )
 }
 
 private data class RouteWiring(

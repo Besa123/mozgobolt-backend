@@ -63,6 +63,7 @@ class VerifyEmailRouteTest {
                 VerifyEmailError.INVALID_TOKEN to HttpStatusCode.BadRequest,
                 VerifyEmailError.EXPIRED_TOKEN to HttpStatusCode.Gone,
                 VerifyEmailError.ALREADY_VERIFIED to HttpStatusCode.Conflict,
+                VerifyEmailError.COOLDOWN_ACTIVE to HttpStatusCode.TooManyRequests,
             )
         assertEquals(VerifyEmailError.entries.toSet(), expectedStatusByError.keys)
 

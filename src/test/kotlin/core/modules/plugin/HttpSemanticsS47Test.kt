@@ -271,6 +271,7 @@ class HttpSemanticsS47Test {
                             syncEventHub = StubSyncEventHub(),
                             accessTokenSessionValidator = testAccessTokenSessionValidator(),
                             pubNubSyncService = DisabledPubNubSyncService(),
+                            isUserEmailVerified = { true },
                         )
                     }
                 }

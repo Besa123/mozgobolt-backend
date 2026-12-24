@@ -8,6 +8,7 @@ import com.mozgobolt.core.configureTestEnvironment
 import com.mozgobolt.core.domain.AppResult
 import com.mozgobolt.core.installTestModules
 import com.mozgobolt.core.routing.apiV1
+import com.mozgobolt.core.routing.dto.response.ProblemDetails
 import com.mozgobolt.core.testAccessTokenFor
 import com.mozgobolt.feature.vehicleAssignment.domain.VehicleAssignmentService
 import com.mozgobolt.feature.vehicleAssignment.domain.model.ActiveVehicleAssignment
@@ -136,7 +137,7 @@ class VehicleAssignmentRoutesTest {
                 )
             application {
                 installTestModules()
-                routing { apiV1 { vehicleAssignmentRoutes(service) } }
+                routing { apiV1 { vehicleAssignmentRoutes(service, isUserEmailVerified = { true }) } }
             }
 
             val response =
@@ -178,7 +179,7 @@ class VehicleAssignmentRoutesTest {
             service.activeSessionFamilyId = "starter-session"
             application {
                 installTestModules()
-                routing { apiV1 { vehicleAssignmentRoutes(service) } }
+                routing { apiV1 { vehicleAssignmentRoutes(service, isUserEmailVerified = { true }) } }
             }
 
             val response =
@@ -199,7 +200,7 @@ class VehicleAssignmentRoutesTest {
             val service = FakeVehicleAssignmentService()
             application {
                 installTestModules()
-                routing { apiV1 { vehicleAssignmentRoutes(service) } }
+                routing { apiV1 { vehicleAssignmentRoutes(service, isUserEmailVerified = { true }) } }
             }
 
             val response =
@@ -221,7 +222,7 @@ class VehicleAssignmentRoutesTest {
             val service = FakeVehicleAssignmentService()
             application {
                 installTestModules()
-                routing { apiV1 { vehicleAssignmentRoutes(service) } }
+                routing { apiV1 { vehicleAssignmentRoutes(service, isUserEmailVerified = { true }) } }
             }
 
             val response =
@@ -240,7 +241,7 @@ class VehicleAssignmentRoutesTest {
             val service = FakeVehicleAssignmentService()
             application {
                 installTestModules()
-                routing { apiV1 { vehicleAssignmentRoutes(service) } }
+                routing { apiV1 { vehicleAssignmentRoutes(service, isUserEmailVerified = { true }) } }
             }
             val sessionFamilyId = "starter-session"
             val token = testAccessTokenFor(userId = 42, role = "VENDOR", familyId = sessionFamilyId)
@@ -289,7 +290,7 @@ class VehicleAssignmentRoutesTest {
             val service = FakeVehicleAssignmentService()
             application {
                 installTestModules()
-                routing { apiV1 { vehicleAssignmentRoutes(service) } }
+                routing { apiV1 { vehicleAssignmentRoutes(service, isUserEmailVerified = { true }) } }
             }
 
             val response =
@@ -310,7 +311,7 @@ class VehicleAssignmentRoutesTest {
             val service = FakeVehicleAssignmentService()
             application {
                 installTestModules()
-                routing { apiV1 { vehicleAssignmentRoutes(service) } }
+                routing { apiV1 { vehicleAssignmentRoutes(service, isUserEmailVerified = { true }) } }
             }
 
             val response =
@@ -331,7 +332,7 @@ class VehicleAssignmentRoutesTest {
             val service = FakeVehicleAssignmentService()
             application {
                 installTestModules()
-                routing { apiV1 { vehicleAssignmentRoutes(service) } }
+                routing { apiV1 { vehicleAssignmentRoutes(service, isUserEmailVerified = { true }) } }
             }
             val token = testAccessTokenFor(userId = 42, role = "VENDOR")
             val mappings =
@@ -368,7 +369,7 @@ class VehicleAssignmentRoutesTest {
             val service = FakeVehicleAssignmentService()
             application {
                 installTestModules()
-                routing { apiV1 { vehicleAssignmentRoutes(service) } }
+                routing { apiV1 { vehicleAssignmentRoutes(service, isUserEmailVerified = { true }) } }
             }
             val token = testAccessTokenFor(userId = 42, role = "VENDOR")
 
@@ -396,7 +397,7 @@ class VehicleAssignmentRoutesTest {
             val service = FakeVehicleAssignmentService()
             application {
                 installTestModules()
-                routing { apiV1 { vehicleAssignmentRoutes(service) } }
+                routing { apiV1 { vehicleAssignmentRoutes(service, isUserEmailVerified = { true }) } }
             }
             val token = testAccessTokenFor(userId = 42, role = "BUYER")
 
@@ -412,6 +413,38 @@ class VehicleAssignmentRoutesTest {
                 )
 
             responses.forEach { assertEquals(HttpStatusCode.Forbidden, it.status) }
+            assertEquals(emptyList(), service.linkCalls)
+            assertEquals(emptyList(), service.unlinkCalls)
+            assertEquals(emptyList(), service.endActiveAssignmentCalls)
+        }
+
+    @Test
+    fun `unverified vendor receives 403 EMAIL_NOT_VERIFIED on assignment routes before service calls`() =
+        testApplication {
+            configureTestEnvironment()
+            val service = FakeVehicleAssignmentService()
+            application {
+                installTestModules()
+                routing { apiV1 { vehicleAssignmentRoutes(service, isUserEmailVerified = { false }) } }
+            }
+            val token = testAccessTokenFor(userId = 42, role = "VENDOR")
+
+            val responses =
+                listOf(
+                    client.get("/api/v1/vehicles/assignments/me") { bearerAuth(token) },
+                    client.post("/api/v1/vehicles/10/link") {
+                        bearerAuth(token)
+                        header(HttpHeaders.ContentType, ContentType.Application.Json.toString())
+                        setBody("""{"shareLocationWithCustomers":false,"expectedCurrentAssignmentId":null}""")
+                    },
+                    client.post("/api/v1/vehicles/10/unlink") { bearerAuth(token) },
+                    client.post("/api/v1/vehicles/10/assignments/end-active") { bearerAuth(token) },
+                )
+
+            responses.forEach { response ->
+                assertEquals(HttpStatusCode.Forbidden, response.status)
+                assertEquals("EMAIL_NOT_VERIFIED", Json.decodeFromString<ProblemDetails>(response.bodyAsText()).code)
+            }
             assertEquals(emptyList(), service.linkCalls)
             assertEquals(emptyList(), service.unlinkCalls)
             assertEquals(emptyList(), service.endActiveAssignmentCalls)

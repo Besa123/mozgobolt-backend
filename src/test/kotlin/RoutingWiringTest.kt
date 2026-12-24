@@ -15,6 +15,8 @@ import com.mozgobolt.core.domain.pagination.JoinedAtIdKeysetCursor
 import com.mozgobolt.core.domain.pagination.PageResult
 import com.mozgobolt.core.domain.pagination.PaginationCursorCodec
 import com.mozgobolt.core.installTestModules
+import com.mozgobolt.core.routing.dto.response.ProblemDetails
+import com.mozgobolt.core.testAccessTokenFor
 import com.mozgobolt.core.testPaginationCursorCodec
 import com.mozgobolt.feature.company.domain.CompanyService
 import com.mozgobolt.feature.company.domain.model.Company
@@ -41,6 +43,9 @@ import com.mozgobolt.feature.sync.routing.FakeSyncService
 import com.mozgobolt.feature.user.domain.PreparedAccountOperations
 import com.mozgobolt.feature.user.domain.UserService
 import com.mozgobolt.feature.user.domain.UserSessionService
+import com.mozgobolt.feature.user.domain.model.CurrentUserProfile
+import com.mozgobolt.feature.user.domain.model.UserContactInfo
+import com.mozgobolt.feature.user.domain.model.UserRole
 import com.mozgobolt.feature.user.routing.FakeUserService
 import com.mozgobolt.feature.user.routing.FakeUserSessionService
 import com.mozgobolt.feature.vehicle.domain.VehicleService
@@ -64,14 +69,19 @@ import com.mozgobolt.feature.vehicleTracking.domain.model.TelemetryPoint
 import com.mozgobolt.feature.vehicleTracking.service.H3CellIndexer
 import com.mozgobolt.feature.vehicleTracking.service.InMemoryVehicleLocationHub
 import com.mozgobolt.loadtest.forwardedFor
+import io.ktor.client.request.bearerAuth
 import io.ktor.client.request.delete
 import io.ktor.client.request.get
 import io.ktor.client.request.header
+import io.ktor.client.request.patch
 import io.ktor.client.request.post
 import io.ktor.client.request.request
+import io.ktor.client.request.setBody
 import io.ktor.client.statement.bodyAsText
+import io.ktor.http.ContentType
 import io.ktor.http.HttpMethod
 import io.ktor.http.HttpStatusCode
+import io.ktor.http.contentType
 import io.ktor.server.plugins.di.dependencies
 import io.ktor.server.testing.ApplicationTestBuilder
 import io.ktor.server.testing.testApplication
@@ -81,6 +91,7 @@ import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.jsonObject
 import java.nio.file.Path
 import java.time.Instant
+import java.util.UUID
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertNotEquals
@@ -190,14 +201,81 @@ class RoutingWiringTest {
             assertEquals(HttpStatusCode.NotFound, unknownApiRoute.status)
             assertEquals(true, unknownApiRoute.bodyAsText().contains("NOT_FOUND"))
         }
+
+    @Test
+    fun `unverified sessions retain auth lifecycle access while operational routes return 403 EMAIL_NOT_VERIFIED`() =
+        testApplication {
+            val unverifiedProfile =
+                CurrentUserProfile(
+                    id = 7L,
+                    email = "unverified@example.com",
+                    name = "Unverified User",
+                    role = UserRole.VENDOR,
+                    emailVerified = false,
+                    contactInfo = UserContactInfo(null, true, null, true, null, true, null, true),
+                )
+            configureWiredTestApplication { userService ->
+                userService.findCurrentUserResult = unverifiedProfile
+            }
+
+            val vendorToken = testAccessTokenFor(userId = 7L, role = "VENDOR")
+            val buyerToken = testAccessTokenFor(userId = 7L, role = "BUYER")
+            val runtimePassword = UUID.randomUUID().toString()
+
+            assertEquals(
+                HttpStatusCode.OK,
+                client.get("/api/v1/auth/me") { bearerAuth(vendorToken) }.status,
+            )
+            assertEquals(
+                HttpStatusCode.NoContent,
+                client.post("/api/v1/auth/resend-verification") { bearerAuth(vendorToken) }.status,
+            )
+            assertEquals(
+                HttpStatusCode.NoContent,
+                client.post("/api/v1/auth/logout") { bearerAuth(vendorToken) }.status,
+            )
+            assertEquals(
+                HttpStatusCode.NoContent,
+                client.post("/api/v1/auth/logout-all") { bearerAuth(vendorToken) }.status,
+            )
+            assertEquals(
+                HttpStatusCode.NoContent,
+                client
+                    .post("/api/v1/auth/delete-account") {
+                        bearerAuth(vendorToken)
+                        contentType(ContentType.Application.Json)
+                        setBody("""{"currentPassword":"$runtimePassword"}""")
+                    }.status,
+            )
+
+            val operationalPaths =
+                listOf(
+                    client.get("/api/v1/companies") { bearerAuth(vendorToken) },
+                    client.get("/api/v1/vehicles/assignments/me") { bearerAuth(vendorToken) },
+                    client.get("/api/v1/sync") { bearerAuth(buyerToken) },
+                    client.get("/api/v1/favorites") { bearerAuth(buyerToken) },
+                    client.get("/api/v1/saved-locations") { bearerAuth(buyerToken) },
+                    client.patch("/api/v1/users/me/contact-info") {
+                        bearerAuth(buyerToken)
+                        contentType(ContentType.Application.Json)
+                        setBody("""{"phoneNumber":"+36301234567"}""")
+                    },
+                )
+            operationalPaths.forEach { response ->
+                assertEquals(HttpStatusCode.Forbidden, response.status)
+                assertEquals("EMAIL_NOT_VERIFIED", Json.decodeFromString<ProblemDetails>(response.bodyAsText()).code)
+            }
+        }
 }
 
-internal fun ApplicationTestBuilder.configureWiredTestApplication() {
+internal fun ApplicationTestBuilder.configureWiredTestApplication(
+    configureUserService: (FakeUserService) -> Unit = {},
+) {
     configureTestEnvironment()
     application {
         installTestModules()
         dependencies {
-            val fakeUserService = FakeUserService()
+            val fakeUserService = FakeUserService().also(configureUserService)
             provide<UserService> { fakeUserService }
             provide<PreparedAccountOperations> { fakeUserService }
             provide<UserSessionService> { FakeUserSessionService() }

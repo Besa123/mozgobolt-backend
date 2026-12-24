@@ -53,6 +53,7 @@ fun Application.installSyncRoutesTestApp(
     accessTokenSessionValidator: AccessTokenSessionValidator = testAccessTokenSessionValidator(),
     pubNubSyncService: PubNubSyncService = DisabledPubNubSyncService(),
     jwtClock: Clock = Clock.systemUTC(),
+    isUserEmailVerified: suspend (Long) -> Boolean = { true },
 ) {
     installTestModules(
         accessTokenSessionValidator = accessTokenSessionValidator,
@@ -66,7 +67,13 @@ fun Application.installSyncRoutesTestApp(
     )
     routing {
         apiV1 {
-            syncRoutes(syncService, syncEventHub, accessTokenSessionValidator, pubNubSyncService)
+            syncRoutes(
+                syncService = syncService,
+                syncEventHub = syncEventHub,
+                accessTokenSessionValidator = accessTokenSessionValidator,
+                pubNubSyncService = pubNubSyncService,
+                isUserEmailVerified = isUserEmailVerified,
+            )
         }
     }
 }

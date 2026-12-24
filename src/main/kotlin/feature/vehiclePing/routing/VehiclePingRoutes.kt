@@ -27,7 +27,7 @@ import com.mozgobolt.core.utility.functions.currentUserIdOrNull
 import com.mozgobolt.core.utility.functions.protectedApi
 import com.mozgobolt.core.utility.functions.respondUnauthorized
 import com.mozgobolt.feature.user.routing.buyerOnly
-import com.mozgobolt.feature.user.routing.requireVerifiedBuyerEmail
+import com.mozgobolt.feature.user.routing.requireVerifiedEmail
 import com.mozgobolt.feature.user.routing.vendorOnly
 import com.mozgobolt.feature.vehiclePing.domain.VehiclePingHub
 import com.mozgobolt.feature.vehiclePing.domain.VehiclePingService
@@ -58,7 +58,7 @@ fun Route.vehiclePingRoutes(
 ) {
     protectedApi {
         buyerOnly {
-            requireVerifiedBuyerEmail(
+            requireVerifiedEmail(
                 isUserEmailVerified = isUserEmailVerified,
                 message = "Verify your email address before pinging vehicles",
             ) {
@@ -67,7 +67,12 @@ fun Route.vehiclePingRoutes(
         }
 
         vendorOnly {
-            vehiclePingLiveRoute(hub, accessTokenSessionValidator, sseLimiter)
+            requireVerifiedEmail(
+                isUserEmailVerified = isUserEmailVerified,
+                message = "Verify your email address before subscribing to vehicle pings",
+            ) {
+                vehiclePingLiveRoute(hub, accessTokenSessionValidator, sseLimiter)
+            }
         }
     }
 }

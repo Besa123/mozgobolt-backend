@@ -102,6 +102,12 @@ class FakeDeviceInstallationRepository : DeviceInstallationRepository {
         return true
     }
 
+    override suspend fun deleteAllForUser(userId: Long): Int {
+        val toRemove = installationsById.values.filter { it.userId == userId }.map(DeviceInstallation::id)
+        toRemove.forEach(installationsById::remove)
+        return toRemove.size
+    }
+
     override suspend fun deleteIfCurrent(installation: DeviceInstallation): Boolean {
         val current = installationsById[installation.id] ?: return false
         if (current.userId != installation.userId) return false

@@ -462,31 +462,30 @@ class RoleGuardTest {
             startApplication()
         }
 
-    @Suppress("DEPRECATION")
     @Test
-    fun `requireVerifiedBuyerEmail blocks unverified BUYER allows verified BUYER and skips VENDOR check`() =
+    fun `requireVerifiedEmail blocks both unverified BUYER and unverified VENDOR and allows verified callers`() =
         testApplication {
             configureTestEnvironment()
             val childInterceptHits = AtomicInteger(0)
             val handlerHits = AtomicInteger(0)
             val emailCheckCalls = AtomicInteger(0)
-            var isVerified = false
+            val verifiedUsers = mutableSetOf<Long>()
             application {
                 installTestModules()
                 routing {
                     protectedApi {
                         anyAuthenticatedRole {
-                            requireVerifiedBuyerEmail(
-                                isUserEmailVerified = {
+                            requireVerifiedEmail(
+                                isUserEmailVerified = { userId ->
                                     emailCheckCalls.incrementAndGet()
-                                    isVerified
+                                    userId in verifiedUsers
                                 },
                                 message = "Verify email first",
                             ) {
                                 intercept(ApplicationCallPipeline.Call) {
                                     childInterceptHits.incrementAndGet()
                                 }
-                                get("/verified-buyer-only") {
+                                get("/verified-only") {
                                     handlerHits.incrementAndGet()
                                     call.respondText("ok")
                                 }
@@ -499,33 +498,32 @@ class RoleGuardTest {
             val buyerToken = testAccessTokenFor(userId = 1, role = "BUYER")
             val vendorToken = testAccessTokenFor(userId = 2, role = "VENDOR")
 
-            val unverifiedBuyer = client.get("/verified-buyer-only") { bearerAuth(buyerToken) }
-            assertEquals(HttpStatusCode.Forbidden, unverifiedBuyer.status)
-            assertEquals(PROBLEM_JSON_CONTENT_TYPE, unverifiedBuyer.contentType())
-            val problem = unverifiedBuyer.decodeError()
-            assertEquals("EMAIL_NOT_VERIFIED", problem.code)
-            assertEquals("Verify email first", problem.detail)
+            val unverifiedBuyer = client.get("/verified-only") { bearerAuth(buyerToken) }
+            val unverifiedVendor = client.get("/verified-only") { bearerAuth(vendorToken) }
+            listOf(unverifiedBuyer, unverifiedVendor).forEach { response ->
+                assertEquals(HttpStatusCode.Forbidden, response.status)
+                assertEquals(PROBLEM_JSON_CONTENT_TYPE, response.contentType())
+                val problem = response.decodeError()
+                assertEquals("EMAIL_NOT_VERIFIED", problem.code)
+                assertEquals("Verify email first", problem.detail)
+            }
             assertEquals(0, childInterceptHits.get())
             assertEquals(0, handlerHits.get())
-            assertEquals(1, emailCheckCalls.get())
+            assertEquals(2, emailCheckCalls.get())
 
-            val vendorResponse = client.get("/verified-buyer-only") { bearerAuth(vendorToken) }
-            assertEquals(HttpStatusCode.OK, vendorResponse.status)
-            assertEquals(1, childInterceptHits.get())
-            assertEquals(1, handlerHits.get())
-            assertEquals(1, emailCheckCalls.get(), "vendors must not trigger buyer email verification check")
-
-            isVerified = true
-            val verifiedBuyer = client.get("/verified-buyer-only") { bearerAuth(buyerToken) }
+            verifiedUsers += 1L
+            verifiedUsers += 2L
+            val verifiedBuyer = client.get("/verified-only") { bearerAuth(buyerToken) }
+            val verifiedVendor = client.get("/verified-only") { bearerAuth(vendorToken) }
             assertEquals(HttpStatusCode.OK, verifiedBuyer.status)
+            assertEquals(HttpStatusCode.OK, verifiedVendor.status)
             assertEquals(2, childInterceptHits.get())
             assertEquals(2, handlerHits.get())
-            assertEquals(2, emailCheckCalls.get())
+            assertEquals(4, emailCheckCalls.get())
         }
 
-    @Suppress("DEPRECATION")
     @Test
-    fun `requireVerifiedBuyerEmail misconfigured outside protectedApi fails closed with 401`() =
+    fun `requireVerifiedEmail misconfigured outside protectedApi fails closed with 401`() =
         testApplication {
             configureTestEnvironment()
             val childInterceptHits = AtomicInteger(0)
@@ -534,7 +532,7 @@ class RoleGuardTest {
             application {
                 installTestModules()
                 routing {
-                    requireVerifiedBuyerEmail(
+                    requireVerifiedEmail(
                         isUserEmailVerified = {
                             emailCheckCalls.incrementAndGet()
                             false
@@ -544,7 +542,7 @@ class RoleGuardTest {
                         intercept(ApplicationCallPipeline.Call) {
                             childInterceptHits.incrementAndGet()
                         }
-                        get("/unprotected-verified-buyer") {
+                        get("/unprotected-verified-email") {
                             handlerHits.incrementAndGet()
                             call.respondText("ok")
                         }
@@ -553,8 +551,8 @@ class RoleGuardTest {
             }
 
             val buyerToken = testAccessTokenFor(userId = 1, role = "BUYER")
-            val noToken = client.get("/unprotected-verified-buyer")
-            val withToken = client.get("/unprotected-verified-buyer") { bearerAuth(buyerToken) }
+            val noToken = client.get("/unprotected-verified-email")
+            val withToken = client.get("/unprotected-verified-email") { bearerAuth(buyerToken) }
 
             assertUnauthorizedWithoutChallenge(noToken)
             assertUnauthorizedWithoutChallenge(withToken)

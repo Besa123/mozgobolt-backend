@@ -127,6 +127,9 @@ interface UserRepository {
     /** Finds the record associated with a verification token. */
     suspend fun findVerificationToken(token: String): VerificationTokenRecord?
 
+    /** Returns the creation timestamp of the most recent verification token issued for [userId], if any. */
+    suspend fun latestVerificationTokenCreatedAt(userId: Long): Instant?
+
     /** Marks a verification token as used and reports whether it was updated. */
     suspend fun markTokenUsed(tokenId: Long): Boolean
 

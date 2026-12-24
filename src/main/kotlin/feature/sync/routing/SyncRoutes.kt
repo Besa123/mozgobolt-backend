@@ -29,9 +29,11 @@ import com.mozgobolt.feature.sync.domain.SyncService
 import com.mozgobolt.feature.sync.domain.model.PubNubSyncError
 import com.mozgobolt.feature.sync.routing.dto.response.toResponseDto
 import com.mozgobolt.feature.user.routing.anyAuthenticatedRole
+import com.mozgobolt.feature.user.routing.requireVerifiedEmail
 import io.ktor.http.HttpStatusCode
 import io.ktor.server.application.ApplicationCall
 import io.ktor.server.application.createRouteScopedPlugin
+import io.ktor.server.application.isHandled
 import io.ktor.server.auth.AuthenticationChecked
 import io.ktor.server.response.respond
 import io.ktor.server.routing.Route
@@ -59,15 +61,21 @@ fun Route.syncRoutes(
     syncEventHub: SyncEventHub,
     accessTokenSessionValidator: AccessTokenSessionValidator,
     pubNubSyncService: PubNubSyncService,
+    isUserEmailVerified: suspend (Long) -> Boolean,
     sseLimiter: SseConnectionLimiter = SseConnectionLimiter(),
 ) {
     protectedApi {
         anyAuthenticatedRole {
-            get(PUBNUB_SYNC_ACCESS_PATH) {
-                respondPubNubSyncAccess(call, pubNubSyncService, accessTokenSessionValidator)
+            requireVerifiedEmail(
+                isUserEmailVerified = isUserEmailVerified,
+                message = "Verify your email address before syncing data",
+            ) {
+                get(PUBNUB_SYNC_ACCESS_PATH) {
+                    respondPubNubSyncAccess(call, pubNubSyncService, accessTokenSessionValidator)
+                }
+                registerSyncPullRoute(syncService)
+                registerSyncLiveRoute(syncEventHub, accessTokenSessionValidator, sseLimiter)
             }
-            registerSyncPullRoute(syncService)
-            registerSyncLiveRoute(syncEventHub, accessTokenSessionValidator, sseLimiter)
         }
     }
 }
@@ -82,25 +90,30 @@ private fun Route.registerSyncPullRoute(syncService: SyncService) {
     }
 }
 
+private fun Route.installDeviceIdHeaderValidation() {
+    install(
+        createRouteScopedPlugin("DeviceIdHeaderValidation") {
+            on(AuthenticationChecked) { call ->
+                if (call.response.isCommitted || call.isHandled) return@on
+                if (call.parseDeviceIdHeader() is DeviceIdHeaderResult.Invalid) {
+                    call.respondProblem(
+                        status = HttpStatusCode.BadRequest,
+                        code = "INVALID_DEVICE_ID",
+                        detail = "X-Device-Id header is invalid",
+                    )
+                }
+            }
+        },
+    )
+}
+
 private fun Route.registerSyncLiveRoute(
     syncEventHub: SyncEventHub,
     accessTokenSessionValidator: AccessTokenSessionValidator,
     sseLimiter: SseConnectionLimiter,
 ) {
     route(SYNC_LIVE_PATH) {
-        install(
-            createRouteScopedPlugin("DeviceIdHeaderValidation") {
-                on(AuthenticationChecked) { call ->
-                    if (call.parseDeviceIdHeader() is DeviceIdHeaderResult.Invalid) {
-                        call.respondProblem(
-                            status = HttpStatusCode.BadRequest,
-                            code = "INVALID_DEVICE_ID",
-                            detail = "X-Device-Id header is invalid",
-                        )
-                    }
-                }
-            },
-        )
+        installDeviceIdHeaderValidation()
         enforceSseConnectionLimit(sseLimiter)
         sseWithConventions {
             val userId = call.currentUserIdOrNull() ?: return@sseWithConventions

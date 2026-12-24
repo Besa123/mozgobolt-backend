@@ -138,6 +138,9 @@ class DeviceInstallationRepositoryI(
             (DeviceInstallationsTable.id eq id) and (DeviceInstallationsTable.userId eq userId)
         } > 0
 
+    override suspend fun deleteAllForUser(userId: Long): Int =
+        DeviceInstallationsTable.deleteWhere { DeviceInstallationsTable.userId eq userId }
+
     override suspend fun deleteIfCurrent(installation: DeviceInstallation): Boolean {
         val installationIdHash = hashInstallationId(installation.installationId)
         return DeviceInstallationsTable.deleteWhere {

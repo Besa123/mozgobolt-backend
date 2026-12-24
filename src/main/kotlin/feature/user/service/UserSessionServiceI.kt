@@ -15,9 +15,29 @@ import com.mozgobolt.feature.sync.domain.SyncService
 import com.mozgobolt.feature.user.domain.UserRepository
 import com.mozgobolt.feature.user.domain.UserSessionService
 import com.mozgobolt.feature.user.domain.model.AccountDeletionError
+import com.mozgobolt.feature.user.domain.model.LockoutPolicy
+import com.mozgobolt.feature.user.domain.model.User
+import com.mozgobolt.feature.user.domain.model.UserRole
+import com.mozgobolt.feature.user.domain.model.isLockedAt
 import com.mozgobolt.feature.vehicleAssignment.domain.VehicleAssignmentSessionTerminator
+import com.mozgobolt.feature.vehicleAssignment.domain.model.VehicleAssignment
 import org.postgresql.util.PSQLException
 import java.sql.SQLException
+import java.time.Instant
+
+private const val REASON_ACCOUNT_LOCKED = "ACCOUNT_LOCKED"
+
+private sealed interface DeletionReservation {
+    data object MissingUser : DeletionReservation
+
+    data object AlreadyLocked : DeletionReservation
+
+    data class Reserved(
+        val passwordHash: String,
+        val role: UserRole,
+        val lockedUntil: Instant?,
+    ) : DeletionReservation
+}
 
 @Suppress("LongParameterList") // Explicit ports for one transactional user-session boundary.
 class UserSessionServiceI(
@@ -85,54 +105,30 @@ class UserSessionServiceI(
         userId: Long,
         currentPassword: String,
     ): AppResult<Unit, AccountDeletionError> {
-        val user =
-            tx.transactional { userRepository.findUserById(userId) }
-                ?: return AppResult.Error(AccountDeletionError.USER_NOT_FOUND)
-        if (!passwordService.verifyPassword(currentPassword, user.passwordHash)) {
+        val reserved =
+            when (val reservation = reserveDeletionAttempt(userId)) {
+                DeletionReservation.MissingUser -> return AppResult.Error(AccountDeletionError.USER_NOT_FOUND)
+                DeletionReservation.AlreadyLocked -> return AppResult.Error(AccountDeletionError.INVALID_CREDENTIALS)
+                is DeletionReservation.Reserved -> reservation
+            }
+
+        if (!passwordService.verifyPassword(currentPassword, reserved.passwordHash)) {
+            val reasonCode =
+                if (reserved.lockedUntil != null) {
+                    REASON_ACCOUNT_LOCKED
+                } else {
+                    AccountDeletionError.INVALID_CREDENTIALS.name
+                }
+            recordAccountDeletionFailure(userId = userId, actorRole = reserved.role, reasonCode = reasonCode)
             return AppResult.Error(AccountDeletionError.INVALID_CREDENTIALS)
         }
 
         val outcome =
             try {
-                tx.transactional {
-                    val currentUser =
-                        userRepository.findUserByIdForUpdate(userId)
-                            ?: return@transactional AppResult.Error(AccountDeletionError.USER_NOT_FOUND) to null
-
-                    if (currentUser.passwordHash != user.passwordHash) {
-                        return@transactional AppResult.Error(AccountDeletionError.INVALID_CREDENTIALS) to null
-                    }
-
-                    // The user-row lock prevents a concurrent FK-backed assignment from committing
-                    // after this snapshot. Deletion cascades the assignment; clear its live-map
-                    // entry only after the account transaction commits.
-                    val activeAssignment = vehicleAssignmentSessionTerminator.findActiveForVendor(userId)
-                    val syncChanges = accountDeletionSyncChangePlanner(userId)
-                    userRepository.revokeAllTokensForUser(userId)
-                    if (!userRepository.deleteUser(userId)) {
-                        return@transactional AppResult.Error(AccountDeletionError.USER_NOT_FOUND) to null
-                    }
-                    // idempotency_keys has no FK to users; erase cached response bodies in the same TX.
-                    idempotencyEraser?.invoke(userId)
-                    // security_audit_log has no FK to users; record permanent deletion atomically.
-                    auditLog?.appendInCurrentTransaction(
-                        SecurityAuditEntry(
-                            occurredAt = userRepository.currentDatabaseTime(),
-                            eventType = SecurityAuditEventType.ACCOUNT_DELETED,
-                            outcome = SecurityAuditOutcome.SUCCEEDED,
-                            actorUserId = userId,
-                            actorRole = currentUser.role.name,
-                            targetType = "USER",
-                            targetId = userId.toString(),
-                        ),
-                    )
-                    // The deleted user's sync rows cascade; preserve tombstones for surviving company members.
-                    if (syncChanges.isNotEmpty()) syncService.recordChanges(syncChanges)
-
-                    AppResult.Success(Unit) to activeAssignment
-                }
+                executeAccountDeletion(userId, reserved)
             } catch (failure: SQLException) {
                 if (failure.isLastCompanyAdminDeleteViolation()) {
+                    resetFailedLoginsIfUnchanged(userId, reserved)
                     return AppResult.Error(AccountDeletionError.LAST_COMPANY_ADMIN)
                 }
                 throw failure
@@ -146,6 +142,150 @@ class UserSessionServiceI(
             }
         }
         return result
+    }
+
+    private suspend fun reserveDeletionAttempt(userId: Long): DeletionReservation =
+        tx.transactional {
+            val user =
+                userRepository.findUserByIdForUpdate(userId)
+                    ?: return@transactional DeletionReservation.MissingUser
+            val databaseNow = userRepository.currentDatabaseTime()
+            if (user.isLockedAt(databaseNow)) {
+                appendDeletionAudit(
+                    occurredAt = databaseNow,
+                    userId = userId,
+                    actorRole = user.role,
+                    outcome = SecurityAuditOutcome.FAILED,
+                    reasonCode = REASON_ACCOUNT_LOCKED,
+                )
+                return@transactional DeletionReservation.AlreadyLocked
+            }
+
+            val nextAttempts = user.failedLoginAttempts + 1
+            val nextLockedUntil = LockoutPolicy.calculateLockUntil(nextAttempts, databaseNow)
+            userRepository.updateLoginFailureState(
+                userId = user.id,
+                failedAttempts = nextAttempts,
+                lockedUntil = nextLockedUntil,
+            )
+            DeletionReservation.Reserved(
+                passwordHash = user.passwordHash,
+                role = user.role,
+                lockedUntil = nextLockedUntil,
+            )
+        }
+
+    private suspend fun resetFailedLoginsIfUnchanged(
+        userId: Long,
+        reserved: DeletionReservation.Reserved,
+    ) {
+        tx.transactional {
+            val currentUser = userRepository.findUserByIdForUpdate(userId) ?: return@transactional
+            val databaseNow = userRepository.currentDatabaseTime()
+            val isLockStateUnchanged =
+                currentUser.passwordHash == reserved.passwordHash &&
+                    (!currentUser.isLockedAt(databaseNow) || currentUser.lockedUntil == reserved.lockedUntil)
+            if (isLockStateUnchanged) {
+                userRepository.resetFailedLogins(userId)
+            }
+        }
+    }
+
+    private suspend fun executeAccountDeletion(
+        userId: Long,
+        reserved: DeletionReservation.Reserved,
+    ): Pair<AppResult<Unit, AccountDeletionError>, VehicleAssignment?> =
+        tx.transactional {
+            val currentUser =
+                userRepository.findUserByIdForUpdate(userId)
+                    ?: return@transactional AppResult.Error(AccountDeletionError.USER_NOT_FOUND) to null
+            val databaseNow = userRepository.currentDatabaseTime()
+            val rejectionReason = deletionRejectionReason(currentUser, reserved, databaseNow)
+            if (rejectionReason != null) {
+                appendDeletionAudit(
+                    occurredAt = databaseNow,
+                    userId = userId,
+                    actorRole = currentUser.role,
+                    outcome = SecurityAuditOutcome.FAILED,
+                    reasonCode = rejectionReason,
+                )
+                return@transactional AppResult.Error(AccountDeletionError.INVALID_CREDENTIALS) to null
+            }
+
+            // The user-row lock prevents a concurrent FK-backed assignment from committing
+            // after this snapshot. Deletion cascades the assignment; clear its live-map
+            // entry only after the account transaction commits.
+            val activeAssignment = vehicleAssignmentSessionTerminator.findActiveForVendor(userId)
+            val syncChanges = accountDeletionSyncChangePlanner(userId)
+            userRepository.revokeAllTokensForUser(userId)
+            if (!userRepository.deleteUser(userId)) {
+                return@transactional AppResult.Error(AccountDeletionError.USER_NOT_FOUND) to null
+            }
+            // idempotency_keys has no FK to users; erase cached response bodies in the same TX.
+            idempotencyEraser?.invoke(userId)
+            // security_audit_log has no FK to users; record permanent deletion atomically.
+            appendDeletionAudit(
+                occurredAt = databaseNow,
+                userId = userId,
+                actorRole = currentUser.role,
+                outcome = SecurityAuditOutcome.SUCCEEDED,
+            )
+            // The deleted user's sync rows cascade; preserve tombstones for surviving company members.
+            if (syncChanges.isNotEmpty()) syncService.recordChanges(syncChanges)
+
+            AppResult.Success(Unit) to activeAssignment
+        }
+
+    private fun deletionRejectionReason(
+        currentUser: User,
+        reserved: DeletionReservation.Reserved,
+        databaseNow: Instant,
+    ): String? {
+        val isLockedConcurrently =
+            currentUser.isLockedAt(databaseNow) && currentUser.lockedUntil != reserved.lockedUntil
+        return when {
+            currentUser.passwordHash != reserved.passwordHash -> AccountDeletionError.INVALID_CREDENTIALS.name
+            isLockedConcurrently -> REASON_ACCOUNT_LOCKED
+            else -> null
+        }
+    }
+
+    private suspend fun recordAccountDeletionFailure(
+        userId: Long,
+        actorRole: UserRole,
+        reasonCode: String,
+    ) {
+        if (auditLog == null) return
+        tx.transactional {
+            appendDeletionAudit(
+                occurredAt = userRepository.currentDatabaseTime(),
+                userId = userId,
+                actorRole = actorRole,
+                outcome = SecurityAuditOutcome.FAILED,
+                reasonCode = reasonCode,
+            )
+        }
+    }
+
+    private fun appendDeletionAudit(
+        occurredAt: Instant,
+        userId: Long,
+        actorRole: UserRole,
+        outcome: SecurityAuditOutcome,
+        reasonCode: String? = null,
+    ) {
+        auditLog?.appendInCurrentTransaction(
+            SecurityAuditEntry(
+                occurredAt = occurredAt,
+                eventType = SecurityAuditEventType.ACCOUNT_DELETED,
+                outcome = outcome,
+                actorUserId = userId,
+                actorRole = actorRole.name,
+                targetType = "USER",
+                targetId = userId.toString(),
+                reasonCode = reasonCode,
+            ),
+        )
     }
 }
 

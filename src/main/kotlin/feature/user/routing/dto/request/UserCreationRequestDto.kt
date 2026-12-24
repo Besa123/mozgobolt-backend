@@ -13,6 +13,7 @@ import com.mozgobolt.core.domain.validation.ValidatedRequest
 import com.mozgobolt.core.domain.validation.ValidationCodes
 import com.mozgobolt.core.domain.validation.ValidationIssue
 import com.mozgobolt.core.domain.validation.validateDisplayNameIssues
+import com.mozgobolt.core.domain.validation.validateEmailInputIssues
 import com.mozgobolt.core.domain.validation.validateInternationalPhoneNumberIssues
 import com.mozgobolt.core.domain.validation.validateMessengerUsernameIssues
 import com.mozgobolt.core.domain.validation.validatePhoneNumberIssues
@@ -34,9 +35,7 @@ data class UserCreationRequestDto(
         buildList {
             val allowedRoles = UserRole.entries.joinToString { it.name }
 
-            if (email.isBlank()) {
-                add(ValidationIssue(pointer = "/email", code = ValidationCodes.REQUIRED, detail = "Email is required"))
-            }
+            addAll(validateEmailInputIssues(email = email, pointer = "/email"))
             if (password.isBlank()) {
                 add(
                     ValidationIssue(
@@ -45,7 +44,7 @@ data class UserCreationRequestDto(
                         detail = "Password is required",
                     ),
                 )
-            } else if (!PasswordPolicy.isValid(password)) {
+            } else if (password.length > PasswordPolicy.MAX_LENGTH || !PasswordPolicy.isValid(password)) {
                 val code =
                     if (password.length > PasswordPolicy.MAX_LENGTH) {
                         ValidationCodes.TOO_LONG

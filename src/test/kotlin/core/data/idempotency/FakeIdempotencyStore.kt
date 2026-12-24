@@ -5,46 +5,75 @@
 package com.mozgobolt.core.data.idempotency
 
 import io.ktor.http.HttpStatusCode
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 import java.time.Instant
+import java.util.UUID
 import kotlin.time.toJavaDuration
 
 class FakeIdempotencyStore : IdempotencyStore {
+    private val mutex = Mutex()
     private val records = mutableMapOf<IdempotencyScope, IdempotencyRecord>()
 
     override fun hashFingerprint(requestFingerprint: String): String =
         keyedFingerprintHash("test-idempotency-fingerprint-secret", requestFingerprint)
 
-    override suspend fun find(scope: IdempotencyScope): IdempotencyRecord? = records[scope]
+    override fun hashAnonPrincipal(canonicalSourceIpKey: String): String =
+        keyedHash("test-idempotency-fingerprint-secret", "idempotency-anon-principal-v1:", canonicalSourceIpKey)
 
-    override suspend fun purgeExpiredRecords(): Int {
-        val now = Instant.now()
-        val expiredScopes =
-            records.values
-                .filter { record -> !record.expiresAt.isAfter(now) }
-                .map(IdempotencyRecord::scope)
+    override suspend fun find(scope: IdempotencyScope): IdempotencyRecord? = mutex.withLock { records[scope] }
 
-        expiredScopes.forEach(records::remove)
-        return expiredScopes.size
-    }
+    override suspend fun purgeExpiredRecords(): Int =
+        mutex.withLock {
+            val now = Instant.now()
+            val expiredScopes =
+                records.values
+                    .filter { record -> !record.expiresAt.isAfter(now) }
+                    .map(IdempotencyRecord::scope)
+
+            expiredScopes.forEach(records::remove)
+            expiredScopes.size
+        }
 
     override suspend fun execute(
         scope: IdempotencyScope,
         fingerprint: String,
         handler: suspend () -> IdempotentResult,
     ): IdempotencyExecution {
-        val existing = records[scope]
-        val existingOutcome = existingOutcome(existing, fingerprint)
-        if (existingOutcome != null) return existingOutcome
-        if (existing != null) records.remove(scope)
+        val claimToken =
+            when (val claim = claimLock(scope, fingerprint)) {
+                is ClaimResult.Existing -> return claim.execution
+                is ClaimResult.Claimed -> claim.claimToken
+            }
+        return runClaimed(scope, claimToken, handler)
+    }
 
-        return if (acquireFakeLock(scope, fingerprint)) {
-            runNewHandler(scope, handler)
-        } else {
-            IdempotencyExecution.Rejected(
-                statusCode = HttpStatusCode.Conflict.value,
-                error = REQUEST_IN_PROGRESS,
-                retryAfterSeconds = IN_PROGRESS_RETRY_AFTER_SECONDS,
-            )
+    override suspend fun <T> executePrepared(
+        scope: IdempotencyScope,
+        fingerprint: String,
+        prepare: suspend () -> T,
+        handler: suspend (T) -> IdempotentResult,
+    ): IdempotencyExecution {
+        val claimToken =
+            when (val claim = claimLock(scope, fingerprint)) {
+                is ClaimResult.Existing -> return claim.execution
+                is ClaimResult.Claimed -> claim.claimToken
+            }
+
+        var completed = false
+        try {
+            val prepared = prepare()
+            val execution = runClaimed(scope, claimToken) { handler(prepared) }
+            completed = true
+            return execution
+        } finally {
+            if (!completed) {
+                withContext(NonCancellable) {
+                    releasePendingClaim(scope, claimToken)
+                }
+            }
         }
     }
 
@@ -52,55 +81,101 @@ class FakeIdempotencyStore : IdempotencyStore {
         records[record.scope] = record
     }
 
-    private fun existingOutcome(
-        record: IdempotencyRecord?,
-        fingerprint: String,
-    ): IdempotencyExecution? = record?.toExecutionIfCurrent(fingerprint, Instant.now())
+    private sealed interface ClaimResult {
+        data class Claimed(
+            val claimToken: String,
+        ) : ClaimResult
 
-    private suspend fun runNewHandler(
+        data class Existing(
+            val execution: IdempotencyExecution,
+        ) : ClaimResult
+    }
+
+    private suspend fun claimLock(
         scope: IdempotencyScope,
+        fingerprint: String,
+    ): ClaimResult =
+        mutex.withLock {
+            val existing = records[scope]
+            val existingOutcome = existing?.toExecutionIfCurrent(fingerprint, Instant.now())
+            if (existingOutcome != null) return@withLock ClaimResult.Existing(existingOutcome)
+            if (existing != null) records.remove(scope)
+
+            val claimToken = UUID.randomUUID().toString()
+            val now = Instant.now()
+            records[scope] =
+                IdempotencyRecord(
+                    scope = scope,
+                    requestHash = fingerprint,
+                    status = IdempotencyStatus.PENDING,
+                    statusCode = 0,
+                    responseBody = claimToken,
+                    responseHeaders = emptyMap(),
+                    createdAt = now,
+                    expiresAt = now.plusSeconds(IDEMPOTENCY_LOCK_TIMEOUT_SECONDS),
+                )
+            ClaimResult.Claimed(claimToken)
+        }
+
+    private suspend fun runClaimed(
+        scope: IdempotencyScope,
+        claimToken: String,
         handler: suspend () -> IdempotentResult,
-    ): IdempotencyExecution.Completed {
+    ): IdempotencyExecution {
         var completed = false
         try {
+            val stillClaimed = mutex.withLock { isPendingClaim(scope, claimToken) }
+            if (!stillClaimed) {
+                completed = true
+                return IdempotencyExecution.Rejected(
+                    statusCode = HttpStatusCode.Conflict.value,
+                    error = REQUEST_IN_PROGRESS,
+                    retryAfterSeconds = IN_PROGRESS_RETRY_AFTER_SECONDS,
+                )
+            }
+
             val result = handler()
-            if (result.shouldCacheResponse) {
-                completeRecord(scope, result)
-            } else {
-                records.remove(scope)
+            mutex.withLock {
+                if (result.shouldCacheResponse) {
+                    completeRecord(scope, claimToken, result)
+                } else {
+                    if (isPendingClaim(scope, claimToken)) records.remove(scope)
+                }
             }
             completed = true
             return IdempotencyExecution.Completed(result, wasReplayed = false)
         } finally {
-            if (!completed) records.remove(scope)
+            if (!completed) {
+                withContext(NonCancellable) {
+                    releasePendingClaim(scope, claimToken)
+                }
+            }
         }
     }
 
-    private fun acquireFakeLock(
+    private suspend fun releasePendingClaim(
         scope: IdempotencyScope,
-        fingerprint: String,
-    ): Boolean {
-        if (records.containsKey(scope)) return false
-        val now = Instant.now()
-        records[scope] =
-            IdempotencyRecord(
-                scope = scope,
-                requestHash = fingerprint,
-                status = IdempotencyStatus.PENDING,
-                statusCode = 0,
-                responseBody = "",
-                responseHeaders = emptyMap(),
-                createdAt = now,
-                expiresAt = now.plusSeconds(IDEMPOTENCY_LOCK_TIMEOUT_SECONDS),
-            )
-        return true
+        claimToken: String,
+    ) {
+        mutex.withLock {
+            if (isPendingClaim(scope, claimToken)) {
+                records.remove(scope)
+            }
+        }
     }
+
+    private fun isPendingClaim(
+        scope: IdempotencyScope,
+        claimToken: String,
+    ): Boolean = records[scope]?.let { it.status == IdempotencyStatus.PENDING && it.responseBody == claimToken } == true
 
     private fun completeRecord(
         scope: IdempotencyScope,
+        claimToken: String,
         result: IdempotentResult,
     ) {
         val existing = records[scope] ?: return
+        if (existing.status != IdempotencyStatus.PENDING || existing.responseBody != claimToken) return
         records[scope] =
             existing.copy(
                 status = IdempotencyStatus.COMPLETED,

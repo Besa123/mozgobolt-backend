@@ -51,13 +51,13 @@ fun Route.requireRoles(
 }
 
 @Suppress("DEPRECATION") // Call-phase guard short-circuits child Call interceptors if plugin already responded.
-fun Route.requireVerifiedBuyerEmail(
+fun Route.requireVerifiedEmail(
     isUserEmailVerified: suspend (Long) -> Boolean,
-    message: String,
+    message: String = "Verify your email address before continuing",
     build: Route.() -> Unit,
 ): Route {
-    val child = createChild(VerifiedBuyerEmailRouteSelector())
-    child.install(VerifiedBuyerEmailPlugin) {
+    val child = createChild(VerifiedEmailRouteSelector())
+    child.install(VerifiedEmailPlugin) {
         this.isUserEmailVerified = isUserEmailVerified
         this.message = message
     }
@@ -69,6 +69,12 @@ fun Route.requireVerifiedBuyerEmail(
     child.build()
     return child
 }
+
+fun Route.requireVerifiedBuyerEmail(
+    isUserEmailVerified: suspend (Long) -> Boolean,
+    message: String,
+    build: Route.() -> Unit,
+): Route = requireVerifiedEmail(isUserEmailVerified = isUserEmailVerified, message = message, build = build)
 
 private class RoleAuthorizationConfig {
     var allowedRoleNames: Set<String> = emptySet()
@@ -110,15 +116,15 @@ private class RoleAuthorizationRouteSelector(
             .joinToString(separator = ",", prefix = "(roles:", postfix = ")")
 }
 
-private class VerifiedBuyerEmailConfig {
+private class VerifiedEmailConfig {
     var isUserEmailVerified: suspend (Long) -> Boolean = { false }
     var message: String = ""
 }
 
-private val VerifiedBuyerEmailPlugin =
+private val VerifiedEmailPlugin =
     createRouteScopedPlugin(
-        name = "VerifiedBuyerEmail",
-        createConfiguration = ::VerifiedBuyerEmailConfig,
+        name = "VerifiedEmail",
+        createConfiguration = ::VerifiedEmailConfig,
     ) {
         val isUserEmailVerified = pluginConfig.isUserEmailVerified
         val message = pluginConfig.message
@@ -130,7 +136,6 @@ private val VerifiedBuyerEmailPlugin =
                 }
                 return@on
             }
-            if (call.currentUserRoleOrNull() != UserRole.BUYER.name) return@on
             val userId = call.currentUserIdOrNull()
             if (userId == null || !isUserEmailVerified(userId)) {
                 call.respondProblem(
@@ -143,11 +148,11 @@ private val VerifiedBuyerEmailPlugin =
     }
 
 // Non-data class: identity equality ensures sibling wrapper blocks get distinct child route nodes.
-private class VerifiedBuyerEmailRouteSelector : RouteSelector() {
+private class VerifiedEmailRouteSelector : RouteSelector() {
     override suspend fun evaluate(
         context: RoutingResolveContext,
         segmentIndex: Int,
     ): RouteSelectorEvaluation = RouteSelectorEvaluation.Transparent
 
-    override fun toString(): String = "(verifiedBuyerEmail)"
+    override fun toString(): String = "(verifiedEmail)"
 }

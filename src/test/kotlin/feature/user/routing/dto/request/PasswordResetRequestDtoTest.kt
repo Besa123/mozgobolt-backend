@@ -4,6 +4,7 @@
 
 package com.mozgobolt.feature.user.routing.dto.request
 
+import com.mozgobolt.core.domain.validation.EMAIL_MAX_LENGTH
 import kotlin.test.Test
 import kotlin.test.assertTrue
 
@@ -21,6 +22,14 @@ class PasswordResetRequestDtoTest {
     @Test
     fun `a whitespace-only email is rejected`() {
         assertTrue(PasswordResetRequestDto(email = "   ").validate().isNotEmpty())
+    }
+
+    @Test
+    fun `email containing NUL control or format chars or exceeding 254 chars is rejected`() {
+        val overMax = "${"a".repeat(EMAIL_MAX_LENGTH)}@example.com"
+        assertTrue(PasswordResetRequestDto(email = "user\u0000@example.com").validate().isNotEmpty())
+        assertTrue(PasswordResetRequestDto(email = "user\u202E@example.com").validate().isNotEmpty())
+        assertTrue(PasswordResetRequestDto(email = overMax).validate().isNotEmpty())
     }
 }
 

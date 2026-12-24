@@ -8,4 +8,5 @@ enum class VerifyEmailError {
     INVALID_TOKEN,
     EXPIRED_TOKEN,
     ALREADY_VERIFIED,
+    COOLDOWN_ACTIVE,
 }

@@ -274,7 +274,7 @@ class PasswordResetRouteTest {
                 null,
                 idempotencyStore.find(
                     IdempotencyScope(
-                        principalScope = "anon",
+                        principalScope = "anon:${idempotencyStore.hashAnonPrincipal("ip:localhost")}",
                         httpMethod = "POST",
                         routeTemplate = AuthPaths.PASSWORD_RESET_CONFIRM,
                         key = "password-check-retry",
@@ -405,5 +405,19 @@ class PasswordResetRouteTest {
             assertEquals(HttpStatusCode.BadRequest, response.status)
             assertEquals("VALIDATION_FAILED", response.errorBody().code)
             assertEquals(null, userService.lastConfirmPasswordResetCall)
+        }
+
+    @Test
+    fun `password reset request rejects NUL email with 400 before calling service`() =
+        testApplication {
+            configureTestEnvironment()
+            val userService = FakeUserService()
+            application { installAuthRoutesTestApp(userService) }
+
+            val response = postJson(AuthPaths.PASSWORD_RESET_REQUEST, """{"email":"user\u0000@example.com"}""")
+
+            assertEquals(HttpStatusCode.BadRequest, response.status)
+            assertEquals("VALIDATION_FAILED", response.errorBody().code)
+            assertEquals(emptyList(), userService.requestPasswordResetCalls)
         }
 }

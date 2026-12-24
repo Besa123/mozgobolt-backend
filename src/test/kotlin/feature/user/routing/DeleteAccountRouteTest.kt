@@ -15,6 +15,7 @@ import io.ktor.http.ContentType
 import io.ktor.http.HttpStatusCode
 import io.ktor.http.contentType
 import io.ktor.server.testing.testApplication
+import java.util.UUID
 import kotlin.test.Test
 import kotlin.test.assertEquals
 
@@ -92,5 +93,30 @@ class DeleteAccountRouteTest {
 
             assertEquals(HttpStatusCode.BadRequest, response.status)
             assertEquals(emptyList(), sessionService.deleteAccountCalls)
+        }
+
+    @Test
+    fun `account deletion enforces AUTH_LIMIT of 5 requests per minute`() =
+        testApplication {
+            configureTestEnvironment()
+            val sessionService = FakeUserSessionService()
+            sessionService.deleteAccountResult = AppResult.Error(AccountDeletionError.INVALID_CREDENTIALS)
+            application { installAuthRoutesTestApp(userSessionService = sessionService) }
+            val token = testAccessTokenFor(userId = 7)
+            val password = UUID.randomUUID().toString()
+
+            val statuses =
+                (1..6).map {
+                    client
+                        .post(AuthPaths.DELETE_ACCOUNT) {
+                            bearerAuth(token)
+                            contentType(ContentType.Application.Json)
+                            setBody("""{"currentPassword":"$password"}""")
+                        }.status
+                }
+
+            assertEquals(List(5) { HttpStatusCode.Unauthorized }, statuses.take(5))
+            assertEquals(HttpStatusCode.TooManyRequests, statuses.last())
+            assertEquals(5, sessionService.deleteAccountCalls.size)
         }
 }

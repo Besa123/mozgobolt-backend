@@ -51,6 +51,9 @@ interface DeviceInstallationRepository {
         id: Long,
     ): Boolean
 
+    /** Deletes every device installation currently owned by [userId] and returns the number of rows removed. */
+    suspend fun deleteAllForUser(userId: Long): Int
+
     /**
      * Removes [installation] only if it is still the exact registration snapshot delivered to.
      * A stale push failure must not delete an installation that was transferred or re-registered

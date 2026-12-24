@@ -4,15 +4,20 @@
 
 package com.mozgobolt.feature.company.data.repository
 
+import com.mozgobolt.core.database.PostgresDatabaseClock
 import com.mozgobolt.feature.company.data.database.CompaniesTable
 import com.mozgobolt.feature.company.data.database.CompanyEntity
+import com.mozgobolt.feature.company.data.database.CompanyMembershipsTable
 import com.mozgobolt.feature.company.data.mapper.toCompany
+import com.mozgobolt.feature.company.domain.CompanyInviteLookup
 import com.mozgobolt.feature.company.domain.CompanyRepository
 import com.mozgobolt.feature.company.domain.model.Company
+import org.jetbrains.exposed.v1.core.JoinType
 import org.jetbrains.exposed.v1.core.and
 import org.jetbrains.exposed.v1.core.eq
 import org.jetbrains.exposed.v1.core.plus
 import org.jetbrains.exposed.v1.jdbc.deleteWhere
+import org.jetbrains.exposed.v1.jdbc.select
 import org.jetbrains.exposed.v1.jdbc.selectAll
 import org.jetbrains.exposed.v1.jdbc.update
 import java.time.Instant
@@ -44,6 +49,27 @@ class CompanyRepositoryI : CompanyRepository {
             .where { CompaniesTable.id eq companyId }
             .singleOrNull()
             ?.toCompany()
+
+    override suspend fun findInviteCodeWithMemberRole(
+        companyId: Long,
+        userId: Long,
+    ): CompanyInviteLookup =
+        CompaniesTable
+            .join(
+                otherTable = CompanyMembershipsTable,
+                joinType = JoinType.LEFT,
+                onColumn = CompaniesTable.id,
+                otherColumn = CompanyMembershipsTable.companyId,
+                additionalConstraint = { CompanyMembershipsTable.userId eq userId },
+            ).select(CompaniesTable.inviteCode, CompanyMembershipsTable.role)
+            .where { CompaniesTable.id eq companyId }
+            .singleOrNull()
+            ?.let { row ->
+                CompanyInviteLookup.Found(
+                    inviteCode = row[CompaniesTable.inviteCode],
+                    callerRole = row.getOrNull(CompanyMembershipsTable.role),
+                )
+            } ?: CompanyInviteLookup.CompanyNotFound
 
     override suspend fun findByIdForUpdate(companyId: Long): Company? =
         CompaniesTable
@@ -88,4 +114,6 @@ class CompanyRepositoryI : CompanyRepository {
 
     override suspend fun delete(companyId: Long): Boolean =
         CompaniesTable.deleteWhere { CompaniesTable.id eq companyId } > 0
+
+    override suspend fun currentDatabaseTime(): Instant = PostgresDatabaseClock.now()
 }

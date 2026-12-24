@@ -16,6 +16,7 @@ import com.mozgobolt.core.modules.metrics.PrometheusMetrics
 import com.mozgobolt.core.modules.parsedEmailOutboxPreviousKeys
 import com.mozgobolt.core.utility.ApplicationBackgroundScope
 import com.mozgobolt.feature.company.domain.CompanyMembershipRepository
+import com.mozgobolt.feature.deviceInstallation.domain.DeviceInstallationRepository
 import com.mozgobolt.feature.sync.domain.SyncService
 import com.mozgobolt.feature.user.data.repository.UserEmailOutboxRepositoryI
 import com.mozgobolt.feature.user.data.repository.UserRepositoryI
@@ -157,6 +158,8 @@ private fun DependencyRegistry.registerAccountServices() {
             appConfig = resolve<AppConfig>(),
             tx = resolve<TransactionalRunner>(),
             revocationBus = resolve<SessionRevocationBus>(),
+            deviceInstallationRepository = resolve<DeviceInstallationRepository>(),
+            syncService = resolve<SyncService>(),
         )
     }
     provide<UserSessionService> {

@@ -11,18 +11,14 @@ import com.mozgobolt.core.domain.security.PasswordPolicy
 import com.mozgobolt.core.domain.validation.ValidatedRequest
 import com.mozgobolt.core.domain.validation.ValidationCodes
 import com.mozgobolt.core.domain.validation.ValidationIssue
+import com.mozgobolt.core.domain.validation.validateEmailInputIssues
 import kotlinx.serialization.Serializable
 
 @Serializable
 data class PasswordResetRequestDto(
     val email: String,
 ) : ValidatedRequest {
-    override fun validateIssues() =
-        buildList {
-            if (email.isBlank()) {
-                add(ValidationIssue(pointer = "/email", code = ValidationCodes.REQUIRED, detail = "Email is required"))
-            }
-        }
+    override fun validateIssues() = validateEmailInputIssues(email = email, pointer = "/email")
 }
 
 @Serializable
@@ -55,7 +51,7 @@ data class PasswordResetConfirmRequestDto(
                         detail = "New password is required",
                     ),
                 )
-            } else if (!PasswordPolicy.isValid(newPassword)) {
+            } else if (newPassword.length > PasswordPolicy.MAX_LENGTH || !PasswordPolicy.isValid(newPassword)) {
                 val code =
                     if (newPassword.length > PasswordPolicy.MAX_LENGTH) {
                         ValidationCodes.TOO_LONG

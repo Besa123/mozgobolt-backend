@@ -579,4 +579,21 @@ class VehiclePingRoutesTest {
             assertEquals(HttpStatusCode.Forbidden, response.status)
             assertEquals("FORBIDDEN", Json.decodeFromString<ProblemDetails>(response.bodyAsText()).code)
         }
+
+    @Test
+    fun `unverified vendor receives 403 EMAIL_NOT_VERIFIED on ping live stream`() =
+        testApplication {
+            configureTestEnvironment()
+            application {
+                installApp(isUserEmailVerified = { false })
+            }
+
+            val response =
+                client.get("/api/v1$VEHICLE_PING_LIVE_PATH") {
+                    bearerAuth(testAccessTokenFor(userId = 42, role = "VENDOR"))
+                }
+
+            assertEquals(HttpStatusCode.Forbidden, response.status)
+            assertEquals("EMAIL_NOT_VERIFIED", Json.decodeFromString<ProblemDetails>(response.bodyAsText()).code)
+        }
 }

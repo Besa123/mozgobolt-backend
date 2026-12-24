@@ -10,6 +10,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.runBlocking
 import java.time.Instant
 import java.time.temporal.ChronoUnit
+import java.util.UUID
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
@@ -51,6 +52,8 @@ class UserServiceResendVerificationTest {
     fun `resending verification invalidates the original token and issues a working new one`() {
         runBlocking {
             val harness = newHarness()
+            val initialNow = Instant.parse("2026-03-01T00:00:00Z")
+            harness.repository.databaseNow = initialNow
             harness.service.createUser(
                 password = "Str0ngPassphrase1",
                 email = "user@example.com",
@@ -62,7 +65,7 @@ class UserServiceResendVerificationTest {
                     .single()
                     .rawToken
             val user = assertNotNull(harness.repository.findUser("user@example.com"))
-            val databaseNow = Instant.parse("2026-03-01T00:00:00Z")
+            val databaseNow = initialNow.plusSeconds(VERIFICATION_RESEND_COOLDOWN_SECONDS)
             harness.repository.databaseNow = databaseNow
 
             harness.service
@@ -89,6 +92,35 @@ class UserServiceResendVerificationTest {
             harness.service
                 .verifyEmail(newToken)
                 .fold(onSuccess = {}, onError = { fail("expected success but got $it") })
+        }
+    }
+
+    @Test
+    fun `resending verification within 60-second cooldown is rejected and succeeds once cooldown elapses`() {
+        runBlocking {
+            val harness = newHarness()
+            val baseTime = Instant.parse("2026-03-01T00:00:00Z")
+            harness.repository.databaseNow = baseTime
+            harness.service.createUser(
+                password = UUID.randomUUID().toString(),
+                email = "cooldown@example.com",
+                name = "Cooldown User",
+                role = UserRole.BUYER,
+            )
+            val user = assertNotNull(harness.repository.findUser("cooldown@example.com"))
+
+            harness.repository.databaseNow = baseTime.plusSeconds(VERIFICATION_RESEND_COOLDOWN_SECONDS - 1)
+            val tooSoon = harness.service.resendVerificationEmail(user.id)
+            assertError(VerifyEmailError.COOLDOWN_ACTIVE, tooSoon)
+            assertEquals(1, harness.emailOutbox.verificationEmails.size)
+
+            harness.repository.databaseNow = baseTime.plusSeconds(VERIFICATION_RESEND_COOLDOWN_SECONDS)
+            val allowed = harness.service.resendVerificationEmail(user.id)
+            allowed.fold(onSuccess = {}, onError = { fail("expected resend after cooldown to succeed, got $it") })
+            assertEquals(2, harness.emailOutbox.verificationEmails.size)
+
+            val immediatelyAgain = harness.service.resendVerificationEmail(user.id)
+            assertError(VerifyEmailError.COOLDOWN_ACTIVE, immediatelyAgain)
         }
     }
 

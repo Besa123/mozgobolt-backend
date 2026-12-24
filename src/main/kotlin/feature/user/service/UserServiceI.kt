@@ -48,6 +48,7 @@ import java.time.Instant
 import java.time.temporal.ChronoUnit
 
 private val logger = KotlinLogging.logger {}
+internal const val VERIFICATION_RESEND_COOLDOWN_SECONDS = 60L
 
 private fun User.toUserContactInfo(): UserContactInfo =
     UserContactInfo(
@@ -121,6 +122,7 @@ class UserServiceI(
             appConfig = appConfig,
             tx = tx,
             revocationBus = revocationBus,
+            syncService = syncService,
         ),
     private val auditLog: SecurityAuditLog? = null,
 ) : UserService {
@@ -383,6 +385,7 @@ class UserServiceI(
         }
     }
 
+    @Suppress("ReturnCount")
     override suspend fun resendVerificationEmail(userId: Long): AppResult<Unit, VerifyEmailError> =
         tx.transactional {
             val user =
@@ -392,11 +395,18 @@ class UserServiceI(
                 return@transactional AppResult.Error(VerifyEmailError.ALREADY_VERIFIED)
             }
 
+            val databaseNow = userRepository.currentDatabaseTime()
+            val latestCreatedAt = userRepository.latestVerificationTokenCreatedAt(userId)
+            val isCooldownActive =
+                latestCreatedAt != null &&
+                    latestCreatedAt.plusSeconds(VERIFICATION_RESEND_COOLDOWN_SECONDS).isAfter(databaseNow)
+            if (isCooldownActive) {
+                return@transactional AppResult.Error(VerifyEmailError.COOLDOWN_ACTIVE)
+            }
+
             val verificationToken = SecureTokenGenerator.generate()
             val expiresAt =
-                userRepository
-                    .currentDatabaseTime()
-                    .plus(appConfig.email.verificationTokenExpirationHours, ChronoUnit.HOURS)
+                databaseNow.plus(appConfig.email.verificationTokenExpirationHours, ChronoUnit.HOURS)
             val tokenHash = tokenManager.hashTokenForStorage(verificationToken)
 
             userRepository.invalidateVerificationTokens(userId)

@@ -33,7 +33,7 @@ import com.mozgobolt.core.utility.functions.currentUserIdOrNull
 import com.mozgobolt.core.utility.functions.protectedApi
 import com.mozgobolt.core.utility.functions.respondUnauthorized
 import com.mozgobolt.feature.user.routing.buyerOnly
-import com.mozgobolt.feature.user.routing.requireVerifiedBuyerEmail
+import com.mozgobolt.feature.user.routing.requireVerifiedEmail
 import com.mozgobolt.feature.user.routing.vendorOnly
 import com.mozgobolt.feature.vehicleTracking.domain.NearbyLocationFeed
 import com.mozgobolt.feature.vehicleTracking.domain.VehicleLocationHub
@@ -85,10 +85,15 @@ fun Route.vehicleTrackingRoutes(
 ) {
     protectedApi {
         vendorOnly {
-            vehicleTrackingTelemetryRoute(vehicleTrackingService, idempotencyStore)
+            requireVerifiedEmail(
+                isUserEmailVerified = isUserEmailVerified,
+                message = "Verify your email address before publishing vehicle telemetry",
+            ) {
+                vehicleTrackingTelemetryRoute(vehicleTrackingService, idempotencyStore)
+            }
         }
         buyerOnly {
-            requireVerifiedBuyerEmail(
+            requireVerifiedEmail(
                 isUserEmailVerified = isUserEmailVerified,
                 message = "Verify your email address before subscribing to the live map",
             ) {

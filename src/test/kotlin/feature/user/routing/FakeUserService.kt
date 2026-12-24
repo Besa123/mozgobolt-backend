@@ -72,6 +72,9 @@ class FakeUserService :
     var lastUpdateContactInfoCall: UpdateContactInfoCall? = null
         private set
 
+    var signInCallCount: Int = 0
+        private set
+
     var signInResult: AppResult<AuthResponse, LoginError> =
         AppResult.Success(AuthResponse(accessToken = "fake-access", refreshToken = "fake-refresh"))
 
@@ -182,7 +185,10 @@ class FakeUserService :
     override suspend fun signInUser(
         password: String,
         email: String,
-    ): AppResult<AuthResponse, LoginError> = signInResult
+    ): AppResult<AuthResponse, LoginError> {
+        signInCallCount++
+        return signInResult
+    }
 
     override suspend fun refreshToken(oldRefreshToken: String): AppResult<AuthResponse, RefreshError> =
         refreshTokenResult

@@ -38,7 +38,7 @@ import com.mozgobolt.core.utility.functions.protectedApi
 import com.mozgobolt.core.utility.functions.respondUnauthorized
 import com.mozgobolt.feature.user.domain.UserService
 import com.mozgobolt.feature.user.routing.anyAuthenticatedRole
-import com.mozgobolt.feature.user.routing.requireVerifiedBuyerEmail
+import com.mozgobolt.feature.user.routing.requireVerifiedEmail
 import com.mozgobolt.feature.user.routing.vendorOnly
 import com.mozgobolt.feature.vehicle.domain.VehicleService
 import com.mozgobolt.feature.vehicle.domain.model.VehicleError
@@ -86,21 +86,26 @@ fun Route.vehicleRoutes(dependencies: VehicleRouteDependencies) {
     val paginationCursorCodec = dependencies.paginationCursorCodec
     protectedApi {
         vendorOnly {
-            registerCreateVehicleRoute(vehicleService, idempotencyStore)
-            registerUpdateVehicleRoute(vehicleService)
-            registerArchiveVehicleRoute(vehicleService)
-            registerCompanyVehicleListRoute(
-                vehicleService = vehicleService,
-                vehicleAssignmentService = vehicleAssignmentService,
-                userService = userService,
-                paginationCursorCodec = paginationCursorCodec,
-            )
+            requireVerifiedEmail(
+                isUserEmailVerified = isUserEmailVerified,
+                message = "Verify your email address before managing vehicles",
+            ) {
+                registerCreateVehicleRoute(vehicleService, idempotencyStore)
+                registerUpdateVehicleRoute(vehicleService)
+                registerArchiveVehicleRoute(vehicleService)
+                registerCompanyVehicleListRoute(
+                    vehicleService = vehicleService,
+                    vehicleAssignmentService = vehicleAssignmentService,
+                    userService = userService,
+                    paginationCursorCodec = paginationCursorCodec,
+                )
+            }
         }
 
         anyAuthenticatedRole {
             // Deliberately not company/membership-scoped: any authenticated user viewing a vehicle on
             // the live map can fetch its details and picture.
-            requireVerifiedBuyerEmail(
+            requireVerifiedEmail(
                 isUserEmailVerified = isUserEmailVerified,
                 message = "Verify your email address before viewing vehicles",
             ) {
@@ -114,12 +119,17 @@ fun Route.vehicleRoutes(dependencies: VehicleRouteDependencies) {
     // convention for file uploads (UPLOAD_LIMIT, 10/min).
     protectedApi(limitName = UPLOAD_LIMIT) {
         vendorOnly {
-            limitedFileUploadPost(
-                "/companies/{companyId}/vehicles/{id}/picture",
-                BodyLimit.LARGE,
-                timeout = RequestTimeout.UPLOAD,
-            ) { file ->
-                handleUploadVehiclePicture(vehicleService, file)
+            requireVerifiedEmail(
+                isUserEmailVerified = isUserEmailVerified,
+                message = "Verify your email address before uploading vehicle pictures",
+            ) {
+                limitedFileUploadPost(
+                    "/companies/{companyId}/vehicles/{id}/picture",
+                    BodyLimit.LARGE,
+                    timeout = RequestTimeout.UPLOAD,
+                ) { file ->
+                    handleUploadVehiclePicture(vehicleService, file)
+                }
             }
         }
     }

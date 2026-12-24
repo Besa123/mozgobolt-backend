@@ -6,10 +6,14 @@ package com.mozgobolt.core.data.idempotency
 
 import com.mozgobolt.core.data.idempotency.database.IdempotencyKeysTable
 import com.mozgobolt.core.database.PostgresDatabaseClock
+import com.mozgobolt.core.utility.functions.runSuspendCatching
+import io.github.oshai.kotlinlogging.KotlinLogging
 import io.ktor.http.HttpStatusCode
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.Json
 import org.jetbrains.exposed.v1.core.LongColumnType
 import org.jetbrains.exposed.v1.core.Op
@@ -27,16 +31,27 @@ import org.jetbrains.exposed.v1.jdbc.update
 import java.nio.ByteBuffer
 import java.nio.charset.StandardCharsets
 import java.security.MessageDigest
+import java.sql.SQLException
 import java.time.Instant
 import java.util.Base64
+import java.util.UUID
 import javax.crypto.Mac
 import javax.crypto.spec.SecretKeySpec
 import kotlin.time.Duration.Companion.hours
+import kotlin.time.Duration.Companion.seconds
 import kotlin.time.toJavaDuration
+
+private val logger = KotlinLogging.logger {}
 
 internal const val IDEMPOTENCY_LOCK_TIMEOUT_SECONDS = 300L
 internal val IDEMPOTENCY_RESPONSE_RETENTION = 24.hours
+private val CLAIM_RELEASE_TIMEOUT = 2.seconds
 private const val IDEMPOTENCY_LOCK_DOMAIN = "mozgobolt-idempotency-v1:"
+private const val FINGERPRINT_HASH_DOMAIN = "idempotency-request-fingerprint-v1:"
+private const val ANON_PRINCIPAL_HASH_DOMAIN = "idempotency-anon-principal-v1:"
+private const val LOCK_TIMEOUT_SQL = "SELECT set_config('lock_timeout', '2000ms', true)"
+private const val SQL_STATE_LOCK_NOT_AVAILABLE = "55P03"
+private const val SQL_STATE_QUERY_CANCELED = "57014"
 internal const val REQUEST_IN_PROGRESS = "REQUEST_IN_PROGRESS"
 internal const val IDEMPOTENCY_KEY_PAYLOAD_MISMATCH = "IDEMPOTENCY_KEY_REUSED_WITH_DIFFERENT_PAYLOAD"
 internal const val IN_PROGRESS_RETRY_AFTER_SECONDS = 1
@@ -90,6 +105,9 @@ interface IdempotencyStore {
      */
     fun hashFingerprint(requestFingerprint: String): String
 
+    /** Returns a domain-separated keyed digest for an anonymous client's rate-limit/source-IP key. */
+    fun hashAnonPrincipal(canonicalSourceIpKey: String): String
+
     suspend fun find(scope: IdempotencyScope): IdempotencyRecord?
 
     /**
@@ -115,6 +133,18 @@ interface IdempotencyStore {
         scope: IdempotencyScope,
         fingerprint: String,
         handler: suspend () -> IdempotentResult,
+    ): IdempotencyExecution
+
+    /**
+     * Atomically claims an in-flight `PENDING` entry before running [prepare] outside any database
+     * transaction, then runs [handler] inside the idempotency transaction under that same claim.
+     * Any exception or cancellation during [prepare] or [handler] releases the `PENDING` claim.
+     */
+    suspend fun <T> executePrepared(
+        scope: IdempotencyScope,
+        fingerprint: String,
+        prepare: suspend () -> T,
+        handler: suspend (T) -> IdempotentResult,
     ): IdempotencyExecution
 }
 
@@ -153,6 +183,9 @@ class ExposedIdempotencyStore(
 
     override fun hashFingerprint(requestFingerprint: String): String =
         keyedFingerprintHash(fingerprintSecret, requestFingerprint)
+
+    override fun hashAnonPrincipal(canonicalSourceIpKey: String): String =
+        keyedHash(fingerprintSecret, ANON_PRINCIPAL_HASH_DOMAIN, canonicalSourceIpKey)
 
     override suspend fun find(scope: IdempotencyScope): IdempotencyRecord? =
         withDatabaseTransaction {
@@ -230,6 +263,157 @@ class ExposedIdempotencyStore(
             IdempotencyExecution.Completed(result = result, wasReplayed = false)
         }
 
+    @Suppress("ReturnCount")
+    override suspend fun <T> executePrepared(
+        scope: IdempotencyScope,
+        fingerprint: String,
+        prepare: suspend () -> T,
+        handler: suspend (T) -> IdempotentResult,
+    ): IdempotencyExecution {
+        val claimToken =
+            when (val claim = claimPreparedExecution(scope, fingerprint)) {
+                is PreparedClaimResult.Existing -> return claim.execution
+                is PreparedClaimResult.Claimed -> claim.claimToken
+            }
+
+        var isClaimResolved = false
+        try {
+            val prepared = prepare()
+            val execution =
+                when (val outcome = completeClaimedExecution(scope, fingerprint, claimToken) { handler(prepared) }) {
+                    is ClaimCompletionOutcome.Resolved -> {
+                        isClaimResolved = true
+                        outcome.execution
+                    }
+
+                    ClaimCompletionOutcome.LockNotAcquired -> {
+                        inProgressRejection()
+                    }
+                }
+            return execution
+        } finally {
+            if (!isClaimResolved) {
+                withContext(NonCancellable) {
+                    runSuspendCatching {
+                        withTimeoutOrNull(CLAIM_RELEASE_TIMEOUT) {
+                            releasePreparedClaim(scope, claimToken)
+                        } ?: logger.warn { "Timed out releasing prepared idempotency claim" }
+                    }.onError { failure ->
+                        logger.warn {
+                            "Failed to release prepared idempotency claim (${failure.javaClass.simpleName})"
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private sealed interface PreparedClaimResult {
+        data class Claimed(
+            val claimToken: String,
+        ) : PreparedClaimResult
+
+        data class Existing(
+            val execution: IdempotencyExecution,
+        ) : PreparedClaimResult
+    }
+
+    private sealed interface ClaimCompletionOutcome {
+        data class Resolved(
+            val execution: IdempotencyExecution,
+        ) : ClaimCompletionOutcome
+
+        data object LockNotAcquired : ClaimCompletionOutcome
+    }
+
+    @Suppress("ReturnCount")
+    private suspend fun claimPreparedExecution(
+        scope: IdempotencyScope,
+        fingerprint: String,
+    ): PreparedClaimResult =
+        withDatabaseTransaction {
+            if (!tryAcquireExecutionLock(scope)) {
+                return@withDatabaseTransaction PreparedClaimResult.Existing(inProgressRejection())
+            }
+
+            val now = PostgresDatabaseClock.now()
+            existingOutcome(
+                scope = scope,
+                fingerprint = fingerprint,
+                existing = findRecord(scope),
+                now = now,
+            )?.let { return@withDatabaseTransaction PreparedClaimResult.Existing(it) }
+
+            val claimToken = UUID.randomUUID().toString()
+            if (!tryInsertLock(scope = scope, fingerprint = fingerprint, createdAt = now, claimToken = claimToken)) {
+                return@withDatabaseTransaction PreparedClaimResult.Existing(inProgressRejection())
+            }
+
+            PreparedClaimResult.Claimed(claimToken)
+        }
+
+    @Suppress("ReturnCount")
+    private suspend fun completeClaimedExecution(
+        scope: IdempotencyScope,
+        fingerprint: String,
+        claimToken: String,
+        handler: suspend () -> IdempotentResult,
+    ): ClaimCompletionOutcome =
+        withDatabaseTransaction {
+            if (!acquireExecutionLock(scope)) {
+                return@withDatabaseTransaction ClaimCompletionOutcome.LockNotAcquired
+            }
+
+            val now = PostgresDatabaseClock.now()
+            val existing =
+                findRecord(scope)
+                    ?: return@withDatabaseTransaction ClaimCompletionOutcome.Resolved(inProgressRejection())
+            val isPendingClaimOwner =
+                existing.status == IdempotencyStatus.PENDING && existing.responseBody == claimToken
+            if (!isPendingClaimOwner) {
+                val otherOutcome = existing.toExecutionIfCurrent(fingerprint, now) ?: inProgressRejection()
+                return@withDatabaseTransaction ClaimCompletionOutcome.Resolved(otherOutcome)
+            }
+            if (existing.isExpired(now)) {
+                IdempotencyKeysTable.deleteWhere { matchesPendingClaim(scope, claimToken) }
+                return@withDatabaseTransaction ClaimCompletionOutcome.Resolved(inProgressRejection())
+            }
+
+            val result = handler()
+            persistOrDeleteClaimedResult(scope, claimToken, result)
+            ClaimCompletionOutcome.Resolved(IdempotencyExecution.Completed(result = result, wasReplayed = false))
+        }
+
+    private fun persistOrDeleteClaimedResult(
+        scope: IdempotencyScope,
+        claimToken: String,
+        result: IdempotentResult,
+    ) {
+        if (result.shouldCacheResponse) {
+            val completedAt = PostgresDatabaseClock.now()
+            val updated =
+                IdempotencyKeysTable.update(where = { matchesPendingClaim(scope, claimToken) }) {
+                    it[status] = IdempotencyStatus.COMPLETED
+                    it[statusCode] = result.statusCode.value
+                    it[responseBody] = result.body
+                    it[responseHeaders] = Json.encodeToString(result.responseHeaders)
+                    it[expiresAt] = completedAt.plus(IDEMPOTENCY_RESPONSE_RETENTION.toJavaDuration())
+                }
+            check(updated == 1) { "Idempotency claim disappeared before its response was stored" }
+        } else {
+            IdempotencyKeysTable.deleteWhere { matchesPendingClaim(scope, claimToken) }
+        }
+    }
+
+    private suspend fun releasePreparedClaim(
+        scope: IdempotencyScope,
+        claimToken: String,
+    ) {
+        withDatabaseTransaction {
+            IdempotencyKeysTable.deleteWhere { matchesPendingClaim(scope, claimToken) }
+        }
+    }
+
     private suspend fun <T> withDatabaseTransaction(block: suspend () -> T): T =
         withContext(transactionDispatcher) {
             suspendTransaction(db = database) { block() }
@@ -259,13 +443,6 @@ class ExposedIdempotencyStore(
                 )
             }
 
-    private fun decodeResponseHeaders(raw: String): Map<String, String> =
-        if (raw.isBlank() || raw == EMPTY_HEADERS_JSON) {
-            emptyMap()
-        } else {
-            Json.decodeFromString<Map<String, String>>(raw)
-        }
-
     private fun existingOutcome(
         scope: IdempotencyScope,
         fingerprint: String,
@@ -281,16 +458,11 @@ class ExposedIdempotencyStore(
         IdempotencyKeysTable.deleteWhere { matchesScope(scope) }
     }
 
-    private fun matchesScope(scope: IdempotencyScope): Op<Boolean> =
-        (IdempotencyKeysTable.principalScope eq scope.principalScope) and
-            (IdempotencyKeysTable.httpMethod eq scope.httpMethod) and
-            (IdempotencyKeysTable.routeTemplate eq scope.routeTemplate) and
-            (IdempotencyKeysTable.idempotencyKey eq scope.key)
-
     private fun tryInsertLock(
         scope: IdempotencyScope,
         fingerprint: String,
         createdAt: Instant,
+        claimToken: String = "",
     ): Boolean =
         IdempotencyKeysTable
             .insertIgnore {
@@ -301,7 +473,7 @@ class ExposedIdempotencyStore(
                 it[requestHash] = fingerprint
                 it[status] = IdempotencyStatus.PENDING
                 it[statusCode] = 0
-                it[responseBody] = ""
+                it[responseBody] = claimToken
                 it[responseHeaders] = EMPTY_HEADERS_JSON
                 it[IdempotencyKeysTable.createdAt] = createdAt
                 it[expiresAt] = createdAt.plusSeconds(IDEMPOTENCY_LOCK_TIMEOUT_SECONDS)
@@ -309,15 +481,7 @@ class ExposedIdempotencyStore(
 
     @Suppress("CommandInjection")
     private fun tryAcquireExecutionLock(scope: IdempotencyScope): Boolean {
-        val scopedTuple =
-            "${scope.principalScope}\u0000${scope.httpMethod}\u0000${scope.routeTemplate}\u0000${scope.key}"
-        val lockId =
-            MessageDigest
-                .getInstance("SHA-256")
-                .digest("$IDEMPOTENCY_LOCK_DOMAIN$scopedTuple".toByteArray(StandardCharsets.UTF_8))
-                .let(ByteBuffer::wrap)
-                .long
-
+        val lockId = advisoryLockIdFor(scope)
         val wasAcquired =
             TransactionManager
                 .current()
@@ -329,6 +493,44 @@ class ExposedIdempotencyStore(
                     resultSet.next() && resultSet.getBoolean(1)
                 }
         return wasAcquired == true
+    }
+
+    @Suppress("CommandInjection")
+    private fun acquireExecutionLock(scope: IdempotencyScope): Boolean {
+        val lockId = advisoryLockIdFor(scope)
+        TransactionManager.current().exec(
+            stmt = LOCK_TIMEOUT_SQL,
+            explicitStatementType = StatementType.SELECT,
+        ) { resultSet ->
+            resultSet.next()
+        }
+        return try {
+            TransactionManager
+                .current()
+                .exec(
+                    stmt = "SELECT pg_advisory_xact_lock(?)",
+                    args = listOf(LongColumnType() to lockId),
+                    explicitStatementType = StatementType.SELECT,
+                ) { resultSet ->
+                    resultSet.next()
+                } == true
+        } catch (failure: SQLException) {
+            if (failure.sqlState == SQL_STATE_LOCK_NOT_AVAILABLE || failure.sqlState == SQL_STATE_QUERY_CANCELED) {
+                false
+            } else {
+                throw failure
+            }
+        }
+    }
+
+    private fun advisoryLockIdFor(scope: IdempotencyScope): Long {
+        val scopedTuple =
+            "${scope.principalScope}\u0000${scope.httpMethod}\u0000${scope.routeTemplate}\u0000${scope.key}"
+        return MessageDigest
+            .getInstance("SHA-256")
+            .digest("$IDEMPOTENCY_LOCK_DOMAIN$scopedTuple".toByteArray(StandardCharsets.UTF_8))
+            .let(ByteBuffer::wrap)
+            .long
     }
 }
 
@@ -401,12 +603,46 @@ private fun IdempotencyRecord.isFingerprintMismatch(fingerprint: String): Boolea
 internal fun keyedFingerprintHash(
     secret: String,
     fingerprint: String,
+): String = keyedHash(secret, FINGERPRINT_HASH_DOMAIN, fingerprint)
+
+internal fun keyedHash(
+    secret: String,
+    domain: String,
+    value: String,
 ): String {
-    require(fingerprint.isNotBlank()) { "Idempotency request fingerprint must not be blank" }
+    require(value.isNotBlank()) { "Idempotency keyed-hash input must not be blank" }
     require(secret.isNotBlank()) { "Idempotency fingerprint secret must not be blank" }
 
     val mac = Mac.getInstance("HmacSHA256")
     mac.init(SecretKeySpec(secret.toByteArray(StandardCharsets.UTF_8), "HmacSHA256"))
-    val message = "idempotency-request-fingerprint-v1:$fingerprint".toByteArray(StandardCharsets.UTF_8)
+    val message = "$domain$value".toByteArray(StandardCharsets.UTF_8)
     return Base64.getUrlEncoder().withoutPadding().encodeToString(mac.doFinal(message))
 }
+
+private fun inProgressRejection(): IdempotencyExecution.Rejected =
+    IdempotencyExecution.Rejected(
+        statusCode = HttpStatusCode.Conflict.value,
+        error = REQUEST_IN_PROGRESS,
+        retryAfterSeconds = IN_PROGRESS_RETRY_AFTER_SECONDS,
+    )
+
+private fun matchesPendingClaim(
+    scope: IdempotencyScope,
+    claimToken: String,
+): Op<Boolean> =
+    matchesScope(scope) and
+        (IdempotencyKeysTable.status eq IdempotencyStatus.PENDING) and
+        (IdempotencyKeysTable.responseBody eq claimToken)
+
+private fun matchesScope(scope: IdempotencyScope): Op<Boolean> =
+    (IdempotencyKeysTable.principalScope eq scope.principalScope) and
+        (IdempotencyKeysTable.httpMethod eq scope.httpMethod) and
+        (IdempotencyKeysTable.routeTemplate eq scope.routeTemplate) and
+        (IdempotencyKeysTable.idempotencyKey eq scope.key)
+
+private fun decodeResponseHeaders(raw: String): Map<String, String> =
+    if (raw.isBlank() || raw == EMPTY_HEADERS_JSON) {
+        emptyMap()
+    } else {
+        Json.decodeFromString<Map<String, String>>(raw)
+    }

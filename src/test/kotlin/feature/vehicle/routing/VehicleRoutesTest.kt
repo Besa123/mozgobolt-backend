@@ -841,22 +841,10 @@ class VehicleRoutesTest {
         }
 
     @Test
-    fun `unverified vendor is not blocked by email verification on vehicle details or picture`() =
+    fun `unverified vendor receives 403 EMAIL_NOT_VERIFIED on vehicle details and picture before service calls`() =
         testApplication {
             configureTestEnvironment()
             val service = FakeVehicleService()
-            service.findVehicleResult =
-                AppResult.Success(
-                    Vehicle(
-                        id = 1,
-                        companyId = 1,
-                        label = "Truck 1",
-                        licensePlate = "ABC-123",
-                        pictureUrl = null,
-                        createdAt = Instant.now(),
-                    ),
-                )
-            service.getVehiclePictureResult = AppResult.Success(VehiclePicture(byteArrayOf(1, 2, 3), version = 1L))
             var emailCheckCalls = 0
             application {
                 installTestModules()
@@ -883,11 +871,19 @@ class VehicleRoutesTest {
             val vehicleResponse = client.get("/api/v1/vehicles/1") { bearerAuth(token) }
             val pictureResponse = client.get("/api/v1/vehicles/1/picture") { bearerAuth(token) }
 
-            assertEquals(HttpStatusCode.OK, vehicleResponse.status)
-            assertEquals(HttpStatusCode.OK, pictureResponse.status)
-            assertEquals(0, emailCheckCalls)
-            assertEquals(1, service.findVehicleCallCount)
-            assertEquals(1, service.getVehiclePictureCallCount)
+            assertEquals(HttpStatusCode.Forbidden, vehicleResponse.status)
+            assertEquals(
+                "EMAIL_NOT_VERIFIED",
+                Json.decodeFromString<ProblemDetails>(vehicleResponse.bodyAsText()).code,
+            )
+            assertEquals(HttpStatusCode.Forbidden, pictureResponse.status)
+            assertEquals(
+                "EMAIL_NOT_VERIFIED",
+                Json.decodeFromString<ProblemDetails>(pictureResponse.bodyAsText()).code,
+            )
+            assertEquals(2, emailCheckCalls)
+            assertEquals(0, service.findVehicleCallCount)
+            assertEquals(0, service.getVehiclePictureCallCount)
         }
 
     @Test
@@ -1727,5 +1723,53 @@ class VehicleRoutesAdditionalTest {
                 }
             assertEquals(HttpStatusCode.PreconditionFailed, stale.status)
             assertEquals("PRECONDITION_FAILED", Json.decodeFromString<ProblemDetails>(stale.bodyAsText()).code)
+        }
+
+    @Test
+    fun `unverified vendor receives 403 EMAIL_NOT_VERIFIED on vehicle management and upload routes`() =
+        testApplication {
+            configureTestEnvironment()
+            val service = VehicleRoutesTest.FakeVehicleService()
+            application {
+                installTestModules()
+                routing {
+                    apiV1 {
+                        vehicleRoutes(
+                            VehicleRouteDependencies(
+                                service,
+                                VehicleRoutesTest.FakeVehicleAssignmentService(),
+                                FakeUserService(),
+                                FakeIdempotencyStore(),
+                                isUserEmailVerified = { false },
+                                paginationCursorCodec = testPaginationCursorCodec(),
+                            ),
+                        )
+                    }
+                }
+            }
+            val token = testAccessTokenFor(userId = 42, role = "VENDOR")
+
+            val responses =
+                listOf(
+                    postJson("/api/v1/companies/5/vehicles", """{"label":"Truck 1"}""") {
+                        bearerAuth(token)
+                        header("Idempotency-Key", UUID.randomUUID().toString())
+                    },
+                    patchJson("/api/v1/companies/5/vehicles/3", """{"licensePlate":"NEW-123"}""") {
+                        bearerAuth(token)
+                        header(HttpHeaders.IfMatch, "\"v1\"")
+                    },
+                    client.post("/api/v1/companies/5/vehicles/3/archive") { bearerAuth(token) },
+                    client.get("/api/v1/companies/5/vehicles") { bearerAuth(token) },
+                    client.get("/api/v1/vehicles/3") { bearerAuth(token) },
+                    client.get("/api/v1/vehicles/3/picture") { bearerAuth(token) },
+                    client.post("/api/v1/companies/5/vehicles/3/picture") { bearerAuth(token) },
+                )
+
+            responses.forEach { response ->
+                assertEquals(HttpStatusCode.Forbidden, response.status)
+                assertEquals("EMAIL_NOT_VERIFIED", Json.decodeFromString<ProblemDetails>(response.bodyAsText()).code)
+            }
+            assertEquals(null, service.lastUpdateVehicleCall)
         }
 }

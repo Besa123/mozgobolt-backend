@@ -19,6 +19,10 @@ import com.mozgobolt.core.domain.validation.normalizePhoneNumber
 import com.mozgobolt.core.domain.validation.validateDisplayName
 import com.mozgobolt.core.domain.validation.validateMessengerUsername
 import com.mozgobolt.core.modules.AppConfig
+import com.mozgobolt.feature.deviceInstallation.domain.DeviceInstallationRepository
+import com.mozgobolt.feature.sync.domain.SyncService
+import com.mozgobolt.feature.sync.domain.model.SyncEntityType
+import com.mozgobolt.feature.sync.domain.model.SyncOperation
 import com.mozgobolt.feature.user.domain.PreparedAccountOperations
 import com.mozgobolt.feature.user.domain.UserEmailOutboxRepository
 import com.mozgobolt.feature.user.domain.UserRepository
@@ -67,6 +71,8 @@ internal class PreparedAccountOperationsI(
     private val appConfig: AppConfig,
     private val tx: TransactionalRunner,
     private val revocationBus: SessionRevocationBus? = null,
+    private val deviceInstallationRepository: DeviceInstallationRepository? = null,
+    private val syncService: SyncService? = null,
 ) : PreparedAccountOperations {
     @Suppress("ReturnCount")
     override suspend fun prepareUserRegistration(
@@ -235,18 +241,37 @@ internal class PreparedAccountOperationsI(
                     return@transactional AppResult.Error(PasswordResetError.INVALID_TOKEN)
                 }
 
-                userRepository.updatePassword(user.id, checkNotNull(prepared.newPasswordHash))
-                userRepository.resetFailedLogins(user.id)
-                userRepository.invalidatePasswordResetTokens(user.id)
-                emailOutboxRepository.cancelPending(user.id, UserEmailType.PASSWORD_RESET)
-                userRepository.revokeAllTokensForUser(user.id)
-                logger.info { "Password reset completed for user ${user.id}" }
+                applyCompletedPasswordReset(user, checkNotNull(prepared.newPasswordHash))
                 AppResult.Success(Unit)
             }
         if (result is AppResult.Success) {
             revocationBus?.notifyUserRevoked(prepared.userId)
         }
         return result
+    }
+
+    private suspend fun applyCompletedPasswordReset(
+        user: User,
+        newPasswordHash: String,
+    ) {
+        userRepository.updatePassword(user.id, newPasswordHash)
+        if (!user.isEmailVerified) {
+            userRepository.markEmailVerified(user.id)
+            syncService?.recordChange(
+                userId = user.id,
+                entityType = SyncEntityType.USER_PROFILE,
+                entityId = user.id,
+                operation = SyncOperation.UPSERT,
+            )
+        }
+        userRepository.invalidateVerificationTokens(user.id)
+        emailOutboxRepository.cancelPending(user.id, UserEmailType.VERIFICATION)
+        userRepository.resetFailedLogins(user.id)
+        userRepository.invalidatePasswordResetTokens(user.id)
+        emailOutboxRepository.cancelPending(user.id, UserEmailType.PASSWORD_RESET)
+        userRepository.revokeAllTokensForUser(user.id)
+        deviceInstallationRepository?.deleteAllForUser(user.id)
+        logger.info { "Password reset completed for user ${user.id}" }
     }
 
     private suspend fun findCurrentPasswordResetUser(

@@ -21,6 +21,7 @@ import com.mozgobolt.feature.user.domain.model.User
 import com.mozgobolt.feature.user.domain.model.UserContactInfo
 import com.mozgobolt.feature.user.domain.model.UserRole
 import com.mozgobolt.feature.user.domain.model.VerificationTokenRecord
+import org.jetbrains.exposed.v1.core.SortOrder
 import org.jetbrains.exposed.v1.core.and
 import org.jetbrains.exposed.v1.core.booleanLiteral
 import org.jetbrains.exposed.v1.core.eq
@@ -281,6 +282,17 @@ class UserRepositoryI : UserRepository {
                     used = row[EmailVerificationTokensTable.used],
                 )
             }
+
+    override suspend fun latestVerificationTokenCreatedAt(userId: Long): Instant? =
+        EmailVerificationTokensTable
+            .select(EmailVerificationTokensTable.createdAt)
+            .where { EmailVerificationTokensTable.userId eq userId }
+            .orderBy(
+                EmailVerificationTokensTable.createdAt to SortOrder.DESC,
+                EmailVerificationTokensTable.id to SortOrder.DESC,
+            ).limit(1)
+            .singleOrNull()
+            ?.get(EmailVerificationTokensTable.createdAt)
 
     override suspend fun markTokenUsed(tokenId: Long): Boolean {
         val updated =

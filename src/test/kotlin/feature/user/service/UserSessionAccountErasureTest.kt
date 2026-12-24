@@ -6,13 +6,25 @@ package com.mozgobolt.feature.user.service
 
 import com.mozgobolt.core.data.idempotency.userPrincipalScope
 import com.mozgobolt.core.domain.AppResult
+import com.mozgobolt.core.domain.audit.SecurityAuditEntry
+import com.mozgobolt.core.domain.audit.SecurityAuditEventType
+import com.mozgobolt.core.domain.audit.SecurityAuditLog
+import com.mozgobolt.core.domain.audit.SecurityAuditOutcome
+import com.mozgobolt.core.domain.security.PasswordService
+import com.mozgobolt.feature.user.domain.UserRepository
 import com.mozgobolt.feature.user.domain.model.AccountDeletionError
+import com.mozgobolt.feature.user.domain.model.LockoutPolicy
 import com.mozgobolt.feature.user.domain.model.UserRole
 import kotlinx.coroutines.test.runTest
+import org.postgresql.util.PSQLException
+import org.postgresql.util.ServerErrorMessage
+import java.time.Instant
 import java.util.UUID
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertIs
+import kotlin.test.assertNotNull
+import kotlin.test.assertNull
 
 class UserSessionAccountErasureTest {
     @Test
@@ -95,5 +107,161 @@ class UserSessionAccountErasureTest {
 
             assertEquals(AppResult.Error(AccountDeletionError.INVALID_CREDENTIALS), result)
             assertEquals(emptyList(), erasedUserIds)
+        }
+
+    @Test
+    fun `deleteAccount enforces LockoutPolicy and writes ACCOUNT_DELETED FAILED audit entries`() =
+        runTest {
+            val harness = newHarness()
+            val baseTime = Instant.parse("2026-06-01T12:00:00Z")
+            harness.repository.databaseNow = baseTime
+            val runtimePassword = UUID.randomUUID().toString()
+            val wrongPassword = UUID.randomUUID().toString()
+            val created =
+                requireNotNull(
+                    harness.repository.createUser(
+                        email = "lockout-delete@example.invalid",
+                        password = harness.passwordService.hashPassword(runtimePassword),
+                        name = "Lockout User",
+                        role = UserRole.BUYER,
+                    ),
+                )
+            val auditEntries = mutableListOf<SecurityAuditEntry>()
+            val sessionService =
+                UserSessionServiceI(
+                    userRepository = harness.repository,
+                    passwordService = harness.passwordService,
+                    vehicleAssignmentSessionTerminator = harness.assignmentTerminator,
+                    accountDeletionSyncChangePlanner = { emptyList() },
+                    syncService = harness.syncService,
+                    tx = NoopTransactionalRunner(),
+                    auditLog =
+                        object : SecurityAuditLog {
+                            override fun appendInCurrentTransaction(entry: SecurityAuditEntry) {
+                                auditEntries.add(entry)
+                            }
+                        },
+                )
+
+            repeat(LockoutPolicy.MAX_ATTEMPTS_BEFORE_LOCK) {
+                val failed = sessionService.deleteAccount(created.id, wrongPassword)
+                assertEquals(AppResult.Error(AccountDeletionError.INVALID_CREDENTIALS), failed)
+            }
+
+            val lockedUser = assertNotNull(harness.repository.findUserById(created.id))
+            assertEquals(LockoutPolicy.MAX_ATTEMPTS_BEFORE_LOCK, lockedUser.failedLoginAttempts)
+            assertNotNull(lockedUser.lockedUntil)
+
+            val lockedEvenWithValidPassword = sessionService.deleteAccount(created.id, runtimePassword)
+            assertEquals(AppResult.Error(AccountDeletionError.INVALID_CREDENTIALS), lockedEvenWithValidPassword)
+            assertNotNull(harness.repository.findUserById(created.id), "locked account must not be deleted")
+
+            assertEquals(LockoutPolicy.MAX_ATTEMPTS_BEFORE_LOCK + 1, auditEntries.size)
+            assertEquals(
+                listOf(SecurityAuditEventType.ACCOUNT_DELETED),
+                auditEntries.map(SecurityAuditEntry::eventType).distinct(),
+            )
+            assertEquals(
+                listOf(SecurityAuditOutcome.FAILED),
+                auditEntries.map(SecurityAuditEntry::outcome).distinct(),
+            )
+            assertEquals("INVALID_CREDENTIALS", auditEntries.first().reasonCode)
+            assertEquals("ACCOUNT_LOCKED", auditEntries[LockoutPolicy.MAX_ATTEMPTS_BEFORE_LOCK - 1].reasonCode)
+            assertEquals("ACCOUNT_LOCKED", auditEntries.last().reasonCode)
+
+            harness.repository.databaseNow = baseTime.plusSeconds(120)
+            val unlockedResult = sessionService.deleteAccount(created.id, runtimePassword)
+            assertIs<AppResult.Success<Unit>>(unlockedResult)
+            assertNull(harness.repository.findUserById(created.id))
+            assertEquals(SecurityAuditOutcome.SUCCEEDED, auditEntries.last().outcome)
+        }
+
+    @Test
+    fun `deleteAccount LAST_COMPANY_ADMIN does not wipe a concurrent brute-force lockout`() =
+        runTest {
+            val harness = newHarness()
+            val baseTime = Instant.parse("2026-06-01T12:00:00Z")
+            harness.repository.databaseNow = baseTime
+            val runtimePassword = UUID.randomUUID().toString()
+            val created =
+                requireNotNull(
+                    harness.repository.createUser(
+                        email = "last-admin-lockout@example.invalid",
+                        password = harness.passwordService.hashPassword(runtimePassword),
+                        name = "Admin User",
+                        role = UserRole.VENDOR,
+                    ),
+                )
+            val concurrentLockExpiry = baseTime.plusSeconds(300)
+            val racingPasswordService =
+                object : PasswordService {
+                    override suspend fun hashPassword(password: String): String =
+                        harness.passwordService.hashPassword(password)
+
+                    override suspend fun verifyPassword(
+                        password: String,
+                        hash: String,
+                    ): Boolean {
+                        // Simulate a concurrent failed login locking this account during Argon2id.
+                        harness.repository.updateLoginFailureState(
+                            userId = created.id,
+                            failedAttempts = LockoutPolicy.MAX_ATTEMPTS_BEFORE_LOCK,
+                            lockedUntil = concurrentLockExpiry,
+                        )
+                        return harness.passwordService.verifyPassword(password, hash)
+                    }
+                }
+            val lastAdminThrowingRepo =
+                object : UserRepository by harness.repository {
+                    override suspend fun deleteUser(userId: Long): Boolean =
+                        throw PSQLException(
+                            ServerErrorMessage("Mlast admin\u0000C23514\u0000nusers_last_company_admin_delete\u0000"),
+                        )
+                }
+            val sessionService =
+                UserSessionServiceI(
+                    userRepository = lastAdminThrowingRepo,
+                    passwordService = racingPasswordService,
+                    vehicleAssignmentSessionTerminator = harness.assignmentTerminator,
+                    accountDeletionSyncChangePlanner = { emptyList() },
+                    syncService = harness.syncService,
+                    tx = NoopTransactionalRunner(),
+                )
+
+            // Wait: if concurrent lock happened during verifyPassword, executeAccountDeletion rejects with
+            // INVALID_CREDENTIALS before deleteUser. So test both:
+            // 1) Concurrent lock triggered AFTER verifyPassword (e.g. during deleteUser failure before catch)
+            val racingRepoOnDelete =
+                object : UserRepository by harness.repository {
+                    override suspend fun deleteUser(userId: Long): Boolean {
+                        harness.repository.updateLoginFailureState(
+                            userId = userId,
+                            failedAttempts = LockoutPolicy.MAX_ATTEMPTS_BEFORE_LOCK,
+                            lockedUntil = concurrentLockExpiry,
+                        )
+                        throw PSQLException(
+                            ServerErrorMessage("Mlast admin\u0000C23514\u0000nusers_last_company_admin_delete\u0000"),
+                        )
+                    }
+                }
+            val sessionServiceRaceOnDelete =
+                UserSessionServiceI(
+                    userRepository = racingRepoOnDelete,
+                    passwordService = harness.passwordService,
+                    vehicleAssignmentSessionTerminator = harness.assignmentTerminator,
+                    accountDeletionSyncChangePlanner = { emptyList() },
+                    syncService = harness.syncService,
+                    tx = NoopTransactionalRunner(),
+                )
+
+            val result = sessionServiceRaceOnDelete.deleteAccount(created.id, runtimePassword)
+            assertEquals(AppResult.Error(AccountDeletionError.LAST_COMPANY_ADMIN), result)
+            val afterUser = assertNotNull(harness.repository.findUserById(created.id))
+            assertEquals(LockoutPolicy.MAX_ATTEMPTS_BEFORE_LOCK, afterUser.failedLoginAttempts)
+            assertEquals(concurrentLockExpiry, afterUser.lockedUntil)
+
+            // Keep reference to sessionService to ensure concurrent verifyPassword-time lock also stays intact:
+            val lockedResult = sessionService.deleteAccount(created.id, runtimePassword)
+            assertEquals(AppResult.Error(AccountDeletionError.INVALID_CREDENTIALS), lockedResult)
         }
 }

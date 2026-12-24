@@ -5,6 +5,20 @@
 package com.mozgobolt.feature.company.domain
 
 import com.mozgobolt.feature.company.domain.model.Company
+import com.mozgobolt.feature.company.domain.model.CompanyRole
+import java.time.Instant
+
+/** Result of reading a company's invite code together with a caller's membership role in one snapshot. */
+sealed interface CompanyInviteLookup {
+    /** No company exists with the requested ID. */
+    data object CompanyNotFound : CompanyInviteLookup
+
+    /** Company exists with [inviteCode], and [callerRole] is `null` when the caller is not a member. */
+    data class Found(
+        val inviteCode: String,
+        val callerRole: CompanyRole?,
+    ) : CompanyInviteLookup
+}
 
 /** Persistence operations for company records and invite codes. */
 interface CompanyRepository {
@@ -19,6 +33,12 @@ interface CompanyRepository {
 
     /** Finds a company by its identifier. */
     suspend fun findById(companyId: Long): Company?
+
+    /** Reads a company's invite code and [userId]'s membership role in one statement snapshot. */
+    suspend fun findInviteCodeWithMemberRole(
+        companyId: Long,
+        userId: Long,
+    ): CompanyInviteLookup = error("findInviteCodeWithMemberRole not implemented")
 
     /**
      * Reads and locks the company row for the remainder of the caller's transaction.
@@ -44,4 +64,7 @@ interface CompanyRepository {
 
     /** Deletes a company and reports whether a row was removed. */
     suspend fun delete(companyId: Long): Boolean
+
+    /** Returns the authoritative database time inside the caller's active transaction. */
+    suspend fun currentDatabaseTime(): Instant = Instant.now()
 }

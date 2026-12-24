@@ -4,6 +4,8 @@
 
 package com.mozgobolt.feature.company.service
 
+import com.mozgobolt.core.domain.audit.SecurityAuditEventType
+import com.mozgobolt.core.domain.audit.SecurityAuditOutcome
 import com.mozgobolt.feature.company.domain.model.CompanyError
 import com.mozgobolt.feature.company.domain.model.CompanyRole
 import com.mozgobolt.feature.sync.domain.model.SyncEntityType
@@ -581,6 +583,75 @@ class CompanyServiceAdminActionsTest {
                 onError = { fail("$it") },
             )
             assertEquals(3L, fx.companyRepository.findById(created.id)?.version)
+        }
+    }
+
+    @Test
+    fun `getCurrentInviteCode returns NOT_A_MEMBER for nonexistent company and uses single JOIN query`() {
+        runBlocking {
+            val fx = CompanyServiceFixture()
+            val created = fx.service.createCompany(1, "FamilyFrost").fold(onSuccess = { it }, onError = { fail("$it") })
+            fx.companyRepository.findByIdCalls.clear()
+            fx.companyRepository.findByIdForUpdateCalls.clear()
+            fx.companyRepository.findInviteCodeWithMemberRoleCalls.clear()
+
+            val nonexistentResult = fx.service.getCurrentInviteCode(adminUserId = 1, companyId = 999_999L)
+            val existingResult = fx.service.getCurrentInviteCode(adminUserId = 1, companyId = created.id)
+
+            nonexistentResult.fold(
+                onSuccess = { fail("expected NOT_A_MEMBER") },
+                onError = { assertEquals(CompanyError.NOT_A_MEMBER, it) },
+            )
+            existingResult.fold(
+                onSuccess = { assertEquals(created.inviteCode, it) },
+                onError = { fail("expected invite code for admin, got $it") },
+            )
+            assertEquals(
+                listOf(999_999L to 1L, created.id to 1L),
+                fx.companyRepository.findInviteCodeWithMemberRoleCalls,
+            )
+            assertTrue(fx.companyRepository.findByIdCalls.isEmpty())
+            assertTrue(fx.companyRepository.findByIdForUpdateCalls.isEmpty())
+        }
+    }
+
+    @Test
+    fun `unauthorized callers do not acquire findByIdForUpdate lock on admin or membership mutations`() {
+        runBlocking {
+            val fx = CompanyServiceFixture()
+            val created = fx.service.createCompany(1, "FamilyFrost").fold(onSuccess = { it }, onError = { fail("$it") })
+            fx.companyRepository.findByIdForUpdateCalls.clear()
+
+            fx.service.renameCompany(adminUserId = 99, companyId = created.id, newName = "X", expectedVersion = 1L)
+            fx.service.regenerateInviteCode(adminUserId = 99, companyId = created.id)
+            fx.service.promoteMember(adminUserId = 99, companyId = created.id, targetUserId = 1)
+            fx.service.removeMember(adminUserId = 99, companyId = created.id, targetUserId = 1)
+            fx.service.leaveCompany(userId = 99, companyId = created.id)
+
+            assertTrue(
+                fx.companyRepository.findByIdForUpdateCalls.isEmpty(),
+                "authz checks must run before locking the company row",
+            )
+        }
+    }
+
+    @Test
+    fun `joinCompany records a security audit entry on INVALID_INVITE_CODE`() {
+        runBlocking {
+            val fx = CompanyServiceFixture()
+
+            val result = fx.service.joinCompany(userId = 77L, inviteCode = "badcode1")
+
+            result.fold(
+                onSuccess = { fail("expected INVALID_INVITE_CODE") },
+                onError = { assertEquals(CompanyError.INVALID_INVITE_CODE, it) },
+            )
+            val entry = fx.auditEntries.single()
+            assertEquals(SecurityAuditEventType.PERMISSION_CHANGED, entry.eventType)
+            assertEquals(SecurityAuditOutcome.DENIED, entry.outcome)
+            assertEquals(77L, entry.actorUserId)
+            assertEquals("COMPANY", entry.targetType)
+            assertEquals("INVALID_INVITE_CODE", entry.reasonCode)
         }
     }
 }

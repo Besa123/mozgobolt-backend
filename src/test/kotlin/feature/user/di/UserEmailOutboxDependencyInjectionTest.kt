@@ -21,6 +21,8 @@ import com.mozgobolt.core.modules.AppConfig
 import com.mozgobolt.core.utility.ApplicationBackgroundScope
 import com.mozgobolt.feature.company.data.repository.CompanyMembershipRepositoryI
 import com.mozgobolt.feature.company.domain.CompanyMembershipRepository
+import com.mozgobolt.feature.deviceInstallation.domain.DeviceInstallationRepository
+import com.mozgobolt.feature.deviceInstallation.domain.FakeDeviceInstallationRepository
 import com.mozgobolt.feature.sync.domain.SyncService
 import com.mozgobolt.feature.sync.routing.FakeSyncService
 import com.mozgobolt.feature.user.data.repository.UserEmailOutboxRepositoryI
@@ -64,6 +66,7 @@ class UserEmailOutboxDependencyInjectionTest {
                     provide<EmailService> { LoggingEmailService() }
                     provide<VehicleAssignmentSessionTerminator> { FakeVehicleAssignmentSessionTerminator() }
                     provide<CompanyMembershipRepository> { CompanyMembershipRepositoryI() }
+                    provide<DeviceInstallationRepository> { FakeDeviceInstallationRepository() }
                     provide<VehicleAssignmentRepository> { VehicleAssignmentRepositoryI() }
                     provide<VehicleRepository> { VehicleRepositoryI() }
                     provide<SyncService> { FakeSyncService() }

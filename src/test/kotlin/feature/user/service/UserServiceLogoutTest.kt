@@ -137,7 +137,7 @@ class UserServiceLogoutTest {
     }
 
     @Test
-    fun `deleting an account with the wrong password changes no state`() {
+    fun `deleting an account with the wrong password records a failed attempt without deleting the account`() {
         runBlocking {
             val harness = newHarness()
             val user = harness.repository.seedVerifiedUser(email = "user@example.com", password = "Str0ngPass")
@@ -153,7 +153,7 @@ class UserServiceLogoutTest {
             val result = harness.sessionService.deleteAccount(user.id, "wrong password")
 
             assertError(com.mozgobolt.feature.user.domain.model.AccountDeletionError.INVALID_CREDENTIALS, result)
-            assertEquals(user, harness.repository.findUserById(user.id))
+            assertEquals(user.copy(failedLoginAttempts = 1), harness.repository.findUserById(user.id))
             assertEquals(emptyList(), harness.assignmentTerminator.notifiedAssignments)
         }
     }

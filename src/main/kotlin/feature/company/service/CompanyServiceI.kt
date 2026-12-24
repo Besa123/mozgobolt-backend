@@ -6,14 +6,17 @@ package com.mozgobolt.feature.company.service
 
 import com.mozgobolt.core.database.TransactionalRunner
 import com.mozgobolt.core.domain.AppResult
+import com.mozgobolt.core.domain.audit.SecurityAuditEntry
+import com.mozgobolt.core.domain.audit.SecurityAuditEventType
+import com.mozgobolt.core.domain.audit.SecurityAuditLog
+import com.mozgobolt.core.domain.audit.SecurityAuditOutcome
 import com.mozgobolt.core.domain.pagination.JoinedAtIdKeysetCursor
-import com.mozgobolt.core.domain.pagination.MAX_ALLOWED_PAGE_SIZE
 import com.mozgobolt.core.domain.pagination.PageResult
 import com.mozgobolt.core.domain.security.SecureTokenGenerator
+import com.mozgobolt.feature.company.domain.CompanyInviteLookup
 import com.mozgobolt.feature.company.domain.CompanyMembershipRepository
 import com.mozgobolt.feature.company.domain.CompanyRepository
 import com.mozgobolt.feature.company.domain.CompanyService
-import com.mozgobolt.feature.company.domain.MembershipCheck
 import com.mozgobolt.feature.company.domain.model.Company
 import com.mozgobolt.feature.company.domain.model.CompanyConstraints
 import com.mozgobolt.feature.company.domain.model.CompanyDetail
@@ -21,7 +24,6 @@ import com.mozgobolt.feature.company.domain.model.CompanyError
 import com.mozgobolt.feature.company.domain.model.CompanyMemberSummary
 import com.mozgobolt.feature.company.domain.model.CompanyMembershipSummary
 import com.mozgobolt.feature.company.domain.model.CompanyRole
-import com.mozgobolt.feature.company.domain.requireAdminMembership
 import com.mozgobolt.feature.companyFavorite.domain.CompanyFavoriteRepository
 import com.mozgobolt.feature.sync.domain.SyncService
 import com.mozgobolt.feature.sync.domain.model.SyncChange
@@ -30,8 +32,9 @@ import com.mozgobolt.feature.sync.domain.model.SyncOperation
 import com.mozgobolt.feature.vehicle.domain.VehicleRepository
 import com.mozgobolt.feature.vehicleAssignment.domain.VehicleAssignmentService
 import com.mozgobolt.feature.vehicleAssignment.domain.model.VehicleAssignment
+import io.github.oshai.kotlinlogging.KotlinLogging
 
-private const val MIN_ADMINS_BEFORE_REMOVING_ONE_MORE = 2
+private val logger = KotlinLogging.logger {}
 
 class CompanyServiceI(
     private val companyRepository: CompanyRepository,
@@ -41,7 +44,17 @@ class CompanyServiceI(
     private val vehicleAssignmentService: VehicleAssignmentService,
     private val syncService: SyncService,
     private val tx: TransactionalRunner,
+    private val auditLog: SecurityAuditLog? = null,
 ) : CompanyService {
+    private val membershipOperations =
+        CompanyMembershipOperations(
+            companyRepository = companyRepository,
+            membershipRepository = membershipRepository,
+            vehicleAssignmentService = vehicleAssignmentService,
+            syncService = syncService,
+            tx = tx,
+        )
+
     override suspend fun createCompany(
         creatorUserId: Long,
         name: String,
@@ -100,14 +113,17 @@ class CompanyServiceI(
         inviteCode: String,
     ): AppResult<Company, CompanyError> =
         tx.transactional {
-            val companyFoundByInviteCode =
-                companyRepository.findByInviteCode(inviteCode)
-                    ?: return@transactional AppResult.Error(CompanyError.INVALID_INVITE_CODE)
+            val companyFoundByInviteCode = companyRepository.findByInviteCode(inviteCode)
             val company =
-                companyRepository
-                    .findByIdForUpdate(companyFoundByInviteCode.id)
-                    ?.takeIf { it.inviteCode == inviteCode }
-                    ?: return@transactional AppResult.Error(CompanyError.INVALID_INVITE_CODE)
+                companyFoundByInviteCode?.run {
+                    companyRepository
+                        .findByIdForUpdate(id)
+                        ?.takeIf { it.inviteCode == inviteCode }
+                }
+            if (company == null) {
+                recordInvalidInviteAttempt(userId)
+                return@transactional AppResult.Error(CompanyError.INVALID_INVITE_CODE)
+            }
 
             // insertIgnore-backed: the actual guard against a double-submitted join racing itself
             // is the DB's UNIQUE(company_id, user_id) index. The company-row lock serializes this
@@ -149,11 +165,11 @@ class CompanyServiceI(
         val trimmedName = newName.trim()
 
         return tx.transactional {
-            val existing = companyRepository.findByIdForUpdate(companyId)
             requireAdmin(adminUserId, companyId)?.let { return@transactional it }
-            if (existing == null) {
+            if (companyRepository.findByIdForUpdate(companyId) == null) {
                 return@transactional AppResult.Error(CompanyError.COMPANY_NOT_FOUND)
             }
+            requireAdmin(adminUserId, companyId)?.let { return@transactional it }
 
             val renamed =
                 companyRepository.rename(
@@ -237,7 +253,10 @@ class CompanyServiceI(
         companyId: Long,
     ): AppResult<Company, CompanyError> =
         tx.transactional {
-            companyRepository.findByIdForUpdate(companyId)
+            requireAdmin(adminUserId, companyId)?.let { return@transactional it }
+            if (companyRepository.findByIdForUpdate(companyId) == null) {
+                return@transactional AppResult.Error(CompanyError.COMPANY_NOT_FOUND)
+            }
             requireAdmin(adminUserId, companyId)?.let { return@transactional it }
 
             val updated =
@@ -267,72 +286,42 @@ class CompanyServiceI(
         companyId: Long,
     ): AppResult<String, CompanyError> =
         tx.transactional {
-            val company =
-                companyRepository.findByIdForUpdate(companyId)
-                    ?: return@transactional AppResult.Error(CompanyError.COMPANY_NOT_FOUND)
-            requireAdmin(adminUserId, companyId)?.let { return@transactional it }
+            when (val lookup = companyRepository.findInviteCodeWithMemberRole(companyId, adminUserId)) {
+                CompanyInviteLookup.CompanyNotFound -> {
+                    AppResult.Error(CompanyError.NOT_A_MEMBER)
+                }
 
-            AppResult.Success(company.inviteCode)
+                is CompanyInviteLookup.Found -> {
+                    when (lookup.callerRole) {
+                        null -> AppResult.Error(CompanyError.NOT_A_MEMBER)
+                        CompanyRole.MEMBER -> AppResult.Error(CompanyError.NOT_ADMIN)
+                        CompanyRole.ADMIN -> AppResult.Success(lookup.inviteCode)
+                    }
+                }
+            }
         }
 
-    @Suppress("ReturnCount")
     override suspend fun listMembers(
         userId: Long,
         companyId: Long,
         maxPageSize: Int,
         cursor: JoinedAtIdKeysetCursor?,
-    ): AppResult<PageResult<CompanyMemberSummary>, CompanyError> {
-        val boundedLimit = maxPageSize.coerceIn(1, MAX_ALLOWED_PAGE_SIZE)
-        return tx.transactional {
-            val callerMembership =
-                membershipRepository.find(companyId, userId)
-                    ?: return@transactional AppResult.Error(CompanyError.NOT_A_MEMBER)
-
-            val page = membershipRepository.findPageForCompany(companyId, boundedLimit, cursor)
-            if (callerMembership.role != CompanyRole.ADMIN) {
-                return@transactional AppResult.Success(page)
-            }
-
-            val activeVendorUserIds =
-                vehicleAssignmentService
-                    .findActiveForCompany(companyId)
-                    .map { it.vendorUserId }
-                    .toSet()
-            AppResult.Success(
-                PageResult(
-                    items =
-                        page.items.map { member ->
-                            member.copy(hasActiveShiftInCompany = member.userId in activeVendorUserIds)
-                        },
-                    hasMore = page.hasMore,
-                ),
-            )
-        }
-    }
+    ): AppResult<PageResult<CompanyMemberSummary>, CompanyError> =
+        membershipOperations.listMembers(userId, companyId, maxPageSize, cursor)
 
     override suspend fun listCompaniesForUser(
         userId: Long,
         maxPageSize: Int,
         cursor: JoinedAtIdKeysetCursor?,
-    ): AppResult<PageResult<CompanyMembershipSummary>, CompanyError> {
-        val boundedLimit = maxPageSize.coerceIn(1, MAX_ALLOWED_PAGE_SIZE)
-        return tx.transactional {
-            AppResult.Success(
-                membershipRepository.findCompanySummariesPageForUser(
-                    userId = userId,
-                    limit = boundedLimit,
-                    cursor = cursor,
-                ),
-            )
-        }
-    }
+    ): AppResult<PageResult<CompanyMembershipSummary>, CompanyError> =
+        membershipOperations.listCompaniesForUser(userId, maxPageSize, cursor)
 
     override suspend fun promoteMember(
         adminUserId: Long,
         companyId: Long,
         targetUserId: Long,
     ): AppResult<Unit, CompanyError> =
-        changeRole(
+        membershipOperations.changeRole(
             adminUserId = adminUserId,
             companyId = companyId,
             targetUserId = targetUserId,
@@ -344,153 +333,44 @@ class CompanyServiceI(
         companyId: Long,
         targetUserId: Long,
     ): AppResult<Unit, CompanyError> =
-        changeRole(
+        membershipOperations.changeRole(
             adminUserId = adminUserId,
             companyId = companyId,
             targetUserId = targetUserId,
             newRole = CompanyRole.MEMBER,
         )
 
-    @Suppress("ReturnCount")
-    private suspend fun changeRole(
-        adminUserId: Long,
-        companyId: Long,
-        targetUserId: Long,
-        newRole: CompanyRole,
-    ): AppResult<Unit, CompanyError> =
-        tx.transactional {
-            companyRepository.findByIdForUpdate(companyId)
-            requireAdmin(adminUserId, companyId)?.let { return@transactional it }
-
-            val target =
-                membershipRepository.find(companyId, targetUserId)
-                    ?: return@transactional AppResult.Error(CompanyError.TARGET_NOT_A_MEMBER)
-            if (target.role == newRole) return@transactional AppResult.Success(Unit)
-
-            if (target.role == CompanyRole.ADMIN && newRole == CompanyRole.MEMBER) {
-                requireNotLastAdmin(companyId)?.let { return@transactional it }
-            }
-
-            membershipRepository.updateRole(companyId, targetUserId, newRole)
-            companyRepository.incrementVersion(companyId)
-            syncService.recordChanges(
-                SyncChange.forUsers(
-                    userIds = membershipRepository.findUserIdsForCompany(companyId),
-                    entityType = SyncEntityType.COMPANY_MEMBERSHIP,
-                    entityId = companyId,
-                    operation = SyncOperation.UPSERT,
-                ),
-            )
-
-            AppResult.Success(Unit)
-        }
-
     override suspend fun removeMember(
         adminUserId: Long,
         companyId: Long,
         targetUserId: Long,
-    ): AppResult<Unit, CompanyError> = removeMembership(companyId, targetUserId, requireAdminUserId = adminUserId)
+    ): AppResult<Unit, CompanyError> =
+        membershipOperations.removeMembership(companyId, targetUserId, requireAdminUserId = adminUserId)
 
     override suspend fun leaveCompany(
         userId: Long,
         companyId: Long,
-    ): AppResult<Unit, CompanyError> = removeMembership(companyId, userId, requireAdminUserId = null)
+    ): AppResult<Unit, CompanyError> =
+        membershipOperations.removeMembership(companyId, userId, requireAdminUserId = null)
 
-    /**
-     * Shared by [removeMember] (an admin removing someone else) and [leaveCompany] (self-service)
-     * — the last-admin guard and the auto-end-active-session behavior apply identically either
-     * way; only the caller-is-admin check differs.
-     */
-    @Suppress("CommentOverPrivateFunction", "ReturnCount")
-    private suspend fun removeMembership(
-        companyId: Long,
-        targetUserId: Long,
-        requireAdminUserId: Long?,
-    ): AppResult<Unit, CompanyError> {
-        val (result, endedAssignment) =
-            tx.transactional {
-                companyRepository.findByIdForUpdate(companyId)
-
-                if (requireAdminUserId != null) {
-                    requireAdmin(requireAdminUserId, companyId)?.let {
-                        return@transactional it to null
-                    }
-                }
-
-                val target =
-                    membershipRepository.find(companyId, targetUserId)
-                        ?: return@transactional AppResult.Error(CompanyError.TARGET_NOT_A_MEMBER) to null
-                val memberUserIds = membershipRepository.findUserIdsForCompany(companyId).toSet()
-
-                if (target.role == CompanyRole.ADMIN) {
-                    requireNotLastAdmin(companyId)?.let {
-                        return@transactional it to null
-                    }
-                }
-
-                // The assignment service mutates durable state and returns the ended row, but
-                // live-map notification is deferred until this owning transaction commits.
-                val endedAssignment =
-                    vehicleAssignmentService.endActiveAssignmentForVendorInCompany(targetUserId, companyId)
-
-                membershipRepository.remove(companyId, targetUserId)
-                val membershipRecipients = memberUserIds + targetUserId
-                val syncChanges =
-                    buildList {
-                        endedAssignment?.let { assignment ->
-                            addAll(
-                                SyncChange.forUsers(
-                                    userIds = membershipRecipients + assignment.vendorUserId,
-                                    entityType = SyncEntityType.VEHICLE_ASSIGNMENT,
-                                    entityId = assignment.id,
-                                    operation = SyncOperation.UPSERT,
-                                ),
-                            )
-                        }
-                        addAll(
-                            SyncChange.forUsers(
-                                userIds = membershipRecipients,
-                                entityType = SyncEntityType.COMPANY_MEMBERSHIP,
-                                entityId = companyId,
-                                operation = SyncOperation.DELETE,
-                            ),
-                        )
-                    }
-                syncService.recordChanges(syncChanges)
-
-                AppResult.Success(Unit) to endedAssignment
-            }
-
-        if (result is AppResult.Success) {
-            endedAssignment?.let {
-                vehicleAssignmentService.notifyEndedAssignments(
-                    listOf(it),
-                )
-            }
-        }
-        return result
+    private suspend fun recordInvalidInviteAttempt(userId: Long) {
+        logger.warn { "Rejected invalid invite-code attempt for userId=$userId" }
+        auditLog?.appendInCurrentTransaction(
+            SecurityAuditEntry(
+                occurredAt = companyRepository.currentDatabaseTime(),
+                eventType = SecurityAuditEventType.PERMISSION_CHANGED,
+                outcome = SecurityAuditOutcome.DENIED,
+                actorUserId = userId,
+                targetType = "COMPANY",
+                reasonCode = "INVALID_INVITE_CODE",
+            ),
+        )
     }
 
     private suspend fun requireAdmin(
         userId: Long,
         companyId: Long,
-    ): AppResult.Error<CompanyError>? =
-        when (membershipRepository.requireAdminMembership(companyId, userId)) {
-            MembershipCheck.NotAMember -> AppResult.Error(CompanyError.NOT_A_MEMBER)
-            MembershipCheck.NotAdmin -> AppResult.Error(CompanyError.NOT_ADMIN)
-            is MembershipCheck.Admin -> null
-        }
-
-    /**
-     * Rejects an admin-count-reducing action if fewer than two admins currently exist. Callers
-     * hold the company's row lock for this transaction so concurrent membership mutations see
-     * the committed admin count before deciding.
-     */
-    @Suppress("CommentOverPrivateFunction")
-    private suspend fun requireNotLastAdmin(companyId: Long): AppResult.Error<CompanyError>? =
-        AppResult.Error(CompanyError.LAST_ADMIN).takeIf {
-            membershipRepository.countAdmins(companyId) < MIN_ADMINS_BEFORE_REMOVING_ONE_MORE
-        }
+    ): AppResult.Error<CompanyError>? = membershipRepository.requireAdminError(userId, companyId)
 }
 
 private data class CompanyDeletionSnapshot(

@@ -12,6 +12,7 @@ import com.mozgobolt.core.routing.dto.response.ProblemDetails
 import com.mozgobolt.core.routing.dto.response.idempotentProblem
 import com.mozgobolt.core.testAccessTokenFor
 import com.mozgobolt.core.utility.functions.protectedApi
+import com.mozgobolt.loadtest.forwardedFor
 import io.ktor.client.request.bearerAuth
 import io.ktor.client.request.header
 import io.ktor.client.request.post
@@ -27,6 +28,12 @@ import io.ktor.server.routing.post
 import io.ktor.server.routing.put
 import io.ktor.server.routing.routing
 import io.ktor.server.testing.testApplication
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.withTimeout
 import kotlinx.serialization.json.Json
 import java.time.Instant
 import java.util.UUID
@@ -43,7 +50,7 @@ import kotlin.time.toJavaDuration
 class IdempotencyHandlerTest {
     private val defaultTestScope =
         IdempotencyScope(
-            principalScope = "anon",
+            principalScope = "anon:${FakeIdempotencyStore().hashAnonPrincipal("ip:localhost")}",
             httpMethod = "POST",
             routeTemplate = "/idempotent-test",
             key = "key-1",
@@ -69,6 +76,10 @@ class IdempotencyHandlerTest {
         assertEquals(firstSecretFingerprint, keyedFingerprintHash("first-test-secret", requestFingerprint))
         assertNotEquals(firstSecretFingerprint, keyedFingerprintHash("second-test-secret", requestFingerprint))
         assertNotEquals(requestFingerprint, firstSecretFingerprint)
+        assertNotEquals(
+            FakeIdempotencyStore().hashFingerprint("ip:198.51.100.1"),
+            FakeIdempotencyStore().hashAnonPrincipal("ip:198.51.100.1"),
+        )
         assertFailsWith<IllegalArgumentException> {
             keyedFingerprintHash("first-test-secret", "")
         }
@@ -659,6 +670,141 @@ class IdempotencyHandlerTest {
             assertEquals(HttpStatusCode.InternalServerError, response.status)
             assertEquals(0, invocations.get())
             assertNull(store.find(defaultTestScope))
+        }
+
+    @Test
+    fun `two distinct anonymous client IPs using the same idempotency key do not collide`() =
+        testApplication {
+            configureTestEnvironment()
+            val store = FakeIdempotencyStore()
+            val invocations = AtomicInteger(0)
+            application {
+                installTestModules()
+                routing {
+                    post("/anon-ip-isolation") {
+                        idempotent(store, requestFingerprint = "same-payload") {
+                            idempotentResult(HttpStatusCode.Created, mapOf("call" to invocations.incrementAndGet()))
+                        }
+                    }
+                }
+            }
+            val sharedKey = UUID.randomUUID().toString()
+
+            val firstIp =
+                client.post("/anon-ip-isolation") {
+                    header(IDEMPOTENCY_KEY_HEADER, sharedKey)
+                    header("X-Forwarded-For", forwardedFor("198.51.100.10"))
+                }
+            val secondIp =
+                client.post("/anon-ip-isolation") {
+                    header(IDEMPOTENCY_KEY_HEADER, sharedKey)
+                    header("X-Forwarded-For", forwardedFor("198.51.100.11"))
+                }
+
+            assertEquals(HttpStatusCode.Created, firstIp.status)
+            assertEquals(HttpStatusCode.Created, secondIp.status)
+            assertNull(secondIp.headers["X-Idempotency-Replayed"])
+            assertEquals(2, invocations.get())
+        }
+
+    @Test
+    fun `concurrent idempotentPrepared requests run prepare once and reject concurrent caller with 409`() =
+        testApplication {
+            val store = FakeIdempotencyStore()
+            val prepareCalls = AtomicInteger(0)
+            val handlerCalls = AtomicInteger(0)
+            val prepareStarted = CompletableDeferred<Unit>()
+            val releasePrepare = CompletableDeferred<Unit>()
+            application {
+                configureContentNegotiation()
+                routing {
+                    post("/prepared-concurrent") {
+                        idempotentPrepared(
+                            store = store,
+                            requestFingerprint = "same-request",
+                            prepare = {
+                                val count = prepareCalls.incrementAndGet()
+                                prepareStarted.complete(Unit)
+                                withTimeout(5_000) { releasePrepare.await() }
+                                count
+                            },
+                        ) { prepared ->
+                            handlerCalls.incrementAndGet()
+                            idempotentResult(HttpStatusCode.Created, mapOf("prepared" to prepared))
+                        }
+                    }
+                }
+            }
+            val key = UUID.randomUUID().toString()
+
+            coroutineScope {
+                val first =
+                    async(Dispatchers.Default) {
+                        client.post("/prepared-concurrent") {
+                            header(IDEMPOTENCY_KEY_HEADER, key)
+                        }
+                    }
+                withTimeout(5_000) { prepareStarted.await() }
+
+                val second =
+                    client.post("/prepared-concurrent") {
+                        header(IDEMPOTENCY_KEY_HEADER, key)
+                    }
+
+                assertEquals(HttpStatusCode.Conflict, second.status)
+                assertEquals("1", second.headers[HttpHeaders.RetryAfter])
+                assertEquals(
+                    "REQUEST_IN_PROGRESS",
+                    Json.decodeFromString<ProblemDetails>(second.bodyAsText()).code,
+                )
+
+                releasePrepare.complete(Unit)
+                val firstResponse = first.await()
+                assertEquals(HttpStatusCode.Created, firstResponse.status)
+                assertEquals(1, prepareCalls.get())
+                assertEquals(1, handlerCalls.get())
+            }
+        }
+
+    @Test
+    fun `failed or cancelled prepare releases pending claim so subsequent retry succeeds`() =
+        testApplication {
+            val store = FakeIdempotencyStore()
+            val prepareCalls = AtomicInteger(0)
+            val handlerCalls = AtomicInteger(0)
+            var failureToThrow: Throwable? = CancellationException("caller disconnected")
+            application {
+                configureContentNegotiation()
+                routing {
+                    post("/prepared-cleanup") {
+                        idempotentPrepared(
+                            store = store,
+                            requestFingerprint = "same-request",
+                            prepare = {
+                                prepareCalls.incrementAndGet()
+                                failureToThrow?.let { throw it }
+                                "ok"
+                            },
+                        ) { prepared ->
+                            handlerCalls.incrementAndGet()
+                            idempotentResult(HttpStatusCode.Created, mapOf("prepared" to prepared))
+                        }
+                    }
+                }
+            }
+            val key = UUID.randomUUID().toString()
+
+            val cancelledResponse = client.post("/prepared-cleanup") { header(IDEMPOTENCY_KEY_HEADER, key) }
+            assertEquals(HttpStatusCode.InternalServerError, cancelledResponse.status)
+            failureToThrow = IllegalStateException("transient failure")
+            val exceptionResponse = client.post("/prepared-cleanup") { header(IDEMPOTENCY_KEY_HEADER, key) }
+            assertEquals(HttpStatusCode.InternalServerError, exceptionResponse.status)
+
+            failureToThrow = null
+            val retryResponse = client.post("/prepared-cleanup") { header(IDEMPOTENCY_KEY_HEADER, key) }
+            assertEquals(HttpStatusCode.Created, retryResponse.status)
+            assertEquals(3, prepareCalls.get())
+            assertEquals(1, handlerCalls.get())
         }
 
     private fun inProgressRecord(

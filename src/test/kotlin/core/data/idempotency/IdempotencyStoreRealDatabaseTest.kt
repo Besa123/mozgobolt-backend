@@ -12,11 +12,14 @@ import com.mozgobolt.feature.company.data.repository.CompanyRepositoryI
 import com.mozgobolt.feature.company.domain.model.CompanyConstraints
 import io.ktor.http.HttpHeaders
 import io.ktor.http.HttpStatusCode
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.withTimeout
+import org.jetbrains.exposed.v1.core.LongColumnType
 import org.jetbrains.exposed.v1.core.and
 import org.jetbrains.exposed.v1.core.eq
 import org.jetbrains.exposed.v1.core.statements.StatementType
@@ -24,6 +27,9 @@ import org.jetbrains.exposed.v1.jdbc.insert
 import org.jetbrains.exposed.v1.jdbc.transactions.TransactionManager
 import org.jetbrains.exposed.v1.jdbc.transactions.suspendTransaction
 import org.jetbrains.exposed.v1.jdbc.update
+import java.nio.ByteBuffer
+import java.nio.charset.StandardCharsets
+import java.security.MessageDigest
 import java.time.Instant
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicInteger
@@ -432,6 +438,200 @@ class IdempotencyStoreRealDatabaseTest {
             assertNull(store.find(stalePendingScope))
             assertEquals(HttpStatusCode.Created.value, store.find(retainedCompletedScope)?.statusCode)
             assertEquals(IdempotencyStatus.PENDING, store.find(activePendingScope)?.status)
+        }
+    }
+
+    @Test
+    fun `executePrepared runs prepare strictly once under concurrency and releases claim on failure or cancellation`() {
+        skipIfNoDocker()
+
+        withRealDatabase { database, _ ->
+            val store = ExposedIdempotencyStore(database, UUID.randomUUID().toString())
+            val scope = scopeFor("prepared-concurrent-real-db")
+            val fingerprint = store.hashFingerprint("register-payload")
+            val prepareCalls = AtomicInteger(0)
+            val handlerCalls = AtomicInteger(0)
+            val prepareStarted = CompletableDeferred<Unit>()
+            val releasePrepare = CompletableDeferred<Unit>()
+
+            coroutineScope {
+                val first =
+                    async(Dispatchers.IO) {
+                        store.executePrepared(
+                            scope = scope,
+                            fingerprint = fingerprint,
+                            prepare = {
+                                prepareCalls.incrementAndGet()
+                                prepareStarted.complete(Unit)
+                                withTimeout(5_000) { releasePrepare.await() }
+                                "prepared-secret"
+                            },
+                            handler = { prepared ->
+                                handlerCalls.incrementAndGet()
+                                IdempotentResult(HttpStatusCode.Created, prepared)
+                            },
+                        )
+                    }
+                withTimeout(5_000) { prepareStarted.await() }
+
+                val concurrent =
+                    store.executePrepared(
+                        scope = scope,
+                        fingerprint = fingerprint,
+                        prepare = {
+                            prepareCalls.incrementAndGet()
+                            "should-not-run"
+                        },
+                        handler = { prepared ->
+                            handlerCalls.incrementAndGet()
+                            IdempotentResult(HttpStatusCode.Created, prepared)
+                        },
+                    )
+                assertEquals(
+                    IdempotencyExecution.Rejected(
+                        statusCode = HttpStatusCode.Conflict.value,
+                        error = REQUEST_IN_PROGRESS,
+                        retryAfterSeconds = IN_PROGRESS_RETRY_AFTER_SECONDS,
+                    ),
+                    concurrent,
+                )
+
+                releasePrepare.complete(Unit)
+                val firstCompleted = assertIs<IdempotencyExecution.Completed>(first.await())
+                assertEquals("prepared-secret", firstCompleted.result.body)
+                assertEquals(1, prepareCalls.get())
+                assertEquals(1, handlerCalls.get())
+            }
+
+            val failureScope = scopeFor("prepared-cancel-real-db")
+            val failureFingerprint = store.hashFingerprint("cancel-payload")
+            assertFailsWith<CancellationException> {
+                store.executePrepared<String>(
+                    scope = failureScope,
+                    fingerprint = failureFingerprint,
+                    prepare = { throw CancellationException("disconnected") },
+                    handler = { IdempotentResult(HttpStatusCode.Created, it) },
+                )
+            }
+            assertNull(store.find(failureScope))
+
+            val retryExecution =
+                store.executePrepared(
+                    scope = failureScope,
+                    fingerprint = failureFingerprint,
+                    prepare = { "recovered" },
+                    handler = { IdempotentResult(HttpStatusCode.Created, it) },
+                )
+            val recovered = assertIs<IdempotencyExecution.Completed>(retryExecution)
+            assertEquals("recovered", recovered.result.body)
+
+            val nonCacheScope = scopeFor("prepared-noncache-real-db")
+            val nonCacheFingerprint = store.hashFingerprint("noncache-payload")
+            val nonCacheOutcome =
+                store.executePrepared(
+                    scope = nonCacheScope,
+                    fingerprint = nonCacheFingerprint,
+                    prepare = { "transient-err" },
+                    handler = { prepared ->
+                        IdempotentResult(
+                            statusCode = HttpStatusCode.ServiceUnavailable,
+                            body = prepared,
+                            shouldCacheResponse = false,
+                        )
+                    },
+                )
+            assertEquals(
+                HttpStatusCode.ServiceUnavailable,
+                assertIs<IdempotencyExecution.Completed>(nonCacheOutcome).result.statusCode,
+            )
+            assertNull(store.find(nonCacheScope))
+
+            val mismatchScope = scopeFor("prepared-mismatch-real-db")
+            val mismatchFp1 = store.hashFingerprint("payload-1")
+            val mismatchFp2 = store.hashFingerprint("payload-2")
+            val inFlightStarted = CompletableDeferred<Unit>()
+            val releaseInFlight = CompletableDeferred<Unit>()
+            coroutineScope {
+                val first =
+                    async(Dispatchers.IO) {
+                        store.executePrepared(
+                            scope = mismatchScope,
+                            fingerprint = mismatchFp1,
+                            prepare = {
+                                inFlightStarted.complete(Unit)
+                                withTimeout(5_000) { releaseInFlight.await() }
+                                "ok"
+                            },
+                            handler = { IdempotentResult(HttpStatusCode.Created, it) },
+                        )
+                    }
+                withTimeout(5_000) { inFlightStarted.await() }
+                val mismatch =
+                    store.executePrepared(
+                        scope = mismatchScope,
+                        fingerprint = mismatchFp2,
+                        prepare = { error("mismatch must not run prepare") },
+                        handler = { IdempotentResult(HttpStatusCode.Created, it) },
+                    )
+                assertEquals(
+                    IdempotencyExecution.Rejected(
+                        statusCode = HttpStatusCode.UnprocessableEntity.value,
+                        error = IDEMPOTENCY_KEY_PAYLOAD_MISMATCH,
+                    ),
+                    mismatch,
+                )
+                releaseInFlight.complete(Unit)
+                assertIs<IdempotencyExecution.Completed>(first.await())
+            }
+        }
+    }
+
+    @Test
+    fun `completeClaimedExecution waits for brief concurrent advisory lock and completes without orphaned PENDING`() {
+        skipIfNoDocker()
+
+        withRealDatabase { database, _ ->
+            val store = ExposedIdempotencyStore(database, UUID.randomUUID().toString())
+            val scope = scopeFor("prepared-lock-wait-real-db")
+            val fingerprint = store.hashFingerprint("lock-wait-payload")
+            val scopedTuple =
+                "${scope.principalScope}\u0000${scope.httpMethod}\u0000${scope.routeTemplate}\u0000${scope.key}"
+            val lockId =
+                MessageDigest
+                    .getInstance("SHA-256")
+                    .digest("mozgobolt-idempotency-v1:$scopedTuple".toByteArray(StandardCharsets.UTF_8))
+                    .let(ByteBuffer::wrap)
+                    .long
+            val lockAcquiredByCompetitor = CompletableDeferred<Unit>()
+
+            coroutineScope {
+                val result =
+                    store.executePrepared(
+                        scope = scope,
+                        fingerprint = fingerprint,
+                        prepare = {
+                            async(Dispatchers.IO) {
+                                suspendTransaction(db = database) {
+                                    TransactionManager.current().exec(
+                                        stmt = "SELECT pg_advisory_xact_lock(?)",
+                                        args = listOf(LongColumnType() to lockId),
+                                        explicitStatementType = StatementType.SELECT,
+                                    ) { rs -> rs.next() }
+                                    lockAcquiredByCompetitor.complete(Unit)
+                                    delay(150)
+                                }
+                            }
+                            withTimeout(5_000) { lockAcquiredByCompetitor.await() }
+                            "prepared-after-brief-lock"
+                        },
+                        handler = { prepared ->
+                            IdempotentResult(HttpStatusCode.Created, prepared)
+                        },
+                    )
+                val completed = assertIs<IdempotencyExecution.Completed>(result)
+                assertEquals("prepared-after-brief-lock", completed.result.body)
+                assertEquals(IdempotencyStatus.COMPLETED, store.find(scope)?.status)
+            }
         }
     }
 }

@@ -6,8 +6,12 @@ package com.mozgobolt.feature.user.service
 
 import com.mozgobolt.core.domain.AppResult
 import com.mozgobolt.core.domain.security.PasswordBreachCheckError
+import com.mozgobolt.feature.deviceInstallation.domain.model.DevicePlatform
+import com.mozgobolt.feature.sync.domain.model.SyncEntityType
+import com.mozgobolt.feature.sync.domain.model.SyncOperation
 import com.mozgobolt.feature.user.domain.model.PasswordResetError
 import com.mozgobolt.feature.user.domain.model.TokenValidationResult
+import com.mozgobolt.feature.user.domain.model.UserRole
 import kotlinx.coroutines.runBlocking
 import java.time.Duration
 import java.time.Instant
@@ -646,6 +650,57 @@ class UserServicePasswordResetTest {
                 PasswordResetError.WEAK_PASSWORD,
                 harness.service.confirmPasswordReset(token, "New-Seeded-Passphrase-123"),
             )
+        }
+    }
+
+    @Test
+    fun `confirming password reset marks email verified records sync change and clears device installations`() {
+        runBlocking {
+            val harness = newHarness()
+            val oldPassword = UUID.randomUUID().toString()
+            val newPassword = UUID.randomUUID().toString()
+            val user =
+                harness.repository.seedVerifiedUser(
+                    email = "unverified-reset@example.com",
+                    password = oldPassword,
+                    verified = false,
+                    role = UserRole.VENDOR,
+                )
+            harness.deviceInstallationRepository.seed(
+                user.id,
+                UUID.randomUUID().toString(),
+                DevicePlatform.ANDROID,
+            )
+            harness.deviceInstallationRepository.seed(
+                user.id,
+                UUID.randomUUID().toString(),
+                DevicePlatform.IOS,
+            )
+            val otherUser =
+                harness.repository.seedVerifiedUser(
+                    email = "other-user@example.com",
+                    password = oldPassword,
+                    verified = true,
+                )
+            harness.deviceInstallationRepository.seed(
+                otherUser.id,
+                UUID.randomUUID().toString(),
+                DevicePlatform.ANDROID,
+            )
+            val token = harness.requestPasswordResetToken(user.email)
+
+            val result = harness.service.confirmPasswordReset(token, newPassword)
+
+            result.fold(onSuccess = {}, onError = { fail("expected success but got $it") })
+            assertTrue(assertNotNull(harness.repository.findUserById(user.id)).isEmailVerified)
+            assertTrue(harness.deviceInstallationRepository.findAllForUser(user.id).isEmpty())
+            assertEquals(1, harness.deviceInstallationRepository.findAllForUser(otherUser.id).size)
+            val syncChange =
+                harness.syncService.recorded.single {
+                    it.userId == user.id && it.entityType == SyncEntityType.USER_PROFILE
+                }
+            assertEquals(user.id, syncChange.entityId)
+            assertEquals(SyncOperation.UPSERT, syncChange.operation)
         }
     }
 }

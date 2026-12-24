@@ -10,6 +10,7 @@ import com.mozgobolt.core.data.idempotency.idempotentResult
 import com.mozgobolt.core.domain.pagination.JoinedAtIdKeysetCursor
 import com.mozgobolt.core.domain.pagination.PaginationCursorCodec
 import com.mozgobolt.core.domain.pagination.PaginationCursorContext
+import com.mozgobolt.core.modules.plugin.AUTH_LIMIT
 import com.mozgobolt.core.modules.plugin.BodyLimit
 import com.mozgobolt.core.modules.plugin.RequestTimeout
 import com.mozgobolt.core.modules.plugin.limitedDelete
@@ -39,6 +40,7 @@ import com.mozgobolt.feature.company.routing.dto.response.InviteCodeResponseDto
 import com.mozgobolt.feature.company.routing.dto.response.toMemberResponseDto
 import com.mozgobolt.feature.company.routing.dto.response.toMyCompanyResponseDto
 import com.mozgobolt.feature.company.routing.dto.response.toResponseDto
+import com.mozgobolt.feature.user.routing.requireVerifiedEmail
 import com.mozgobolt.feature.user.routing.vendorOnly
 import io.ktor.http.HttpHeaders
 import io.ktor.http.HttpStatusCode
@@ -61,11 +63,28 @@ fun Route.companyRoutes(
     companyService: CompanyService,
     idempotencyStore: IdempotencyStore,
     paginationCursorCodec: PaginationCursorCodec,
+    isUserEmailVerified: suspend (Long) -> Boolean,
 ) {
     protectedApi {
         vendorOnly {
-            registerCompanyCrudRoutes(companyService, idempotencyStore, paginationCursorCodec)
-            registerCompanyMembershipRoutes(companyService, paginationCursorCodec)
+            requireVerifiedEmail(
+                isUserEmailVerified = isUserEmailVerified,
+                message = "Verify your email address before managing companies",
+            ) {
+                registerCompanyCrudRoutes(companyService, idempotencyStore, paginationCursorCodec)
+                registerCompanyMembershipRoutes(companyService, paginationCursorCodec)
+            }
+        }
+    }
+
+    protectedApi(limitName = AUTH_LIMIT) {
+        vendorOnly {
+            requireVerifiedEmail(
+                isUserEmailVerified = isUserEmailVerified,
+                message = "Verify your email address before joining a company",
+            ) {
+                registerCompanyJoinRoute(companyService, idempotencyStore)
+            }
         }
     }
 }
@@ -77,7 +96,6 @@ private fun Route.registerCompanyCrudRoutes(
 ) {
     registerCompanyReadRoutes(companyService, paginationCursorCodec)
     registerCompanyCreateRoute(companyService, idempotencyStore)
-    registerCompanyJoinRoute(companyService, idempotencyStore)
     registerCompanyRenameRoute(companyService)
     registerInviteCodeRegenerationRoute(companyService, idempotencyStore)
     registerCompanyDeleteRoute(companyService)

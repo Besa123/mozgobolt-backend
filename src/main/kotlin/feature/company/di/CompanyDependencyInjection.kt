@@ -4,6 +4,7 @@
 
 package com.mozgobolt.feature.company.di
 
+import com.mozgobolt.core.domain.audit.SecurityAuditLog
 import com.mozgobolt.feature.company.data.repository.CompanyMembershipRepositoryI
 import com.mozgobolt.feature.company.data.repository.CompanyRepositoryI
 import com.mozgobolt.feature.company.domain.CompanyMembershipRepository
@@ -13,11 +14,23 @@ import com.mozgobolt.feature.company.service.CompanyServiceI
 import io.ktor.server.application.Application
 import io.ktor.server.plugins.di.dependencies
 import io.ktor.server.plugins.di.provide
+import io.ktor.server.plugins.di.resolve
 
 fun Application.configureCompanyDependencyInjection() {
     dependencies {
         provide<CompanyRepository> { CompanyRepositoryI() }
         provide<CompanyMembershipRepository> { CompanyMembershipRepositoryI() }
-        provide<CompanyService>(::CompanyServiceI)
+        provide<CompanyService> {
+            CompanyServiceI(
+                companyRepository = resolve(),
+                membershipRepository = resolve(),
+                companyFavoriteRepository = resolve(),
+                vehicleRepository = resolve(),
+                vehicleAssignmentService = resolve(),
+                syncService = resolve(),
+                tx = resolve(),
+                auditLog = resolve<SecurityAuditLog>(),
+            )
+        }
     }
 }

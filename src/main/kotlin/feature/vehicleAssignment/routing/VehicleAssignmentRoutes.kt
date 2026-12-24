@@ -13,6 +13,7 @@ import com.mozgobolt.core.utility.functions.currentTokenFamilyIdOrNull
 import com.mozgobolt.core.utility.functions.currentUserIdOrNull
 import com.mozgobolt.core.utility.functions.protectedApi
 import com.mozgobolt.core.utility.functions.respondUnauthorized
+import com.mozgobolt.feature.user.routing.requireVerifiedEmail
 import com.mozgobolt.feature.user.routing.vendorOnly
 import com.mozgobolt.feature.vehicleAssignment.domain.VehicleAssignmentService
 import com.mozgobolt.feature.vehicleAssignment.domain.model.VehicleAssignmentError
@@ -26,13 +27,21 @@ import io.ktor.server.routing.get
 
 private const val INVALID_VEHICLE_ID = "INVALID_VEHICLE_ID"
 
-fun Route.vehicleAssignmentRoutes(vehicleAssignmentService: VehicleAssignmentService) {
+fun Route.vehicleAssignmentRoutes(
+    vehicleAssignmentService: VehicleAssignmentService,
+    isUserEmailVerified: suspend (Long) -> Boolean,
+) {
     protectedApi {
         vendorOnly {
-            registerCurrentAssignmentRoute(vehicleAssignmentService)
-            registerLinkVehicleRoute(vehicleAssignmentService)
-            registerUnlinkVehicleRoute(vehicleAssignmentService)
-            registerEndActiveAssignmentRoute(vehicleAssignmentService)
+            requireVerifiedEmail(
+                isUserEmailVerified = isUserEmailVerified,
+                message = "Verify your email address before managing vehicle shifts",
+            ) {
+                registerCurrentAssignmentRoute(vehicleAssignmentService)
+                registerLinkVehicleRoute(vehicleAssignmentService)
+                registerUnlinkVehicleRoute(vehicleAssignmentService)
+                registerEndActiveAssignmentRoute(vehicleAssignmentService)
+            }
         }
     }
 }

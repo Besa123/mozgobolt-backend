@@ -9,6 +9,9 @@ import com.mozgobolt.core.data.security.PasswordServiceImpl
 import com.mozgobolt.core.domain.AppResult
 import com.mozgobolt.core.domain.security.AuthConstants
 import com.mozgobolt.core.domain.security.PasswordService
+import com.mozgobolt.feature.deviceInstallation.domain.model.DevicePlatform
+import com.mozgobolt.feature.sync.domain.model.SyncEntityType
+import com.mozgobolt.feature.sync.domain.model.SyncOperation
 import com.mozgobolt.feature.user.data.repository.UserRepositoryI
 import com.mozgobolt.feature.user.domain.UserRepository
 import com.mozgobolt.feature.user.domain.model.LoginError
@@ -201,6 +204,66 @@ class AuthFlowIntegrationTest : RealUserServiceDatabaseTestSupport() {
                 1,
                 harness.emailOutbox.verificationEmails.size,
                 "only the winning account queues a verification email",
+            )
+        }
+    }
+
+    @Test
+    fun `password reset marks unverified user as verified and clears device installations in PostgreSQL`() {
+        skipIfNoDocker()
+
+        withRealDatabase { harness, _ ->
+            val oldPassword = UUID.randomUUID().toString()
+            val newPassword = UUID.randomUUID().toString()
+            harness.service
+                .createUser(
+                    password = oldPassword,
+                    email = "reset-verify@example.com",
+                    name = "Reset Verify",
+                    role = UserRole.VENDOR,
+                ).fold(onSuccess = {}, onError = { fail("registration failed: $it") })
+            val user =
+                assertNotNull(
+                    harness.tx.transactional { harness.userRepository.findUser("reset-verify@example.com") },
+                )
+            assertFalse(user.isEmailVerified)
+            harness.tx.transactional {
+                harness.deviceInstallationRepository.register(
+                    userId = user.id,
+                    installationId = UUID.randomUUID().toString(),
+                    platform = DevicePlatform.ANDROID,
+                    now = Instant.now(),
+                )
+            }
+            assertEquals(
+                1,
+                harness.tx.transactional { harness.deviceInstallationRepository.findAllForUser(user.id).size },
+            )
+
+            harness.service.requestPasswordReset(user.email)
+            val resetToken =
+                harness.emailOutbox.passwordResetEmails
+                    .single()
+                    .rawToken
+            harness.service
+                .confirmPasswordReset(resetToken, newPassword)
+                .fold(onSuccess = {}, onError = { fail("password reset failed: $it") })
+
+            val updatedUser =
+                assertNotNull(
+                    harness.tx.transactional { harness.userRepository.findUserById(user.id) },
+                )
+            assertTrue(updatedUser.isEmailVerified)
+            assertTrue(
+                harness.tx.transactional { harness.deviceInstallationRepository.findAllForUser(user.id).isEmpty() },
+            )
+            val syncPage = harness.syncService.changesSince(userId = user.id, cursor = 0L, limit = 10)
+            assertTrue(
+                syncPage.events.any {
+                    it.entityType == SyncEntityType.USER_PROFILE &&
+                        it.entityId == user.id &&
+                        it.operation == SyncOperation.UPSERT
+                },
             )
         }
     }

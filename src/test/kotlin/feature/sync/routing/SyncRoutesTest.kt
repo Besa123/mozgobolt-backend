@@ -451,6 +451,7 @@ class SyncRoutesTest {
                             syncEventHub = InMemorySyncEventHub(),
                             accessTokenSessionValidator = sessionValidator,
                             pubNubSyncService = DisabledPubNubSyncService(),
+                            isUserEmailVerified = { true },
                             sseLimiter = SseConnectionLimiter(maxPerUser = 0),
                         )
                     }
@@ -464,5 +465,29 @@ class SyncRoutesTest {
 
             assertEquals(HttpStatusCode.Forbidden, response.status)
             assertEquals("FORBIDDEN", Json.decodeFromString<ProblemDetails>(response.bodyAsText()).code)
+        }
+
+    @Test
+    fun `unverified buyer and vendor receive 403 EMAIL_NOT_VERIFIED on sync endpoints`() =
+        testApplication {
+            configureTestEnvironment()
+            application {
+                installSyncRoutesTestApp(
+                    syncService = FakeSyncService(),
+                    isUserEmailVerified = { false },
+                )
+            }
+
+            listOf("BUYER", "VENDOR").forEach { role ->
+                val token = testAccessTokenFor(userId = 7, role = role)
+                listOf("/api/v1/sync", "/api/v1$PUBNUB_SYNC_ACCESS_PATH", "/api/v1$SYNC_LIVE_PATH").forEach { path ->
+                    val response = client.get(path) { bearerAuth(token) }
+                    assertEquals(HttpStatusCode.Forbidden, response.status)
+                    assertEquals(
+                        "EMAIL_NOT_VERIFIED",
+                        Json.decodeFromString<ProblemDetails>(response.bodyAsText()).code,
+                    )
+                }
+            }
         }
 }

@@ -86,7 +86,7 @@ class DeviceInstallationRoutesTest {
             val service = FakeDeviceInstallationService()
             application {
                 installTestModules()
-                routing { apiV1 { deviceInstallationRoutes(service) } }
+                routing { apiV1 { deviceInstallationRoutes(service, isUserEmailVerified = { true }) } }
             }
             val token = testAccessTokenFor(userId = 1)
 
@@ -110,7 +110,7 @@ class DeviceInstallationRoutesTest {
             val service = FakeDeviceInstallationService()
             application {
                 installTestModules()
-                routing { apiV1 { deviceInstallationRoutes(service) } }
+                routing { apiV1 { deviceInstallationRoutes(service, isUserEmailVerified = { true }) } }
             }
 
             val response =
@@ -127,7 +127,7 @@ class DeviceInstallationRoutesTest {
             val service = FakeDeviceInstallationService()
             application {
                 installTestModules()
-                routing { apiV1 { deviceInstallationRoutes(service) } }
+                routing { apiV1 { deviceInstallationRoutes(service, isUserEmailVerified = { true }) } }
             }
             val token = testAccessTokenFor(userId = 1)
 
@@ -147,7 +147,7 @@ class DeviceInstallationRoutesTest {
             val service = FakeDeviceInstallationService()
             application {
                 installTestModules()
-                routing { apiV1 { deviceInstallationRoutes(service) } }
+                routing { apiV1 { deviceInstallationRoutes(service, isUserEmailVerified = { true }) } }
             }
             val token = testAccessTokenFor(userId = 1)
 
@@ -168,7 +168,7 @@ class DeviceInstallationRoutesTest {
             val service = FakeDeviceInstallationService()
             application {
                 installTestModules()
-                routing { apiV1 { deviceInstallationRoutes(service) } }
+                routing { apiV1 { deviceInstallationRoutes(service, isUserEmailVerified = { true }) } }
             }
             val token = testAccessTokenFor(userId = 1)
 
@@ -192,7 +192,7 @@ class DeviceInstallationRoutesTest {
             val service = FakeDeviceInstallationService()
             application {
                 installTestModules()
-                routing { apiV1 { deviceInstallationRoutes(service) } }
+                routing { apiV1 { deviceInstallationRoutes(service, isUserEmailVerified = { true }) } }
             }
             val installationId = UUID.randomUUID().toString()
 
@@ -213,7 +213,7 @@ class DeviceInstallationRoutesTest {
             val service = FakeDeviceInstallationService()
             application {
                 installTestModules()
-                routing { apiV1 { deviceInstallationRoutes(service) } }
+                routing { apiV1 { deviceInstallationRoutes(service, isUserEmailVerified = { true }) } }
             }
             val token = testAccessTokenFor(userId = 1)
             val invalidIds =
@@ -244,7 +244,7 @@ class DeviceInstallationRoutesTest {
             service.unregisterResult = AppResult.Error(DeviceInstallationError.NOT_FOUND)
             application {
                 installTestModules()
-                routing { apiV1 { deviceInstallationRoutes(service) } }
+                routing { apiV1 { deviceInstallationRoutes(service, isUserEmailVerified = { true }) } }
             }
             val token = testAccessTokenFor(userId = 1)
 
@@ -265,7 +265,7 @@ class DeviceInstallationRoutesTest {
             val service = FakeDeviceInstallationService()
             application {
                 installTestModules()
-                routing { apiV1 { deviceInstallationRoutes(service) } }
+                routing { apiV1 { deviceInstallationRoutes(service, isUserEmailVerified = { true }) } }
             }
 
             val response =
@@ -282,7 +282,7 @@ class DeviceInstallationRoutesTest {
             val service = FakeDeviceInstallationService()
             application {
                 installTestModules()
-                routing { apiV1 { deviceInstallationRoutes(service) } }
+                routing { apiV1 { deviceInstallationRoutes(service, isUserEmailVerified = { true }) } }
             }
             val token = testAccessTokenFor(userId = 1, role = "UNKNOWN_ROLE")
 
@@ -302,7 +302,7 @@ class DeviceInstallationRoutesTest {
             val service = FakeDeviceInstallationService()
             application {
                 installTestModules()
-                routing { apiV1 { deviceInstallationRoutes(service) } }
+                routing { apiV1 { deviceInstallationRoutes(service, isUserEmailVerified = { true }) } }
             }
 
             val response =
@@ -322,7 +322,7 @@ class DeviceInstallationRoutesTest {
             val service = FakeDeviceInstallationService()
             application {
                 installTestModules()
-                routing { apiV1 { deviceInstallationRoutes(service) } }
+                routing { apiV1 { deviceInstallationRoutes(service, isUserEmailVerified = { true }) } }
             }
             val token = testAccessTokenFor(userId = 1)
             val invalidIds = listOf("not-a-number", "0", "-1", UUID.randomUUID().toString())
@@ -347,7 +347,7 @@ class DeviceInstallationRoutesTest {
             service.unregisterByIdResult = AppResult.Error(DeviceInstallationError.NOT_FOUND)
             application {
                 installTestModules()
-                routing { apiV1 { deviceInstallationRoutes(service) } }
+                routing { apiV1 { deviceInstallationRoutes(service, isUserEmailVerified = { true }) } }
             }
             val token = testAccessTokenFor(userId = 1)
 
@@ -365,12 +365,74 @@ class DeviceInstallationRoutesTest {
             val service = FakeDeviceInstallationService()
             application {
                 installTestModules()
-                routing { apiV1 { deviceInstallationRoutes(service) } }
+                routing { apiV1 { deviceInstallationRoutes(service, isUserEmailVerified = { true }) } }
             }
 
             val response = client.delete("/api/v1/device-installations/99")
 
             assertEquals(HttpStatusCode.Unauthorized, response.status)
+            assertEquals(0, service.unregisterByIdCallCount)
+        }
+
+    @Test
+    fun `registering a 4096-character installationId succeeds without 413 payload too large`() =
+        testApplication {
+            configureTestEnvironment()
+            val service = FakeDeviceInstallationService()
+            application {
+                installTestModules()
+                routing { apiV1 { deviceInstallationRoutes(service, isUserEmailVerified = { true }) } }
+            }
+            val token = testAccessTokenFor(userId = 1, role = "VENDOR")
+            val maxInstallationId = "a".repeat(DeviceInstallationConstraints.INSTALLATION_ID_MAX_LENGTH)
+            val body =
+                JsonObject(
+                    mapOf(
+                        "installationId" to JsonPrimitive(maxInstallationId),
+                        "platform" to JsonPrimitive("ANDROID"),
+                    ),
+                ).toString()
+
+            val response = postJson("/api/v1/device-installations", body) { bearerAuth(token) }
+
+            assertEquals(HttpStatusCode.OK, response.status)
+            assertEquals(1, service.registerCallCount)
+        }
+
+    @Test
+    fun `unverified buyer and vendor receive 403 EMAIL_NOT_VERIFIED on device installation routes`() =
+        testApplication {
+            configureTestEnvironment()
+            val service = FakeDeviceInstallationService()
+            application {
+                installTestModules()
+                routing { apiV1 { deviceInstallationRoutes(service, isUserEmailVerified = { false }) } }
+            }
+
+            listOf("BUYER", "VENDOR").forEach { role ->
+                val token = testAccessTokenFor(userId = 1, role = role)
+                val registerResponse =
+                    postJson(
+                        "/api/v1/device-installations",
+                        """{"installationId":"fcm-fid","platform":"ANDROID"}""",
+                    ) { bearerAuth(token) }
+                val unregisterResponse =
+                    postJson(
+                        "/api/v1/device-installations/unregister",
+                        """{"installationId":"fcm-fid"}""",
+                    ) { bearerAuth(token) }
+                val deleteResponse = client.delete("/api/v1/device-installations/1") { bearerAuth(token) }
+
+                listOf(registerResponse, unregisterResponse, deleteResponse).forEach { response ->
+                    assertEquals(HttpStatusCode.Forbidden, response.status)
+                    assertEquals(
+                        "EMAIL_NOT_VERIFIED",
+                        Json.decodeFromString<ProblemDetails>(response.bodyAsText()).code,
+                    )
+                }
+            }
+            assertEquals(0, service.registerCallCount)
+            assertEquals(0, service.unregisterCallCount)
             assertEquals(0, service.unregisterByIdCallCount)
         }
 }

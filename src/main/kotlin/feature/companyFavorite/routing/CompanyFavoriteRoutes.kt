@@ -21,6 +21,7 @@ import com.mozgobolt.feature.companyFavorite.domain.CompanyFavoriteService
 import com.mozgobolt.feature.companyFavorite.domain.model.CompanyFavoriteError
 import com.mozgobolt.feature.companyFavorite.routing.dto.response.toResponseDto
 import com.mozgobolt.feature.user.routing.anyAuthenticatedRole
+import com.mozgobolt.feature.user.routing.requireVerifiedEmail
 import io.ktor.http.HttpStatusCode
 import io.ktor.server.response.respond
 import io.ktor.server.routing.Route
@@ -39,66 +40,82 @@ private const val FAVORITES_SORT_SPEC = "companyId:asc"
 fun Route.companyFavoriteRoutes(
     companyFavoriteService: CompanyFavoriteService,
     paginationCursorCodec: PaginationCursorCodec,
+    isUserEmailVerified: suspend (Long) -> Boolean,
 ) {
     protectedApi {
         anyAuthenticatedRole {
-            limitedPost("/companies/{id}/favorite", limit = BodyLimit.TINY, timeout = RequestTimeout.STANDARD) {
-                val userId = call.currentUserIdOrNull() ?: return@limitedPost call.respondUnauthorized()
-                val companyId =
-                    call.parameters["id"]?.toLongOrNull()
-                        ?: return@limitedPost call.respondProblem(
-                            status = HttpStatusCode.BadRequest,
-                            code = INVALID_COMPANY_ID,
-                        )
-
-                companyFavoriteService.favoriteCompany(userId, companyId).fold(
-                    onSuccess = { call.respond(HttpStatusCode.NoContent) },
-                    onError = { error -> call.respondProblem(status = error.toHttpStatusCode(), code = error.name) },
-                )
-            }
-
-            limitedDelete("/companies/{id}/favorite", limit = BodyLimit.TINY, timeout = RequestTimeout.FAST) {
-                val userId = call.currentUserIdOrNull() ?: return@limitedDelete call.respondUnauthorized()
-                val companyId =
-                    call.parameters["id"]?.toLongOrNull()
-                        ?: return@limitedDelete call.respondProblem(
-                            status = HttpStatusCode.BadRequest,
-                            code = INVALID_COMPANY_ID,
-                        )
-
-                companyFavoriteService.unfavoriteCompany(userId, companyId).fold(
-                    onSuccess = { call.respond(HttpStatusCode.NoContent) },
-                    onError = { error -> call.respondProblem(status = error.toHttpStatusCode(), code = error.name) },
-                )
-            }
-
-            get("/favorites") {
-                val userId = call.currentUserIdOrNull() ?: return@get call.respondUnauthorized()
-                val context =
-                    PaginationCursorContext(
-                        endpoint = FAVORITES_ENDPOINT,
-                        principalId = userId,
-                        scopeKey = "",
-                        sortSpec = FAVORITES_SORT_SPEC,
-                    )
-                val query = parseIdPaginationQueryOrRespond(paginationCursorCodec, context) ?: return@get
-
-                val page =
-                    companyFavoriteService.listFavorites(
-                        userId = userId,
-                        maxPageSize = query.maxPageSize,
-                        cursor = query.cursor,
-                    )
-                val response =
-                    page.toPaginatedResponseDto(
-                        codec = paginationCursorCodec,
-                        context = context,
-                        payloadOf = { IdKeysetCursor(it.companyId).toPayload() },
-                        mapItem = { it.toResponseDto() },
-                    )
-                call.respond(HttpStatusCode.OK, response)
+            requireVerifiedEmail(
+                isUserEmailVerified = isUserEmailVerified,
+                message = "Verify your email address before managing favorite companies",
+            ) {
+                registerFavoriteCompanyRoutes(companyFavoriteService)
+                registerListFavoritesRoute(companyFavoriteService, paginationCursorCodec)
             }
         }
+    }
+}
+
+private fun Route.registerFavoriteCompanyRoutes(companyFavoriteService: CompanyFavoriteService) {
+    limitedPost("/companies/{id}/favorite", limit = BodyLimit.TINY, timeout = RequestTimeout.STANDARD) {
+        val userId = call.currentUserIdOrNull() ?: return@limitedPost call.respondUnauthorized()
+        val companyId =
+            call.parameters["id"]?.toLongOrNull()
+                ?: return@limitedPost call.respondProblem(
+                    status = HttpStatusCode.BadRequest,
+                    code = INVALID_COMPANY_ID,
+                )
+
+        companyFavoriteService.favoriteCompany(userId, companyId).fold(
+            onSuccess = { call.respond(HttpStatusCode.NoContent) },
+            onError = { error -> call.respondProblem(status = error.toHttpStatusCode(), code = error.name) },
+        )
+    }
+
+    limitedDelete("/companies/{id}/favorite", limit = BodyLimit.TINY, timeout = RequestTimeout.FAST) {
+        val userId = call.currentUserIdOrNull() ?: return@limitedDelete call.respondUnauthorized()
+        val companyId =
+            call.parameters["id"]?.toLongOrNull()
+                ?: return@limitedDelete call.respondProblem(
+                    status = HttpStatusCode.BadRequest,
+                    code = INVALID_COMPANY_ID,
+                )
+
+        companyFavoriteService.unfavoriteCompany(userId, companyId).fold(
+            onSuccess = { call.respond(HttpStatusCode.NoContent) },
+            onError = { error -> call.respondProblem(status = error.toHttpStatusCode(), code = error.name) },
+        )
+    }
+}
+
+private fun Route.registerListFavoritesRoute(
+    companyFavoriteService: CompanyFavoriteService,
+    paginationCursorCodec: PaginationCursorCodec,
+) {
+    get("/favorites") {
+        val userId = call.currentUserIdOrNull() ?: return@get call.respondUnauthorized()
+        val context =
+            PaginationCursorContext(
+                endpoint = FAVORITES_ENDPOINT,
+                principalId = userId,
+                scopeKey = "",
+                sortSpec = FAVORITES_SORT_SPEC,
+            )
+        val query = parseIdPaginationQueryOrRespond(paginationCursorCodec, context) ?: return@get
+
+        val page =
+            companyFavoriteService.listFavorites(
+                userId = userId,
+                maxPageSize = query.maxPageSize,
+                cursor = query.cursor,
+            )
+        val response =
+            page.toPaginatedResponseDto(
+                codec = paginationCursorCodec,
+                context = context,
+                payloadOf = { IdKeysetCursor(it.companyId).toPayload() },
+                mapItem = { it.toResponseDto() },
+            )
+        call.respond(HttpStatusCode.OK, response)
     }
 }
 

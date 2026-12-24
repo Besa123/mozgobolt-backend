@@ -4,6 +4,8 @@
 
 package com.mozgobolt.feature.user.routing.dto.request
 
+import com.mozgobolt.core.domain.validation.EMAIL_MAX_LENGTH
+import java.util.UUID
 import kotlin.test.Test
 import kotlin.test.assertTrue
 
@@ -257,5 +259,27 @@ class UserCreationRequestDtoTest {
             )
 
         assertTrue(request.validate().isNotEmpty())
+    }
+
+    @Test
+    fun `email containing NUL or exceeding 254 chars is rejected`() {
+        val runtimePassword = UUID.randomUUID().toString()
+        val nulEmail =
+            UserCreationRequestDto(
+                password = runtimePassword,
+                email = "user\u0000@example.com",
+                name = "Jane Doe",
+                role = "BUYER",
+            )
+        val overMaxEmail =
+            UserCreationRequestDto(
+                password = runtimePassword,
+                email = "${"a".repeat(EMAIL_MAX_LENGTH)}@example.com",
+                name = "Jane Doe",
+                role = "BUYER",
+            )
+
+        assertTrue(nulEmail.validate().isNotEmpty())
+        assertTrue(overMaxEmail.validate().isNotEmpty())
     }
 }

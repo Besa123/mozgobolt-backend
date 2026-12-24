@@ -97,7 +97,16 @@ class SavedLocationRoutesTest {
             val service = FakeSavedLocationService()
             application {
                 installTestModules()
-                routing { apiV1 { savedLocationRoutes(service, FakeIdempotencyStore(), testPaginationCursorCodec()) } }
+                routing {
+                    apiV1 {
+                        savedLocationRoutes(
+                            service,
+                            FakeIdempotencyStore(),
+                            testPaginationCursorCodec(),
+                            isUserEmailVerified = { true },
+                        )
+                    }
+                }
             }
             val token = testAccessTokenFor(userId = 1, role = "BUYER")
             val body = """{"label":"Home","latitude":47.4979,"longitude":19.0402,"radiusKm":2.5}"""
@@ -128,7 +137,16 @@ class SavedLocationRoutesTest {
             val service = FakeSavedLocationService()
             application {
                 installTestModules()
-                routing { apiV1 { savedLocationRoutes(service, FakeIdempotencyStore(), testPaginationCursorCodec()) } }
+                routing {
+                    apiV1 {
+                        savedLocationRoutes(
+                            service,
+                            FakeIdempotencyStore(),
+                            testPaginationCursorCodec(),
+                            isUserEmailVerified = { true },
+                        )
+                    }
+                }
             }
             val token = testAccessTokenFor(userId = 1, role = "BUYER")
             val body = """{"label":"Home","latitude":47.4979,"longitude":19.0402,"radiusKm":2.5}"""
@@ -147,7 +165,16 @@ class SavedLocationRoutesTest {
             val service = FakeSavedLocationService()
             application {
                 installTestModules()
-                routing { apiV1 { savedLocationRoutes(service, FakeIdempotencyStore(), testPaginationCursorCodec()) } }
+                routing {
+                    apiV1 {
+                        savedLocationRoutes(
+                            service,
+                            FakeIdempotencyStore(),
+                            testPaginationCursorCodec(),
+                            isUserEmailVerified = { true },
+                        )
+                    }
+                }
             }
             val token = testAccessTokenFor(userId = 1, role = "BUYER")
             val body = """{"label":"Home","latitude":47.4979,"longitude":19.0402,"radiusKm":2.5}"""
@@ -170,7 +197,16 @@ class SavedLocationRoutesTest {
             val service = FakeSavedLocationService()
             application {
                 installTestModules()
-                routing { apiV1 { savedLocationRoutes(service, FakeIdempotencyStore(), testPaginationCursorCodec()) } }
+                routing {
+                    apiV1 {
+                        savedLocationRoutes(
+                            service,
+                            FakeIdempotencyStore(),
+                            testPaginationCursorCodec(),
+                            isUserEmailVerified = { true },
+                        )
+                    }
+                }
             }
             val token = testAccessTokenFor(userId = 1, role = "BUYER")
             val body = """{"label":"Home","latitude":190.0,"longitude":19.0402,"radiusKm":2.5}"""
@@ -192,7 +228,16 @@ class SavedLocationRoutesTest {
             val service = FakeSavedLocationService()
             application {
                 installTestModules()
-                routing { apiV1 { savedLocationRoutes(service, FakeIdempotencyStore(), testPaginationCursorCodec()) } }
+                routing {
+                    apiV1 {
+                        savedLocationRoutes(
+                            service,
+                            FakeIdempotencyStore(),
+                            testPaginationCursorCodec(),
+                            isUserEmailVerified = { true },
+                        )
+                    }
+                }
             }
             val token = testAccessTokenFor(userId = 1, role = "BUYER")
             val body = """{"label":"Home","latitude":47.4979,"longitude":19.0402,"radiusKm":500.0}"""
@@ -216,7 +261,12 @@ class SavedLocationRoutesTest {
                 installTestModules()
                 routing {
                     apiV1 {
-                        savedLocationRoutes(service, FakeIdempotencyStore(), testPaginationCursorCodec())
+                        savedLocationRoutes(
+                            service,
+                            FakeIdempotencyStore(),
+                            testPaginationCursorCodec(),
+                            isUserEmailVerified = { true },
+                        )
                     }
                 }
             }
@@ -277,6 +327,7 @@ class SavedLocationRoutesTest {
                             FakeSavedLocationService(),
                             FakeIdempotencyStore(),
                             testPaginationCursorCodec(),
+                            isUserEmailVerified = { true },
                         )
                     }
                 }
@@ -296,12 +347,65 @@ class SavedLocationRoutesTest {
             service.deleteSavedLocationResult = AppResult.Error(SavedLocationError.NOT_FOUND)
             application {
                 installTestModules()
-                routing { apiV1 { savedLocationRoutes(service, FakeIdempotencyStore(), testPaginationCursorCodec()) } }
+                routing {
+                    apiV1 {
+                        savedLocationRoutes(
+                            service,
+                            FakeIdempotencyStore(),
+                            testPaginationCursorCodec(),
+                            isUserEmailVerified = { true },
+                        )
+                    }
+                }
             }
             val token = testAccessTokenFor(userId = 1, role = "BUYER")
 
             val response = client.delete("/api/v1/saved-locations/1") { bearerAuth(token) }
 
             assertEquals(HttpStatusCode.NotFound, response.status)
+        }
+
+    @Test
+    fun `unverified buyer and vendor receive 403 EMAIL_NOT_VERIFIED on saved location routes`() =
+        testApplication {
+            configureTestEnvironment()
+            val service = FakeSavedLocationService()
+            application {
+                installTestModules()
+                routing {
+                    apiV1 {
+                        savedLocationRoutes(
+                            service,
+                            FakeIdempotencyStore(),
+                            testPaginationCursorCodec(),
+                            isUserEmailVerified = { false },
+                        )
+                    }
+                }
+            }
+
+            listOf("BUYER", "VENDOR").forEach { role ->
+                val token = testAccessTokenFor(userId = 1, role = role)
+                val createResponse =
+                    postJson(
+                        "/api/v1/saved-locations",
+                        """{"label":"Home","latitude":47.4979,"longitude":19.0402,"radiusKm":2.5}""",
+                    ) {
+                        bearerAuth(token)
+                        header("Idempotency-Key", UUID.randomUUID().toString())
+                    }
+                val listResponse = client.get("/api/v1/saved-locations") { bearerAuth(token) }
+                val deleteResponse = client.delete("/api/v1/saved-locations/1") { bearerAuth(token) }
+
+                listOf(createResponse, listResponse, deleteResponse).forEach { response ->
+                    assertEquals(HttpStatusCode.Forbidden, response.status)
+                    assertEquals(
+                        "EMAIL_NOT_VERIFIED",
+                        Json.decodeFromString<ProblemDetails>(response.bodyAsText()).code,
+                    )
+                }
+            }
+            assertEquals(0, service.createSavedLocationCallCount)
+            assertEquals(0, service.listSavedLocationsCallCount)
         }
 }

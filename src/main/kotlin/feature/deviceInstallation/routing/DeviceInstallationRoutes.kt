@@ -20,6 +20,7 @@ import com.mozgobolt.feature.deviceInstallation.routing.dto.request.RegisterDevi
 import com.mozgobolt.feature.deviceInstallation.routing.dto.request.UnregisterDeviceInstallationRequestDto
 import com.mozgobolt.feature.deviceInstallation.routing.dto.response.toResponseDto
 import com.mozgobolt.feature.user.routing.anyAuthenticatedRole
+import com.mozgobolt.feature.user.routing.requireVerifiedEmail
 import io.ktor.http.HttpStatusCode
 import io.ktor.server.application.ApplicationCall
 import io.ktor.server.response.respond
@@ -32,55 +33,70 @@ private const val INVALID_DEVICE_INSTALLATION_ID = "INVALID_DEVICE_INSTALLATION_
  * notifications (vendor pings and buyer proximity alerts), so any authenticated user may
  * register/unregister a device installation.
  */
-fun Route.deviceInstallationRoutes(deviceInstallationService: DeviceInstallationService) {
+fun Route.deviceInstallationRoutes(
+    deviceInstallationService: DeviceInstallationService,
+    isUserEmailVerified: suspend (Long) -> Boolean,
+) {
     protectedApi {
         anyAuthenticatedRole {
-            validatedPost<RegisterDeviceInstallationRequestDto>(
-                "/device-installations",
-                BodyLimit.TINY,
-                RequestTimeout.FAST,
-            ) { request ->
-                val userId = call.currentUserIdOrNull() ?: return@validatedPost call.respondUnauthorized()
-
-                val deviceInstallation =
-                    deviceInstallationService.registerInstallation(
-                        userId = userId,
-                        installationId = request.installationId,
-                        platform = DevicePlatform.valueOf(request.platform),
-                    )
-                call.respond(HttpStatusCode.OK, deviceInstallation.toResponseDto())
-            }
-
-            validatedPost<UnregisterDeviceInstallationRequestDto>(
-                "/device-installations/unregister",
-                BodyLimit.SMALL,
-                RequestTimeout.FAST,
-            ) { request ->
-                val userId = call.currentUserIdOrNull() ?: return@validatedPost call.respondUnauthorized()
-
-                respondUnregisterResult(
-                    call,
-                    deviceInstallationService.unregisterInstallation(userId, request.installationId),
-                )
-            }
-
-            limitedDelete(
-                "/device-installations/{id}",
-                limit = BodyLimit.TINY,
-                timeout = RequestTimeout.FAST,
+            requireVerifiedEmail(
+                isUserEmailVerified = isUserEmailVerified,
+                message = "Verify your email address before managing device installations",
             ) {
-                val userId = call.currentUserIdOrNull() ?: return@limitedDelete call.respondUnauthorized()
-                val id = call.parameters["id"]?.toLongOrNull()
-                if (id == null || id <= 0L) {
-                    return@limitedDelete call.respondProblem(
-                        status = HttpStatusCode.BadRequest,
-                        code = INVALID_DEVICE_INSTALLATION_ID,
-                    )
-                }
-
-                respondUnregisterResult(call, deviceInstallationService.unregisterInstallationById(userId, id))
+                registerInstallRoute(deviceInstallationService)
+                registerUninstallRoutes(deviceInstallationService)
             }
         }
+    }
+}
+
+private fun Route.registerInstallRoute(deviceInstallationService: DeviceInstallationService) {
+    validatedPost<RegisterDeviceInstallationRequestDto>(
+        "/device-installations",
+        BodyLimit.SMALL,
+        RequestTimeout.FAST,
+    ) { request ->
+        val userId = call.currentUserIdOrNull() ?: return@validatedPost call.respondUnauthorized()
+
+        val deviceInstallation =
+            deviceInstallationService.registerInstallation(
+                userId = userId,
+                installationId = request.installationId,
+                platform = DevicePlatform.valueOf(request.platform),
+            )
+        call.respond(HttpStatusCode.OK, deviceInstallation.toResponseDto())
+    }
+}
+
+private fun Route.registerUninstallRoutes(deviceInstallationService: DeviceInstallationService) {
+    validatedPost<UnregisterDeviceInstallationRequestDto>(
+        "/device-installations/unregister",
+        BodyLimit.SMALL,
+        RequestTimeout.FAST,
+    ) { request ->
+        val userId = call.currentUserIdOrNull() ?: return@validatedPost call.respondUnauthorized()
+
+        respondUnregisterResult(
+            call,
+            deviceInstallationService.unregisterInstallation(userId, request.installationId),
+        )
+    }
+
+    limitedDelete(
+        "/device-installations/{id}",
+        limit = BodyLimit.TINY,
+        timeout = RequestTimeout.FAST,
+    ) {
+        val userId = call.currentUserIdOrNull() ?: return@limitedDelete call.respondUnauthorized()
+        val id = call.parameters["id"]?.toLongOrNull()
+        if (id == null || id <= 0L) {
+            return@limitedDelete call.respondProblem(
+                status = HttpStatusCode.BadRequest,
+                code = INVALID_DEVICE_INSTALLATION_ID,
+            )
+        }
+
+        respondUnregisterResult(call, deviceInstallationService.unregisterInstallationById(userId, id))
     }
 }
 

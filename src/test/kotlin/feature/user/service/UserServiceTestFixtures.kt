@@ -16,6 +16,7 @@ import com.mozgobolt.core.domain.security.TokenManager
 import com.mozgobolt.core.domain.validation.PasswordValidationError
 import com.mozgobolt.core.domain.validation.PasswordValidator
 import com.mozgobolt.core.modules.AppConfig
+import com.mozgobolt.feature.deviceInstallation.domain.FakeDeviceInstallationRepository
 import com.mozgobolt.feature.sync.routing.FakeSyncService
 import com.mozgobolt.feature.user.domain.UserEmailOutboxRepository
 import com.mozgobolt.feature.user.domain.UserRepository
@@ -47,6 +48,7 @@ data class Harness(
     val assignmentTerminator: FakeVehicleAssignmentSessionTerminator,
     val syncService: FakeSyncService,
     val appConfig: AppConfig,
+    val deviceInstallationRepository: FakeDeviceInstallationRepository,
 )
 
 fun newHarness(): Harness {
@@ -57,6 +59,8 @@ fun newHarness(): Harness {
     val passwordValidator = FakePasswordValidator()
     val assignmentTerminator = FakeVehicleAssignmentSessionTerminator()
     val syncService = FakeSyncService()
+    val deviceInstallationRepository = FakeDeviceInstallationRepository()
+    val emailValidator = StandardEmailValidator()
     val appConfig =
         AppConfig(
             database = AppConfig.Database(url = "unused", user = "unused", password = "unused"),
@@ -65,17 +69,32 @@ fun newHarness(): Harness {
             cors = AppConfig.Cors(),
             email = AppConfig.Email(verificationTokenExpirationHours = 24),
         )
+    val tx = NoopTransactionalRunner()
+    val preparedAccountOperations =
+        PreparedAccountOperationsI(
+            userRepository = repository,
+            passwordService = passwordService,
+            tokenManager = tokenManager,
+            passwordValidator = passwordValidator,
+            emailValidator = emailValidator,
+            emailOutboxRepository = emailOutbox,
+            appConfig = appConfig,
+            tx = tx,
+            deviceInstallationRepository = deviceInstallationRepository,
+            syncService = syncService,
+        )
     val service =
         UserServiceI(
             userRepository = repository,
             passwordService = passwordService,
             tokenManager = tokenManager,
             passwordValidator = passwordValidator,
-            emailValidator = StandardEmailValidator(),
+            emailValidator = emailValidator,
             emailOutboxRepository = emailOutbox,
             appConfig = appConfig,
             syncService = syncService,
-            tx = NoopTransactionalRunner(),
+            tx = tx,
+            preparedAccountOperations = preparedAccountOperations,
         )
     val sessionService =
         UserSessionServiceI(
@@ -84,7 +103,7 @@ fun newHarness(): Harness {
             vehicleAssignmentSessionTerminator = assignmentTerminator,
             accountDeletionSyncChangePlanner = { emptyList() },
             syncService = syncService,
-            tx = NoopTransactionalRunner(),
+            tx = tx,
         )
     return Harness(
         service,
@@ -97,6 +116,7 @@ fun newHarness(): Harness {
         assignmentTerminator,
         syncService,
         appConfig,
+        deviceInstallationRepository,
     )
 }
 
@@ -331,6 +351,7 @@ class FakeUserRepository : UserRepository {
     private val usersById = mutableMapOf<Long, User>()
     private val refreshTokens = mutableMapOf<Long, RefreshTokenRecord>()
     private val verificationTokens = mutableMapOf<Long, VerificationTokenRecord>()
+    private val verificationTokenCreatedAtById = mutableMapOf<Long, Instant>()
     private val passwordResetTokens = mutableMapOf<Long, PasswordResetToken>()
     var failNextVerificationTokenClaim = false
     var failNextPasswordResetTokenClaim = false
@@ -589,6 +610,7 @@ class FakeUserRepository : UserRepository {
     ) {
         val id = nextVerificationTokenId++
         verificationTokens[id] = VerificationTokenRecord(id, userId, token, expiresAt, used = false)
+        verificationTokenCreatedAtById[id] = currentDatabaseTime()
     }
 
     override suspend fun findVerificationToken(token: String): VerificationTokenRecord? {
@@ -605,6 +627,12 @@ class FakeUserRepository : UserRepository {
         }
         return entry.value
     }
+
+    override suspend fun latestVerificationTokenCreatedAt(userId: Long): Instant? =
+        verificationTokens.values
+            .filter { it.userId == userId }
+            .mapNotNull { verificationTokenCreatedAtById[it.id] }
+            .maxOrNull()
 
     override suspend fun markTokenUsed(tokenId: Long): Boolean {
         if (failNextVerificationTokenClaim) {

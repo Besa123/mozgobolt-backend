@@ -4,10 +4,13 @@
 
 package com.mozgobolt.feature.company.service
 
+import com.mozgobolt.core.domain.audit.SecurityAuditEntry
+import com.mozgobolt.core.domain.audit.SecurityAuditLog
 import com.mozgobolt.core.domain.pagination.IdKeysetCursor
 import com.mozgobolt.core.domain.pagination.JoinedAtIdKeysetCursor
 import com.mozgobolt.core.domain.pagination.PageResult
 import com.mozgobolt.core.domain.pagination.pageResultFromOversized
+import com.mozgobolt.feature.company.domain.CompanyInviteLookup
 import com.mozgobolt.feature.company.domain.CompanyMembershipRepository
 import com.mozgobolt.feature.company.domain.CompanyRepository
 import com.mozgobolt.feature.company.domain.model.Company
@@ -37,6 +40,10 @@ import java.time.Instant
 internal class FakeCompanyRepository : CompanyRepository {
     private val companiesById = mutableMapOf<Long, Company>()
     val createCalls = mutableListOf<Company>()
+    val findByIdCalls = mutableListOf<Long>()
+    val findByIdForUpdateCalls = mutableListOf<Long>()
+    val findInviteCodeWithMemberRoleCalls = mutableListOf<Pair<Long, Long>>()
+    var memberRoleLookup: suspend (companyId: Long, userId: Long) -> CompanyRole? = { _, _ -> null }
     private var nextId = 1L
 
     override suspend fun create(
@@ -52,9 +59,27 @@ internal class FakeCompanyRepository : CompanyRepository {
     override suspend fun findByInviteCode(inviteCode: String): Company? =
         companiesById.values.find { it.inviteCode == inviteCode }
 
-    override suspend fun findById(companyId: Long): Company? = companiesById[companyId]
+    override suspend fun findById(companyId: Long): Company? {
+        findByIdCalls += companyId
+        return companiesById[companyId]
+    }
 
-    override suspend fun findByIdForUpdate(companyId: Long): Company? = findById(companyId)
+    override suspend fun findInviteCodeWithMemberRole(
+        companyId: Long,
+        userId: Long,
+    ): CompanyInviteLookup {
+        findInviteCodeWithMemberRoleCalls += companyId to userId
+        val company = companiesById[companyId] ?: return CompanyInviteLookup.CompanyNotFound
+        return CompanyInviteLookup.Found(
+            inviteCode = company.inviteCode,
+            callerRole = memberRoleLookup(companyId, userId),
+        )
+    }
+
+    override suspend fun findByIdForUpdate(companyId: Long): Company? {
+        findByIdForUpdateCalls += companyId
+        return companiesById[companyId]
+    }
 
     override suspend fun rename(
         companyId: Long,
@@ -432,12 +457,18 @@ internal class SpyVehicleLocationHub : VehicleLocationHub {
 
 internal class CompanyServiceFixture {
     val companyRepository = FakeCompanyRepository()
-    val membershipRepository = FakeCompanyMembershipRepository(companyRepository)
+    val membershipRepository =
+        FakeCompanyMembershipRepository(companyRepository).also { memberships ->
+            companyRepository.memberRoleLookup = { companyId, userId ->
+                memberships.find(companyId, userId)?.role
+            }
+        }
     val companyFavoriteRepository = FakeCompanyFavoriteRepository()
     val vehicleRepository = FakeVehicleRepository()
     val assignmentRepository = FakeVehicleAssignmentRepository(vehicleRepository)
     val locationHub = SpyVehicleLocationHub()
     val syncService = FakeSyncService()
+    val auditEntries = mutableListOf<SecurityAuditEntry>()
 
     // The real VehicleAssignmentServiceI, not a hand-rolled fake — so
     // endActiveAssignmentForVendorInCompany's actual behavior (including the markOffline call
@@ -462,5 +493,11 @@ internal class CompanyServiceFixture {
             vehicleAssignmentService = vehicleAssignmentService,
             syncService = syncService,
             tx = NoopTransactionalRunner(),
+            auditLog =
+                object : SecurityAuditLog {
+                    override fun appendInCurrentTransaction(entry: SecurityAuditEntry) {
+                        auditEntries.add(entry)
+                    }
+                },
         )
 }

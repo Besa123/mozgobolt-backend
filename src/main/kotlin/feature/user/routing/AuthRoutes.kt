@@ -55,6 +55,7 @@ import com.mozgobolt.feature.user.routing.dto.response.PasswordResetValidateResp
 import com.mozgobolt.feature.user.routing.dto.response.SignInResponseDto
 import com.mozgobolt.feature.user.routing.dto.response.toCurrentUserResponseDto
 import com.mozgobolt.feature.user.routing.dto.response.toResponseDto
+import com.mozgobolt.feature.user.service.VERIFICATION_RESEND_COOLDOWN_SECONDS
 import io.ktor.http.HttpHeaders
 import io.ktor.http.HttpStatusCode
 import io.ktor.server.response.respond
@@ -63,14 +64,17 @@ import io.ktor.server.routing.get
 import io.ktor.server.routing.route
 import kotlinx.serialization.json.Json
 
+private const val ACCOUNT_ROUTE_PREFIX = "/auth"
+
 fun Route.authRoutes(
     userService: UserService,
     userSessionService: UserSessionService,
     idempotencyStore: IdempotencyStore,
     preparedAccountOperations: PreparedAccountOperations,
+    isUserEmailVerified: suspend (Long) -> Boolean = { true },
 ) {
     authPublicRoutes(userService, idempotencyStore, preparedAccountOperations)
-    authProtectedRoutes(userService, userSessionService, idempotencyStore)
+    authProtectedRoutes(userService, userSessionService, idempotencyStore, isUserEmailVerified)
 }
 
 @Suppress("LongMethod", "CyclomaticComplexMethod", "CognitiveComplexMethod")
@@ -80,7 +84,7 @@ private fun Route.authPublicRoutes(
     preparedAccountOperations: PreparedAccountOperations,
 ) {
     publicRateLimitedApi(limitName = AUTH_LIMIT) {
-        route("/auth") {
+        route(ACCOUNT_ROUTE_PREFIX) {
             validatedPost<UserCreationRequestDto>("/register", BodyLimit.TINY, RequestTimeout.FAST) { request ->
                 idempotentPrepared(
                     idempotencyStore,
@@ -213,6 +217,7 @@ private fun Route.authPublicRoutes(
                                 VerifyEmailError.INVALID_TOKEN -> HttpStatusCode.BadRequest
                                 VerifyEmailError.EXPIRED_TOKEN -> HttpStatusCode.Gone
                                 VerifyEmailError.ALREADY_VERIFIED -> HttpStatusCode.Conflict
+                                VerifyEmailError.COOLDOWN_ACTIVE -> HttpStatusCode.TooManyRequests
                             }
                         call.respondProblem(status = status, code = error.name)
                     },
@@ -321,14 +326,27 @@ private fun Route.authProtectedRoutes(
     userService: UserService,
     userSessionService: UserSessionService,
     idempotencyStore: IdempotencyStore,
+    isUserEmailVerified: suspend (Long) -> Boolean,
 ) {
     protectedApi {
         anyAuthenticatedRole {
-            registerUpdateContactInfoRoute(userService)
-            route("/auth") {
+            requireVerifiedEmail(
+                isUserEmailVerified = isUserEmailVerified,
+                message = "Verify your email address before updating contact info",
+            ) {
+                registerUpdateContactInfoRoute(userService)
+            }
+            route(ACCOUNT_ROUTE_PREFIX) {
                 registerCurrentUserRoute(userService)
-                registerAccountDeletionRoute(userSessionService)
                 registerLogoutRoutes(userSessionService)
+            }
+        }
+    }
+
+    protectedApi(limitName = AUTH_LIMIT) {
+        anyAuthenticatedRole {
+            route(ACCOUNT_ROUTE_PREFIX) {
+                registerAccountDeletionRoute(userSessionService)
                 registerResendVerificationRoute(userService, idempotencyStore)
             }
         }
@@ -397,8 +415,20 @@ private fun Route.registerResendVerificationRoute(
                             VerifyEmailError.ALREADY_VERIFIED -> HttpStatusCode.Conflict
                             VerifyEmailError.INVALID_TOKEN -> HttpStatusCode.Unauthorized
                             VerifyEmailError.EXPIRED_TOKEN -> HttpStatusCode.Gone
+                            VerifyEmailError.COOLDOWN_ACTIVE -> HttpStatusCode.TooManyRequests
                         }
-                    idempotentProblem(statusCode = status, code = error.name)
+                    val responseHeaders =
+                        if (error == VerifyEmailError.COOLDOWN_ACTIVE) {
+                            mapOf(HttpHeaders.RetryAfter to VERIFICATION_RESEND_COOLDOWN_SECONDS.toString())
+                        } else {
+                            emptyMap()
+                        }
+                    idempotentProblem(
+                        statusCode = status,
+                        code = error.name,
+                        shouldCacheResponse = error != VerifyEmailError.COOLDOWN_ACTIVE,
+                        responseHeaders = responseHeaders,
+                    )
                 },
             )
         }

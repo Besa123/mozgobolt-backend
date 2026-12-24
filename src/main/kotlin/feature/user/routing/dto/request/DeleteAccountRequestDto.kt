@@ -28,7 +28,10 @@ data class DeleteAccountRequestDto(
                     ),
                 )
             }
-            if (currentPassword.length > PasswordPolicy.MAX_LENGTH) {
+            if (
+                currentPassword.length > PasswordPolicy.MAX_LENGTH ||
+                PasswordPolicy.normalize(currentPassword).length > PasswordPolicy.MAX_LENGTH
+            ) {
                 add(
                     ValidationIssue(
                         pointer = "/currentPassword",

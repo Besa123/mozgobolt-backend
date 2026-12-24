@@ -223,4 +223,27 @@ class ContactInfoRouteTest {
             assertEquals(HttpStatusCode.PreconditionFailed, stale.status)
             assertEquals("PRECONDITION_FAILED", stale.errorBody().code)
         }
+
+    @Test
+    fun `unverified user is rejected with 403 EMAIL_NOT_VERIFIED when updating contact info`() =
+        testApplication {
+            configureTestEnvironment()
+            val userService = FakeUserService()
+            application {
+                installAuthRoutesTestApp(
+                    userService = userService,
+                    isUserEmailVerified = { false },
+                )
+            }
+
+            val response =
+                patchJson(AuthPaths.CONTACT_INFO, REQUEST_BODY) {
+                    bearerAuth(testAccessTokenFor(userId = 7))
+                    header(HttpHeaders.IfMatch, "\"v1\"")
+                }
+
+            assertEquals(HttpStatusCode.Forbidden, response.status)
+            assertEquals("EMAIL_NOT_VERIFIED", response.errorBody().code)
+            assertNull(userService.lastUpdateContactInfoCall)
+        }
 }

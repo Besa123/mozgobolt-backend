@@ -16,6 +16,7 @@ import io.ktor.client.statement.bodyAsText
 import io.ktor.http.HttpHeaders
 import io.ktor.http.HttpStatusCode
 import io.ktor.server.testing.testApplication
+import java.util.UUID
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertNull
@@ -118,5 +119,58 @@ class ResendVerificationRouteTest {
             val response = client.post(AuthPaths.RESEND_VERIFICATION) { bearerAuth(testAccessTokenFor(userId = 7)) }
 
             assertEquals(HttpStatusCode.Conflict, response.status)
+        }
+
+    @Test
+    fun `cooldown returns 429 with Retry-After and is not replay-cached`() =
+        testApplication {
+            configureTestEnvironment()
+            val userService =
+                FakeUserService().apply {
+                    resendVerificationEmailResult = AppResult.Error(VerifyEmailError.COOLDOWN_ACTIVE)
+                }
+            val idempotencyStore = FakeIdempotencyStore()
+            application { installAuthRoutesTestApp(userService, idempotencyStore) }
+            val token = testAccessTokenFor(userId = 7)
+            val key = UUID.randomUUID().toString()
+
+            val first =
+                client.post(AuthPaths.RESEND_VERIFICATION) {
+                    bearerAuth(token)
+                    header("Idempotency-Key", key)
+                }
+
+            assertEquals(HttpStatusCode.TooManyRequests, first.status)
+            assertEquals("60", first.headers[HttpHeaders.RetryAfter])
+            assertEquals("COOLDOWN_ACTIVE", first.errorBody().code)
+
+            userService.resendVerificationEmailResult = AppResult.Success(Unit)
+            val retry =
+                client.post(AuthPaths.RESEND_VERIFICATION) {
+                    bearerAuth(token)
+                    header("Idempotency-Key", key)
+                }
+
+            assertEquals(HttpStatusCode.NoContent, retry.status)
+            assertNull(retry.headers["X-Idempotency-Replayed"])
+            assertEquals(listOf(7L, 7L), userService.resendVerificationEmailCalls)
+        }
+
+    @Test
+    fun `resend verification enforces AUTH_LIMIT of 5 requests per minute`() =
+        testApplication {
+            configureTestEnvironment()
+            val userService = FakeUserService()
+            application { installAuthRoutesTestApp(userService) }
+            val token = testAccessTokenFor(userId = 7)
+
+            val statuses =
+                (1..6).map {
+                    client.post(AuthPaths.RESEND_VERIFICATION) { bearerAuth(token) }.status
+                }
+
+            assertEquals(List(5) { HttpStatusCode.NoContent }, statuses.take(5))
+            assertEquals(HttpStatusCode.TooManyRequests, statuses.last())
+            assertEquals(5, userService.resendVerificationEmailCalls.size)
         }
 }

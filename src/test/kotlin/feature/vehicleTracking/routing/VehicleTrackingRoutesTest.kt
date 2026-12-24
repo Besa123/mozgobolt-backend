@@ -565,4 +565,37 @@ class VehicleTrackingRoutesTest {
             radiusKm: Double,
         ): List<VehicleLocationUpdate> = listOf(update)
     }
+
+    @Test
+    fun `unverified vendor receives 403 EMAIL_NOT_VERIFIED on telemetry ingestion`() =
+        testApplication {
+            configureTestEnvironment()
+            val service = FakeVehicleTrackingService()
+            application {
+                installTestModules()
+                routing {
+                    apiV1 {
+                        vehicleTrackingRoutes(
+                            service,
+                            NoOpVehicleLocationHub(),
+                            testAccessTokenSessionValidator(),
+                            FakeIdempotencyStore(),
+                            isUserEmailVerified = { false },
+                        )
+                    }
+                }
+            }
+            val recordedAt = Instant.now().minusSeconds(30)
+            val body =
+                """{"points":[{"latitude":47.4979,"longitude":19.0402,"recordedAt":"$recordedAt"}]}"""
+
+            val response =
+                postJson("/api/v1/vehicle-tracking/telemetry", body) {
+                    bearerAuth(testAccessTokenFor(userId = 42, role = "VENDOR"))
+                }
+
+            assertEquals(HttpStatusCode.Forbidden, response.status)
+            assertEquals("EMAIL_NOT_VERIFIED", Json.decodeFromString<ProblemDetails>(response.bodyAsText()).code)
+            assertEquals(0, service.callCount)
+        }
 }

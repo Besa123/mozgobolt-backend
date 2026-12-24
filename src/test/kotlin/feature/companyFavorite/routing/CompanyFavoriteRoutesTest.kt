@@ -107,7 +107,7 @@ class CompanyFavoriteRoutesTest {
             val service = FakeCompanyFavoriteService()
             application {
                 installTestModules()
-                routing { apiV1 { companyFavoriteRoutes(service, testCodec()) } }
+                routing { apiV1 { companyFavoriteRoutes(service, testCodec(), isUserEmailVerified = { true }) } }
             }
             val token = testAccessTokenFor(userId = 1, role = "BUYER")
 
@@ -125,7 +125,7 @@ class CompanyFavoriteRoutesTest {
             service.favoriteResult = AppResult.Error(CompanyFavoriteError.COMPANY_NOT_FOUND)
             application {
                 installTestModules()
-                routing { apiV1 { companyFavoriteRoutes(service, testCodec()) } }
+                routing { apiV1 { companyFavoriteRoutes(service, testCodec(), isUserEmailVerified = { true }) } }
             }
             val token = testAccessTokenFor(userId = 1, role = "BUYER")
 
@@ -140,7 +140,15 @@ class CompanyFavoriteRoutesTest {
             configureTestEnvironment()
             application {
                 installTestModules()
-                routing { apiV1 { companyFavoriteRoutes(FakeCompanyFavoriteService(), testCodec()) } }
+                routing {
+                    apiV1 {
+                        companyFavoriteRoutes(
+                            FakeCompanyFavoriteService(),
+                            testCodec(),
+                            isUserEmailVerified = { true },
+                        )
+                    }
+                }
             }
 
             val response = client.post("/api/v1/companies/1/favorite")
@@ -155,7 +163,7 @@ class CompanyFavoriteRoutesTest {
             val service = FakeCompanyFavoriteService()
             application {
                 installTestModules()
-                routing { apiV1 { companyFavoriteRoutes(service, testCodec()) } }
+                routing { apiV1 { companyFavoriteRoutes(service, testCodec(), isUserEmailVerified = { true }) } }
             }
             val token = testAccessTokenFor(userId = 1, role = "BUYER")
 
@@ -174,7 +182,7 @@ class CompanyFavoriteRoutesTest {
                 listOf(CompanyFavorite(userId = 1, companyId = 42, createdAt = Instant.now()))
             application {
                 installTestModules()
-                routing { apiV1 { companyFavoriteRoutes(service, testCodec()) } }
+                routing { apiV1 { companyFavoriteRoutes(service, testCodec(), isUserEmailVerified = { true }) } }
             }
             val token = testAccessTokenFor(userId = 1, role = "BUYER")
 
@@ -195,7 +203,7 @@ class CompanyFavoriteRoutesTest {
             val service = FakeCompanyFavoriteService()
             application {
                 installTestModules()
-                routing { apiV1 { companyFavoriteRoutes(service, testCodec()) } }
+                routing { apiV1 { companyFavoriteRoutes(service, testCodec(), isUserEmailVerified = { true }) } }
             }
 
             val response =
@@ -236,7 +244,7 @@ class CompanyFavoriteRoutesTest {
             val codec = AesGcmPaginationCursorCodec(masterSecret = masterSecret, ttl = 5.minutes, clock = mutableClock)
             application {
                 installTestModules()
-                routing { apiV1 { companyFavoriteRoutes(service, codec) } }
+                routing { apiV1 { companyFavoriteRoutes(service, codec, isUserEmailVerified = { true }) } }
             }
             val user1Token = testAccessTokenFor(userId = 1, role = "BUYER")
             val user2Token = testAccessTokenFor(userId = 2, role = "BUYER")
@@ -289,7 +297,15 @@ class CompanyFavoriteRoutesTest {
             configureTestEnvironment()
             application {
                 installTestModules()
-                routing { apiV1 { companyFavoriteRoutes(FakeCompanyFavoriteService(), testCodec()) } }
+                routing {
+                    apiV1 {
+                        companyFavoriteRoutes(
+                            FakeCompanyFavoriteService(),
+                            testCodec(),
+                            isUserEmailVerified = { true },
+                        )
+                    }
+                }
             }
             val token = testAccessTokenFor(userId = 1, role = "VENDOR")
 
@@ -306,7 +322,7 @@ class CompanyFavoriteRoutesTest {
             service.unfavoriteResult = AppResult.Error(CompanyFavoriteError.COMPANY_NOT_FOUND)
             application {
                 installTestModules()
-                routing { apiV1 { companyFavoriteRoutes(service, testCodec()) } }
+                routing { apiV1 { companyFavoriteRoutes(service, testCodec(), isUserEmailVerified = { true }) } }
             }
 
             val response =
@@ -325,7 +341,7 @@ class CompanyFavoriteRoutesTest {
             val service = FakeCompanyFavoriteService()
             application {
                 installTestModules()
-                routing { apiV1 { companyFavoriteRoutes(service, testCodec()) } }
+                routing { apiV1 { companyFavoriteRoutes(service, testCodec(), isUserEmailVerified = { true }) } }
             }
             val token = testAccessTokenFor(userId = 1)
 
@@ -351,12 +367,43 @@ class CompanyFavoriteRoutesTest {
             val service = FakeCompanyFavoriteService()
             application {
                 installTestModules()
-                routing { apiV1 { companyFavoriteRoutes(service, testCodec()) } }
+                routing { apiV1 { companyFavoriteRoutes(service, testCodec(), isUserEmailVerified = { true }) } }
             }
 
             val response = client.get("/api/v1/favorites")
 
             assertEquals(HttpStatusCode.Unauthorized, response.status)
+            assertEquals(0, service.listFavoritesCallCount)
+        }
+
+    @Test
+    fun `unverified buyer and vendor receive 403 EMAIL_NOT_VERIFIED on favorite routes`() =
+        testApplication {
+            configureTestEnvironment()
+            val service = FakeCompanyFavoriteService()
+            application {
+                installTestModules()
+                routing { apiV1 { companyFavoriteRoutes(service, testCodec(), isUserEmailVerified = { false }) } }
+            }
+
+            listOf("BUYER", "VENDOR").forEach { role ->
+                val token = testAccessTokenFor(userId = 1, role = role)
+                val responses =
+                    listOf(
+                        client.post("/api/v1/companies/1/favorite") { bearerAuth(token) },
+                        client.delete("/api/v1/companies/1/favorite") { bearerAuth(token) },
+                        client.get("/api/v1/favorites") { bearerAuth(token) },
+                    )
+                responses.forEach { response ->
+                    assertEquals(HttpStatusCode.Forbidden, response.status)
+                    assertEquals(
+                        "EMAIL_NOT_VERIFIED",
+                        Json.decodeFromString<ProblemDetails>(response.bodyAsText()).code,
+                    )
+                }
+            }
+            assertEquals(0, service.favoriteCallCount)
+            assertEquals(0, service.unfavoriteCallCount)
             assertEquals(0, service.listFavoritesCallCount)
         }
 }

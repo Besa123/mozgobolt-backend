@@ -4,6 +4,7 @@
 
 package com.mozgobolt.core.data.validator
 
+import com.mozgobolt.core.domain.validation.EMAIL_MAX_LENGTH
 import com.mozgobolt.core.domain.validation.EmailValidator
 import java.util.Locale
 
@@ -13,7 +14,7 @@ class StandardEmailValidator : EmailValidator {
     override fun isValid(email: String): Boolean {
         val normalized = normalize(email)
 
-        if (normalized.length > MAX_EMAIL_LENGTH) return false
+        if (normalized.length > EMAIL_MAX_LENGTH) return false
         if (!EMAIL_REGEX.matches(normalized)) return false
 
         val domain = normalized.substringAfter("@")
@@ -21,8 +22,6 @@ class StandardEmailValidator : EmailValidator {
     }
 
     companion object {
-        private const val MAX_EMAIL_LENGTH = 254
-
         private const val EMAIL_PATTERN =
             """^[a-z0-9]([a-z0-9._%+\-]*[a-z0-9])?@[a-z0-9]([a-z0-9\-]*[a-z0-9])?""" +
                 """(\.[a-z0-9]([a-z0-9\-]*[a-z0-9])?)*\.[a-z]{2,}$"""

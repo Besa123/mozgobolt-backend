@@ -20,6 +20,8 @@ import com.mozgobolt.core.domain.security.PasswordBreachChecker
 import com.mozgobolt.core.domain.security.PasswordService
 import com.mozgobolt.core.domain.security.TokenManager
 import com.mozgobolt.core.modules.AppConfig
+import com.mozgobolt.feature.deviceInstallation.data.repository.DeviceInstallationRepositoryI
+import com.mozgobolt.feature.deviceInstallation.domain.DeviceInstallationRepository
 import com.mozgobolt.feature.sync.data.repository.SyncRepositoryI
 import com.mozgobolt.feature.sync.service.SyncServiceI
 import com.mozgobolt.feature.user.data.repository.UserRepositoryI
@@ -27,6 +29,7 @@ import com.mozgobolt.feature.user.domain.UserRepository
 import com.mozgobolt.feature.user.domain.model.RefreshError
 import com.mozgobolt.feature.user.domain.model.UserRole
 import com.mozgobolt.feature.user.service.FakeVehicleAssignmentSessionTerminator
+import com.mozgobolt.feature.user.service.PreparedAccountOperationsI
 import com.mozgobolt.feature.user.service.RecordingUserEmailOutboxRepository
 import com.mozgobolt.feature.user.service.UserServiceI
 import com.mozgobolt.feature.user.service.UserSessionServiceI
@@ -38,6 +41,7 @@ import org.junit.Assume.assumeTrue
 import org.testcontainers.DockerClientFactory
 import org.testcontainers.postgresql.PostgreSQLContainer
 import org.testcontainers.utility.DockerImageName
+import java.util.UUID
 import kotlin.test.assertEquals
 import kotlin.test.assertIs
 import kotlin.test.assertNotEquals
@@ -53,6 +57,7 @@ open class RealUserServiceDatabaseTestSupport {
         val tx: TransactionalRunner,
         val tokenManager: TokenManager,
         val syncService: SyncServiceI,
+        val deviceInstallationRepository: DeviceInstallationRepository,
     )
 
     protected fun skipIfNoDocker() {
@@ -92,20 +97,39 @@ open class RealUserServiceDatabaseTestSupport {
                 val tx = ExposedTransactionalRunner(database)
                 val syncService = SyncServiceI(SyncRepositoryI(), tx)
                 val sessionTerminator = FakeVehicleAssignmentSessionTerminator()
+                val deviceInstallationRepository =
+                    DeviceInstallationRepositoryI(installationHashKey = UUID.randomUUID().toString())
+                val passwordValidator =
+                    StandardPasswordValidator(
+                        PasswordBreachChecker { AppResult.Success(false) },
+                    )
+                val emailValidator = StandardEmailValidator()
+                val appConfig = testAppConfig()
+                val preparedAccountOperations =
+                    PreparedAccountOperationsI(
+                        userRepository = userRepository,
+                        passwordService = passwordService,
+                        tokenManager = tokenManager,
+                        passwordValidator = passwordValidator,
+                        emailValidator = emailValidator,
+                        emailOutboxRepository = emailOutbox,
+                        appConfig = appConfig,
+                        tx = tx,
+                        deviceInstallationRepository = deviceInstallationRepository,
+                        syncService = syncService,
+                    )
                 val service =
                     UserServiceI(
                         userRepository = userRepository,
                         passwordService = passwordService,
                         tokenManager = tokenManager,
-                        passwordValidator =
-                            StandardPasswordValidator(
-                                PasswordBreachChecker { AppResult.Success(false) },
-                            ),
-                        emailValidator = StandardEmailValidator(),
+                        passwordValidator = passwordValidator,
+                        emailValidator = emailValidator,
                         emailOutboxRepository = emailOutbox,
-                        appConfig = testAppConfig(),
+                        appConfig = appConfig,
                         syncService = syncService,
                         tx = tx,
+                        preparedAccountOperations = preparedAccountOperations,
                     )
                 val sessionService =
                     UserSessionServiceI(
@@ -127,6 +151,7 @@ open class RealUserServiceDatabaseTestSupport {
                             tx,
                             tokenManager,
                             syncService,
+                            deviceInstallationRepository,
                         ),
                         database,
                     )

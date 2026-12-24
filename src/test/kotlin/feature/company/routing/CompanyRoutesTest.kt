@@ -285,10 +285,19 @@ class CompanyRoutesTest {
             val idempotencyStore = FakeIdempotencyStore()
             application {
                 installTestModules()
-                routing { apiV1 { companyRoutes(service, idempotencyStore, testPaginationCursorCodec()) } }
+                routing {
+                    apiV1 {
+                        companyRoutes(
+                            service,
+                            idempotencyStore,
+                            testPaginationCursorCodec(),
+                            isUserEmailVerified = { true },
+                        )
+                    }
+                }
             }
             val token = testAccessTokenFor(userId = 42, role = "VENDOR")
-            val body = """{"inviteCode":"join-code"}"""
+            val body = """{"inviteCode":"joincode"}"""
 
             val first =
                 postJson("/api/v1/companies/join", body) {
@@ -324,7 +333,16 @@ class CompanyRoutesTest {
                 )
             application {
                 installTestModules()
-                routing { apiV1 { companyRoutes(service, FakeIdempotencyStore(), testPaginationCursorCodec()) } }
+                routing {
+                    apiV1 {
+                        companyRoutes(
+                            service,
+                            FakeIdempotencyStore(),
+                            testPaginationCursorCodec(),
+                            isUserEmailVerified = { true },
+                        )
+                    }
+                }
             }
 
             val response =
@@ -377,7 +395,16 @@ class CompanyRoutesTest {
                 )
             application {
                 installTestModules()
-                routing { apiV1 { companyRoutes(service, FakeIdempotencyStore(), testPaginationCursorCodec()) } }
+                routing {
+                    apiV1 {
+                        companyRoutes(
+                            service,
+                            FakeIdempotencyStore(),
+                            testPaginationCursorCodec(),
+                            isUserEmailVerified = { true },
+                        )
+                    }
+                }
             }
 
             val response =
@@ -417,7 +444,16 @@ class CompanyRoutesTest {
                 )
             application {
                 installTestModules()
-                routing { apiV1 { companyRoutes(service, FakeIdempotencyStore(), testPaginationCursorCodec()) } }
+                routing {
+                    apiV1 {
+                        companyRoutes(
+                            service,
+                            FakeIdempotencyStore(),
+                            testPaginationCursorCodec(),
+                            isUserEmailVerified = { true },
+                        )
+                    }
+                }
             }
 
             val response =
@@ -446,7 +482,16 @@ class CompanyRoutesTest {
             val service = FakeCompanyService()
             application {
                 installTestModules()
-                routing { apiV1 { companyRoutes(service, FakeIdempotencyStore(), testPaginationCursorCodec()) } }
+                routing {
+                    apiV1 {
+                        companyRoutes(
+                            service,
+                            FakeIdempotencyStore(),
+                            testPaginationCursorCodec(),
+                            isUserEmailVerified = { true },
+                        )
+                    }
+                }
             }
 
             val response =
@@ -516,7 +561,16 @@ class CompanyRoutesTest {
             val codec = testPaginationCursorCodec()
             application {
                 installTestModules()
-                routing { apiV1 { companyRoutes(service, FakeIdempotencyStore(), codec) } }
+                routing {
+                    apiV1 {
+                        companyRoutes(
+                            service,
+                            FakeIdempotencyStore(),
+                            codec,
+                            isUserEmailVerified = { true },
+                        )
+                    }
+                }
             }
             val token = testAccessTokenFor(userId = 42, role = "VENDOR")
 
@@ -562,7 +616,16 @@ class CompanyRoutesTest {
             val service = FakeCompanyService()
             application {
                 installTestModules()
-                routing { apiV1 { companyRoutes(service, FakeIdempotencyStore(), testPaginationCursorCodec()) } }
+                routing {
+                    apiV1 {
+                        companyRoutes(
+                            service,
+                            FakeIdempotencyStore(),
+                            testPaginationCursorCodec(),
+                            isUserEmailVerified = { true },
+                        )
+                    }
+                }
             }
 
             val response =
@@ -581,7 +644,16 @@ class CompanyRoutesTest {
             val service = FakeCompanyService()
             application {
                 installTestModules()
-                routing { apiV1 { companyRoutes(service, FakeIdempotencyStore(), testPaginationCursorCodec()) } }
+                routing {
+                    apiV1 {
+                        companyRoutes(
+                            service,
+                            FakeIdempotencyStore(),
+                            testPaginationCursorCodec(),
+                            isUserEmailVerified = { true },
+                        )
+                    }
+                }
             }
             val token = testAccessTokenFor(userId = 1, role = "VENDOR")
             val body = """{"name":"FamilyFrost"}"""
@@ -614,7 +686,16 @@ class CompanyRoutesTest {
             val service = FakeCompanyService()
             application {
                 installTestModules()
-                routing { apiV1 { companyRoutes(service, FakeIdempotencyStore(), testPaginationCursorCodec()) } }
+                routing {
+                    apiV1 {
+                        companyRoutes(
+                            service,
+                            FakeIdempotencyStore(),
+                            testPaginationCursorCodec(),
+                            isUserEmailVerified = { true },
+                        )
+                    }
+                }
             }
             val token = testAccessTokenFor(userId = 1, role = "VENDOR")
             val body = """{"name":"FamilyFrost"}"""
@@ -633,7 +714,16 @@ class CompanyRoutesTest {
             val service = FakeCompanyService()
             application {
                 installTestModules()
-                routing { apiV1 { companyRoutes(service, FakeIdempotencyStore(), testPaginationCursorCodec()) } }
+                routing {
+                    apiV1 {
+                        companyRoutes(
+                            service,
+                            FakeIdempotencyStore(),
+                            testPaginationCursorCodec(),
+                            isUserEmailVerified = { true },
+                        )
+                    }
+                }
             }
             val token = testAccessTokenFor(userId = 1, role = "VENDOR")
             val body = """{"name":"FamilyFrost"}"""
@@ -656,7 +746,16 @@ class CompanyRoutesTest {
             val service = FakeCompanyService()
             application {
                 installTestModules()
-                routing { apiV1 { companyRoutes(service, FakeIdempotencyStore(), testPaginationCursorCodec()) } }
+                routing {
+                    apiV1 {
+                        companyRoutes(
+                            service,
+                            FakeIdempotencyStore(),
+                            testPaginationCursorCodec(),
+                            isUserEmailVerified = { true },
+                        )
+                    }
+                }
             }
             val token = testAccessTokenFor(userId = 1, role = "VENDOR")
 
@@ -688,7 +787,16 @@ class CompanyRoutesTest {
             val service = FakeCompanyService()
             application {
                 installTestModules()
-                routing { apiV1 { companyRoutes(service, FakeIdempotencyStore(), testPaginationCursorCodec()) } }
+                routing {
+                    apiV1 {
+                        companyRoutes(
+                            service,
+                            FakeIdempotencyStore(),
+                            testPaginationCursorCodec(),
+                            isUserEmailVerified = { true },
+                        )
+                    }
+                }
             }
             val token = testAccessTokenFor(userId = 1, role = "VENDOR")
 
@@ -719,7 +827,16 @@ class CompanyRoutesTest {
                 )
             application {
                 installTestModules()
-                routing { apiV1 { companyRoutes(service, FakeIdempotencyStore(), testPaginationCursorCodec()) } }
+                routing {
+                    apiV1 {
+                        companyRoutes(
+                            service,
+                            FakeIdempotencyStore(),
+                            testPaginationCursorCodec(),
+                            isUserEmailVerified = { true },
+                        )
+                    }
+                }
             }
             val token = testAccessTokenFor(userId = 1, role = "VENDOR")
 
@@ -739,7 +856,16 @@ class CompanyRoutesTest {
             service.currentInviteCodeResult = AppResult.Success("current1")
             application {
                 installTestModules()
-                routing { apiV1 { companyRoutes(service, FakeIdempotencyStore(), testPaginationCursorCodec()) } }
+                routing {
+                    apiV1 {
+                        companyRoutes(
+                            service,
+                            FakeIdempotencyStore(),
+                            testPaginationCursorCodec(),
+                            isUserEmailVerified = { true },
+                        )
+                    }
+                }
             }
 
             val response =
@@ -764,7 +890,16 @@ class CompanyRoutesTest {
             service.currentInviteCodeResult = AppResult.Error(CompanyError.NOT_ADMIN)
             application {
                 installTestModules()
-                routing { apiV1 { companyRoutes(service, FakeIdempotencyStore(), testPaginationCursorCodec()) } }
+                routing {
+                    apiV1 {
+                        companyRoutes(
+                            service,
+                            FakeIdempotencyStore(),
+                            testPaginationCursorCodec(),
+                            isUserEmailVerified = { true },
+                        )
+                    }
+                }
             }
 
             val response =
@@ -783,7 +918,16 @@ class CompanyRoutesTest {
             service.regenerateInviteCodeResult = AppResult.Error(CompanyError.NOT_ADMIN)
             application {
                 installTestModules()
-                routing { apiV1 { companyRoutes(service, FakeIdempotencyStore(), testPaginationCursorCodec()) } }
+                routing {
+                    apiV1 {
+                        companyRoutes(
+                            service,
+                            FakeIdempotencyStore(),
+                            testPaginationCursorCodec(),
+                            isUserEmailVerified = { true },
+                        )
+                    }
+                }
             }
             val token = testAccessTokenFor(userId = 1, role = "VENDOR")
 
@@ -801,7 +945,16 @@ class CompanyRoutesTest {
             service.regenerateInviteCodeResult = AppResult.Error(CompanyError.COMPANY_NOT_FOUND)
             application {
                 installTestModules()
-                routing { apiV1 { companyRoutes(service, FakeIdempotencyStore(), testPaginationCursorCodec()) } }
+                routing {
+                    apiV1 {
+                        companyRoutes(
+                            service,
+                            FakeIdempotencyStore(),
+                            testPaginationCursorCodec(),
+                            isUserEmailVerified = { true },
+                        )
+                    }
+                }
             }
             val token = testAccessTokenFor(userId = 1, role = "VENDOR")
 
@@ -818,7 +971,16 @@ class CompanyRoutesTest {
             val service = FakeCompanyService()
             application {
                 installTestModules()
-                routing { apiV1 { companyRoutes(service, FakeIdempotencyStore(), testPaginationCursorCodec()) } }
+                routing {
+                    apiV1 {
+                        companyRoutes(
+                            service,
+                            FakeIdempotencyStore(),
+                            testPaginationCursorCodec(),
+                            isUserEmailVerified = { true },
+                        )
+                    }
+                }
             }
             val token = testAccessTokenFor(userId = 42, role = "VENDOR")
 
@@ -858,7 +1020,16 @@ class CompanyRoutesTest {
             val service = FakeCompanyService()
             application {
                 installTestModules()
-                routing { apiV1 { companyRoutes(service, FakeIdempotencyStore(), testPaginationCursorCodec()) } }
+                routing {
+                    apiV1 {
+                        companyRoutes(
+                            service,
+                            FakeIdempotencyStore(),
+                            testPaginationCursorCodec(),
+                            isUserEmailVerified = { true },
+                        )
+                    }
+                }
             }
             val token = testAccessTokenFor(userId = 42, role = "VENDOR")
             service.createCompanyResult = AppResult.Error(CompanyError.ALREADY_MEMBER)
@@ -902,7 +1073,16 @@ class CompanyRoutesTest {
             val service = FakeCompanyService()
             application {
                 installTestModules()
-                routing { apiV1 { companyRoutes(service, FakeIdempotencyStore(), testPaginationCursorCodec()) } }
+                routing {
+                    apiV1 {
+                        companyRoutes(
+                            service,
+                            FakeIdempotencyStore(),
+                            testPaginationCursorCodec(),
+                            isUserEmailVerified = { true },
+                        )
+                    }
+                }
             }
             val token = testAccessTokenFor(userId = 42, role = "VENDOR")
 
@@ -943,7 +1123,16 @@ class CompanyRoutesTest {
                 )
             application {
                 installTestModules()
-                routing { apiV1 { companyRoutes(service, FakeIdempotencyStore(), testPaginationCursorCodec()) } }
+                routing {
+                    apiV1 {
+                        companyRoutes(
+                            service,
+                            FakeIdempotencyStore(),
+                            testPaginationCursorCodec(),
+                            isUserEmailVerified = { true },
+                        )
+                    }
+                }
             }
             val vendorToken = testAccessTokenFor(userId = 42, role = "VENDOR")
 
@@ -989,7 +1178,16 @@ class CompanyRoutesTest {
             val service = FakeCompanyService()
             application {
                 installTestModules()
-                routing { apiV1 { companyRoutes(service, FakeIdempotencyStore(), testPaginationCursorCodec()) } }
+                routing {
+                    apiV1 {
+                        companyRoutes(
+                            service,
+                            FakeIdempotencyStore(),
+                            testPaginationCursorCodec(),
+                            isUserEmailVerified = { true },
+                        )
+                    }
+                }
             }
             val token = testAccessTokenFor(userId = 42, role = "VENDOR")
             val body = """{"name":"Renamed Company"}"""
@@ -1035,5 +1233,77 @@ class CompanyRoutesTest {
                 "PRECONDITION_FAILED",
                 Json.decodeFromString<ProblemDetails>(staleRetry.bodyAsText()).code,
             )
+        }
+
+    @Test
+    fun `unverified vendor receives 403 EMAIL_NOT_VERIFIED on company routes including join`() =
+        testApplication {
+            configureTestEnvironment()
+            val service = FakeCompanyService()
+            application {
+                installTestModules()
+                routing {
+                    apiV1 {
+                        companyRoutes(
+                            service,
+                            FakeIdempotencyStore(),
+                            testPaginationCursorCodec(),
+                            isUserEmailVerified = { false },
+                        )
+                    }
+                }
+            }
+            val token = testAccessTokenFor(userId = 42, role = "VENDOR")
+
+            val responses =
+                listOf(
+                    client.get("/api/v1/companies") { bearerAuth(token) },
+                    client.get("/api/v1/companies/1") { bearerAuth(token) },
+                    client.get("/api/v1/companies/1/invite-code") { bearerAuth(token) },
+                    postJson("/api/v1/companies", """{"name":"New Company"}""") {
+                        bearerAuth(token)
+                        header("Idempotency-Key", UUID.randomUUID().toString())
+                    },
+                    postJson("/api/v1/companies/join", """{"inviteCode":"joincode"}""") { bearerAuth(token) },
+                    client.delete("/api/v1/companies/1") { bearerAuth(token) },
+                )
+
+            responses.forEach { response ->
+                assertEquals(HttpStatusCode.Forbidden, response.status)
+                assertEquals("EMAIL_NOT_VERIFIED", Json.decodeFromString<ProblemDetails>(response.bodyAsText()).code)
+            }
+            assertEquals(0, service.createCompanyCallCount)
+            assertEquals(0, service.joinCompanyCallCount)
+        }
+
+    @Test
+    fun `POST companies join enforces AUTH_LIMIT of 5 requests per minute`() =
+        testApplication {
+            configureTestEnvironment()
+            val service = FakeCompanyService()
+            application {
+                installTestModules()
+                routing {
+                    apiV1 {
+                        companyRoutes(
+                            service,
+                            FakeIdempotencyStore(),
+                            testPaginationCursorCodec(),
+                            isUserEmailVerified = { true },
+                        )
+                    }
+                }
+            }
+            val token = testAccessTokenFor(userId = 42, role = "VENDOR")
+
+            val statuses =
+                (1..6).map {
+                    postJson("/api/v1/companies/join", """{"inviteCode":"joincode"}""") {
+                        bearerAuth(token)
+                    }.status
+                }
+
+            assertEquals(List(5) { HttpStatusCode.OK }, statuses.take(5))
+            assertEquals(HttpStatusCode.TooManyRequests, statuses.last())
         }
 }

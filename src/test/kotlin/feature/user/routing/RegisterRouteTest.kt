@@ -101,7 +101,7 @@ class RegisterRouteTest {
                 null,
                 idempotencyStore.find(
                     IdempotencyScope(
-                        principalScope = "anon",
+                        principalScope = "anon:${idempotencyStore.hashAnonPrincipal("ip:localhost")}",
                         httpMethod = "POST",
                         routeTemplate = AuthPaths.REGISTER,
                         key = "password-check-retry",

@@ -6,11 +6,13 @@ package com.mozgobolt.feature.user.routing
 
 import com.mozgobolt.core.configureTestEnvironment
 import com.mozgobolt.core.domain.AppResult
+import com.mozgobolt.core.domain.security.PasswordPolicy
 import com.mozgobolt.feature.user.domain.model.AuthResponse
 import com.mozgobolt.feature.user.domain.model.LoginError
 import io.ktor.client.statement.bodyAsText
 import io.ktor.http.HttpStatusCode
 import io.ktor.server.testing.testApplication
+import java.util.UUID
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertTrue
@@ -95,6 +97,27 @@ class LoginRouteTest {
 
             assertEquals(listOf(HttpStatusCode.Unauthorized), statuses.take(5).distinct())
             assertEquals(HttpStatusCode.TooManyRequests, statuses.last())
+        }
+
+    @Test
+    fun `password over 128 chars and email containing NUL are rejected with 400 before signInUser runs`() =
+        testApplication {
+            configureTestEnvironment()
+            val userService = FakeUserService()
+            application { installAuthRoutesTestApp(userService) }
+            val overMaxPassword = "a".repeat(PasswordPolicy.MAX_LENGTH + 1)
+            val runtimePassword = UUID.randomUUID().toString()
+
+            val overPasswordResponse =
+                postJson(AuthPaths.LOGIN, """{"email":"user@example.com","password":"$overMaxPassword"}""")
+            val nulEmailResponse =
+                postJson(AuthPaths.LOGIN, """{"email":"user\u0000@example.com","password":"$runtimePassword"}""")
+
+            assertEquals(HttpStatusCode.BadRequest, overPasswordResponse.status)
+            assertEquals("VALIDATION_FAILED", overPasswordResponse.errorBody().code)
+            assertEquals(HttpStatusCode.BadRequest, nulEmailResponse.status)
+            assertEquals("VALIDATION_FAILED", nulEmailResponse.errorBody().code)
+            assertEquals(0, userService.signInCallCount)
         }
 
     private companion object {

@@ -32,11 +32,12 @@ fun Application.installAuthRoutesTestApp(
     idempotencyStore: IdempotencyStore = FakeIdempotencyStore(),
     userSessionService: FakeUserSessionService = FakeUserSessionService(),
     accessTokenSessionValidator: AccessTokenSessionValidator = testAccessTokenSessionValidator(),
+    isUserEmailVerified: suspend (Long) -> Boolean = { true },
 ) {
     installTestModules(accessTokenSessionValidator = accessTokenSessionValidator)
     routing {
         apiV1 {
-            authRoutes(userService, userSessionService, idempotencyStore, userService)
+            authRoutes(userService, userSessionService, idempotencyStore, userService, isUserEmailVerified)
         }
     }
 }
