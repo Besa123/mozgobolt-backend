@@ -61,7 +61,7 @@ class NearbySpatialCoverageTest {
             val captured = feed.snapshotForDelivery()
             assertTrue(hub.markOffline(fix.vehicleId, requireNotNull(fix.assignmentId)))
 
-            assertFalse(feed.canDeliverSnapshot(captured))
+            assertFalse(feed.handoffIfVisible(captured) { error("Withdrawn positions must not reach the output") })
             assertTrue(feed.snapshotForDelivery().isEmpty())
         }
     }

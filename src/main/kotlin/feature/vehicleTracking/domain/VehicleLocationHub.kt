@@ -20,7 +20,10 @@ class NearbyLocationFeed(
     /** Batches of position/offline changes, or a resync request, captured after the snapshot handoff. */
     val eventBatches: Flow<VehicleLiveEventBatch>,
     private val currentSnapshot: () -> List<VehicleLocationUpdate> = { snapshot },
-    private val isSnapshotAuthorized: (List<VehicleLocationUpdate>) -> Boolean = { true },
+    private val authorizeHandoff: (List<VehicleLocationUpdate>, () -> Unit) -> Boolean = { _, handoff ->
+        handoff()
+        true
+    },
     private val onClose: () -> Unit = {},
 ) : AutoCloseable {
     private val closed = AtomicBoolean(false)
@@ -28,7 +31,11 @@ class NearbyLocationFeed(
     /** Reads the current public projection before delivery, so a captured pin cannot outlive known withdrawal. */
     internal fun snapshotForDelivery(): List<VehicleLocationUpdate> = currentSnapshot()
 
-    internal fun canDeliverSnapshot(positions: List<VehicleLocationUpdate>): Boolean = isSnapshotAuthorized(positions)
+    /** The handoff only appends prepared bytes. It must not suspend or write to a socket. */
+    internal fun handoffIfVisible(
+        positions: List<VehicleLocationUpdate>,
+        handoff: () -> Unit,
+    ): Boolean = authorizeHandoff(positions, handoff)
 
     /** Flattens the batches for consumers that need individual hub events. */
     internal fun individualEvents(): Flow<VehicleLiveEvent> =

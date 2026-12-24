@@ -9,6 +9,7 @@ This checklist covers infrastructure, reverse-proxy, TLS, OS kernel, Valkey, and
   - `GET /api/v1/vehicle-tracking/live`
   - `GET /api/v1/vehicle-tracking/pings/live`
   - `GET /api/v1/sync/live`
+- **Live-map writes:** The application cancels a live-map stream when writing a frame stalls for 5 seconds. This is separate from the proxy idle timeout. A locally withdrawn position cannot enter the server response buffer after withdrawal; bytes already handed off cannot be recalled.
 - **Disable Buffering & Compression on `text/event-stream`:**
   - Honor `X-Accel-Buffering: no` (emitted by `SseConventions.kt`) and explicitly set `proxy_buffering off` on SSE locations.
   - Disable `gzip` / `brotli` on `text/event-stream` to prevent block-buffering stalls and BREACH compression side-channels.

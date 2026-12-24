@@ -107,9 +107,14 @@ internal class NearbySubscriberRegistry(
             snapshot = snapshot,
             eventBatches = events,
             currentSnapshot = { synchronized(stateLock) { group.snapshot() } },
-            isSnapshotAuthorized = { positions ->
+            authorizeHandoff = { positions, handoff ->
                 synchronized(stateLock) {
-                    positions.all { group.canDeliverPosition(it) }
+                    if (!positions.all { group.canDeliverPosition(it) }) {
+                        false
+                    } else {
+                        handoff()
+                        true
+                    }
                 }
             },
             onClose = { remove(subscriber) },

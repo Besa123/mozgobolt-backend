@@ -13,6 +13,8 @@ import io.ktor.http.ContentType
 import io.ktor.http.HttpHeaders
 import io.ktor.http.HttpMethod
 import io.ktor.http.HttpStatusCode
+import io.ktor.http.content.OutgoingContent
+import io.ktor.server.application.ApplicationCall
 import io.ktor.server.application.ApplicationCallPipeline
 import io.ktor.server.application.isHandled
 import io.ktor.server.request.httpVersion
@@ -25,6 +27,7 @@ import io.ktor.server.sse.SSE
 import io.ktor.server.sse.SSEServerContent
 import io.ktor.server.sse.ServerSSESession
 import io.ktor.sse.ServerSentEvent
+import io.ktor.utils.io.ByteWriteChannel
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
@@ -114,6 +117,46 @@ class SseConnectionLimiter(
  * value before responding so `DefaultHeaders` does not append its own default.
  */
 fun Route.sseWithConventions(handler: suspend ServerSSESession.() -> Unit) {
+    sseContentWithConventions { call, lifecycle ->
+        SSEServerContent(call) {
+            if (lifecycle == null) handler() else runSseUntilDrain(this, lifecycle, handler)
+        }
+    }
+}
+
+internal fun Route.guardedSseWithConventions(handler: suspend GuardedSseSession.() -> Unit) {
+    sseContentWithConventions { call, lifecycle ->
+        object : OutgoingContent.WriteChannelContent() {
+            override val contentType = ContentType.Text.EventStream
+
+            override suspend fun writeTo(channel: ByteWriteChannel) {
+                coroutineScope {
+                    val session = GuardedSseSession(channel, call, coroutineContext)
+                    val heartbeat =
+                        launch {
+                            while (true) {
+                                session.send(ServerSentEvent(comments = "heartbeat"))
+                                delay(SSE_HEARTBEAT_PERIOD)
+                            }
+                        }
+                    try {
+                        if (lifecycle == null) {
+                            session.handler()
+                        } else {
+                            runSseUntilDrain(session, lifecycle) { session.handler() }
+                        }
+                    } finally {
+                        heartbeat.cancel()
+                    }
+                }
+            }
+        }
+    }
+}
+
+private fun Route.sseContentWithConventions(
+    createContent: (ApplicationCall, ApplicationLifecycleState?) -> OutgoingContent.WriteChannelContent,
+) {
     method(HttpMethod.Get) {
         plugin(SSE)
         handle {
@@ -124,15 +167,7 @@ fun Route.sseWithConventions(handler: suspend ServerSSESession.() -> Unit) {
             }
             call.response.header(SSE_HEADER_ACCEL_BUFFERING, SSE_VALUE_ACCEL_BUFFERING)
             val lifecycle = call.application.attributes.getOrNull(APP_LIFECYCLE_ATTRIBUTE)
-            call.respondServerContent(
-                SSEServerContent(call) {
-                    if (lifecycle == null) {
-                        handler()
-                    } else {
-                        runSseUntilDrain(this, lifecycle, handler)
-                    }
-                },
-            )
+            call.respondServerContent(createContent(call, lifecycle))
         }
     }
 }
