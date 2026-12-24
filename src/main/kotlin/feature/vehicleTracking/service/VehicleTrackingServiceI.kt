@@ -21,6 +21,7 @@ import com.mozgobolt.feature.vehicleTracking.domain.VehicleLocationHub
 import com.mozgobolt.feature.vehicleTracking.domain.VehicleLocationRepository
 import com.mozgobolt.feature.vehicleTracking.domain.VehicleTrackingMetrics
 import com.mozgobolt.feature.vehicleTracking.domain.VehicleTrackingService
+import com.mozgobolt.feature.vehicleTracking.domain.isFreshAtReceipt
 import com.mozgobolt.feature.vehicleTracking.domain.model.GeoPoint
 import com.mozgobolt.feature.vehicleTracking.domain.model.TelemetryDispatchPlan
 import com.mozgobolt.feature.vehicleTracking.domain.model.TelemetryError
@@ -159,7 +160,10 @@ class VehicleTrackingServiceI(
                 onSuccess = { it },
                 onError = { return AppResult.Error(it) },
             )
-        val dispatchLiveUpdates = dispatchUpdates.takeLast(plausible.liveUpdates.size)
+        val dispatchLiveUpdates =
+            dispatchUpdates
+                .takeLast(plausible.liveUpdates.size)
+                .filter(VehicleLocationUpdate::isFreshAtReceipt)
 
         outbox.enqueue(dispatchUpdates)
         return AppResult.Success(

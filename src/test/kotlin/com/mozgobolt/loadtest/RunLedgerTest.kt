@@ -45,6 +45,7 @@ class RunLedgerTest {
     private fun connectViewer(sessionId: Int = 1) {
         ledger.record(Observation.ViewerConnecting(sessionId, center, 5.0, markAt(0)))
         ledger.record(Observation.ViewerEventReceived(sessionId, LiveFeedEvent.Connected(2.milliseconds), markAt(0)))
+        recordSnapshot(sessionId, "node-a")
     }
 
     private fun connectViewer(
@@ -65,6 +66,21 @@ class RunLedgerTest {
                 sessionId = sessionId,
                 event = LiveFeedEvent.Connected(2.milliseconds),
                 at = markAt(0),
+                nodeName = nodeName,
+            ),
+        )
+        recordSnapshot(sessionId, nodeName)
+    }
+
+    private fun recordSnapshot(
+        sessionId: Int,
+        nodeName: String,
+    ) {
+        ledger.record(
+            Observation.ViewerEventReceived(
+                sessionId = sessionId,
+                event = LiveFeedEvent.Snapshot(center, radiusKm = 5.0, latency = 250.milliseconds),
+                at = markAt(250),
                 nodeName = nodeName,
             ),
         )
@@ -99,6 +115,31 @@ class RunLedgerTest {
     }
 
     private fun report() = ledger.report(description)
+
+    @Test
+    fun `a nine kilometer pin is valid when a six kilometer request uses the ten kilometer tier`() {
+        ledger.record(Observation.ViewerConnecting(1, center, 6.0, markAt(0)))
+        ledger.record(Observation.ViewerEventReceived(1, LiveFeedEvent.Connected(2.milliseconds), markAt(0)))
+        val snapshot = LiveFeedEvent.Snapshot(center, radiusKm = 10.0, latency = 20.milliseconds)
+        ledger.record(Observation.ViewerEventReceived(1, snapshot, markAt(20)))
+
+        received(7L, faraway, second = 1, atMillis = 100)
+
+        assertEquals(0, report().liveFeed.outsideRadiusEvents)
+        assertEquals(20.0, report().requests.getValue(RunLedger.SSE_SNAPSHOT).p50Ms, absoluteTolerance = 0.05)
+    }
+
+    @Test
+    fun `a snapshot for the wrong tier fails the run instead of trusting its area`() {
+        ledger.record(Observation.ViewerConnecting(1, center, 6.0, markAt(0)))
+        ledger.record(Observation.ViewerEventReceived(1, LiveFeedEvent.Connected(2.milliseconds), markAt(0)))
+        val snapshot = LiveFeedEvent.Snapshot(center, radiusKm = 15.0, latency = 20.milliseconds)
+
+        ledger.record(Observation.ViewerEventReceived(1, snapshot, markAt(20)))
+
+        val failures = report().functionalFailures
+        assertTrue("snapshot area differs from the requested center or effective radius tier" in failures)
+    }
 
     @Test
     fun `a live delivery is matched to its send time and counted against what was expected`() {
@@ -161,6 +202,53 @@ class RunLedgerTest {
                 "only 1 of 2 requested live connections were open concurrently on node-a",
             ),
         )
+    }
+
+    @Test
+    fun `a connected empty map is not ready without a snapshot`() {
+        ledger.record(Observation.ViewerConnecting(1, center, 5.0, markAt(0)))
+        ledger.record(Observation.ViewerEventReceived(1, LiveFeedEvent.Connected(2.milliseconds), markAt(1)))
+
+        ledger.record(Observation.MapChecked(sessionId = 1, phase = CheckPhase.FINAL, map = LiveMapState.EMPTY))
+
+        assertTrue("final map check: the stream never delivered a valid snapshot" in report().functionalFailures)
+    }
+
+    @Test
+    fun `a valid empty snapshot passes the final map check`() {
+        connectViewer()
+
+        ledger.record(Observation.MapChecked(sessionId = 1, phase = CheckPhase.FINAL, map = LiveMapState.EMPTY))
+
+        assertTrue(report().passed)
+    }
+
+    @Test
+    fun `the final map fails if a visible van still shows its earlier position`() {
+        connectViewer()
+        val moved = center.movedBy(2.0, 0.0)
+        accept(vehicleId = 7L, position = nearby, second = 1, sentAtMillis = 1_000)
+        accept(vehicleId = 7L, position = moved, second = 2, sentAtMillis = 2_000)
+        val stalePin = VehicleFix(7L, nearby, Instant.EPOCH.plusSeconds(1))
+
+        ledger.record(
+            Observation.MapChecked(sessionId = 1, phase = CheckPhase.FINAL, map = LiveMapState(mapOf(7L to stalePin))),
+        )
+
+        val failures = report().functionalFailures
+        assertTrue("final map check: a visible van is not at its latest accepted position" in failures)
+    }
+
+    @Test
+    fun `the final map tolerates coordinate rounding on a visible pin`() {
+        connectViewer()
+        val point = accept(vehicleId = 7L, position = nearby, second = 1, sentAtMillis = 1_000)
+        val roundedPin = VehicleFix(7L, nearby.movedBy(0.005, 0.0), point.recordedAt)
+        val map = LiveMapState(mapOf(7L to roundedPin))
+
+        ledger.record(Observation.MapChecked(sessionId = 1, phase = CheckPhase.FINAL, map = map))
+
+        assertTrue(report().passed)
     }
 
     @Test

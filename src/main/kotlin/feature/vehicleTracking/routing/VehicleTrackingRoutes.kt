@@ -23,9 +23,8 @@ import com.mozgobolt.core.modules.plugin.enforceSseConnectionLimit
 import com.mozgobolt.core.modules.plugin.runSseCollectionWithReconnectWarning
 import com.mozgobolt.core.modules.plugin.sseWithConventions
 import com.mozgobolt.core.modules.plugin.validatedPost
-import com.mozgobolt.core.routing.dto.response.ProblemJson
 import com.mozgobolt.core.routing.dto.response.idempotentProblem
-import com.mozgobolt.core.routing.dto.response.problemDetails
+import com.mozgobolt.core.routing.dto.response.respondProblem
 import com.mozgobolt.core.utility.functions.collectWhileAccessSessionActive
 import com.mozgobolt.core.utility.functions.currentJwtExpiresAtOrNull
 import com.mozgobolt.core.utility.functions.currentTokenFamilyIdOrNull
@@ -44,17 +43,21 @@ import com.mozgobolt.feature.vehicleTracking.domain.model.VehicleLiveEvent
 import com.mozgobolt.feature.vehicleTracking.domain.model.VehicleLiveEventBatch
 import com.mozgobolt.feature.vehicleTracking.domain.model.VehicleLocationUpdate
 import com.mozgobolt.feature.vehicleTracking.routing.dto.request.TelemetryBatchRequestDto
+import com.mozgobolt.feature.vehicleTracking.routing.dto.response.LiveDiscoveryAreaResponseDto
 import com.mozgobolt.feature.vehicleTracking.routing.dto.response.VehicleLocationBatchResponseDto
 import com.mozgobolt.feature.vehicleTracking.routing.dto.response.VehicleLocationResponseDto
-import com.mozgobolt.feature.vehicleTracking.routing.dto.response.toResponseDto
+import com.mozgobolt.feature.vehicleTracking.routing.dto.response.toLiveResponseDto
 import io.ktor.http.HttpStatusCode
-import io.ktor.server.application.ApplicationCall
-import io.ktor.server.request.path
+import io.ktor.http.Parameters
+import io.ktor.server.application.createRouteScopedPlugin
+import io.ktor.server.application.isHandled
+import io.ktor.server.auth.AuthenticationChecked
 import io.ktor.server.routing.Route
 import io.ktor.server.routing.route
 import io.ktor.server.sse.ServerSSESession
 import io.ktor.server.sse.heartbeat
 import io.ktor.sse.ServerSentEvent
+import io.ktor.util.AttributeKey
 import kotlinx.coroutines.flow.onEach
 import kotlinx.coroutines.flow.takeWhile
 import kotlinx.coroutines.withTimeoutOrNull
@@ -66,14 +69,14 @@ const val VEHICLE_TRACKING_LIVE_PATH = "/vehicle-tracking/live"
 
 private const val SSE_EVENT_SNAPSHOT = "snapshot"
 private const val SSE_EVENT_UPDATES = "updates"
-private const val SSE_EVENT_ERROR = "error"
-
 private const val QUERY_PARAM_SCOPE = "scope"
 private const val QUERY_PARAM_LAT = "lat"
 private const val QUERY_PARAM_LON = "lon"
 private const val QUERY_PARAM_RADIUS_KM = "radiusKm"
+private val nearbyQueryParameters = listOf(QUERY_PARAM_SCOPE, QUERY_PARAM_LAT, QUERY_PARAM_LON, QUERY_PARAM_RADIUS_KM)
 
 private const val ERROR_CODE_INVALID_REQUEST = "INVALID_REQUEST"
+private val nearbyLiveRequestKey = AttributeKey<LiveRequest.Nearby>("NearbyLiveRequest")
 
 fun Route.vehicleTrackingRoutes(
     vehicleTrackingService: VehicleTrackingService,
@@ -156,6 +159,7 @@ private fun Route.vehicleTrackingLiveRoute(
     sseLimiter: SseConnectionLimiter,
 ) {
     route(VEHICLE_TRACKING_LIVE_PATH) {
+        install(ValidateNearbyLiveQuery)
         enforceSseConnectionLimit(sseLimiter)
 
         sseWithConventions {
@@ -170,12 +174,12 @@ private fun Route.vehicleTrackingLiveRoute(
                 ) ?: return@sseWithConventions
 
             val session = this
-            val nearbyRequest = parseNearbyLiveRequestOrRespond(session, call) ?: return@sseWithConventions
+            val nearbyRequest = call.attributes[nearbyLiveRequestKey]
 
             val feed = hub.openNearby(nearbyRequest.latitude, nearbyRequest.longitude, nearbyRequest.radiusKm)
             feed.use { openedFeed ->
                 heartbeat { period = SSE_HEARTBEAT_PERIOD }
-                sendSnapshot(session, openedFeed.snapshot)
+                sendSnapshot(session, nearbyRequest, openedFeed.snapshot)
 
                 collectVehicleTrackingLiveEvents(
                     feed = openedFeed,
@@ -195,12 +199,15 @@ private fun Route.vehicleTrackingLiveRoute(
 
 private suspend fun sendSnapshot(
     session: ServerSSESession,
+    area: LiveRequest.Nearby,
     updates: List<VehicleLocationUpdate>,
 ) {
+    val asOf = Instant.now()
     val batch =
         VehicleLocationBatchResponseDto(
-            positions = updates.map(VehicleLocationUpdate::toResponseDto),
+            positions = updates.mapNotNull { it.toLiveResponseDto(asOf) },
             offlineVehicleIds = emptyList(),
+            area = LiveDiscoveryAreaResponseDto(area.latitude, area.longitude, area.radiusKm),
         )
     session.send(
         ServerSentEvent(
@@ -217,12 +224,19 @@ private suspend fun sendUpdates(
 ) {
     if (events.isEmpty()) return
 
+    val asOf = Instant.now()
     val positions = mutableListOf<VehicleLocationResponseDto>()
     val offlineVehicleIds = mutableListOf<Long>()
-    events.forEach { event ->
-        when (event) {
-            is VehicleLiveEvent.Position -> positions += event.update.toResponseDto()
-            is VehicleLiveEvent.Offline -> offlineVehicleIds += event.vehicleId
+    for (event in events) {
+        val position =
+            when (event) {
+                is VehicleLiveEvent.Position -> event.update.toLiveResponseDto(asOf)
+                is VehicleLiveEvent.Offline -> null
+            }
+        if (position == null) {
+            offlineVehicleIds += event.vehicleId
+        } else {
+            positions += position
         }
     }
 
@@ -234,29 +248,36 @@ private suspend fun sendUpdates(
     session.send(ServerSentEvent(data = Json.encodeToString(batch), event = SSE_EVENT_UPDATES))
 }
 
-private suspend fun parseNearbyLiveRequestOrRespond(
-    session: ServerSSESession,
-    call: ApplicationCall,
-): LiveRequest.Nearby? {
-    val liveRequest =
-        parseLiveRequest(
-            scope = call.request.queryParameters[QUERY_PARAM_SCOPE],
-            lat = call.request.queryParameters[QUERY_PARAM_LAT],
-            lon = call.request.queryParameters[QUERY_PARAM_LON],
-            radiusKm = call.request.queryParameters[QUERY_PARAM_RADIUS_KM],
-        )
-    if (liveRequest is LiveRequest.Invalid) {
-        val problem =
-            problemDetails(
-                status = HttpStatusCode.BadRequest,
-                code = ERROR_CODE_INVALID_REQUEST,
-                detail = liveRequest.reason,
-                instance = call.request.path(),
-            )
-        session.send(ServerSentEvent(event = SSE_EVENT_ERROR, data = ProblemJson.encodeToString(problem)))
-        return null
+private val ValidateNearbyLiveQuery =
+    createRouteScopedPlugin("ValidateNearbyLiveQuery") {
+        on(AuthenticationChecked) { call ->
+            if (call.response.isCommitted || call.isHandled) return@on
+            when (val request = parseNearbyQuery(call.request.queryParameters)) {
+                is LiveRequest.Nearby -> {
+                    call.attributes.put(nearbyLiveRequestKey, request)
+                }
+
+                is LiveRequest.Invalid -> {
+                    call.respondProblem(
+                        status = HttpStatusCode.BadRequest,
+                        code = ERROR_CODE_INVALID_REQUEST,
+                        detail = request.reason,
+                    )
+                }
+            }
+        }
     }
-    return liveRequest as LiveRequest.Nearby
+
+private fun parseNearbyQuery(query: Parameters): LiveRequest {
+    val repeated = nearbyQueryParameters.firstOrNull { query.getAll(it).orEmpty().size > 1 }
+    if (repeated != null) return LiveRequest.Invalid("$repeated must not appear more than once")
+
+    return parseLiveRequest(
+        scope = query[QUERY_PARAM_SCOPE],
+        lat = query[QUERY_PARAM_LAT],
+        lon = query[QUERY_PARAM_LON],
+        radiusKm = query[QUERY_PARAM_RADIUS_KM],
+    )
 }
 
 /** Which user, token family, and expiry a live connection must revalidate. */

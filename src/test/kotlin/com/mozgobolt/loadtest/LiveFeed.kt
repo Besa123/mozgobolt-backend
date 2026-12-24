@@ -23,7 +23,11 @@ internal sealed interface LiveFeedEvent {
     ) : LiveFeedEvent
 
     /** The server replaced the full map with the locations in this snapshot frame. */
-    data object Snapshot : LiveFeedEvent
+    data class Snapshot(
+        val center: GeoPoint,
+        val radiusKm: Double,
+        val latency: Duration,
+    ) : LiveFeedEvent
 
     data class Location(
         val fix: VehicleFix,
@@ -66,14 +70,13 @@ internal data class LiveMapState(
 ) {
     fun apply(event: LiveFeedEvent): LiveMapState =
         when (event) {
-            LiveFeedEvent.Snapshot -> EMPTY
+            is LiveFeedEvent.Snapshot -> EMPTY
 
             is LiveFeedEvent.Location -> copy(vehicles = vehicles + (event.fix.vehicleId to event.fix))
 
             is LiveFeedEvent.Offline -> copy(vehicles = vehicles - event.vehicleId)
 
             is LiveFeedEvent.Connected,
-            LiveFeedEvent.Snapshot,
             LiveFeedEvent.Reconnect,
             is LiveFeedEvent.ServerError,
             is LiveFeedEvent.Rejected,

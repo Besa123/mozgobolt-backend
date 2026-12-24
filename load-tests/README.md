@@ -44,9 +44,11 @@ It is a correctness test first and a measurement second; there are no invented l
   then allow a 10 s live-event drain;
 - static-session runs fail if the requested number of connections is not concurrently established; the report records
   the peak successfully connected stream count;
-- no live event is ever outside the requested radius;
-- **map convergence:** shortly after connecting, and again at the end, each open map must show every vehicle whose last
-  accepted position is in radius and no vehicle that is not. The SSE stream sends one `snapshot` frame containing
+- the snapshot reports the requested center and the effective radius tier (5, 10, 15, or 25 km, rounded up);
+  subsequent pins are checked against that area, with an 8 m tolerance for rounding of the public pin coordinates;
+- **map convergence:** after receiving a snapshot, each open map must show every vehicle whose last accepted position
+  is in radius and no vehicle that is not. The final check also requires a valid snapshot and verifies that visible
+  pins match their latest accepted positions, within public pin rounding. The SSE stream sends one `snapshot` frame containing
   `positions`, followed by `updates` frames containing `positions` and `offlineVehicleIds`; clients replace their map
   on `snapshot`, then apply each update batch. When a slow subscriber receives a `reconnect` frame, the load-test
   client closes that stream and reopens it for a fresh snapshot while preserving the map session. Static-session runs
@@ -56,7 +58,8 @@ It is a correctness test first and a measurement second; there are no invented l
 - the rate-limit contracts of the login bursts;
 - `/health` and `/ready` throughout the run, not only before traffic starts.
 
-It reports request latency percentiles, HTTP status counts, **delivery latency** (telemetry request sent → final batch
+It reports request latency percentiles, including `sse.connect` (response headers) and `sse.snapshot` (first valid
+map snapshot, measured separately). It reports HTTP status counts and **delivery latency** (telemetry request sent → final batch
 position seen on a viewer's stream; measured on one monotonic clock, so no clock-sync caveat), the live delivery ratio
 for in-radius batch positions, peak concurrent SSE connections, reconnect counts, and **generator health**. The delivery
 ratio is diagnostic rather than a no-loss guarantee: newer updates for one vehicle can intentionally coalesce older

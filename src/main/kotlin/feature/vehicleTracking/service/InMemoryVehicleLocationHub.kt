@@ -5,6 +5,7 @@
 package com.mozgobolt.feature.vehicleTracking.service
 
 import com.mozgobolt.feature.vehicleTracking.domain.CellIndexer
+import com.mozgobolt.feature.vehicleTracking.domain.LIVE_LOCATION_FRESHNESS
 import com.mozgobolt.feature.vehicleTracking.domain.NearbyLocationFeed
 import com.mozgobolt.feature.vehicleTracking.domain.NoOpVehicleTrackingMetrics
 import com.mozgobolt.feature.vehicleTracking.domain.SphericalPoint
@@ -15,14 +16,17 @@ import com.mozgobolt.feature.vehicleTracking.domain.model.CellId
 import com.mozgobolt.feature.vehicleTracking.domain.model.VehicleLiveEvent
 import com.mozgobolt.feature.vehicleTracking.domain.model.VehicleLocationStateSnapshot
 import com.mozgobolt.feature.vehicleTracking.domain.model.VehicleLocationUpdate
+import com.mozgobolt.feature.vehicleTracking.domain.remainingLiveNanos
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.emitAll
 import kotlinx.coroutines.flow.emptyFlow
 import kotlinx.coroutines.flow.flow
+import java.time.Clock
+import java.time.Instant
 import kotlin.time.TimeSource
 
-internal const val LIVE_LOCATION_STALE_AFTER_MILLIS = 5 * 60 * 1000L
-internal const val LIVE_LOCATION_STALE_AFTER_NANOS = LIVE_LOCATION_STALE_AFTER_MILLIS * 1_000_000L
+internal val LIVE_LOCATION_STALE_AFTER_MILLIS = LIVE_LOCATION_FRESHNESS.toMillis()
+internal val LIVE_LOCATION_STALE_AFTER_NANOS = LIVE_LOCATION_FRESHNESS.toNanos()
 internal const val ASSIGNMENT_FENCE_RETENTION_MILLIS = 24 * 60 * 60 * 1000L
 internal const val ASSIGNMENT_FENCE_RETENTION_NANOS = ASSIGNMENT_FENCE_RETENTION_MILLIS * 1_000_000L
 
@@ -31,6 +35,7 @@ internal const val ASSIGNMENT_FENCE_RETENTION_NANOS = ASSIGNMENT_FENCE_RETENTION
 class InMemoryVehicleLocationHub(
     private val cellIndexer: CellIndexer,
     internal val metrics: VehicleTrackingMetrics = NoOpVehicleTrackingMetrics,
+    private val clock: Clock = Clock.systemUTC(),
 ) : VehicleLocationHub {
     internal data class AssignmentFence(
         val assignmentId: Long,
@@ -43,6 +48,7 @@ class InMemoryVehicleLocationHub(
     internal data class PublishedLocation(
         val update: VehicleLocationUpdate,
         val receivedAtNanos: Long,
+        val expiresAtNanos: Long,
         val sphericalPoint: SphericalPoint,
     )
 
@@ -63,6 +69,7 @@ class InMemoryVehicleLocationHub(
     // Retain one assignment epoch per observed vehicle so a delayed relay cannot resurrect an ended shift.
     internal val assignmentFences = HashMap<Long, AssignmentFence>()
     private val nearbySubscribers = NearbySubscriberRegistry(stateLock, metrics)
+    private val coverageCache = NearbySpatialCoverageCache(cellIndexer)
     private val snapshotReconciler = InMemoryVehicleLocationSnapshotReconciler(this)
 
     private fun VehicleLocationUpdate.isOlderThan(previous: VehicleLocationUpdate?): Boolean {
@@ -122,20 +129,29 @@ class InMemoryVehicleLocationHub(
     private fun publishBatchLocked(updates: List<VehicleLocationUpdate>): BatchPublication {
         val acceptedUpdates = ArrayList<VehicleLocationUpdate>(updates.size)
         val changesByVehicle = LinkedHashMap<Long, BatchVehicleChange>()
+        val receivedAtNanos = System.nanoTime()
+        val asOf = clock.instant()
 
         for (update in updates) {
             val previousLocation = latestByVehicleId[update.vehicleId]?.update
             val fence = assignmentFences[update.vehicleId]
             if (update.isOlderThan(previousLocation) || fence.rejects(update)) continue
 
-            val finalLocation = publishCurrentLocationLocked(update, previousLocation, fence)
-            acceptedUpdates += update
+            publishCurrentLocationLocked(
+                update = update,
+                previous = previousLocation,
+                fence = fence,
+                receivedAtNanos = receivedAtNanos,
+                asOf = asOf,
+            )?.let { finalLocation ->
+                acceptedUpdates += update
 
-            // Reinsert so cross-vehicle event order follows the last accepted update.
-            val previousChange = changesByVehicle.remove(update.vehicleId)
-            changesByVehicle[update.vehicleId] =
-                previousChange?.copy(finalLocation = finalLocation)
-                    ?: BatchVehicleChange(previousLocation, finalLocation)
+                // Reinsert so cross-vehicle event order follows the last accepted update.
+                val previousChange = changesByVehicle.remove(update.vehicleId)
+                changesByVehicle[update.vehicleId] =
+                    previousChange?.copy(finalLocation = finalLocation)
+                        ?: BatchVehicleChange(previousLocation, finalLocation)
+            }
         }
 
         val subscriberCandidates =
@@ -179,7 +195,11 @@ class InMemoryVehicleLocationHub(
         update: VehicleLocationUpdate,
         previous: VehicleLocationUpdate?,
         fence: AssignmentFence?,
-    ): VehicleLocationUpdate {
+        receivedAtNanos: Long = System.nanoTime(),
+        asOf: Instant = clock.instant(),
+    ): VehicleLocationUpdate? {
+        val remainingNanos = update.remainingLiveNanos(asOf)
+        if (remainingNanos == 0L) return null
         val assignmentId = update.assignmentId
         val currentSharingPolicy =
             fence?.run {
@@ -187,11 +207,11 @@ class InMemoryVehicleLocationHub(
             }
         val currentUpdate =
             currentSharingPolicy?.let { update.copy(sharesLocationWithCustomers = it) } ?: update
-        val receivedAtNanos = System.nanoTime()
         latestByVehicleId[update.vehicleId] =
             PublishedLocation(
                 update = currentUpdate,
                 receivedAtNanos = receivedAtNanos,
+                expiresAtNanos = receivedAtNanos + remainingNanos,
                 sphericalPoint = SphericalPoint.fromDegrees(currentUpdate.latitude, currentUpdate.longitude),
             )
         if (currentUpdate.sharesLocationWithCustomers) {
@@ -347,7 +367,7 @@ class InMemoryVehicleLocationHub(
         longitude: Double,
         radiusKm: Double,
     ): NearbyLocationFeed {
-        val cells = cellIndexer.cellsWithin(latitude, longitude, radiusKm).toSet()
+        val cells = coverageCache.cellsFor(latitude, longitude, radiusKm)
         if (cells.isEmpty()) return NearbyLocationFeed(emptyList(), emptyFlow())
 
         return synchronized(stateLock) {
@@ -367,7 +387,7 @@ class InMemoryVehicleLocationHub(
         longitude: Double,
         radiusKm: Double,
     ): List<VehicleLocationUpdate> {
-        val cells = cellIndexer.cellsWithin(latitude, longitude, radiusKm).toSet()
+        val cells = coverageCache.cellsFor(latitude, longitude, radiusKm)
         if (cells.isEmpty()) return emptyList()
 
         return synchronized(stateLock) {
@@ -443,7 +463,7 @@ class InMemoryVehicleLocationHub(
         val iterator = latestByVehicleId.entries.iterator()
         while (iterator.hasNext()) {
             val observed = iterator.next().value
-            if (nowNanos - observed.receivedAtNanos < LIVE_LOCATION_STALE_AFTER_NANOS) continue
+            if (nowNanos - observed.expiresAtNanos < 0L) continue
 
             iterator.remove()
             if (removePubliclyVisibleVehicleLocked(observed.update)) {

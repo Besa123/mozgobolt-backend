@@ -23,8 +23,8 @@ class LiveRequestParserTest {
         val result = parseLiveRequest(scope = "nearby", lat = "47.4979", lon = "19.0402", radiusKm = null)
 
         val nearby = assertIs<LiveRequest.Nearby>(result)
-        assertEquals(47.5, nearby.latitude)
-        assertEquals(19.04, nearby.longitude)
+        assertEquals(47.4979, nearby.latitude)
+        assertEquals(19.0402, nearby.longitude)
         assertEquals(DEFAULT_RADIUS_KM, nearby.radiusKm)
     }
 
@@ -33,6 +33,21 @@ class LiveRequestParserTest {
         val result = parseLiveRequest(scope = "nearby", lat = "47.4979", lon = "19.0402", radiusKm = "10")
 
         assertEquals(10.0, assertIs<LiveRequest.Nearby>(result).radiusKm)
+    }
+
+    @Test
+    fun `nearby preserves the chosen center while rounding the radius up to the next tier`() {
+        val result = parseLiveRequest(scope = null, lat = "47.83512", lon = "22.12834", radiusKm = "6")
+
+        assertEquals(LiveRequest.Nearby(latitude = 47.83512, longitude = 22.12834, radiusKm = 10.0), result)
+    }
+
+    @Test
+    fun `a supplied nonnumeric or blank radius is not treated as an omitted radius`() {
+        for (invalidRadius in listOf("not-a-number", "")) {
+            val result = parseLiveRequest(scope = null, lat = "47.4979", lon = "19.0402", radiusKm = invalidRadius)
+            assertIs<LiveRequest.Invalid>(result)
+        }
     }
 
     @Test

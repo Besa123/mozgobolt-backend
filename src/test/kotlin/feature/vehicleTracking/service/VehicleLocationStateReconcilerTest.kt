@@ -13,8 +13,10 @@ import com.mozgobolt.feature.vehicleTracking.domain.model.CellId
 import com.mozgobolt.feature.vehicleTracking.domain.model.VehicleLocationStateSnapshot
 import com.mozgobolt.feature.vehicleTracking.domain.model.VehicleLocationUpdate
 import kotlinx.coroutines.runBlocking
+import java.time.Clock
 import java.time.Duration
 import java.time.Instant
+import java.time.ZoneOffset
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
@@ -105,7 +107,7 @@ class VehicleLocationStateReconcilerTest {
                 )
             val transactionRunner = CountingTransactionalRunner()
             val backgroundScope = ApplicationBackgroundScope()
-            val hub = InMemoryVehicleLocationHub(H3CellIndexer())
+            val hub = InMemoryVehicleLocationHub(H3CellIndexer(), clock = Clock.fixed(asOf, ZoneOffset.UTC))
             try {
                 VehicleLocationStateReconciler(
                     repository = repository,

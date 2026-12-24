@@ -4,6 +4,7 @@
 
 package com.mozgobolt.loadtest
 
+import com.mozgobolt.feature.vehicleTracking.domain.model.GeoPoint
 import kotlinx.coroutines.flow.asFlow
 import kotlinx.coroutines.runBlocking
 import kotlin.test.Test
@@ -19,7 +20,7 @@ class LiveFeedReconnectTest {
             val events =
                 listOf(
                     LiveFeedEvent.Connected(10.milliseconds),
-                    LiveFeedEvent.Snapshot,
+                    LiveFeedEvent.Snapshot(GeoPoint(47.0, 19.0), radiusKm = 5.0, latency = 20.milliseconds),
                     LiveFeedEvent.Reconnect,
                     LiveFeedEvent.Closed(cause = null),
                 )

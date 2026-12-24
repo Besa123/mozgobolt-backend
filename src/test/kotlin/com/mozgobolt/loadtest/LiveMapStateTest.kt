@@ -9,6 +9,7 @@ import java.time.Instant
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertSame
+import kotlin.time.Duration.Companion.milliseconds
 
 class LiveMapStateTest {
     private fun fix(
@@ -51,7 +52,7 @@ class LiveMapStateTest {
         assertEquals(
             setOf(3L),
             map
-                .apply(LiveFeedEvent.Snapshot)
+                .apply(LiveFeedEvent.Snapshot(GeoPoint(47.0, 19.0), radiusKm = 5.0, latency = 20.milliseconds))
                 .apply(LiveFeedEvent.Location(fix(3L)))
                 .vehicles
                 .keys,

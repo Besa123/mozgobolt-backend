@@ -29,6 +29,7 @@ import com.mozgobolt.feature.vehicleTracking.domain.model.TelemetryError
 import com.mozgobolt.feature.vehicleTracking.domain.model.TelemetryPoint
 import com.mozgobolt.feature.vehicleTracking.domain.model.VehicleLiveEvent
 import com.mozgobolt.feature.vehicleTracking.domain.model.VehicleLocationUpdate
+import com.mozgobolt.feature.vehicleTracking.routing.dto.response.VehicleLocationBatchResponseDto
 import io.ktor.client.request.bearerAuth
 import io.ktor.client.request.get
 import io.ktor.client.request.header
@@ -223,9 +224,12 @@ class VehicleTrackingRoutesTest {
                     bearerAuth(token)
                 }
 
-            assertEquals(HttpStatusCode.OK, nationwide.status)
-            assertSseProblemEvent(nationwide.bodyAsText())
+            assertEquals(HttpStatusCode.BadRequest, nationwide.status)
+            assertInvalidLiveQuery(nationwide.bodyAsText())
             assertEquals(HttpStatusCode.OK, nearby.status)
+            assertTrue(
+                nearby.bodyAsText().contains("\"area\":{\"latitude\":47.4979,\"longitude\":19.0402,\"radiusKm\":5.0}"),
+            )
         }
 
     @Test
@@ -437,7 +441,7 @@ class VehicleTrackingRoutesTest {
         }
 
     @Test
-    fun `invalid live request is returned as an SSE error event`() =
+    fun `invalid live request returns a problem before opening the stream`() =
         testApplication {
             configureTestEnvironment()
             application {
@@ -456,24 +460,44 @@ class VehicleTrackingRoutesTest {
             }
 
             val response =
-                client.get("/api/v1/vehicle-tracking/live?scope=all-the-things") {
+                client.get("/api/v1/vehicle-tracking/live?lat=47.4979&lon=19.0402&radiusKm=not-a-number") {
                     bearerAuth(testAccessTokenFor(userId = 42, role = "BUYER"))
                 }
 
-            assertEquals(HttpStatusCode.OK, response.status)
-            assertSseProblemEvent(response.bodyAsText())
+            assertEquals(HttpStatusCode.BadRequest, response.status)
+            assertInvalidLiveQuery(response.bodyAsText())
         }
 
-    private fun assertSseProblemEvent(sseBody: String) {
-        val dataLine =
-            sseBody
-                .lineSequence()
-                .map { it.trim() }
-                .firstOrNull { it.startsWith("data:") }
-                ?.removePrefix("data:")
-                ?.trim()
-        assertNotNull(dataLine, "Expected SSE error event data payload in: $sseBody")
-        val problem = Json.decodeFromString<ProblemDetails>(dataLine)
+    @Test
+    fun `live route rejects conflicting radius parameters before opening a stream`() =
+        testApplication {
+            configureTestEnvironment()
+            application {
+                installTestModules()
+                routing {
+                    apiV1 {
+                        vehicleTrackingRoutes(
+                            FakeVehicleTrackingService(),
+                            NoOpVehicleLocationHub(),
+                            testAccessTokenSessionValidator(),
+                            FakeIdempotencyStore(),
+                            isUserEmailVerified = { true },
+                        )
+                    }
+                }
+            }
+
+            val response =
+                client.get("/api/v1/vehicle-tracking/live?lat=47.5&lon=19.0&radiusKm=5&radiusKm=25") {
+                    bearerAuth(testAccessTokenFor(userId = 42, role = "BUYER"))
+                }
+
+            assertEquals(HttpStatusCode.BadRequest, response.status)
+            assertInvalidLiveQuery(response.bodyAsText())
+        }
+
+    private fun assertInvalidLiveQuery(body: String) {
+        val problem = Json.decodeFromString<ProblemDetails>(body)
         assertEquals("urn:mozgobolt:problem:invalid-request", problem.type)
         assertEquals("Bad Request", problem.title)
         assertEquals(HttpStatusCode.BadRequest.value, problem.status)
@@ -492,7 +516,7 @@ class VehicleTrackingRoutesTest {
                     vendorUserId = 42,
                     latitude = 47.5,
                     longitude = 19.0,
-                    recordedAt = Instant.parse("2026-10-31T12:34:56Z"),
+                    recordedAt = Instant.now().minusSeconds(10),
                     cellId = CellId("opaque-cell"),
                     assignmentId = 99,
                     sharesLocationWithCustomers = true,
@@ -537,6 +561,58 @@ class VehicleTrackingRoutesTest {
             assertTrue(events.contains("\"vehicleId\":12"))
             assertTrue(events.contains("\"offlineVehicleIds\":[12]"))
             assertFalse(events.contains("assignmentId"))
+        }
+
+    @Test
+    fun `a position that expires before SSE delivery is removed instead of arriving as a live pin`() =
+        testApplication {
+            configureTestEnvironment()
+            val expired =
+                VehicleLocationUpdate(
+                    vehicleId = 12,
+                    vendorUserId = 42,
+                    latitude = 47.5,
+                    longitude = 19.0,
+                    recordedAt = Instant.now().minusSeconds(301),
+                    receivedAt = Instant.now(),
+                    cellId = CellId("opaque-cell"),
+                    assignmentId = 99,
+                    sharesLocationWithCustomers = true,
+                )
+            application {
+                installTestModules()
+                routing {
+                    apiV1 {
+                        vehicleTrackingRoutes(
+                            FakeVehicleTrackingService(),
+                            LocationEventHub(expired),
+                            testAccessTokenSessionValidator(),
+                            FakeIdempotencyStore(),
+                            isUserEmailVerified = { true },
+                        )
+                    }
+                }
+            }
+
+            val response =
+                client.get("/api/v1/vehicle-tracking/live?lat=47.5&lon=19.0") {
+                    bearerAuth(testAccessTokenFor(userId = 42, role = "BUYER"))
+                }
+
+            assertEquals(HttpStatusCode.OK, response.status)
+            val (snapshot, firstUpdate) =
+                response
+                    .bodyAsText()
+                    .lineSequence()
+                    .filter { it.startsWith("data:") }
+                    .take(2)
+                    .map { Json.decodeFromString<VehicleLocationBatchResponseDto>(it.removePrefix("data:").trim()) }
+                    .toList()
+            assertEquals(emptyList(), snapshot.positions)
+            assertEquals(
+                VehicleLocationBatchResponseDto(positions = emptyList(), offlineVehicleIds = listOf(12L)),
+                firstUpdate,
+            )
         }
 
     private class LocationEventHub(

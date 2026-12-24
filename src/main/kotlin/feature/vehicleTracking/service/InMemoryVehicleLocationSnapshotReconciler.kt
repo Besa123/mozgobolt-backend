@@ -186,11 +186,13 @@ internal class InMemoryVehicleLocationSnapshotReconciler(
         if (!isFenced && current?.isNewerThanSnapshot(update, snapshotStartedAtNanos) != true) {
             val previous = current?.update
             val finalLocation = hub.publishCurrentLocationLocked(update, previous, fence)
-            subscriberCandidates =
-                hub.publishFinalBatchChangeLocked(
-                    InMemoryVehicleLocationHub.BatchVehicleChange(previous, finalLocation),
-                )
-            acceptedUpdateCount = 1
+            if (finalLocation != null) {
+                subscriberCandidates =
+                    hub.publishFinalBatchChangeLocked(
+                        InMemoryVehicleLocationHub.BatchVehicleChange(previous, finalLocation),
+                    )
+                acceptedUpdateCount = 1
+            }
         }
 
         hub.metrics.recordLiveMapPublication(

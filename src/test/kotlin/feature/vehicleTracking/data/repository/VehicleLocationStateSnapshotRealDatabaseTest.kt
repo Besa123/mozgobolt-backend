@@ -180,6 +180,49 @@ class VehicleLocationStateSnapshotRealDatabaseTest {
     }
 
     @Test
+    fun `recovery ignores late GPS fixes in both the outbox and persisted history`() {
+        skipIfNoDocker()
+
+        withRealVehicleTrackingDatabase { harness ->
+            val now = harness.databaseNow()
+            val maxAge = Duration.ofMinutes(5)
+            val startedAt = now.minusSeconds(600)
+            val vehicleId = harness.seedVehicle()
+            val assignment =
+                harness.tx.transactional {
+                    checkNotNull(
+                        harness.assignmentRepository.startAssignment(
+                            vehicleId = vehicleId,
+                            vendorUserId = 1,
+                            startedAt = startedAt,
+                            locationSharingConsentedAt = startedAt,
+                        ),
+                    )
+                }
+            val lateFix =
+                locationUpdate(
+                    vehicleId = vehicleId,
+                    vendorUserId = 1,
+                    assignmentId = assignment.id,
+                    recordedAt = now.minusSeconds(360),
+                ).copy(receivedAt = now, locationSequence = 1L)
+
+            harness.tx.transactional {
+                harness.historyOutboxRepository.enqueue(listOf(lateFix))
+                harness.locationRepository.insertAllForCurrentReferences(listOf(lateFix))
+            }
+
+            val snapshot =
+                harness.tx.transactionalReadOnlySnapshot {
+                    harness.locationRepository.findLiveStateSnapshot(maxAge)
+                }
+
+            assertEquals(listOf(vehicleId), snapshot.activeAssignments.map { it.vehicleId })
+            assertTrue(snapshot.latestLocations.isEmpty())
+        }
+    }
+
+    @Test
     fun `live-state snapshot uses server sequence and receipt time instead of device timestamp ordering`() {
         skipIfNoDocker()
 

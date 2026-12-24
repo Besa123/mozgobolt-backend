@@ -7,11 +7,6 @@ package com.mozgobolt.loadtest
 import com.mozgobolt.feature.vehicleTracking.domain.model.GeoPoint
 import com.mozgobolt.feature.vehicleTracking.domain.model.TelemetryPoint
 import java.time.Instant
-import kotlin.time.Duration.Companion.milliseconds
-
-// A subscription is registered just after the SSE handshake completes, so points sent in this
-// window may legitimately predate it and are not counted as expected deliveries.
-private val SUBSCRIPTION_SETTLE = 250.milliseconds
 
 // A map is checked a few seconds after connecting while trucks keep moving: the check tolerates a
 // vehicle sitting this close to the radius edge, since it may have crossed it since the snapshot.
@@ -21,6 +16,7 @@ private const val SCHEDULER_LAG_WARNING_MS = 50.0
 private const val MILLIS_PER_SECOND = 1_000.0
 private const val DELIVERY_RATIO_WARNING = 0.99
 private const val NO_MARGIN_KM = 0.0
+private const val PIN_ROUNDING_MARGIN_KM = 0.008 // Four decimal places can shift a public pin by up to 8 m.
 
 private data class PointKey(
     val vehicleId: Long,
@@ -31,6 +27,7 @@ private data class SessionLog(
     val nodeName: String,
     val center: GeoPoint,
     val radiusKm: Double,
+    val connected: Boolean = false,
     val liveFrom: MonotonicMark? = null,
     val lastEventByVehicle: MutableMap<Long, LiveFeedEvent> = HashMap(),
 )
@@ -47,7 +44,7 @@ private val LiveFeedEvent.failureReason: String?
             is LiveFeedEvent.Closed -> "live stream ended without the client closing it"
 
             is LiveFeedEvent.Connected,
-            LiveFeedEvent.Snapshot,
+            is LiveFeedEvent.Snapshot,
             is LiveFeedEvent.Location,
             is LiveFeedEvent.Offline,
             LiveFeedEvent.Reconnect,
@@ -58,7 +55,7 @@ private val LiveFeedEvent.name: String
     get() =
         when (this) {
             is LiveFeedEvent.Connected -> "connected"
-            LiveFeedEvent.Snapshot -> "snapshot"
+            is LiveFeedEvent.Snapshot -> "snapshot"
             is LiveFeedEvent.Location -> "location"
             is LiveFeedEvent.Offline -> "offline"
             LiveFeedEvent.Reconnect -> "reconnect"
@@ -236,7 +233,7 @@ internal class RunLedger {
 
     private fun recordViewerLeft(sessionId: Int) {
         val session = sessions.remove(sessionId) ?: return
-        if (session.liveFrom != null) {
+        if (session.connected) {
             concurrentConnections--
             val nodeConnections = concurrentConnectionsByNode.getValue(session.nodeName) - 1
             if (nodeConnections == 0) {
@@ -260,6 +257,9 @@ internal class RunLedger {
         if (event is LiveFeedEvent.Connected) {
             recordConnected(session, observation, event)
         }
+        if (event is LiveFeedEvent.Snapshot) {
+            recordSnapshot(session, observation, event)
+        }
         if (event is LiveFeedEvent.Rejected) statusCounts.merge("$SSE_CONNECT:${event.status}", 1, Int::plus)
         recordSessionEvent(session, event, observation.at)
     }
@@ -269,7 +269,7 @@ internal class RunLedger {
         observation: Observation.ViewerEventReceived,
         event: LiveFeedEvent.Connected,
     ) {
-        if (session.liveFrom == null) {
+        if (!session.connected) {
             concurrentConnections++
             connectedConnectionsByNode.merge(session.nodeName, 1, Int::plus)
             val nodeConnections = (concurrentConnectionsByNode[session.nodeName] ?: 0) + 1
@@ -278,9 +278,24 @@ internal class RunLedger {
                 maxOf(peakConcurrentConnectionsByNode[session.nodeName] ?: 0, nodeConnections)
             peakConcurrentConnections = maxOf(peakConcurrentConnections, concurrentConnections)
         }
-        sessions[observation.sessionId] = session.copy(liveFrom = observation.at + SUBSCRIPTION_SETTLE)
+        sessions[observation.sessionId] = session.copy(connected = true)
         requestLatency.getOrPut(SSE_CONNECT, ::LatencyHistogram).record(event.latency)
         statusCounts.merge("$SSE_CONNECT:$HTTP_OK", 1, Int::plus)
+    }
+
+    private fun recordSnapshot(
+        session: SessionLog,
+        observation: Observation.ViewerEventReceived,
+        snapshot: LiveFeedEvent.Snapshot,
+    ) {
+        val expectedTier = DISCOVERY_TIERS_KM.firstOrNull { it >= session.radiusKm }
+        if (snapshot.center != session.center || snapshot.radiusKm != expectedTier) {
+            fail("snapshot area differs from the requested center or effective radius tier")
+            return
+        }
+        requestLatency.getOrPut(SSE_SNAPSHOT, ::LatencyHistogram).record(snapshot.latency)
+        session.lastEventByVehicle.clear()
+        sessions[observation.sessionId] = session.copy(radiusKm = snapshot.radiusKm, liveFrom = observation.at)
     }
 
     private fun recordSessionEvent(
@@ -289,10 +304,6 @@ internal class RunLedger {
         receivedAt: MonotonicMark,
     ) {
         when (event) {
-            LiveFeedEvent.Snapshot -> {
-                session.lastEventByVehicle.clear()
-            }
-
             is LiveFeedEvent.Location -> {
                 session.lastEventByVehicle[event.fix.vehicleId] = event
                 recordLocation(session, event.fix, receivedAt)
@@ -303,6 +314,7 @@ internal class RunLedger {
             }
 
             is LiveFeedEvent.Connected,
+            is LiveFeedEvent.Snapshot,
             LiveFeedEvent.Reconnect,
             is LiveFeedEvent.ServerError,
             is LiveFeedEvent.Rejected,
@@ -317,7 +329,7 @@ internal class RunLedger {
         fix: VehicleFix,
         receivedAt: MonotonicMark,
     ) {
-        if (session.center.distanceKmTo(fix.position) > session.radiusKm) {
+        if (session.center.distanceKmTo(fix.position) > session.radiusKm + PIN_ROUNDING_MARGIN_KM) {
             outsideRadiusEvents++
             fail("live event outside the requested radius")
         }
@@ -330,6 +342,12 @@ internal class RunLedger {
 
     private fun recordMapCheck(observation: Observation.MapChecked) {
         val session = sessions[observation.sessionId] ?: return
+        if (session.liveFrom == null) {
+            if (observation.phase == CheckPhase.FINAL) {
+                fail("final map check: the stream never delivered a valid snapshot")
+            }
+            return
+        }
         val margin = if (observation.phase == CheckPhase.SETTLED) SETTLED_MARGIN_KM else NO_MARGIN_KM
 
         fun distanceKm(vehicleId: Long) =
@@ -366,6 +384,20 @@ internal class RunLedger {
                     "vehicleDistances=${unexpectedDetails(unexpected, observation, session).take(10)})",
             )
         }
+        if (observation.phase == CheckPhase.FINAL) checkFinalPinPositions(observation.map, mayShow)
+    }
+
+    private fun checkFinalPinPositions(
+        map: LiveMapState,
+        expectedVisible: Set<Long>,
+    ) {
+        val hasStalePin =
+            map.vehicles.any { (vehicleId, pin) ->
+                if (vehicleId !in expectedVisible) return@any false
+                val latestPosition = lastAcceptedByVehicle.getValue(vehicleId).position
+                latestPosition.distanceKmTo(pin.position) > PIN_ROUNDING_MARGIN_KM
+            }
+        if (hasStalePin) fail("final map check: a visible van is not at its latest accepted position")
     }
 
     private fun missingDetails(
@@ -437,6 +469,8 @@ internal class RunLedger {
 
     companion object {
         const val SSE_CONNECT = "sse.connect"
+        const val SSE_SNAPSHOT = "sse.snapshot"
+        private val DISCOVERY_TIERS_KM = doubleArrayOf(5.0, 10.0, 15.0, 25.0)
         const val HTTP_OK = 200
         const val HTTP_ACCEPTED = 202
         private const val PERCENT = 100

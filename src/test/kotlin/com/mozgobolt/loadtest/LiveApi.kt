@@ -35,6 +35,7 @@ import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.onCompletion
 import kotlinx.serialization.json.Json
 import java.time.Instant
+import kotlin.time.Duration
 import kotlin.time.Duration.Companion.seconds
 import kotlin.time.TimeSource
 
@@ -145,7 +146,7 @@ internal class LiveApi(
                 },
             ) {
                 emit(LiveFeedEvent.Connected(started.elapsedNow()))
-                incoming.collect { event -> event.toWireFeedEvents().forEach { emit(it) } }
+                incoming.collect { event -> event.toWireFeedEvents(started.elapsedNow()).forEach { emit(it) } }
             }
         }.catch { failure ->
             emit(
@@ -192,12 +193,16 @@ private fun List<TelemetryPoint>.toRequestDto() =
         points = map { TelemetryPointDto(it.latitude, it.longitude, it.recordedAt.toString()) },
     )
 
-private fun ServerSentEvent.toWireFeedEvents(): List<LiveFeedEvent> =
+private fun ServerSentEvent.toWireFeedEvents(elapsed: Duration): List<LiveFeedEvent> =
     runCatching {
         when (event) {
             EVENT_SNAPSHOT -> {
-                listOf(LiveFeedEvent.Snapshot) +
-                    Json.decodeFromString<VehicleLocationBatchResponseDto>(requireNotNull(data)).toLiveFeedEvents()
+                val batch = Json.decodeFromString<VehicleLocationBatchResponseDto>(requireNotNull(data))
+                val area = requireNotNull(batch.area)
+                buildList {
+                    add(LiveFeedEvent.Snapshot(GeoPoint(area.latitude, area.longitude), area.radiusKm, elapsed))
+                    addAll(batch.toLiveFeedEvents())
+                }
             }
 
             EVENT_UPDATES -> {

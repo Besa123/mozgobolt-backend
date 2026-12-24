@@ -181,7 +181,7 @@ class VehicleTrackingServiceITest {
         runBlocking {
             val hub = FakeVehicleLocationHub()
             val outbox = FakeVehicleLocationHistoryOutboxRepository()
-            val startedAt = Instant.parse("2026-11-04T10:00:00Z")
+            val startedAt = Instant.now().minusSeconds(10)
             val service =
                 newService(
                     activeAssignment = activeAssignment(vehicleId = 7, startedAt = startedAt),
@@ -531,7 +531,7 @@ class VehicleTrackingServiceITest {
     @Test
     fun `offline backfill does not regress live map, drops implausible boundary, and skips cross-batch duplicates`() {
         runBlocking {
-            val t0 = Instant.parse("2026-01-01T10:00:00Z")
+            val t0 = Instant.now().minusSeconds(610)
             val liveTime = t0.plusSeconds(600)
             val liveEventId = UUID.randomUUID()
             val hub = FakeVehicleLocationHub()
@@ -585,6 +585,67 @@ class VehicleTrackingServiceITest {
             assertEquals(liveTime, hub.lastKnownLocation(10)?.recordedAt)
             assertEquals(2, outbox.enqueued.size)
             assertEquals(listOf(liveEventId, validHistorical.clientEventId), outbox.enqueued.map { it.idempotencyKey })
+        }
+    }
+
+    @Test
+    fun `late fix stays in history without appearing live or triggering proximity alerts`() {
+        runBlocking {
+            val hub = FakeVehicleLocationHub()
+            val outbox = FakeVehicleLocationHistoryOutboxRepository()
+            val proximityAlertService = FakeProximityAlertService()
+            val now = Instant.now()
+            val service =
+                newService(
+                    activeAssignment = activeAssignment(vehicleId = 7, startedAt = now.minusSeconds(600)),
+                    hub = hub,
+                    outbox = outbox,
+                    vehicleRepository = FakeVehicleRepository(companyIdByVehicleId = mapOf(7L to 42L)),
+                    proximityAlertService = proximityAlertService,
+                )
+            val oldPoint = point(budapest.first, budapest.second, now.minusSeconds(360))
+
+            service
+                .ingestTelemetry(vendorUserId = 1, points = listOf(oldPoint))
+                .fold(onSuccess = {}, onError = { fail("expected success but got $it") })
+
+            assertEquals(1, outbox.enqueued.size, "late old fix must still be staged in durable history")
+            assertTrue(hub.published.isEmpty(), "late old fix must not be published as live")
+            assertTrue(proximityAlertService.evaluations.isEmpty(), "late old fix must not trigger proximity alerts")
+        }
+    }
+
+    @Test
+    fun `mixed batch stages all plausible points in history but publishes and evaluates only fresh live fixes`() {
+        runBlocking {
+            val hub = FakeVehicleLocationHub()
+            val outbox = FakeVehicleLocationHistoryOutboxRepository()
+            val proximityAlertService = FakeProximityAlertService()
+            val now = Instant.now()
+            val service =
+                newService(
+                    activeAssignment = activeAssignment(vehicleId = 7, startedAt = now.minusSeconds(600)),
+                    hub = hub,
+                    outbox = outbox,
+                    vehicleRepository = FakeVehicleRepository(companyIdByVehicleId = mapOf(7L to 42L)),
+                    proximityAlertService = proximityAlertService,
+                )
+            val oldPoint = point(budapest.first, budapest.second, now.minusSeconds(360))
+            val freshPoint = point(budapest.first + 0.001, budapest.second + 0.001, now.minusSeconds(30))
+
+            service
+                .ingestTelemetry(vendorUserId = 1, points = listOf(oldPoint, freshPoint))
+                .fold(onSuccess = {}, onError = { fail("expected success but got $it") })
+
+            assertEquals(2, outbox.enqueued.size, "both plausible points must be staged in durable history")
+            assertEquals(1, hub.published.size, "only the fresh point must be published as live")
+            assertEquals(freshPoint.recordedAt, hub.published.single().recordedAt)
+            assertEquals(
+                1,
+                proximityAlertService.evaluations.size,
+                "only the fresh point must trigger proximity alerts",
+            )
+            assertEquals(2L, proximityAlertService.evaluations.single().locationSequence)
         }
     }
 

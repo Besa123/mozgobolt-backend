@@ -75,6 +75,8 @@ private fun VehicleLiveEvent.expectPosition(): VehicleLocationUpdate =
     }
 
 class InMemoryVehicleLocationHubTest {
+    private val baseRecordedAt = Instant.now().minusSeconds(30)
+
     // Deterministic, geography-free stand-in: buckets whole-degree lat/lon into a cell, and
     // treats radiusKm as "how many whole-degree buckets to reach in each direction." Real
     // geospatial correctness (k-ring coverage, boundary handling) is H3CellIndexerTest's job —
@@ -129,7 +131,7 @@ class InMemoryVehicleLocationHubTest {
                     (1L..updatesPerVehicle).map { sequence ->
                         update(vehicleId = vehicleId, latitude = 10.0, longitude = 10.0, assignmentId = 10)
                             .copy(
-                                recordedAt = Instant.EPOCH.plusSeconds(sequence),
+                                recordedAt = baseRecordedAt.plusMillis(sequence),
                                 locationSequence = sequence,
                             )
                     }
@@ -688,7 +690,7 @@ class InMemoryVehicleLocationHubTest {
         vendorUserId = vehicleId,
         latitude = point.latitude,
         longitude = point.longitude,
-        recordedAt = Instant.EPOCH.plusSeconds(second),
+        recordedAt = baseRecordedAt.plusSeconds(second),
         cellId = indexer.cellFor(point.latitude, point.longitude),
         sharesLocationWithCustomers = true,
     )
@@ -979,7 +981,7 @@ class InMemoryVehicleLocationHubTest {
             val feeds = mutableListOf<AutoCloseable>(firstFeed)
             val firstPosition =
                 update(vehicleId = 1, latitude = 10.0, longitude = 10.0)
-                    .copy(recordedAt = Instant.EPOCH.plusSeconds(1))
+                    .copy(recordedAt = baseRecordedAt.plusSeconds(1))
 
             try {
                 assertEquals(1, hub.indexedNearbyQueryGroupCount())
@@ -1003,7 +1005,7 @@ class InMemoryVehicleLocationHubTest {
 
                 val latestPosition =
                     firstPosition.copy(
-                        recordedAt = Instant.EPOCH.plusSeconds(2),
+                        recordedAt = baseRecordedAt.plusSeconds(2),
                         idempotencyKey = UUID.randomUUID(),
                     )
                 hub.publish(latestPosition)
@@ -1078,7 +1080,7 @@ class InMemoryVehicleLocationHubTest {
         val hub = InMemoryVehicleLocationHub(FakeCellIndexer())
         val initialPosition =
             update(vehicleId = 1, latitude = 10.0, longitude = 10.0)
-                .copy(recordedAt = Instant.EPOCH.plusSeconds(1))
+                .copy(recordedAt = baseRecordedAt.plusSeconds(1))
         val feeds = mutableListOf<AutoCloseable>()
 
         try {
@@ -1122,13 +1124,13 @@ class InMemoryVehicleLocationHubTest {
             val feed = hub.openNearby(latitude = 10.0, longitude = 10.0, radiusKm = 1.0)
             val firstVehiclePosition =
                 update(vehicleId = 1, latitude = 10.0, longitude = 10.0)
-                    .copy(recordedAt = Instant.EPOCH.plusSeconds(1))
+                    .copy(recordedAt = baseRecordedAt.plusSeconds(1))
             val secondVehiclePosition =
                 update(vehicleId = 2, latitude = 10.0, longitude = 10.0)
-                    .copy(recordedAt = Instant.EPOCH.plusSeconds(1))
+                    .copy(recordedAt = baseRecordedAt.plusSeconds(1))
             val latestFirstVehiclePosition =
                 firstVehiclePosition.copy(
-                    recordedAt = Instant.EPOCH.plusSeconds(2),
+                    recordedAt = baseRecordedAt.plusSeconds(2),
                     idempotencyKey = UUID.randomUUID(),
                 )
 

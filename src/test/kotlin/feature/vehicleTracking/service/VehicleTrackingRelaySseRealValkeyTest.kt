@@ -186,6 +186,7 @@ class VehicleTrackingRelaySseRealValkeyTest {
                                     latitude = publishedUpdate.latitude,
                                     longitude = publishedUpdate.longitude,
                                     recordedAt = publishedUpdate.recordedAt.toString(),
+                                    expiresAt = publishedUpdate.recordedAt.plusSeconds(300).toString(),
                                 )
                             assertEquals("updates", nodeAEvent.event)
                             assertEquals("updates", nodeBEvent.event)

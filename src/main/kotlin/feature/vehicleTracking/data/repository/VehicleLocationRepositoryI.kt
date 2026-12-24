@@ -11,6 +11,7 @@ import com.mozgobolt.feature.vehicleAssignment.data.database.VehicleAssignmentsT
 import com.mozgobolt.feature.vehicleTracking.data.database.VehicleLocationHistoryOutboxTable
 import com.mozgobolt.feature.vehicleTracking.data.database.VehicleLocationsTable
 import com.mozgobolt.feature.vehicleTracking.domain.VehicleLocationRepository
+import com.mozgobolt.feature.vehicleTracking.domain.liveLocationCutoff
 import com.mozgobolt.feature.vehicleTracking.domain.model.ActiveVehicleLocationAssignmentSnapshot
 import com.mozgobolt.feature.vehicleTracking.domain.model.CellId
 import com.mozgobolt.feature.vehicleTracking.domain.model.GeoBounds
@@ -49,9 +50,8 @@ private data class AssignmentReference(
 
 class VehicleLocationRepositoryI : VehicleLocationRepository {
     override suspend fun findLiveStateSnapshot(staleAfter: Duration): VehicleLocationStateSnapshot {
-        require(staleAfter > Duration.ZERO) { "Live-location staleness window must be positive" }
         val asOf = PostgresDatabaseClock.now()
-        val cutoff = asOf.minus(staleAfter)
+        val cutoff = liveLocationCutoff(asOf, staleAfter)
 
         val activeAssignments = activeLocationAssignments()
         val activeAssignmentsById = activeAssignments.associateBy(ActiveVehicleLocationAssignmentSnapshot::assignmentId)
@@ -132,6 +132,7 @@ class VehicleLocationRepositoryI : VehicleLocationRepository {
                 VehicleLocationsTable.idempotencyKey,
             ).where {
                 (VehicleLocationsTable.assignmentId inSubQuery activeConsentedAssignments) and
+                    (VehicleLocationsTable.recordedAt greaterEq cutoff) and
                     (VehicleLocationsTable.receivedAt greaterEq cutoff) and
                     (VehicleLocationsTable.receivedAt lessEq asOf)
             }.withDistinctOn(VehicleLocationsTable.assignmentId)
@@ -177,6 +178,7 @@ class VehicleLocationRepositoryI : VehicleLocationRepository {
                 VehicleLocationHistoryOutboxTable.idempotencyKey,
             ).where {
                 (VehicleLocationHistoryOutboxTable.assignmentId inSubQuery activeConsentedAssignments) and
+                    (VehicleLocationHistoryOutboxTable.recordedAt greaterEq cutoff) and
                     (VehicleLocationHistoryOutboxTable.receivedAt greaterEq cutoff) and
                     (VehicleLocationHistoryOutboxTable.receivedAt lessEq asOf)
             }.withDistinctOn(VehicleLocationHistoryOutboxTable.assignmentId)

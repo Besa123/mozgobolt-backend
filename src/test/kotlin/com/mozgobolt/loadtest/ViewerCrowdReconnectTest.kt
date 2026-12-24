@@ -90,7 +90,7 @@ class ViewerCrowdReconnectTest {
                     recorded.any {
                         it is Observation.ViewerEventReceived &&
                             it.sessionId == 2 &&
-                            it.event == LiveFeedEvent.Snapshot
+                            it.event is LiveFeedEvent.Snapshot
                     },
                 )
                 assertTrue(recorded.any { it is Observation.MapChecked && it.sessionId == 2 })
@@ -124,7 +124,7 @@ class ViewerCrowdReconnectTest {
                 when (openedConnections.incrementAndGet()) {
                     1 -> {
                         emit(LiveFeedEvent.Connected(10.milliseconds))
-                        emit(LiveFeedEvent.Snapshot)
+                        emit(LiveFeedEvent.Snapshot(center, radiusKm, 20.milliseconds))
                         emit(
                             LiveFeedEvent.Location(
                                 VehicleFix(
@@ -142,7 +142,7 @@ class ViewerCrowdReconnectTest {
                         emit(LiveFeedEvent.Connected(10.milliseconds))
                         secondConnectionOpened.complete(Unit)
                         allowSecondSnapshot.await()
-                        emit(LiveFeedEvent.Snapshot)
+                        emit(LiveFeedEvent.Snapshot(center, radiusKm, 20.milliseconds))
                         secondSnapshotApplied.complete(Unit)
                         awaitCancellation()
                     }
