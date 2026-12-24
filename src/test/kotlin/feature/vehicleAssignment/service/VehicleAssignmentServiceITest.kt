@@ -155,8 +155,10 @@ class VehicleAssignmentServiceITest {
             vehicleId: Long,
             pictureUrl: String?,
             pictureStorageKey: String?,
+            expectedVersion: Long?,
         ): Vehicle? {
             val existing = vehiclesById[vehicleId] ?: return null
+            if (expectedVersion != null && existing.version != expectedVersion) return null
             val updated = existing.copy(pictureUrl = pictureUrl, pictureStorageKey = pictureStorageKey)
             vehiclesById[vehicleId] = updated
             return updated

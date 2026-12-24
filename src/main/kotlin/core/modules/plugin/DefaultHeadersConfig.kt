@@ -4,6 +4,7 @@
 
 package com.mozgobolt.core.modules.plugin
 
+import com.mozgobolt.core.modules.appEnvironment
 import io.ktor.server.application.Application
 import io.ktor.server.application.install
 import io.ktor.server.plugins.defaultheaders.DefaultHeaders
@@ -11,7 +12,7 @@ import io.ktor.server.plugins.defaultheaders.DefaultHeaders
 internal const val DEFAULT_CACHE_CONTROL = "no-store, private"
 
 fun Application.configureDefaultHeaders() {
-    val env = environment.config.propertyOrNull("ktor.environment")?.getString() ?: "local"
+    val appEnv = appEnvironment()
 
     install(DefaultHeaders) {
         header("Server", "")
@@ -20,7 +21,7 @@ fun Application.configureDefaultHeaders() {
         header("X-Frame-Options", "DENY")
         header("X-XSS-Protection", "0")
         header("Referrer-Policy", "no-referrer")
-        if (env == "production") {
+        if (appEnv.isProductionHardened) {
             header("Strict-Transport-Security", "max-age=63072000; includeSubDomains; preload")
         }
         header(

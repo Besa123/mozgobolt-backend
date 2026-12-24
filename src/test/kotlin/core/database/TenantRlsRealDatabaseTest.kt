@@ -4,6 +4,7 @@
 
 package com.mozgobolt.core.database
 
+import com.mozgobolt.core.data.media.MediaDeletionOutboxRepositoryI
 import com.mozgobolt.core.data.security.PasswordServiceImpl
 import com.mozgobolt.core.domain.AppResult
 import com.mozgobolt.core.domain.media.ImageSanitizer
@@ -283,6 +284,7 @@ class TenantRlsRealDatabaseTest {
                 vehicleAssignmentService = assignmentService,
                 syncService = syncService,
                 tx = tx,
+                mediaDeletionOutboxRepository = MediaDeletionOutboxRepositoryI(),
             )
         val vehicleService =
             VehicleServiceI(
@@ -316,9 +318,12 @@ class TenantRlsRealDatabaseTest {
 
                         override suspend fun read(key: String): ByteArray? = null
 
+                        override suspend fun deleteKeys(keys: List<String>): Set<String> = emptySet()
+
                         override suspend fun deleteBestEffort(keys: List<String>) = Unit
                     },
                 tx = tx,
+                mediaDeletionOutboxRepository = MediaDeletionOutboxRepositoryI(),
                 vehicleLocationHub = hub,
             )
 

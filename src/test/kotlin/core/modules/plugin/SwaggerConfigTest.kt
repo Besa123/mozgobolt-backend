@@ -28,22 +28,27 @@ private val SCRIPT_OPENING_TAG = Regex("<script\\b[^>]*>")
 
 class SwaggerConfigTest {
     @Test
-    fun `swagger ui, spec, assets and init return 404 in production`() =
-        testApplication {
-            environment {
-                config = MapApplicationConfig("ktor.environment" to "production")
-            }
-            application { configureSwagger() }
+    fun `swagger ui, spec, assets and init return 404 in production, staging, and missing environment`() {
+        listOf("production", "staging", null).forEach { env ->
+            testApplication {
+                if (env != null) {
+                    environment {
+                        config = MapApplicationConfig("ktor.environment" to env)
+                    }
+                }
+                application { configureSwagger() }
 
-            assertEquals(HttpStatusCode.NotFound, client.get("/swagger-ui").status)
-            assertEquals(HttpStatusCode.NotFound, client.get("/openapi.json").status)
-            assertEquals(HttpStatusCode.NotFound, client.get("$SWAGGER_ASSET_URL_ROOT/swagger-ui.css").status)
-            assertEquals(
-                HttpStatusCode.NotFound,
-                client.get("$SWAGGER_ASSET_URL_ROOT/swagger-ui-bundle.js").status,
-            )
-            assertEquals(HttpStatusCode.NotFound, client.get("/swagger-ui-init.js").status)
+                assertEquals(HttpStatusCode.NotFound, client.get("/swagger-ui").status)
+                assertEquals(HttpStatusCode.NotFound, client.get("/openapi.json").status)
+                assertEquals(HttpStatusCode.NotFound, client.get("$SWAGGER_ASSET_URL_ROOT/swagger-ui.css").status)
+                assertEquals(
+                    HttpStatusCode.NotFound,
+                    client.get("$SWAGGER_ASSET_URL_ROOT/swagger-ui-bundle.js").status,
+                )
+                assertEquals(HttpStatusCode.NotFound, client.get("/swagger-ui-init.js").status)
+            }
         }
+    }
 
     @Test
     fun `local swagger html references self hosted assets and external init`() =

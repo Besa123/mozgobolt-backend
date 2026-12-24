@@ -35,6 +35,7 @@ import kotlin.math.roundToInt
 private val logger = KotlinLogging.logger {}
 
 private val ALLOWED_FORMATS = setOf("JPEG", "PNG")
+private const val MAX_SINGLE_DIMENSION_PIXELS = 16_384
 
 @Suppress("TooGenericExceptionCaught")
 class JavaImageSanitizer(
@@ -64,21 +65,48 @@ class JavaImageSanitizer(
     private suspend fun sanitizeImageInputStream(
         stream: ImageInputStream,
     ): AppResult<SanitizedImage, ImageSanitizationError> {
-        val reader =
-            ImageIO.getImageReaders(stream).asSequence().firstOrNull()
-                ?: return AppResult.Error(ImageSanitizationError.UNSUPPORTED_FORMAT)
-
+        val readerResult = openImageReader(stream)
+        if (readerResult is AppResult.Error) return readerResult
+        val reader = (readerResult as AppResult.Success).data
         return try {
-            reader.input = stream
             sanitizeWithReader(reader)
         } finally {
             reader.dispose()
         }
     }
 
+    private fun openImageReader(stream: ImageInputStream): AppResult<ImageReader, ImageSanitizationError> {
+        var reader: ImageReader? = null
+        return try {
+            reader = ImageIO.getImageReaders(stream).asSequence().firstOrNull()
+            if (reader == null) {
+                AppResult.Error(ImageSanitizationError.UNSUPPORTED_FORMAT)
+            } else {
+                reader.setInput(stream, true, true)
+                AppResult.Success(reader)
+            }
+        } catch (e: CancellationException) {
+            reader?.dispose()
+            throw e
+        } catch (e: Exception) {
+            reader?.dispose()
+            logger.debug(e) { "Failed to open image reader — treating as corrupt" }
+            AppResult.Error(ImageSanitizationError.CORRUPT)
+        }
+    }
+
     @Suppress("RedundantSuspendModifier") // currentCoroutineContext() is a suspend intrinsic missed by Detekt K1.
     private suspend fun sanitizeWithReader(reader: ImageReader): AppResult<SanitizedImage, ImageSanitizationError> {
-        if (reader.formatName.uppercase() !in ALLOWED_FORMATS) {
+        val formatName =
+            try {
+                reader.formatName.uppercase()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                logger.debug(e) { "Failed to read image format name — treating as corrupt" }
+                return AppResult.Error(ImageSanitizationError.CORRUPT)
+            }
+        if (formatName !in ALLOWED_FORMATS) {
             return AppResult.Error(ImageSanitizationError.UNSUPPORTED_FORMAT)
         }
 
@@ -89,10 +117,20 @@ class JavaImageSanitizer(
 
             is AppResult.Success -> {
                 currentCoroutineContext().ensureActive()
-                AppResult.Success(reencode(decoded.data))
+                reencodeSafely(decoded.data)
             }
         }
     }
+
+    private fun reencodeSafely(decoded: BufferedImage): AppResult<SanitizedImage, ImageSanitizationError> =
+        try {
+            AppResult.Success(reencode(decoded))
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            logger.debug(e) { "Failed to re-encode image — treating as corrupt" }
+            AppResult.Error(ImageSanitizationError.CORRUPT)
+        }
 
     private fun decodeWithinBudget(reader: ImageReader): AppResult<BufferedImage, ImageSanitizationError> {
         val (width, height) =
@@ -108,6 +146,10 @@ class JavaImageSanitizer(
         return when {
             width <= 0 || height <= 0 -> {
                 AppResult.Error(ImageSanitizationError.CORRUPT)
+            }
+
+            maxOf(width, height) > MAX_SINGLE_DIMENSION_PIXELS -> {
+                AppResult.Error(ImageSanitizationError.DIMENSIONS_TOO_LARGE)
             }
 
             width.toLong() * height.toLong() > config.maxImagePixelCount -> {
@@ -158,14 +200,15 @@ class JavaImageSanitizer(
 
         val resized =
             Thumbnails
-                .of(decoded)
+                .of(flattenToOpaqueRgb(decoded))
                 .size(targetWidth, targetHeight)
                 .asBufferedImage()
 
+        val normalized = flattenToOpaqueRgb(resized)
         return SanitizedImage(
-            bytes = encodeAsJpeg(flattenToOpaqueRgb(resized), config.jpegQuality),
-            width = resized.width,
-            height = resized.height,
+            bytes = encodeAsJpeg(normalized, config.jpegQuality),
+            width = normalized.width,
+            height = normalized.height,
             contentType = "image/jpeg",
         )
     }
@@ -194,7 +237,7 @@ class JavaImageSanitizer(
     }
 
     private fun flattenToOpaqueRgb(image: BufferedImage): BufferedImage {
-        if (!image.colorModel.hasAlpha()) return image
+        if (image.type == BufferedImage.TYPE_INT_RGB && !image.colorModel.hasAlpha()) return image
 
         val flattened = BufferedImage(image.width, image.height, BufferedImage.TYPE_INT_RGB)
         val graphics = flattened.createGraphics()

@@ -95,10 +95,14 @@ interface VehicleRepository {
      */
     suspend fun archive(vehicleId: Long): Boolean
 
-    /** `null` if [vehicleId] doesn't exist — mirrors [updateDetails]'s contract, scoped to just the picture. */
+    /**
+     * `null` if [vehicleId] doesn't exist or [expectedVersion] (when supplied) does not match —
+     * mirrors [updateDetails]'s contract, scoped to just the picture.
+     */
     suspend fun updatePictureUrl(
         vehicleId: Long,
         pictureUrl: String?,
         pictureStorageKey: String? = null,
+        expectedVersion: Long? = null,
     ): Vehicle?
 }

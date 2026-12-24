@@ -7,6 +7,7 @@ package com.mozgobolt.feature.deviceInstallation.di
 import com.mozgobolt.core.database.TransactionalRunner
 import com.mozgobolt.core.domain.push.PushNotificationSender
 import com.mozgobolt.core.modules.AppConfig
+import com.mozgobolt.core.modules.appEnvironment
 import com.mozgobolt.feature.deviceInstallation.data.repository.DeviceInstallationRepositoryI
 import com.mozgobolt.feature.deviceInstallation.domain.DeviceInstallationRepository
 import com.mozgobolt.feature.deviceInstallation.domain.DeviceInstallationService
@@ -16,10 +17,8 @@ import io.ktor.server.plugins.di.dependencies
 import io.ktor.server.plugins.di.provide
 import io.ktor.server.plugins.di.resolve
 
-private const val PRODUCTION_ENVIRONMENT = "production"
-
 fun Application.configureDeviceInstallationDependencyInjection() {
-    val runtimeEnvironment = environment.config.propertyOrNull("ktor.environment")?.getString() ?: "local"
+    val appEnv = appEnvironment()
     dependencies {
         provide<DeviceInstallationRepository> {
             val security = resolve<AppConfig>().security
@@ -30,7 +29,7 @@ fun Application.configureDeviceInstallationDependencyInjection() {
                         configured
                     }
 
-                    runtimeEnvironment == PRODUCTION_ENVIRONMENT -> {
+                    appEnv.isProductionHardened -> {
                         error("TOKEN_HMAC_KEY must be configured in production")
                     }
 

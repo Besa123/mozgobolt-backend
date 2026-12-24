@@ -4,6 +4,7 @@
 
 package com.mozgobolt.core.modules.plugin
 
+import com.mozgobolt.core.modules.appEnvironment
 import io.ktor.http.ContentType
 import io.ktor.server.application.Application
 import io.ktor.server.http.content.staticResources
@@ -38,8 +39,7 @@ private const val SWAGGER_UI_CSP =
  * never registers these routes.
  */
 fun Application.configureSwagger() {
-    val env = environment.config.propertyOrNull("ktor.environment")?.getString() ?: "local"
-    if (env == "production") return
+    if (appEnvironment().isProductionHardened) return
 
     val classLoader = environment.classLoader
 

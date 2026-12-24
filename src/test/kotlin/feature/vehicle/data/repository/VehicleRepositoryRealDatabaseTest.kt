@@ -271,6 +271,27 @@ class VehicleRepositoryRealDatabaseTest {
             assertEquals(null, pictureRemoved?.pictureUrl)
             assertEquals(null, pictureRemoved?.pictureStorageKey)
             assertEquals(4L, pictureRemoved?.version)
+
+            val stalePictureUpdate =
+                tx.transactional {
+                    repository.updatePictureUrl(
+                        vehicleId = vehicleId,
+                        pictureUrl = "/api/v1/vehicles/$vehicleId/picture",
+                        pictureStorageKey = storageKey,
+                        expectedVersion = 3L,
+                    )
+                }
+            assertEquals(null, stalePictureUpdate)
+            val matchingPictureUpdate =
+                tx.transactional {
+                    repository.updatePictureUrl(
+                        vehicleId = vehicleId,
+                        pictureUrl = "/api/v1/vehicles/$vehicleId/picture",
+                        pictureStorageKey = storageKey,
+                        expectedVersion = 4L,
+                    )
+                }
+            assertEquals(5L, matchingPictureUpdate?.version)
             assertEquals(
                 null,
                 tx.transactional { repository.findByCompanyAndPlate(companyId + 1, "UPDATED-PLATE") },

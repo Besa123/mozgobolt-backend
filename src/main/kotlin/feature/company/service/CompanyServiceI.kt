@@ -12,7 +12,7 @@ import com.mozgobolt.core.domain.audit.SecurityAuditEntry
 import com.mozgobolt.core.domain.audit.SecurityAuditEventType
 import com.mozgobolt.core.domain.audit.SecurityAuditLog
 import com.mozgobolt.core.domain.audit.SecurityAuditOutcome
-import com.mozgobolt.core.domain.media.ImageStorage
+import com.mozgobolt.core.domain.media.MediaDeletionOutboxRepository
 import com.mozgobolt.core.domain.pagination.JoinedAtIdKeysetCursor
 import com.mozgobolt.core.domain.pagination.PageResult
 import com.mozgobolt.core.domain.security.SecureTokenGenerator
@@ -48,8 +48,8 @@ class CompanyServiceI(
     private val vehicleAssignmentService: VehicleAssignmentService,
     private val syncService: SyncService,
     private val tx: TransactionalRunner,
+    private val mediaDeletionOutboxRepository: MediaDeletionOutboxRepository,
     private val auditLog: SecurityAuditLog? = null,
-    private val imageStorage: ImageStorage? = null,
     private val idempotencyEraser: (suspend (userId: Long) -> Unit)? = null,
 ) : CompanyService {
     private val membershipOperations =
@@ -217,79 +217,84 @@ class CompanyServiceI(
         }
     }
 
-    @Suppress("ReturnCount")
     override suspend fun deleteCompany(
         adminUserId: Long,
         companyId: Long,
     ): AppResult<Unit, CompanyError> {
         val outcome =
             tx.transactional {
-                setTenantCompanyIdInCurrentTransaction(companyId)
-                requireAdmin(adminUserId, companyId)?.let {
-                    return@transactional CompanyDeleteOutcome(result = it)
-                }
-                if (companyRepository.findByIdForDelete(companyId) == null) {
-                    return@transactional CompanyDeleteOutcome(
-                        result = AppResult.Error(CompanyError.COMPANY_NOT_FOUND),
-                    )
-                }
-                requireAdmin(adminUserId, companyId)?.let {
-                    return@transactional CompanyDeleteOutcome(result = it)
-                }
-
-                val favoriteUserIds = companyFavoriteRepository.findUserIdsFavoritingCompany(companyId).toSet()
-                val memberUserIds = membershipRepository.findUserIdsForCompany(companyId).toSet()
-                val vehicleIds = vehicleRepository.findAllIdsByCompany(companyId)
-                val pictureStorageKeys = vehicleRepository.findAllPictureStorageKeysByCompany(companyId)
-                val companyAssignments = vehicleAssignmentService.findAllForCompany(companyId)
-
-                // End active sessions before the vehicle/assignment cascade removes the rows needed
-                // to identify their live-map entries. The actual hub notification waits until commit.
-                val endedAssignments = vehicleAssignmentService.endAllActiveAssignmentsForCompany(companyId)
-
-                // Flyway V1 cascades company memberships, vehicles, assignments, locations, favorites,
-                // and pings. Every vehicle and assignment row is synced independently, including
-                // archived vehicles and ended shifts owned by vendors who have left this company.
-                check(companyRepository.delete(companyId)) {
-                    "Company disappeared after its row was locked"
-                }
-                memberUserIds.forEach { memberId -> idempotencyEraser?.invoke(memberId) }
-                val assignmentsByVendor = companyAssignments.groupBy { it.vendorUserId }
-                val affectedUserIds =
-                    (assignmentsByVendor.keys + favoriteUserIds + memberUserIds).sorted()
-
-                val syncChanges =
-                    buildCompanyDeletionSyncChanges(
-                        CompanyDeletionSnapshot(
-                            companyId = companyId,
-                            affectedUserIds = affectedUserIds,
-                            assignmentsByVendor = assignmentsByVendor,
-                            favoriteUserIds = favoriteUserIds,
-                            memberUserIds = memberUserIds,
-                            vehicleIds = vehicleIds,
-                        ),
-                    )
-                syncService.recordChanges(syncChanges)
-                appendAdminActionAudit(
-                    adminUserId = adminUserId,
-                    companyId = companyId,
-                    reasonCode = "COMPANY_DELETED",
-                )
-
-                CompanyDeleteOutcome(
-                    result = AppResult.Success(Unit),
-                    endedAssignments = endedAssignments,
-                    pictureStorageKeys = pictureStorageKeys,
-                )
+                deleteCompanyInTransaction(adminUserId = adminUserId, companyId = companyId)
             }
 
         if (outcome.result is AppResult.Success) {
             vehicleAssignmentService.notifyEndedAssignments(outcome.endedAssignments)
-            if (outcome.pictureStorageKeys.isNotEmpty()) {
-                imageStorage?.deleteBestEffort(outcome.pictureStorageKeys)
-            }
         }
         return outcome.result
+    }
+
+    @Suppress("ReturnCount")
+    private suspend fun deleteCompanyInTransaction(
+        adminUserId: Long,
+        companyId: Long,
+    ): CompanyDeleteOutcome {
+        setTenantCompanyIdInCurrentTransaction(companyId)
+        requireAdmin(adminUserId, companyId)?.let {
+            return CompanyDeleteOutcome(result = it)
+        }
+        if (companyRepository.findByIdForDelete(companyId) == null) {
+            return CompanyDeleteOutcome(result = AppResult.Error(CompanyError.COMPANY_NOT_FOUND))
+        }
+        requireAdmin(adminUserId, companyId)?.let {
+            return CompanyDeleteOutcome(result = it)
+        }
+
+        val favoriteUserIds = companyFavoriteRepository.findUserIdsFavoritingCompany(companyId).toSet()
+        val memberUserIds = membershipRepository.findUserIdsForCompany(companyId).toSet()
+        val vehicleIds = vehicleRepository.findAllIdsByCompany(companyId)
+        val pictureStorageKeys = vehicleRepository.findAllPictureStorageKeysByCompany(companyId)
+        val companyAssignments = vehicleAssignmentService.findAllForCompany(companyId)
+
+        // End active sessions before the vehicle/assignment cascade removes the rows needed
+        // to identify their live-map entries. The actual hub notification waits until commit.
+        val endedAssignments = vehicleAssignmentService.endAllActiveAssignmentsForCompany(companyId)
+
+        // Flyway V1 cascades company memberships, vehicles, assignments, locations, favorites,
+        // and pings. Every vehicle and assignment row is synced independently, including
+        // archived vehicles and ended shifts owned by vendors who have left this company.
+        check(companyRepository.delete(companyId)) {
+            "Company disappeared after its row was locked"
+        }
+        memberUserIds.forEach { memberId -> idempotencyEraser?.invoke(memberId) }
+        val assignmentsByVendor = companyAssignments.groupBy { it.vendorUserId }
+        val affectedUserIds =
+            (assignmentsByVendor.keys + favoriteUserIds + memberUserIds).sorted()
+
+        val syncChanges =
+            buildCompanyDeletionSyncChanges(
+                CompanyDeletionSnapshot(
+                    companyId = companyId,
+                    affectedUserIds = affectedUserIds,
+                    assignmentsByVendor = assignmentsByVendor,
+                    favoriteUserIds = favoriteUserIds,
+                    memberUserIds = memberUserIds,
+                    vehicleIds = vehicleIds,
+                ),
+            )
+        syncService.recordChanges(syncChanges)
+        if (pictureStorageKeys.isNotEmpty()) {
+            mediaDeletionOutboxRepository.enqueue(pictureStorageKeys)
+        }
+        appendAdminActionAudit(
+            adminUserId = adminUserId,
+            companyId = companyId,
+            reasonCode = "COMPANY_DELETED",
+        )
+
+        return CompanyDeleteOutcome(
+            result = AppResult.Success(Unit),
+            endedAssignments = endedAssignments,
+            pictureStorageKeys = pictureStorageKeys,
+        )
     }
 
     @Suppress("ReturnCount")

@@ -9,6 +9,7 @@ import com.mozgobolt.core.domain.validation.ValidatedRequest
 import com.mozgobolt.core.domain.validation.ValidationCodes
 import com.mozgobolt.core.domain.validation.ValidationIssue
 import com.mozgobolt.core.routing.patch.PatchFieldSerializer
+import com.mozgobolt.feature.vehicle.domain.model.PictureUrl
 import com.mozgobolt.feature.vehicle.domain.model.VehicleUpdate
 import kotlinx.serialization.Serializable
 
@@ -40,7 +41,7 @@ data class UpdateVehicleRequestDto(
                 }
             }
             if (pictureUrl is PatchField.Value) {
-                addAll(validatePictureUrlIssues(pictureUrl.value))
+                addAll(PictureUrl.validateSyntaxIssues(pictureUrl = pictureUrl.value, allowSelfRoute = true))
             }
         }
 }

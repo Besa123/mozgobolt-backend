@@ -35,7 +35,7 @@ fun main(args: Array<String>) {
 internal fun loadMigrationDatabaseConfig(
     readSetting: (String) -> String = { key -> System.getenv(key) ?: System.getProperty(key).orEmpty() },
 ): AppConfig.Database {
-    val environment = readSetting("ENVIRONMENT").trim().ifBlank { "local" }
+    val environment = readSetting("ENVIRONMENT").trim()
     val dbConfig =
         AppConfig.Database(
             url = readSetting("DB_URL").trim(),

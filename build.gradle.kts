@@ -121,6 +121,7 @@ exposed {
             listOf(
                 "com.mozgobolt.core.data.audit.database",
                 "com.mozgobolt.core.data.idempotency.database",
+                "com.mozgobolt.core.data.media.database",
                 "com.mozgobolt.feature.company.data.database",
                 "com.mozgobolt.feature.companyFavorite.data.database",
                 "com.mozgobolt.feature.deviceInstallation.data.database",

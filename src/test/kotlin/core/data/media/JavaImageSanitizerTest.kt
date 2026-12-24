@@ -332,6 +332,80 @@ class JavaImageSanitizerTest {
     }
 
     @Test
+    fun `a single-axis dimension bomb within pixel budget is rejected before decoding`() {
+        runBlocking {
+            val sanitizer = JavaImageSanitizer(config(maxImagePixelCount = 16_000_000L))
+
+            val result = withTempFile(pngHeaderOnly(width = 1, height = 20_000)) { file -> sanitizer.sanitize(file) }
+
+            assertEquals(AppResult.Error(ImageSanitizationError.DIMENSIONS_TOO_LARGE), result)
+        }
+    }
+
+    @Test
+    fun `an opaque grayscale image normalizes cleanly to sRGB JPEG`() {
+        runBlocking {
+            val sanitizer = JavaImageSanitizer(config())
+            val grayBytes = encodedImage("png", 40, 30, type = BufferedImage.TYPE_BYTE_GRAY)
+
+            val result = withTempFile(grayBytes) { file -> sanitizer.sanitize(file) }
+
+            val sanitized = (result as? AppResult.Success)?.data ?: fail("expected success but got $result")
+            assertEquals("image/jpeg", sanitized.contentType)
+            val decoded = ImageIO.read(ByteArrayInputStream(sanitized.bytes))
+            assertEquals(40, decoded.width)
+            assertEquals(30, decoded.height)
+        }
+    }
+
+    @Test
+    fun `corrupt PNG with valid IHDR dimensions returns CORRUPT without throwing`() {
+        runBlocking {
+            val sanitizer = JavaImageSanitizer(config())
+
+            val result = withTempFile(pngHeaderOnly(width = 100, height = 100)) { file -> sanitizer.sanitize(file) }
+
+            assertEquals(AppResult.Error(ImageSanitizationError.CORRUPT), result)
+        }
+    }
+
+    @Test
+    fun `PNG text metadata is stripped from sanitized JPEG output`() {
+        runBlocking {
+            val sanitizer = JavaImageSanitizer(config())
+            val pngBytes = encodedImage("png", 32, 32)
+            val marker = "SENSITIVE_EXIF_COMMENT_PAYLOAD".toByteArray(StandardCharsets.US_ASCII)
+            val pngWithText = injectPngTextChunk(pngBytes, "Comment", marker)
+
+            val result = withTempFile(pngWithText) { file -> sanitizer.sanitize(file) }
+
+            val sanitized = (result as? AppResult.Success)?.data ?: fail("expected success but got $result")
+            val outputText = sanitized.bytes.toString(StandardCharsets.ISO_8859_1)
+            assertTrue(!outputText.contains("SENSITIVE_EXIF_COMMENT_PAYLOAD"))
+        }
+    }
+
+    private fun injectPngTextChunk(
+        pngBytes: ByteArray,
+        keyword: String,
+        valueBytes: ByteArray,
+    ): ByteArray {
+        val iendOffset = pngBytes.size - 12
+        val payload = keyword.toByteArray(StandardCharsets.US_ASCII) + byteArrayOf(0) + valueBytes
+        val typeAndPayload = "tEXt".toByteArray(StandardCharsets.US_ASCII) + payload
+        val crc = CRC32().apply { update(typeAndPayload) }.value.toInt()
+        return ByteBuffer
+            .allocate(pngBytes.size + 12 + payload.size)
+            .apply {
+                put(pngBytes, 0, iendOffset)
+                putInt(payload.size)
+                put(typeAndPayload)
+                putInt(crc)
+                put(pngBytes, iendOffset, 12)
+            }.array()
+    }
+
+    @Test
     fun `measures full resolution image sanitization at bounded concurrency`() {
         runBlocking {
             val input = encodedImage("jpg", 4096, 3072)

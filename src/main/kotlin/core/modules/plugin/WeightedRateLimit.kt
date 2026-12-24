@@ -34,7 +34,7 @@ private const val MILLIS_PER_SECOND = 1000.0
 private const val MILLIS_PER_SECOND_LONG = 1000L
 private const val LOCAL_GCRA_MAX_ENTRIES = 10_000
 private const val EVICTION_BATCH_DIVISOR = 10
-private val LOCAL_WEIGHTED_LIMITER_ATTRIBUTE = AttributeKey<InMemoryGcraLimiter>("local-weighted-gcra-limiter")
+internal val LOCAL_WEIGHTED_LIMITER_ATTRIBUTE = AttributeKey<InMemoryGcraLimiter>("local-weighted-gcra-limiter")
 
 /** Policy descriptor for atomic cost/byte-weighted GCRA rate-limit buckets. */
 data class WeightedRateLimitPolicy(

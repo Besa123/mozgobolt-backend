@@ -4,9 +4,11 @@
 
 package com.mozgobolt.feature.vehicle.service
 
+import com.mozgobolt.core.data.media.FakeMediaDeletionOutboxRepository
 import com.mozgobolt.core.domain.AppResult
 import com.mozgobolt.core.domain.media.ImageSanitizer
 import com.mozgobolt.core.domain.media.ImageStorage
+import com.mozgobolt.core.domain.media.MediaDeletionOutboxRepository
 import com.mozgobolt.core.domain.media.SanitizedImage
 import com.mozgobolt.core.domain.pagination.IdKeysetCursor
 import com.mozgobolt.core.domain.pagination.JoinedAtIdKeysetCursor
@@ -121,8 +123,10 @@ internal class FakeVehicleRepository : VehicleRepository {
         vehicleId: Long,
         pictureUrl: String?,
         pictureStorageKey: String?,
+        expectedVersion: Long?,
     ): Vehicle? {
         val existing = vehiclesById[vehicleId] ?: return null
+        if (expectedVersion != null && existing.version != expectedVersion) return null
         val updated =
             existing.copy(
                 pictureUrl = pictureUrl,
@@ -317,6 +321,8 @@ internal data class VehicleServiceFixture(
     val imageSanitizer: ImageSanitizer = FakeImageSanitizer(),
     val virusScanner: FakeVirusScanner = FakeVirusScanner(),
     val imageStorage: ImageStorage = FakeImageStorage(),
+    val mediaDeletionOutboxRepository: MediaDeletionOutboxRepository = FakeMediaDeletionOutboxRepository(),
+    val allowedPictureHosts: Set<String> = setOf("example.com"),
 ) {
     val service =
         VehicleServiceI(
@@ -329,6 +335,8 @@ internal data class VehicleServiceFixture(
             virusScanner = virusScanner,
             imageStorage = imageStorage,
             tx = NoopTransactionalRunner(),
+            mediaDeletionOutboxRepository = mediaDeletionOutboxRepository,
+            allowedPictureHosts = allowedPictureHosts,
         )
 }
 
@@ -370,7 +378,12 @@ internal class FakeImageStorage : ImageStorage {
 
     override suspend fun read(key: String): ByteArray? = stored[key]
 
-    override suspend fun deleteBestEffort(keys: List<String>) {
+    override suspend fun deleteKeys(keys: List<String>): Set<String> {
         keys.forEach(stored::remove)
+        return emptySet()
+    }
+
+    override suspend fun deleteBestEffort(keys: List<String>) {
+        deleteKeys(keys)
     }
 }

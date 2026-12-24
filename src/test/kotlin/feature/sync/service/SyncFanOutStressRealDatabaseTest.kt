@@ -4,6 +4,7 @@
 
 package com.mozgobolt.feature.sync.service
 
+import com.mozgobolt.core.data.media.MediaDeletionOutboxRepositoryI
 import com.mozgobolt.core.database.TransactionalRunner
 import com.mozgobolt.core.domain.AppResult
 import com.mozgobolt.core.domain.patch.PatchField
@@ -151,6 +152,7 @@ class SyncFanOutStressRealDatabaseTest {
                     vehicleAssignmentService = assignmentService,
                     syncService = syncService,
                     tx = tx,
+                    mediaDeletionOutboxRepository = MediaDeletionOutboxRepositoryI(),
                 )
             val vehicleService =
                 VehicleServiceI(
@@ -163,6 +165,7 @@ class SyncFanOutStressRealDatabaseTest {
                     virusScanner = FakeVirusScanner(),
                     imageStorage = FakeImageStorage(),
                     tx = tx,
+                    mediaDeletionOutboxRepository = MediaDeletionOutboxRepositoryI(),
                 )
 
             withTimeout(60.seconds) {

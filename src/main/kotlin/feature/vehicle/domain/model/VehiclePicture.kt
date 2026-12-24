@@ -21,3 +21,22 @@ data class VehiclePicture(
         return result
     }
 }
+
+/** Result of a conditional viewer picture fetch (`304 Not Modified` without reading bytes vs `200 OK`). */
+sealed interface VehiclePictureResult {
+    /** Current ETag version of the vehicle owning the picture. */
+    val version: Long
+
+    /** Returned when the client's `If-None-Match` already matches [version], avoiding a storage read. */
+    data class NotModified(
+        override val version: Long,
+    ) : VehiclePictureResult
+
+    /** Returned when picture bytes were read from storage. */
+    data class Content(
+        val picture: VehiclePicture,
+    ) : VehiclePictureResult {
+        override val version: Long
+            get() = picture.version
+    }
+}

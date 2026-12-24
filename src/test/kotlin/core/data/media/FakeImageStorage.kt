@@ -31,9 +31,14 @@ class FakeImageStorage : ImageStorage {
         return stored[key]
     }
 
-    override suspend fun deleteBestEffort(keys: List<String>) {
+    override suspend fun deleteKeys(keys: List<String>): Set<String> {
         deletedKeys += keys
         keys.forEach { stored.remove(it) }
+        return emptySet()
+    }
+
+    override suspend fun deleteBestEffort(keys: List<String>) {
+        deleteKeys(keys)
     }
 
     class SimulatedStorageFailure : RuntimeException("storage backend unreachable")

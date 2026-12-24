@@ -884,6 +884,7 @@ private class FakeVehicleRepository(
         vehicleId: Long,
         pictureUrl: String?,
         pictureStorageKey: String?,
+        expectedVersion: Long?,
     ) = error("not exercised by this test")
 }
 

@@ -1,0 +1,122 @@
+/*
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+package com.mozgobolt.core.data.media
+
+import com.mozgobolt.core.domain.media.ClaimedMediaDeletionBatch
+import com.mozgobolt.core.domain.media.MediaDeletionFailure
+import com.mozgobolt.core.domain.media.MediaDeletionOutboxItem
+import com.mozgobolt.core.domain.media.MediaDeletionOutboxRepository
+import java.time.Duration
+import java.time.Instant
+import java.util.UUID
+
+internal class FakeMediaDeletionOutboxRepository(
+    private var currentTime: Instant = Instant.parse("2026-01-01T00:00:00Z"),
+) : MediaDeletionOutboxRepository {
+    data class Entry(
+        val id: Long,
+        val storageKey: String,
+        var attemptCount: Int = 0,
+        var nextAttemptAt: Instant,
+        var leaseUntil: Instant? = null,
+        var leaseToken: String? = null,
+        var failedAt: Instant? = null,
+        var lastFailureType: String? = null,
+    )
+
+    val entries = mutableMapOf<Long, Entry>()
+    val enqueuedKeys = mutableListOf<String>()
+    private var nextId = 1L
+
+    fun advanceByMillis(millis: Long) {
+        currentTime = currentTime.plusMillis(millis)
+    }
+
+    override suspend fun currentDatabaseTime(): Instant = currentTime
+
+    override suspend fun enqueue(storageKeys: List<String>) {
+        storageKeys
+            .map(String::trim)
+            .filter(String::isNotBlank)
+            .distinct()
+            .forEach { key ->
+                val id = nextId++
+                enqueuedKeys += key
+                entries[id] = Entry(id = id, storageKey = key, nextAttemptAt = currentTime)
+            }
+    }
+
+    override suspend fun claimBatch(
+        limit: Int,
+        now: Instant,
+        leaseDuration: Duration,
+    ): ClaimedMediaDeletionBatch {
+        val candidates =
+            entries.values
+                .asSequence()
+                .filter { entry ->
+                    entry.failedAt == null &&
+                        !entry.nextAttemptAt.isAfter(now) &&
+                        (entry.leaseUntil == null || !entry.leaseUntil!!.isAfter(now))
+                }.sortedWith(compareBy<Entry> { it.nextAttemptAt }.thenBy { it.id })
+                .take(limit)
+                .toList()
+        if (candidates.isEmpty()) return ClaimedMediaDeletionBatch(leaseToken = "", items = emptyList())
+
+        val token = UUID.randomUUID().toString()
+        val leaseUntil = now.plus(leaseDuration)
+        candidates.forEach { entry ->
+            entry.leaseToken = token
+            entry.leaseUntil = leaseUntil
+        }
+        return ClaimedMediaDeletionBatch(
+            leaseToken = token,
+            items =
+                candidates.map { entry ->
+                    MediaDeletionOutboxItem(
+                        id = entry.id,
+                        storageKey = entry.storageKey,
+                        attemptCount = entry.attemptCount,
+                    )
+                },
+        )
+    }
+
+    override suspend fun deleteByIds(
+        ids: List<Long>,
+        leaseToken: String,
+    ): Int {
+        if (leaseToken.isBlank()) return 0
+        return ids.count { id ->
+            val entry = entries[id]
+            if (entry != null && entry.leaseToken == leaseToken) {
+                entries.remove(id) != null
+            } else {
+                false
+            }
+        }
+    }
+
+    override suspend fun recordFailures(
+        failures: List<MediaDeletionFailure>,
+        leaseToken: String,
+        now: Instant,
+        maxAttempts: Int,
+    ) {
+        if (leaseToken.isBlank()) return
+        failures.forEach { failure ->
+            val entry = entries[failure.id] ?: return@forEach
+            if (entry.failedAt != null || entry.leaseToken != leaseToken) return@forEach
+            entry.attemptCount += 1
+            entry.nextAttemptAt = failure.nextAttemptAt
+            entry.leaseUntil = null
+            entry.leaseToken = null
+            entry.lastFailureType = failure.failureType.take(100)
+            if (entry.attemptCount >= maxAttempts) {
+                entry.failedAt = now
+            }
+        }
+    }
+}

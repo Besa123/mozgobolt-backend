@@ -4,17 +4,17 @@
 
 package com.mozgobolt.core.di
 
-private const val PRODUCTION_ENVIRONMENT = "production"
+import com.mozgobolt.core.modules.AppEnvironment
 
-/** Returns [configured] when set; production requires it, other environments use [fallback]. */
+/** Returns [configured] when set; production-hardened environments require it, others use [fallback]. */
 internal fun secretOrFallback(
     configured: String,
     envName: String,
-    runtimeEnvironment: String,
+    runtimeEnvironment: AppEnvironment,
     fallback: () -> String,
 ): String =
     configured.takeIf(String::isNotBlank)
-        ?: if (runtimeEnvironment == PRODUCTION_ENVIRONMENT) {
+        ?: if (runtimeEnvironment.isProductionHardened) {
             error("$envName must be configured in production")
         } else {
             fallback()

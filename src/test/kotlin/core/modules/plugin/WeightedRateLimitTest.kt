@@ -166,5 +166,10 @@ class WeightedRateLimitTest {
         assertFailsWith<IllegalArgumentException> {
             loadMigrationDatabaseConfig { key -> unpairedCreds[key].orEmpty() }
         }
+
+        val missingEnv = directOnly - "ENVIRONMENT"
+        assertFailsWith<IllegalArgumentException> {
+            loadMigrationDatabaseConfig { key -> missingEnv[key].orEmpty() }
+        }
     }
 }

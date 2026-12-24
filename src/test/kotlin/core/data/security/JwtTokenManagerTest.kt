@@ -748,7 +748,12 @@ class JwtTokenManagerTest {
                 audience = TEST_AUDIENCE,
             )
         val tokenHashKey = UUID.randomUUID().toString()
-        val rotatedFromConfig = JwtTokenManager.fromConfig(config, tokenHashKey = tokenHashKey)
+        val rotatedFromConfig =
+            JwtTokenManager.fromConfig(
+                jwt = config,
+                tokenHashKey = tokenHashKey,
+                runtimeEnvironment = "local",
+            )
         val v2Access = rotatedFromConfig.generateAccessToken(10L, "VENDOR", "fam-10", now)
 
         assertEquals(
@@ -776,6 +781,7 @@ class JwtTokenManagerTest {
                         audience = TEST_AUDIENCE,
                     ),
                 tokenHashKey = tokenHashKey,
+                runtimeEnvironment = "local",
             )
         val localToken = fallback.generateAccessToken(11L, "BUYER", "fam-11", now)
         assertEquals("local-v1", JWT.decode(localToken).keyId)
@@ -796,16 +802,20 @@ class JwtTokenManagerTest {
             newManager(keyId = "v1", keyPair = kp1, tokenHashKey = "   ")
         }
         assertFailsWith<IllegalArgumentException> {
-            JwtTokenManager.fromConfig(config.copy(keyId = "v2 "), tokenHashKey = tokenHashKey)
+            JwtTokenManager.fromConfig(
+                jwt = config.copy(keyId = "v2 "),
+                tokenHashKey = tokenHashKey,
+                runtimeEnvironment = "local",
+            )
         }
         assertFailsWith<IllegalArgumentException> {
             JwtTokenManager(secret = "   ", audience = TEST_AUDIENCE, issuer = TEST_ISSUER)
         }
         assertFailsWith<IllegalArgumentException> {
-            JwtTokenManager.fromConfig(config, tokenHashKey = "")
+            JwtTokenManager.fromConfig(jwt = config, tokenHashKey = "", runtimeEnvironment = "local")
         }
         assertFailsWith<IllegalArgumentException> {
-            JwtTokenManager.fromConfig(config, tokenHashKey = "   ")
+            JwtTokenManager.fromConfig(jwt = config, tokenHashKey = "   ", runtimeEnvironment = "local")
         }
         assertFailsWith<IllegalStateException> {
             JwtTokenManager.fromConfig(

@@ -4,6 +4,7 @@
 
 package com.mozgobolt.core.modules.plugin
 
+import com.mozgobolt.core.modules.appEnvironment
 import com.mozgobolt.core.observability.AuditRequestContext
 import com.mozgobolt.core.observability.AuditRequestContextElement
 import com.mozgobolt.core.observability.AuditSourceIpHasher
@@ -19,7 +20,6 @@ import java.security.SecureRandom
 import java.util.Base64
 
 private const val EPHEMERAL_KEY_BYTE_LENGTH = 32
-private const val PRODUCTION_ENVIRONMENT = "production"
 private val logger = KotlinLogging.logger {}
 private val AUDIT_REQUEST_CONTEXT_PHASE = PipelinePhase("AuditRequestContext")
 
@@ -40,7 +40,7 @@ private val EPHEMERAL_FALLBACK_KEY: String by lazy {
  * run, while keeping the coroutine context active across `tx.transactional` dispatcher hops.
  */
 fun Application.configureAuditRequestContext() {
-    val env = environment.config.propertyOrNull("ktor.environment")?.getString() ?: "local"
+    val appEnv = appEnvironment()
     val configuredKey =
         environment.config
             .propertyOrNull("app.security.auditIpHmacKey")
@@ -51,7 +51,7 @@ fun Application.configureAuditRequestContext() {
                 configuredKey
             }
 
-            env == PRODUCTION_ENVIRONMENT -> {
+            appEnv.isProductionHardened -> {
                 error("AUDIT_IP_HMAC_KEY must be configured in production")
             }
 

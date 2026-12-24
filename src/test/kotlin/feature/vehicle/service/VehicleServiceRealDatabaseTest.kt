@@ -4,6 +4,7 @@
 
 package com.mozgobolt.feature.vehicle.service
 
+import com.mozgobolt.core.data.media.MediaDeletionOutboxRepositoryI
 import com.mozgobolt.core.database.TransactionalRunner
 import com.mozgobolt.core.domain.AppResult
 import com.mozgobolt.core.domain.patch.PatchField
@@ -589,6 +590,7 @@ class VehicleServiceRealDatabaseTest {
         virusScanner = FakeVirusScanner(),
         imageStorage = FakeImageStorage(),
         tx = tx,
+        mediaDeletionOutboxRepository = MediaDeletionOutboxRepositoryI(),
     )
 
     private suspend fun createCompany(repository: CompanyRepository): Company =

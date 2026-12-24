@@ -121,11 +121,15 @@ fun Route.limitedFileUploadPost(
     limit: BodyLimit,
     timeout: RequestTimeout = RequestTimeout.UPLOAD,
     ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
+    preCheck: (suspend RoutingContext.() -> Boolean)? = null,
     body: suspend RoutingContext.(file: Path) -> Unit,
 ) {
     withRequestBodyLimit(path, HttpMethod.Post, limit) {
         if (exceedsLimit(limit)) return@withRequestBodyLimit
-        withTimeout(timeout.duration) { handleFileUpload(limit, ioDispatcher, body) }
+        withTimeout(timeout.duration) {
+            if (preCheck != null && !preCheck()) return@withTimeout
+            handleFileUpload(limit, ioDispatcher, body)
+        }
     }
 }
 
@@ -134,11 +138,15 @@ fun Route.limitedFileUploadPut(
     limit: BodyLimit,
     timeout: RequestTimeout = RequestTimeout.UPLOAD,
     ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
+    preCheck: (suspend RoutingContext.() -> Boolean)? = null,
     body: suspend RoutingContext.(file: Path) -> Unit,
 ) {
     withRequestBodyLimit(path, HttpMethod.Put, limit) {
         if (exceedsLimit(limit)) return@withRequestBodyLimit
-        withTimeout(timeout.duration) { handleFileUpload(limit, ioDispatcher, body) }
+        withTimeout(timeout.duration) {
+            if (preCheck != null && !preCheck()) return@withTimeout
+            handleFileUpload(limit, ioDispatcher, body)
+        }
     }
 }
 

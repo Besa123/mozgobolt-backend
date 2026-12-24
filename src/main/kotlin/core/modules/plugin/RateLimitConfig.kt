@@ -9,6 +9,7 @@ package com.mozgobolt.core.modules.plugin
 
 import com.mozgobolt.core.data.ratelimit.RedisRateLimitStore
 import com.mozgobolt.core.data.ratelimit.RedisSseConnectionLeaseStore
+import com.mozgobolt.core.modules.appEnvironment
 import com.mozgobolt.core.utility.functions.currentUserIdOrNull
 import io.ktor.http.HttpHeaders
 import io.ktor.server.application.Application
@@ -130,16 +131,24 @@ private fun Application.configureRedisRateLimitAndSseStores(): RedisRateLimitSto
             .propertyOrNull("app.jwt.audience")
             ?.getString()
             .orEmpty()
-    val env = environment.config.propertyOrNull("ktor.environment")?.getString() ?: "local"
+    val appEnv = appEnvironment()
     val configuredRateLimitKey =
         environment.config
             .propertyOrNull("app.security.rateLimitHmacKey")
             ?.run { getString().takeIf(String::isNotBlank) }
     val rateLimitKeySecret =
         when {
-            configuredRateLimitKey != null -> configuredRateLimitKey
-            env == "production" -> error("RATE_LIMIT_HMAC_KEY must be configured when Redis is enabled in production")
-            else -> "non-prod-rate-limit-v1:$issuer:$audience"
+            configuredRateLimitKey != null -> {
+                configuredRateLimitKey
+            }
+
+            appEnv.isProductionHardened -> {
+                error("RATE_LIMIT_HMAC_KEY must be configured when Redis is enabled in production")
+            }
+
+            else -> {
+                "non-prod-rate-limit-v1:$issuer:$audience"
+            }
         }
     val namespace = "$issuer:$audience"
     val rateLimitStore = RedisRateLimitStore(redisUrl, namespace, rateLimitKeySecret)

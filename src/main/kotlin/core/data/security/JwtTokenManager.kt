@@ -11,6 +11,7 @@ import com.mozgobolt.core.domain.security.AuthConstants
 import com.mozgobolt.core.domain.security.GeneratedRefreshToken
 import com.mozgobolt.core.domain.security.TokenManager
 import com.mozgobolt.core.modules.AppConfig
+import com.mozgobolt.core.modules.AppEnvironment
 import io.github.oshai.kotlinlogging.KotlinLogging
 import java.security.KeyPair
 import java.security.MessageDigest
@@ -256,11 +257,11 @@ class JwtTokenManager(
             tokenHashKey: String,
             previousTokenHashKeys: List<String> = emptyList(),
             clock: Clock = Clock.systemUTC(),
-            runtimeEnvironment: String = "local",
+            runtimeEnvironment: String,
         ): JwtTokenManager {
             require(tokenHashKey.isNotBlank()) { "TOKEN_HMAC_KEY must not be blank" }
             if (jwt.privateKey.isBlank()) {
-                check(runtimeEnvironment != "production") {
+                check(!AppEnvironment.from(runtimeEnvironment).isProductionHardened) {
                     "JWT_PRIVATE_KEY and JWT_PUBLIC_KEY must be configured in production"
                 }
                 require(jwt.secret.isNotBlank()) {

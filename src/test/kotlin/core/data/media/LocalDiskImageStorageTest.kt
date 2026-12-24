@@ -143,4 +143,54 @@ class LocalDiskImageStorageTest {
             assertTrue(entries.none { it.fileName.toString().startsWith("upload-") }, "leftover temp file: $entries")
         }
     }
+
+    @Test
+    fun `reading a symbolic link inside storage root is rejected`() {
+        runBlocking {
+            val rootDir = Files.createTempDirectory("local-disk-symlink-root")
+            val outsideDir = Files.createTempDirectory("local-disk-symlink-outside")
+            val outsideFile = outsideDir.resolve("secret.bin")
+            Files.write(outsideFile, byteArrayOf(42, 43))
+            val storage = LocalDiskImageStorage(rootDir.toString())
+            val linkPath = rootDir.resolve("linked-image")
+            Files.createSymbolicLink(linkPath, outsideFile)
+
+            assertFailsWith<IllegalStateException> {
+                storage.read("linked-image")
+            }
+        }
+    }
+
+    @Test
+    fun `deleteKeys removes valid keys and rejects unsafe keys consistently`() {
+        runBlocking {
+            val storage = newStorage()
+            val key = UUID.randomUUID().toString()
+            storage.store(key, byteArrayOf(7, 8))
+
+            val failed = storage.deleteKeys(listOf(key))
+
+            assertTrue(failed.isEmpty())
+            assertNull(storage.read(key))
+            assertFailsWith<IllegalArgumentException> { storage.deleteKeys(listOf("../escape")) }
+            assertFailsWith<IllegalArgumentException> { storage.deleteBestEffort(listOf("../escape")) }
+        }
+    }
+
+    @Test
+    fun `deleteKeys refuses to traverse a symlinked parent directory outside storage root`() {
+        runBlocking {
+            val rootDir = Files.createTempDirectory("local-disk-del-root")
+            val outsideDir = Files.createTempDirectory("local-disk-del-outside")
+            val outsideTarget = outsideDir.resolve("victim")
+            Files.write(outsideTarget, byteArrayOf(1, 2, 3))
+            val storage = LocalDiskImageStorage(rootDir.toString())
+            Files.createSymbolicLink(rootDir.resolve("vehicles"), outsideDir)
+
+            val failed = storage.deleteKeys(listOf("vehicles/victim"))
+
+            assertEquals(setOf("vehicles/victim"), failed)
+            assertTrue(Files.exists(outsideTarget), "outside file must not be deleted through symlinked parent")
+        }
+    }
 }

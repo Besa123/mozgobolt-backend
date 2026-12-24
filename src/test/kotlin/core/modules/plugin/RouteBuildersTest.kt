@@ -845,4 +845,45 @@ class RouteBuildersTest {
             output.write('\n'.code)
         }
     }
+
+    @Test
+    fun `limitedFileUploadPost runs preCheck before buffering multipart upload to temp directory`() =
+        testApplication {
+            application {
+                install(ContentNegotiation) { json() }
+                routing {
+                    limitedFileUploadPost(
+                        "/precheck-upload",
+                        BodyLimit.SMALL,
+                        preCheck = {
+                            call.respond(HttpStatusCode.Forbidden)
+                            false
+                        },
+                    ) { _ ->
+                        call.respond(HttpStatusCode.OK)
+                    }
+                }
+            }
+            val tempDir = Path.of(System.getProperty("java.io.tmpdir"))
+            val before =
+                Files.newDirectoryStream(tempDir, "mozgobolt-upload-*.tmp").use { it.toSet() }
+
+            val response =
+                client.submitFormWithBinaryData(
+                    url = "/precheck-upload",
+                    formData =
+                        formData {
+                            append(
+                                "file",
+                                byteArrayOf(1, 2, 3),
+                                Headers.build { append(HttpHeaders.ContentDisposition, "filename=test.jpg") },
+                            )
+                        },
+                )
+
+            assertEquals(HttpStatusCode.Forbidden, response.status)
+            val after =
+                Files.newDirectoryStream(tempDir, "mozgobolt-upload-*.tmp").use { it.toSet() }
+            assertEquals(emptySet(), after - before)
+        }
 }

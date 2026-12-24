@@ -4,6 +4,7 @@
 
 package com.mozgobolt.feature.company
 
+import com.mozgobolt.core.data.media.MediaDeletionOutboxRepositoryI
 import com.mozgobolt.core.database.TransactionalRunner
 import com.mozgobolt.core.withRealDatabase
 import com.mozgobolt.feature.company.data.repository.CompanyMembershipRepositoryI
@@ -49,6 +50,7 @@ fun withRealCompanyDatabase(block: suspend (CompanyTestHarness) -> Unit) {
                 vehicleAssignmentService = vehicleAssignmentService,
                 syncService = companyServiceSyncService,
                 tx = tx,
+                mediaDeletionOutboxRepository = MediaDeletionOutboxRepositoryI(),
             )
         block(CompanyTestHarness(service, membershipRepository, companyServiceSyncService, tx))
     }

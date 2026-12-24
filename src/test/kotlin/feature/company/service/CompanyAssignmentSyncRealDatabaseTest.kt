@@ -4,6 +4,7 @@
 
 package com.mozgobolt.feature.company.service
 
+import com.mozgobolt.core.data.media.MediaDeletionOutboxRepositoryI
 import com.mozgobolt.core.skipIfNoDocker
 import com.mozgobolt.feature.company.CompanyTestHarness
 import com.mozgobolt.feature.company.data.repository.CompanyRepositoryI
@@ -137,6 +138,7 @@ class CompanyAssignmentSyncRealDatabaseTest {
                     vehicleAssignmentService = assignmentService,
                     syncService = syncService,
                     tx = harness.tx,
+                    mediaDeletionOutboxRepository = MediaDeletionOutboxRepositoryI(),
                 )
             val company =
                 companyService.createCompany(creatorUserId = 1, name = "Vehicle Tombstone Company").fold(
@@ -349,6 +351,7 @@ class CompanyAssignmentSyncRealDatabaseTest {
                 vehicleAssignmentService = assignmentService,
                 syncService = syncService,
                 tx = harness.tx,
+                mediaDeletionOutboxRepository = MediaDeletionOutboxRepositoryI(),
             )
 
         return AssignmentRaceServices(syncService, assignmentService, companyService)

@@ -103,21 +103,24 @@ class CorsConfigTest {
         }
 
     @Test
-    fun `localhost dev origins are not allowed in production`() =
-        testApplication {
-            environment {
-                config =
-                    MapApplicationConfig(
-                        "app.cors.allowedHosts" to "",
-                        "ktor.environment" to "production",
-                    )
+    fun `localhost dev origins are not allowed in production, staging, or unknown environments`() {
+        listOf("production", "staging", "prodction").forEach { env ->
+            testApplication {
+                environment {
+                    config =
+                        MapApplicationConfig(
+                            "app.cors.allowedHosts" to "",
+                            "ktor.environment" to env,
+                        )
+                }
+                application { installCorsTestRoute() }
+
+                val response = client.get("/cors-test") { header(HttpHeaders.Origin, "http://localhost:3000") }
+
+                assertNull(response.headers[HttpHeaders.AccessControlAllowOrigin])
             }
-            application { installCorsTestRoute() }
-
-            val response = client.get("/cors-test") { header(HttpHeaders.Origin, "http://localhost:3000") }
-
-            assertNull(response.headers[HttpHeaders.AccessControlAllowOrigin])
         }
+    }
 
     @Test
     fun `a preflight requesting idempotency-key and device-id headers from an allowed origin is not rejected`() =

@@ -6,8 +6,8 @@
 
 package com.mozgobolt.core.data.media
 
-import com.mozgobolt.core.domain.media.IMAGE_STORAGE_KEY_MAX_LENGTH
 import com.mozgobolt.core.domain.media.ImageStorage
+import com.mozgobolt.core.domain.media.validateImageStorageKey
 import com.mozgobolt.core.utility.functions.runSuspendCatching
 import io.github.oshai.kotlinlogging.KotlinLogging
 import kotlinx.coroutines.CoroutineDispatcher
@@ -17,6 +17,7 @@ import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.withContext
 import java.nio.file.Files
+import java.nio.file.LinkOption
 import java.nio.file.NoSuchFileException
 import java.nio.file.Path
 import java.nio.file.StandardCopyOption
@@ -47,6 +48,7 @@ class LocalDiskImageStorage(
             val createdParent = Files.createDirectories(target.parent)
             runCatching { Files.setPosixFilePermissions(createdParent, OWNER_ONLY_DIR_PERMISSIONS) }
             check(createdParent.toRealPath().startsWith(root)) { "Resolved storage parent escaped the storage root" }
+            check(!Files.isSymbolicLink(target)) { "Refusing to overwrite symbolic link in image storage" }
             val tempFile = Files.createTempFile(root, "upload-", ".tmp")
             try {
                 runCatching { Files.setPosixFilePermissions(tempFile, OWNER_ONLY_FILE_PERMISSIONS) }
@@ -62,7 +64,12 @@ class LocalDiskImageStorage(
         val target = resolveWithinRoot(key)
         return withContext(ioDispatcher) {
             try {
-                Files.readAllBytes(target)
+                val realTarget = target.toRealPath(LinkOption.NOFOLLOW_LINKS)
+                check(realTarget.startsWith(root)) { "Resolved storage path escaped the storage root" }
+                check(Files.isRegularFile(realTarget, LinkOption.NOFOLLOW_LINKS)) {
+                    "Refusing to read non-regular file in image storage"
+                }
+                Files.newInputStream(realTarget, LinkOption.NOFOLLOW_LINKS).use { it.readAllBytes() }
             } catch (e: NoSuchFileException) {
                 logger.debug(e) { "No image for key=$key — treating as absent" }
                 null
@@ -73,41 +80,55 @@ class LocalDiskImageStorage(
     // Each key's delete is fully independent (its own file, its own try/catch, its own log line
     // on failure) — no shared state or ordering between them, so they run concurrently rather
     // than paying for N sequential IO round-trips.
-    override suspend fun deleteBestEffort(keys: List<String>) {
-        coroutineScope {
-            keys.map { key -> async { deleteOne(key) } }.awaitAll()
+    override suspend fun deleteKeys(keys: List<String>): Set<String> {
+        keys.forEach(::validateImageStorageKey)
+        if (keys.isEmpty()) return emptySet()
+
+        return coroutineScope {
+            keys
+                .map { key -> async { deleteOneOrNullFailedKey(key) } }
+                .awaitAll()
+                .filterNotNullTo(HashSet())
         }
     }
 
-    private suspend fun deleteOne(key: String) {
+    override suspend fun deleteBestEffort(keys: List<String>) {
+        keys.forEach(::validateImageStorageKey)
+        if (keys.isEmpty()) return
+        runSuspendCatching {
+            deleteKeys(keys)
+        }.onError { error ->
+            logger.warn(error) { "Local disk image-object cleanup failed; requested objects may remain" }
+        }
+    }
+
+    private suspend fun deleteOneOrNullFailedKey(key: String): String? =
         runSuspendCatching {
             withContext(ioDispatcher) {
-                Files.deleteIfExists(resolveWithinRoot(key))
+                val target = resolveWithinRoot(key)
+                val parent = target.parent
+                if (parent != null && Files.exists(parent, LinkOption.NOFOLLOW_LINKS)) {
+                    check(parent.toRealPath().startsWith(root)) {
+                        "Resolved storage parent escaped the storage root"
+                    }
+                }
+                check(!Files.isSymbolicLink(target)) {
+                    "Refusing to delete symbolic link in image storage"
+                }
+                Files.deleteIfExists(target)
             }
-        }.onError { error ->
-            logger.warn(error) { "Failed to remove orphaned image file for key=$key — leaving it in place" }
-        }
-    }
+        }.fold(
+            onSuccess = { null },
+            onError = { error ->
+                logger.warn(error) { "Failed to remove orphaned image file for key=$key — leaving it in place" }
+                key
+            },
+        )
 
     private fun resolveWithinRoot(key: String): Path {
-        require(key.length <= IMAGE_STORAGE_KEY_MAX_LENGTH && key.isSafeStorageKey()) {
-            "Refusing to resolve an unsafe storage key"
-        }
+        validateImageStorageKey(key)
         val resolved = root.resolve(key).normalize()
         check(resolved.startsWith(root)) { "Resolved storage path escaped the storage root" }
         return resolved
     }
-
-    private fun String.isSafeStorageKey(): Boolean =
-        isNotEmpty() &&
-            split('/').all { segment ->
-                segment.isNotEmpty() && segment.all(Char::isSafeStorageKeyCharacter)
-            }
 }
-
-private fun Char.isSafeStorageKeyCharacter(): Boolean =
-    this in 'a'..'z' ||
-        this in 'A'..'Z' ||
-        this in '0'..'9' ||
-        this == '_' ||
-        this == '-'

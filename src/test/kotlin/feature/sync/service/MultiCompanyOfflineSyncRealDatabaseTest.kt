@@ -4,6 +4,7 @@
 
 package com.mozgobolt.feature.sync.service
 
+import com.mozgobolt.core.data.media.MediaDeletionOutboxRepositoryI
 import com.mozgobolt.core.database.TransactionalRunner
 import com.mozgobolt.core.domain.patch.PatchField
 import com.mozgobolt.core.domain.security.SecureTokenGenerator
@@ -364,6 +365,7 @@ class MultiCompanyOfflineSyncRealDatabaseTest {
                 vehicleAssignmentService = assignmentService,
                 syncService = syncService,
                 tx = tx,
+                mediaDeletionOutboxRepository = MediaDeletionOutboxRepositoryI(),
             )
         val vehicleService =
             VehicleServiceI(
@@ -376,6 +378,7 @@ class MultiCompanyOfflineSyncRealDatabaseTest {
                 virusScanner = FakeVirusScanner(),
                 imageStorage = FakeImageStorage(),
                 tx = tx,
+                mediaDeletionOutboxRepository = MediaDeletionOutboxRepositoryI(),
             )
 
         return Scenario(tx, fleets, outsiderUserId, syncService, companyService, vehicleService, outboxRepository)

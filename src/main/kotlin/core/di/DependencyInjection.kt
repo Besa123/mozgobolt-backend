@@ -5,9 +5,6 @@
 package com.mozgobolt.core.di
 
 import com.auth0.jwt.JWTVerifier
-import com.google.auth.oauth2.GoogleCredentials
-import com.google.firebase.FirebaseApp
-import com.google.firebase.FirebaseOptions
 import com.mozgobolt.core.data.email.LoggingEmailService
 import com.mozgobolt.core.data.email.ResendEmailService
 import com.mozgobolt.core.data.email.ResilientEmailService
@@ -15,19 +12,13 @@ import com.mozgobolt.core.data.idempotency.ExposedIdempotencyStore
 import com.mozgobolt.core.data.idempotency.IdempotencyRetentionPurger
 import com.mozgobolt.core.data.idempotency.IdempotencyStore
 import com.mozgobolt.core.data.media.JavaImageSanitizer
-import com.mozgobolt.core.data.media.LocalDiskImageStorage
-import com.mozgobolt.core.data.media.S3ImageStorage
+import com.mozgobolt.core.data.media.MediaDeletionOutboxRepositoryI
+import com.mozgobolt.core.data.media.MediaDeletionOutboxWorker
 import com.mozgobolt.core.data.messaging.NoOpMessageRelay
 import com.mozgobolt.core.data.messaging.RedisMessageRelay
-import com.mozgobolt.core.data.push.FcmPushNotificationSender
-import com.mozgobolt.core.data.push.FirebaseFcmMessageSender
-import com.mozgobolt.core.data.push.LoggingPushNotificationSender
-import com.mozgobolt.core.data.push.ResilientPushNotificationSender
 import com.mozgobolt.core.data.security.AesGcmPaginationCursorCodec
-import com.mozgobolt.core.data.security.ClamAvVirusScanner
 import com.mozgobolt.core.data.security.HibpPasswordBreachCheckerI
 import com.mozgobolt.core.data.security.JwtTokenManager
-import com.mozgobolt.core.data.security.NoOpVirusScanner
 import com.mozgobolt.core.data.security.PasswordServiceImpl
 import com.mozgobolt.core.data.validator.StandardEmailValidator
 import com.mozgobolt.core.data.validator.StandardPasswordValidator
@@ -41,17 +32,18 @@ import com.mozgobolt.core.domain.AppResult
 import com.mozgobolt.core.domain.email.EmailService
 import com.mozgobolt.core.domain.media.ImageSanitizer
 import com.mozgobolt.core.domain.media.ImageStorage
+import com.mozgobolt.core.domain.media.MediaDeletionOutboxRepository
 import com.mozgobolt.core.domain.messaging.MessageRelay
 import com.mozgobolt.core.domain.pagination.PaginationCursorCodec
-import com.mozgobolt.core.domain.push.PushNotificationSender
 import com.mozgobolt.core.domain.security.PasswordBreachChecker
 import com.mozgobolt.core.domain.security.PasswordService
 import com.mozgobolt.core.domain.security.TokenManager
-import com.mozgobolt.core.domain.security.VirusScanner
 import com.mozgobolt.core.domain.validation.EmailValidator
 import com.mozgobolt.core.domain.validation.PasswordValidator
 import com.mozgobolt.core.modules.AppConfig
+import com.mozgobolt.core.modules.AppEnvironment
 import com.mozgobolt.core.modules.RuntimeExecutionDispatchers
+import com.mozgobolt.core.modules.appEnvironment
 import com.mozgobolt.core.modules.createDispatchers
 import com.mozgobolt.core.modules.metrics.PrometheusMetrics
 import com.mozgobolt.core.modules.parsedTokenHmacPreviousKeys
@@ -91,11 +83,7 @@ import java.util.concurrent.atomic.AtomicReference
 import javax.sql.DataSource
 import kotlin.time.Duration.Companion.seconds
 
-private const val PRODUCTION_ENVIRONMENT = "production"
 private const val MILLIS_PER_SECOND = 1_000
-private const val FIREBASE_CONNECT_TIMEOUT_MS = 1_000
-private const val FIREBASE_READ_TIMEOUT_MS = 3_000
-private const val FIREBASE_WRITE_TIMEOUT_MS = 3_000
 private val BACKGROUND_SHUTDOWN_TIMEOUT = 4.seconds
 private val logger = KotlinLogging.logger {}
 internal val MESSAGE_RELAY_ATTRIBUTE = AttributeKey<MessageRelay>("message-relay")
@@ -106,8 +94,10 @@ internal data class MaintenanceDataSource(
 
 fun Application.configureDependencyInjection() {
     val appConfig: AppConfig = property("app")
-    val runtimeEnvironment = environment.config.propertyOrNull("ktor.environment")?.getString() ?: "local"
-    appConfig.validateForEnvironment(runtimeEnvironment)
+    val appEnv = appEnvironment()
+    val environmentProperty = environment.config.propertyOrNull("ktor.environment")
+    val rawEnvironment = environmentProperty?.getString().orEmpty()
+    appConfig.validateForEnvironment(rawEnvironment)
     val runtimeDispatchers = appConfig.runtimeCapacity.createDispatchers()
     val backgroundScope = ApplicationBackgroundScope()
     val prometheusMetrics = PrometheusMetrics(appConfig.metrics.enabled)
@@ -118,14 +108,14 @@ fun Application.configureDependencyInjection() {
     // Register before Ktor DI so workers stop and history flushes before DI closes owned resources.
     configureApplicationShutdown(backgroundScope, createdDatabase, createdMaintenanceDataSource)
 
-    configureExternalServiceDependencyInjection(appConfig, runtimeEnvironment, resiliencePolicies)
+    configureExternalServiceDependencyInjection(appConfig, appEnv, resiliencePolicies)
     configureDatabaseDependencies(
         appConfig = appConfig,
         databaseDispatcher = runtimeDispatchers.database,
         createdDatabase = createdDatabase,
         createdMaintenanceDataSource = createdMaintenanceDataSource,
     )
-    configureSecurityDependencies(appConfig, runtimeEnvironment, runtimeDispatchers)
+    configureSecurityDependencies(appConfig, appEnv, rawEnvironment, runtimeDispatchers)
     configureSecurityAuditDependencyInjection(appConfig)
     configureCorePlatformDependencies(
         appConfig = appConfig,
@@ -173,6 +163,15 @@ private fun Application.configureCorePlatformDependencies(
             )
         }
         provide<ImageSanitizer> { JavaImageSanitizer(appConfig.media, runtimeDispatchers.imageProcessing) }
+        provide<MediaDeletionOutboxRepository> { MediaDeletionOutboxRepositoryI() }
+        provide<MediaDeletionOutboxWorker> {
+            MediaDeletionOutboxWorker(
+                outbox = resolve<MediaDeletionOutboxRepository>(),
+                imageStorage = resolve<ImageStorage>(),
+                tx = resolve<TransactionalRunner>(),
+                backgroundScope = resolve<ApplicationBackgroundScope>(),
+            )
+        }
         provide<MessageRelay> {
             appConfig.redis.url
                 .takeIf { it.isNotBlank() }
@@ -184,11 +183,12 @@ private fun Application.configureCorePlatformDependencies(
 
 private fun Application.configureSecurityDependencies(
     appConfig: AppConfig,
-    runtimeEnvironment: String,
+    appEnv: AppEnvironment,
+    rawEnvironment: String,
     runtimeDispatchers: RuntimeExecutionDispatchers,
 ) {
     val tokenHmacKey =
-        secretOrFallback(appConfig.security.tokenHmacKey, "TOKEN_HMAC_KEY", runtimeEnvironment) {
+        secretOrFallback(appConfig.security.tokenHmacKey, "TOKEN_HMAC_KEY", appEnv) {
             logger.warn { "TOKEN_HMAC_KEY is not set; using a deterministic non-production fallback" }
             "non-prod-token-hmac-v1:${appConfig.security.passwordPepper}"
         }
@@ -197,13 +197,13 @@ private fun Application.configureSecurityDependencies(
             jwt = appConfig.jwt,
             tokenHashKey = tokenHmacKey,
             previousTokenHashKeys = appConfig.security.parsedTokenHmacPreviousKeys(),
-            runtimeEnvironment = runtimeEnvironment,
+            runtimeEnvironment = rawEnvironment,
         )
 
     dependencies {
         provide<IdempotencyStore> {
             val fingerprintSecret =
-                secretOrFallback(appConfig.security.idempotencyHmacKey, "IDEMPOTENCY_HMAC_KEY", runtimeEnvironment) {
+                secretOrFallback(appConfig.security.idempotencyHmacKey, "IDEMPOTENCY_HMAC_KEY", appEnv) {
                     "non-prod-idempotency-v1:${appConfig.security.passwordPepper}"
                 }
             ExposedIdempotencyStore(
@@ -231,7 +231,7 @@ private fun Application.configureSecurityDependencies(
         provide<JWTVerifier> { jwtTokenManager.accessTokenVerifier }
         provide<PaginationCursorCodec> {
             val masterSecret =
-                secretOrFallback(appConfig.security.paginationCursorKey, "PAGINATION_CURSOR_KEY", runtimeEnvironment) {
+                secretOrFallback(appConfig.security.paginationCursorKey, "PAGINATION_CURSOR_KEY", appEnv) {
                     "non-prod-pagination-cursor-v1:${appConfig.security.passwordPepper}"
                 }
             AesGcmPaginationCursorCodec(masterSecret = masterSecret)
@@ -297,18 +297,18 @@ private fun Application.configureApplicationShutdown(
 
 private fun Application.configureExternalServiceDependencyInjection(
     appConfig: AppConfig,
-    runtimeEnvironment: String,
+    appEnv: AppEnvironment,
     resiliencePolicies: ExternalServiceResiliencePolicies,
 ) {
     dependencies {
-        registerEmailAndBreachDependencies(appConfig, runtimeEnvironment, resiliencePolicies)
-        registerMediaAndPushDependencies(appConfig, runtimeEnvironment, resiliencePolicies)
+        registerEmailAndBreachDependencies(appConfig, appEnv, resiliencePolicies)
+        registerMediaAndPushDependencies(appConfig, appEnv, resiliencePolicies)
     }
 }
 
 private fun DependencyRegistry.registerEmailAndBreachDependencies(
     appConfig: AppConfig,
-    runtimeEnvironment: String,
+    appEnv: AppEnvironment,
     resiliencePolicies: ExternalServiceResiliencePolicies,
 ) {
     provide<PasswordBreachChecker> {
@@ -327,7 +327,7 @@ private fun DependencyRegistry.registerEmailAndBreachDependencies(
                     ResendEmailService(appConfig) as EmailService
                 }
 
-                runtimeEnvironment == PRODUCTION_ENVIRONMENT -> {
+                appEnv.isProductionHardened -> {
                     error(
                         "RESEND_API_KEY must be set in production — refusing to use the " +
                             "development-only no-delivery email service.",
@@ -343,58 +343,9 @@ private fun DependencyRegistry.registerEmailAndBreachDependencies(
     }
 }
 
-private fun DependencyRegistry.registerMediaAndPushDependencies(
-    appConfig: AppConfig,
-    runtimeEnvironment: String,
-    resiliencePolicies: ExternalServiceResiliencePolicies,
-) {
-    provide<ImageStorage> {
-        if (appConfig.objectStorage.enabled) {
-            S3ImageStorage(
-                client = S3ImageStorage.buildClient(appConfig.objectStorage),
-                bucket = appConfig.objectStorage.bucket,
-                resilience = resiliencePolicies.s3,
-            )
-        } else {
-            LocalDiskImageStorage(appConfig.media.localStorageDirectory)
-        }
-    }
-
-    provide<FirebaseAppHandle> {
-        firebaseAppFor(appConfig.push.serviceAccountJson)
-    }
-
-    provide<VirusScanner> {
-        if (appConfig.clamAv.enabled) {
-            ClamAvVirusScanner(appConfig.clamAv, resiliencePolicies.clamAv)
-        } else {
-            NoOpVirusScanner()
-        }
-    }
-
-    provide<PushNotificationSender> {
-        val baseService =
-            when {
-                appConfig.push.enabled && appConfig.push.serviceAccountJson.isNotBlank() -> {
-                    FcmPushNotificationSender(
-                        FirebaseFcmMessageSender(resolve<FirebaseAppHandle>().app),
-                    )
-                }
-
-                appConfig.push.enabled && runtimeEnvironment == PRODUCTION_ENVIRONMENT -> {
-                    error(
-                        "PUSH_ENABLED is true but FCM_SERVICE_ACCOUNT_JSON is blank in production — " +
-                            "refusing to fall back to LoggingPushNotificationSender.",
-                    )
-                }
-
-                else -> {
-                    LoggingPushNotificationSender()
-                }
-            }
-
-        ResilientPushNotificationSender(baseService, resiliencePolicies.push)
-    }
+fun Application.configureMediaDeletionOutboxWorker() {
+    val worker: MediaDeletionOutboxWorker by dependencies
+    worker.start()
 }
 
 fun Application.configureIdempotencyRetentionPurger() {
@@ -410,37 +361,4 @@ fun Application.configureMessageRelay() {
     val relay: MessageRelay by dependencies
     relay.start()
     attributes.put(MESSAGE_RELAY_ATTRIBUTE, relay)
-}
-
-internal class FirebaseAppHandle(
-    val app: FirebaseApp,
-    private val isOwned: Boolean,
-) : AutoCloseable {
-    override fun close() {
-        if (isOwned) app.delete()
-    }
-}
-
-/**
- * [FirebaseApp.initializeApp] throws if a default-named app already exists — reuse it instead of
- * assuming this provider only ever runs once, since nothing about Ktor DI's `provide { }`
- * contract guarantees that. Only delete an app this provider created.
- */
-@Suppress("CommentOverPrivateFunction")
-private fun firebaseAppFor(serviceAccountJson: String): FirebaseAppHandle {
-    FirebaseApp
-        .getApps()
-        .firstOrNull { it.name == FirebaseApp.DEFAULT_APP_NAME }
-        ?.let { return FirebaseAppHandle(it, isOwned = false) }
-
-    val credentials = GoogleCredentials.fromStream(serviceAccountJson.byteInputStream())
-    val options =
-        FirebaseOptions
-            .builder()
-            .setCredentials(credentials)
-            .setConnectTimeout(FIREBASE_CONNECT_TIMEOUT_MS)
-            .setReadTimeout(FIREBASE_READ_TIMEOUT_MS)
-            .setWriteTimeout(FIREBASE_WRITE_TIMEOUT_MS)
-            .build()
-    return FirebaseAppHandle(FirebaseApp.initializeApp(options), isOwned = true)
 }

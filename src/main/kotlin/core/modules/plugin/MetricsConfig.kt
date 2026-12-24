@@ -5,6 +5,7 @@
 package com.mozgobolt.core.modules.plugin
 
 import com.mozgobolt.core.modules.AppConfig
+import com.mozgobolt.core.modules.appEnvironment
 import com.mozgobolt.core.modules.metrics.PrometheusMetrics
 import com.mozgobolt.core.routing.dto.response.respondProblem
 import com.zaxxer.hikari.HikariDataSource
@@ -27,7 +28,6 @@ import io.micrometer.core.instrument.distribution.DistributionStatisticConfig
 import java.security.MessageDigest
 import javax.sql.DataSource
 
-private const val PRODUCTION_ENVIRONMENT = "production"
 private const val METRICS_BEARER_CHALLENGE = """Bearer realm="metrics""""
 private const val PROMETHEUS_CONTENT_TYPE = "text/plain; version=0.0.4; charset=utf-8"
 private val WHITESPACE_REGEX = Regex("\\s+")
@@ -66,13 +66,12 @@ fun Application.configureMetrics() {
         filter { call -> call.request.path() !in UNMEASURED_PATHS }
     }
 
-    val isProduction =
-        environment.config.propertyOrNull("ktor.environment")?.getString() == PRODUCTION_ENVIRONMENT
+    val isProductionHardened = appEnvironment().isProductionHardened
 
     routing {
         get("/metrics") {
             val expectedToken = appConfig.metrics.authToken
-            val isAuthRequired = isProduction || expectedToken.isNotBlank()
+            val isAuthRequired = isProductionHardened || expectedToken.isNotBlank()
             val authorization = call.request.headers[HttpHeaders.Authorization]
             if (isAuthRequired && !isAuthorizedMetricsRequest(authorization, expectedToken)) {
                 call.response.header(HttpHeaders.WWWAuthenticate, METRICS_BEARER_CHALLENGE)

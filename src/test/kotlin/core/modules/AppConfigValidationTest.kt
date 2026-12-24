@@ -55,7 +55,14 @@ class AppConfigValidationTest {
         baseUrl: String = "https://api.example.com",
         emailFromAddress: String = "noreply@api.example.com",
         corsAllowedHosts: String = "app.example.com",
-        objectStorage: AppConfig.ObjectStorage = AppConfig.ObjectStorage(),
+        objectStorage: AppConfig.ObjectStorage =
+            AppConfig.ObjectStorage(
+                enabled = true,
+                endpoint = "https://s3.example.com",
+                bucket = "media-bucket",
+                accessKeyId = newSecret(),
+                secretAccessKey = newSecret(),
+            ),
         databaseUrl: String = "jdbc:postgresql://localhost:5432/app?sslmode=verify-full",
         databaseDirectUrl: String = "",
         migrationUser: String = "flyway_migrator",
@@ -324,6 +331,31 @@ class AppConfigValidationTest {
     }
 
     @Test
+    fun `production and staging reject disabled objectStorage and unknown environment strings fail closed`() {
+        listOf("production", "prod", "staging").forEach { env ->
+            validProdConfig().validateForEnvironment(env)
+            assertFailsWith<IllegalArgumentException> {
+                validProdConfig(objectStorage = AppConfig.ObjectStorage(enabled = false))
+                    .validateForEnvironment(env)
+            }
+        }
+
+        listOf("local", "dev", "development", "test").forEach { env ->
+            validProdConfig(
+                objectStorage = AppConfig.ObjectStorage(enabled = false),
+                jwtKeyPair = "" to "",
+                jwtSecret = newSecret(),
+            ).validateForEnvironment(env)
+        }
+
+        listOf("", "   ", "prodction", "qa").forEach { unknownEnv ->
+            assertFailsWith<IllegalArgumentException> {
+                validProdConfig().validateForEnvironment(unknownEnv)
+            }
+        }
+    }
+
+    @Test
     fun `production requires strict HTTPS endpoint and credentials when objectStorage is enabled`() {
         validProdConfig(
             objectStorage =
@@ -371,6 +403,19 @@ class AppConfigValidationTest {
         assertFailsWith<IllegalArgumentException> {
             validProdConfig(objectStorage = validCreds.copy(secretAccessKey = ""))
                 .validateForEnvironment("production")
+        }
+        assertFailsWith<IllegalArgumentException> {
+            validProdConfig(objectStorage = validCreds.copy(apiCallTimeoutMs = 0L))
+                .validateForEnvironment("local")
+        }
+        assertFailsWith<IllegalArgumentException> {
+            validProdConfig(objectStorage = validCreds.copy(apiCallAttemptTimeoutMs = 0L))
+                .validateForEnvironment("local")
+        }
+        assertFailsWith<IllegalArgumentException> {
+            validProdConfig(
+                objectStorage = validCreds.copy(apiCallTimeoutMs = 1_000L, apiCallAttemptTimeoutMs = 2_000L),
+            ).validateForEnvironment("local")
         }
     }
 

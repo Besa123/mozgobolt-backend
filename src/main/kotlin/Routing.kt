@@ -10,6 +10,8 @@ import com.mozgobolt.core.data.idempotency.IdempotencyStore
 import com.mozgobolt.core.database.TransactionalRunner
 import com.mozgobolt.core.domain.pagination.PaginationCursorCodec
 import com.mozgobolt.core.domain.security.AccessTokenSessionValidator
+import com.mozgobolt.core.modules.AppConfig
+import com.mozgobolt.core.modules.allowedPictureHosts
 import com.mozgobolt.core.modules.plugin.SSE_CONNECTION_LEASE_STORE_ATTRIBUTE
 import com.mozgobolt.core.modules.plugin.SseConnectionLimiter
 import com.mozgobolt.core.modules.plugin.installGlobalRequestBodyLimit
@@ -138,6 +140,7 @@ private fun Route.configureRealtimeAndFleetRoutes(
             idempotencyStore = wiring.idempotencyStore,
             isUserEmailVerified = isUserEmailVerified,
             paginationCursorCodec = wiring.paginationCursorCodec,
+            allowedPictureHosts = wiring.appConfig.allowedPictureHosts(),
         ),
     )
     vehicleAssignmentRoutes(
@@ -164,6 +167,7 @@ private fun Route.configureRealtimeAndFleetRoutes(
 }
 
 private data class RouteWiring(
+    val appConfig: AppConfig,
     val userService: UserService,
     val userSessionService: UserSessionService,
     val preparedAccountOperations: PreparedAccountOperations,
@@ -188,6 +192,7 @@ private data class RouteWiring(
 )
 
 private fun Application.resolveRouteWiring(): RouteWiring {
+    val appConfig: AppConfig by dependencies
     val userService: UserService by dependencies
     val userSessionService: UserSessionService by dependencies
     val preparedAccountOperations: PreparedAccountOperations by dependencies
@@ -210,6 +215,7 @@ private fun Application.resolveRouteWiring(): RouteWiring {
     val paginationCursorCodec: PaginationCursorCodec by dependencies
     val tx: TransactionalRunner by dependencies
     return RouteWiring(
+        appConfig = appConfig,
         userService = userService,
         userSessionService = userSessionService,
         preparedAccountOperations = preparedAccountOperations,

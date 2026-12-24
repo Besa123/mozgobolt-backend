@@ -86,6 +86,7 @@ fun main() =
                     optionalEnvironment("TOKEN_HMAC_KEY").ifBlank {
                         "non-prod-token-hmac-v1:$pepper"
                     },
+                runtimeEnvironment = "local",
             )
         val spec = WorkloadSpec.load()
         requireDisposableLocalDatabase(databaseUrl)

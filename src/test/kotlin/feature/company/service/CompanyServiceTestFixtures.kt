@@ -4,9 +4,9 @@
 
 package com.mozgobolt.feature.company.service
 
+import com.mozgobolt.core.data.media.FakeMediaDeletionOutboxRepository
 import com.mozgobolt.core.domain.audit.SecurityAuditEntry
 import com.mozgobolt.core.domain.audit.SecurityAuditLog
-import com.mozgobolt.core.domain.media.ImageStorage
 import com.mozgobolt.core.domain.pagination.IdKeysetCursor
 import com.mozgobolt.core.domain.pagination.JoinedAtIdKeysetCursor
 import com.mozgobolt.core.domain.pagination.PageResult
@@ -359,6 +359,7 @@ internal class FakeVehicleRepository : VehicleRepository {
         vehicleId: Long,
         pictureUrl: String?,
         pictureStorageKey: String?,
+        expectedVersion: Long?,
     ) = error("not exercised by this test")
 }
 
@@ -482,20 +483,9 @@ internal class CompanyServiceFixture {
     val syncService = FakeSyncService()
     val auditEntries = mutableListOf<SecurityAuditEntry>()
     val erasedIdempotencyUserIds = mutableListOf<Long>()
-    val deletedPictureKeys = mutableListOf<String>()
-    private val imageStorage =
-        object : ImageStorage {
-            override suspend fun store(
-                key: String,
-                bytes: ByteArray,
-            ) = Unit
-
-            override suspend fun read(key: String): ByteArray? = null
-
-            override suspend fun deleteBestEffort(keys: List<String>) {
-                deletedPictureKeys += keys
-            }
-        }
+    val mediaDeletionOutboxRepository = FakeMediaDeletionOutboxRepository()
+    val enqueuedPictureDeletionKeys: List<String>
+        get() = mediaDeletionOutboxRepository.enqueuedKeys
 
     // The real VehicleAssignmentServiceI, not a hand-rolled fake — so
     // endActiveAssignmentForVendorInCompany's actual behavior (including the markOffline call
@@ -520,13 +510,13 @@ internal class CompanyServiceFixture {
             vehicleAssignmentService = vehicleAssignmentService,
             syncService = syncService,
             tx = NoopTransactionalRunner(),
+            mediaDeletionOutboxRepository = mediaDeletionOutboxRepository,
             auditLog =
                 object : SecurityAuditLog {
                     override fun appendInCurrentTransaction(entry: SecurityAuditEntry) {
                         auditEntries.add(entry)
                     }
                 },
-            imageStorage = imageStorage,
             idempotencyEraser = { userId -> erasedIdempotencyUserIds += userId },
         )
 }

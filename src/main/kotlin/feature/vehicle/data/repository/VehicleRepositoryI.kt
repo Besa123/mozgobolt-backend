@@ -175,9 +175,19 @@ class VehicleRepositoryI : VehicleRepository {
         vehicleId: Long,
         pictureUrl: String?,
         pictureStorageKey: String?,
+        expectedVersion: Long?,
     ): Vehicle? {
         val updated =
-            VehiclesTable.update(where = { VehiclesTable.id eq vehicleId }) {
+            VehiclesTable.update(
+                where = {
+                    val byId = VehiclesTable.id eq vehicleId
+                    if (expectedVersion != null) {
+                        byId and (VehiclesTable.version eq expectedVersion)
+                    } else {
+                        byId
+                    }
+                },
+            ) {
                 it[VehiclesTable.pictureUrl] = pictureUrl
                 it[VehiclesTable.pictureStorageKey] = pictureStorageKey
                 it[VehiclesTable.version] = VehiclesTable.version + 1L

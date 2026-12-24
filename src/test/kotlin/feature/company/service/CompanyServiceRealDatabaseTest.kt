@@ -4,6 +4,7 @@
 
 package com.mozgobolt.feature.company.service
 
+import com.mozgobolt.core.data.media.MediaDeletionOutboxRepositoryI
 import com.mozgobolt.core.domain.AppResult
 import com.mozgobolt.core.skipIfNoDocker
 import com.mozgobolt.feature.company.CompanyTestHarness
@@ -190,6 +191,7 @@ class CompanyServiceRealDatabaseTest {
                     vehicleAssignmentService = vehicleAssignmentService,
                     syncService = syncService,
                     tx = harness.tx,
+                    mediaDeletionOutboxRepository = MediaDeletionOutboxRepositoryI(),
                 )
 
             val results =
@@ -611,6 +613,7 @@ class CompanyServiceRealDatabaseTest {
                     vehicleAssignmentService = vehicleAssignmentService,
                     syncService = FakeSyncService(),
                     tx = harness.tx,
+                    mediaDeletionOutboxRepository = MediaDeletionOutboxRepositoryI(),
                 )
 
             val results =

@@ -8,6 +8,8 @@ import com.mozgobolt.core.database.TransactionalRunner
 import com.mozgobolt.core.di.MaintenanceDataSource
 import com.mozgobolt.core.domain.messaging.MessageRelay
 import com.mozgobolt.core.modules.AppConfig
+import com.mozgobolt.core.modules.AppEnvironment
+import com.mozgobolt.core.modules.appEnvironment
 import com.mozgobolt.core.modules.metrics.PrometheusMetrics
 import com.mozgobolt.core.modules.plugin.exemptFromRequestTimeout
 import com.mozgobolt.core.routing.API_V1_PREFIX
@@ -42,18 +44,16 @@ import io.ktor.server.application.Application
 import io.ktor.server.plugins.di.DependencyRegistry
 import io.ktor.server.plugins.di.dependencies
 
-private const val PRODUCTION_ENVIRONMENT = "production"
-
 fun Application.configureVehicleTrackingDependencyInjection() {
-    val runtimeEnvironment = environment.config.propertyOrNull("ktor.environment")?.getString() ?: "local"
+    val appEnv = appEnvironment()
     exemptFromRequestTimeout("$API_V1_PREFIX$VEHICLE_TRACKING_LIVE_PATH")
     dependencies {
-        registerTrackingCoreDependencies(runtimeEnvironment)
+        registerTrackingCoreDependencies(appEnv)
         registerTrackingWorkerDependencies()
     }
 }
 
-private fun DependencyRegistry.registerTrackingCoreDependencies(runtimeEnvironment: String) {
+private fun DependencyRegistry.registerTrackingCoreDependencies(appEnv: AppEnvironment) {
     // H3Core.newInstance() loads a native library — do this once, here, not per request; a
     // failure here should fail application startup loudly rather than degrade silently.
     provide<CellIndexer> { H3CellIndexer() }
@@ -92,7 +92,7 @@ private fun DependencyRegistry.registerTrackingCoreDependencies(runtimeEnvironme
                 LiveVehicleAliasCodec(security.liveVehicleAliasKey)
             }
 
-            runtimeEnvironment == PRODUCTION_ENVIRONMENT -> {
+            appEnv.isProductionHardened -> {
                 error("LIVE_VEHICLE_ALIAS_KEY must be configured in production")
             }
 

@@ -4,6 +4,7 @@
 
 package com.mozgobolt.feature.company.service
 
+import com.mozgobolt.core.data.media.MediaDeletionOutboxRepositoryI
 import com.mozgobolt.core.skipIfNoDocker
 import com.mozgobolt.feature.company.CompanyTestHarness
 import com.mozgobolt.feature.company.data.repository.CompanyRepositoryI
@@ -168,6 +169,7 @@ class CompanyInviteRevocationRealDatabaseTest {
             vehicleAssignmentService = vehicleAssignmentService,
             syncService = FakeSyncService(),
             tx = harness.tx,
+            mediaDeletionOutboxRepository = MediaDeletionOutboxRepositoryI(),
         )
     }
 

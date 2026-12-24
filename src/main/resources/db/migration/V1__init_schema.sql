@@ -560,6 +560,31 @@ ALTER TABLE sync_hint_outbox SET (
     vacuum_truncate = off
 );
 
+CREATE TABLE IF NOT EXISTS media_deletion_outbox (
+    id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    storage_key VARCHAR(128) COLLATE "C" NOT NULL,
+    attempt_count INT DEFAULT 0 NOT NULL,
+    next_attempt_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    lease_until TIMESTAMPTZ NULL,
+    lease_token VARCHAR(36) COLLATE "C" NULL,
+    failed_at TIMESTAMPTZ NULL,
+    last_failure_type VARCHAR(100) COLLATE "C" NULL,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    CONSTRAINT media_deletion_outbox_attempt_count_nonnegative_check CHECK (attempt_count >= 0),
+    CONSTRAINT media_deletion_outbox_storage_key_nonblank_check CHECK (btrim(storage_key) <> ''),
+    CONSTRAINT media_deletion_outbox_lease_token_length_check CHECK (char_length(lease_token) <= 36),
+    CONSTRAINT media_deletion_outbox_last_failure_type_length_check CHECK (char_length(last_failure_type) <= 100)
+);
+CREATE INDEX media_deletion_outbox_due_id_idx
+    ON media_deletion_outbox (next_attempt_at, id)
+    WHERE media_deletion_outbox.failed_at IS NULL;
+ALTER TABLE media_deletion_outbox SET (
+    fillfactor = 80,
+    autovacuum_vacuum_scale_factor = 0.05,
+    autovacuum_analyze_scale_factor = 0.02,
+    vacuum_truncate = off
+);
+
 CREATE OR REPLACE FUNCTION ensure_vehicle_locations_partition_for(target_ts TIMESTAMPTZ)
 RETURNS TEXT
 LANGUAGE plpgsql

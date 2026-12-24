@@ -6,6 +6,7 @@ package com.mozgobolt.core.modules.plugin
 
 import com.mozgobolt.core.data.idempotency.IDEMPOTENCY_KEY_HEADER
 import com.mozgobolt.core.modules.AppConfig
+import com.mozgobolt.core.modules.appEnvironment
 import com.mozgobolt.core.modules.hosts
 import com.mozgobolt.core.utility.functions.DEVICE_ID_HEADER
 import io.ktor.http.HttpHeaders
@@ -20,15 +21,14 @@ private val CORS_MAX_AGE_SECONDS = 1.hours
 
 fun Application.configureCors() {
     val corsConfig: AppConfig.Cors = property("app.cors")
-    val env = environment.config.propertyOrNull("ktor.environment")?.getString() ?: "local"
+    val appEnv = appEnvironment()
 
     install(CORS) {
         corsConfig.hosts().forEach { host ->
             allowHost(host, schemes = listOf("https"))
         }
 
-        val isLocal = env == "local"
-        if (isLocal) {
+        if (appEnv.isLocalOrTest) {
             allowHost("localhost:3000")
             allowHost("localhost:5173")
             allowHost("127.0.0.1:3000")

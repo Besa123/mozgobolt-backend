@@ -4,16 +4,20 @@
 
 package com.mozgobolt.feature.vehicle.service
 
+import com.mozgobolt.core.data.media.FakeMediaDeletionOutboxRepository
 import com.mozgobolt.core.data.media.LocalDiskImageStorage
 import com.mozgobolt.core.domain.AppResult
 import com.mozgobolt.core.domain.media.ImageSanitizationError
 import com.mozgobolt.core.domain.media.ImageSanitizer
+import com.mozgobolt.core.domain.media.ImageStorage
+import com.mozgobolt.core.domain.media.ImageStorageUnavailableException
 import com.mozgobolt.core.domain.media.SanitizedImage
 import com.mozgobolt.core.domain.patch.PatchField
 import com.mozgobolt.core.domain.security.VirusScanResult
 import com.mozgobolt.feature.company.domain.model.CompanyRole
 import com.mozgobolt.feature.sync.domain.model.SyncEntityType
 import com.mozgobolt.feature.vehicle.domain.model.VehicleError
+import com.mozgobolt.feature.vehicle.domain.model.VehiclePictureResult
 import com.mozgobolt.feature.vehicle.domain.model.VehicleUpdate
 import kotlinx.coroutines.runBlocking
 import java.nio.file.Files
@@ -22,6 +26,7 @@ import java.util.Comparator
 import kotlin.test.Test
 import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
+import kotlin.test.assertIs
 import kotlin.test.assertTrue
 import kotlin.test.fail
 
@@ -65,15 +70,15 @@ class VehicleServicePictureTest {
             )
 
             val fetched =
-                fx.service.getVehiclePicture(vehicle.id).fold(
+                fx.service.getVehiclePictureForViewer(10L, vehicle.id).fold(
                     onSuccess = { it },
                     onError = { fail("expected stored picture but got $it") },
                 )
-            assertContentEquals(byteArrayOf(1), fetched)
+            assertContentEquals(byteArrayOf(1), fetched.bytes)
 
             imageStorage.stored.clear()
-            fx.service.getVehiclePicture(vehicle.id).fold(
-                onSuccess = { fail("expected missing stored picture but got ${it.size} bytes") },
+            fx.service.getVehiclePictureForViewer(10L, vehicle.id).fold(
+                onSuccess = { fail("expected missing stored picture but got ${it.bytes.size} bytes") },
                 onError = { assertEquals(VehicleError.VEHICLE_NOT_FOUND, it) },
             )
         }
@@ -102,11 +107,11 @@ class VehicleServicePictureTest {
                 )
 
                 val fetched =
-                    fx.service.getVehiclePicture(vehicle.id).fold(
+                    fx.service.getVehiclePictureForViewer(10L, vehicle.id).fold(
                         onSuccess = { it },
                         onError = { fail("expected stored picture but got $it") },
                     )
-                assertContentEquals(byteArrayOf(1), fetched)
+                assertContentEquals(byteArrayOf(1), fetched.bytes)
             }
         }
 
@@ -114,7 +119,8 @@ class VehicleServicePictureTest {
     fun `a stored object is not served after the vehicle picture URL changes`() =
         runBlocking {
             val imageStorage = FakeImageStorage()
-            val fx = VehicleServiceFixture(imageStorage = imageStorage)
+            val outbox = FakeMediaDeletionOutboxRepository()
+            val fx = VehicleServiceFixture(imageStorage = imageStorage, mediaDeletionOutboxRepository = outbox)
             fx.membershipRepository.seed(companyId = 1, userId = 10, role = CompanyRole.ADMIN)
             val vehicle =
                 fx.service.createVehicle(10, 1, "Truck", "PLATE-EXTERNAL").fold(
@@ -128,6 +134,7 @@ class VehicleServicePictureTest {
                     onSuccess = { it },
                     onError = { fail("expected upload success but got $it") },
                 )
+            val uploadedKey = requireNotNull(uploaded.pictureStorageKey)
             fx.service
                 .updateVehicle(
                     adminUserId = 10,
@@ -144,17 +151,18 @@ class VehicleServicePictureTest {
                     onError = { fail("expected picture URL update but got $it") },
                 )
 
-            fx.service.getVehiclePicture(vehicle.id).fold(
-                onSuccess = { fail("expected unlinked image to be unavailable but got ${it.size} bytes") },
+            fx.service.getVehiclePictureForViewer(10L, vehicle.id).fold(
+                onSuccess = { fail("expected unlinked image to be unavailable but got ${it.bytes.size} bytes") },
                 onError = { assertEquals(VehicleError.VEHICLE_NOT_FOUND, it) },
             )
-            assertTrue(imageStorage.stored.isEmpty(), "replacing the picture URL should clean up its old object")
+            assertEquals(listOf(uploadedKey), outbox.enqueuedKeys)
         }
 
     @Test
-    fun `a picture replacement atomically switches to a new storage key and removes the old object`() =
+    fun `a picture replacement atomically switches to a new storage key and enqueues the old object`() =
         runBlocking {
             val imageStorage = FakeImageStorage()
+            val outbox = FakeMediaDeletionOutboxRepository()
             val sanitizer =
                 object : ImageSanitizer {
                     override suspend fun sanitize(file: Path) =
@@ -171,6 +179,7 @@ class VehicleServicePictureTest {
                 VehicleServiceFixture(
                     imageSanitizer = sanitizer,
                     imageStorage = imageStorage,
+                    mediaDeletionOutboxRepository = outbox,
                 )
             fx.membershipRepository.seed(companyId = 1, userId = 10, role = CompanyRole.ADMIN)
             val vehicle =
@@ -197,11 +206,12 @@ class VehicleServicePictureTest {
             val secondKey = requireNotNull(second.pictureStorageKey)
 
             assertTrue(firstKey != secondKey)
-            assertEquals(setOf(secondKey), imageStorage.stored.keys)
+            assertEquals(listOf(firstKey), outbox.enqueuedKeys)
+            assertTrue(secondKey in imageStorage.stored)
             assertContentEquals(
                 byteArrayOf(2),
-                fx.service.getVehiclePicture(vehicle.id).fold(
-                    onSuccess = { it },
+                fx.service.getVehiclePictureForViewer(10L, vehicle.id).fold(
+                    onSuccess = { it.bytes },
                     onError = { fail("expected current picture but got $it") },
                 ),
             )
@@ -211,7 +221,8 @@ class VehicleServicePictureTest {
     fun `omitted pictureUrl preserves the image while explicit null clears it`() =
         runBlocking {
             val imageStorage = FakeImageStorage()
-            val fx = VehicleServiceFixture(imageStorage = imageStorage)
+            val outbox = FakeMediaDeletionOutboxRepository()
+            val fx = VehicleServiceFixture(imageStorage = imageStorage, mediaDeletionOutboxRepository = outbox)
             fx.membershipRepository.seed(companyId = 1, userId = 10, role = CompanyRole.ADMIN)
             val vehicle =
                 fx.service.createVehicle(10, 1, "Truck", "PLATE-PATCH").fold(
@@ -267,7 +278,7 @@ class VehicleServicePictureTest {
             assertEquals("PLATE-PATCH-2", pictureCleared.licensePlate)
             assertEquals(null, pictureCleared.pictureUrl)
             assertEquals(null, pictureCleared.pictureStorageKey)
-            assertTrue(imageStorage.stored.isEmpty())
+            assertEquals(listOf(storageKey), outbox.enqueuedKeys)
         }
 
     @Test
@@ -406,4 +417,214 @@ class VehicleServicePictureTest {
                 .forEach { path -> Files.deleteIfExists(path) }
         }
     }
+
+    @Test
+    fun `uploadVehiclePicture enforces expectedVersion and cleans up unreferenced object on conflict`() =
+        runBlocking {
+            val imageStorage = FakeImageStorage()
+            val fx = VehicleServiceFixture(imageStorage = imageStorage)
+            fx.membershipRepository.seed(companyId = 1, userId = 10, role = CompanyRole.ADMIN)
+            val vehicle =
+                fx.service.createVehicle(10, 1, "Truck", "PLATE-VER").fold(
+                    onSuccess = { it },
+                    onError = { fail("$it") },
+                )
+            val uploaded =
+                withTempUploadFile(byteArrayOf(1)) { file ->
+                    fx.service.uploadVehiclePicture(10, 1, vehicle.id, file, expectedVersion = vehicle.version)
+                }.fold(onSuccess = { it }, onError = { fail("$it") })
+            val activeKey = requireNotNull(uploaded.pictureStorageKey)
+
+            withTempUploadFile(byteArrayOf(2)) { file ->
+                fx.service.uploadVehiclePicture(10, 1, vehicle.id, file, expectedVersion = vehicle.version)
+            }.fold(
+                onSuccess = { fail("expected PRECONDITION_FAILED") },
+                onError = { assertEquals(VehicleError.PRECONDITION_FAILED, it) },
+            )
+            assertEquals(setOf(activeKey), imageStorage.stored.keys)
+        }
+
+    @Test
+    fun `getVehiclePictureForViewer returns NotModified without reading from storage when ETag matches`() =
+        runBlocking {
+            var readCount = 0
+            val imageStorage =
+                object : ImageStorage {
+                    val backing = mutableMapOf<String, ByteArray>()
+
+                    override suspend fun store(
+                        key: String,
+                        bytes: ByteArray,
+                    ) {
+                        backing[key] = bytes
+                    }
+
+                    override suspend fun read(key: String): ByteArray? {
+                        readCount++
+                        return backing[key]
+                    }
+
+                    override suspend fun deleteKeys(keys: List<String>): Set<String> = emptySet()
+
+                    override suspend fun deleteBestEffort(keys: List<String>) = Unit
+                }
+            val fx = VehicleServiceFixture(imageStorage = imageStorage)
+            fx.membershipRepository.seed(companyId = 1, userId = 10, role = CompanyRole.ADMIN)
+            val vehicle =
+                fx.service.createVehicle(10, 1, "Truck", "PLATE-304").fold(
+                    onSuccess = { it },
+                    onError = { fail("$it") },
+                )
+            val uploaded =
+                withTempUploadFile(byteArrayOf(1)) { file ->
+                    fx.service.uploadVehiclePicture(10, 1, vehicle.id, file)
+                }.fold(onSuccess = { it }, onError = { fail("$it") })
+
+            val conditionalResult =
+                fx.service
+                    .getVehiclePictureForViewer(10L, vehicle.id) { version -> version == uploaded.version }
+                    .fold(onSuccess = { it }, onError = { fail("$it") })
+
+            assertIs<VehiclePictureResult.NotModified>(conditionalResult)
+            assertEquals(uploaded.version, conditionalResult.version)
+            assertEquals(0, readCount, "304 Not Modified must not read bytes from object storage")
+        }
+
+    @Test
+    fun `storage outage maps to MEDIA_STORAGE_UNAVAILABLE on upload and read`() =
+        runBlocking {
+            val failingStorage =
+                object : ImageStorage {
+                    override suspend fun store(
+                        key: String,
+                        bytes: ByteArray,
+                    ) = throw ImageStorageUnavailableException("S3 down")
+
+                    override suspend fun read(key: String): ByteArray? =
+                        throw ImageStorageUnavailableException("S3 down")
+
+                    override suspend fun deleteKeys(keys: List<String>): Set<String> = emptySet()
+
+                    override suspend fun deleteBestEffort(keys: List<String>) = Unit
+                }
+            val fx = VehicleServiceFixture(imageStorage = failingStorage)
+            fx.membershipRepository.seed(companyId = 1, userId = 10, role = CompanyRole.ADMIN)
+            val vehicle =
+                fx.service.createVehicle(10, 1, "Truck", "PLATE-503").fold(
+                    onSuccess = { it },
+                    onError = { fail("$it") },
+                )
+
+            withTempUploadFile(byteArrayOf(1)) { file ->
+                fx.service.uploadVehiclePicture(10, 1, vehicle.id, file)
+            }.fold(
+                onSuccess = { fail("expected MEDIA_STORAGE_UNAVAILABLE") },
+                onError = { assertEquals(VehicleError.MEDIA_STORAGE_UNAVAILABLE, it) },
+            )
+
+            fx.vehicleRepository.updatePictureUrl(
+                vehicleId = vehicle.id,
+                pictureUrl = "/api/v1/vehicles/${vehicle.id}/picture",
+                pictureStorageKey = "vehicles/${vehicle.id}/k1",
+            )
+            fx.service.getVehiclePictureForViewer(10L, vehicle.id).fold(
+                onSuccess = { fail("expected MEDIA_STORAGE_UNAVAILABLE") },
+                onError = { assertEquals(VehicleError.MEDIA_STORAGE_UNAVAILABLE, it) },
+            )
+        }
+
+    @Test
+    fun `upload, patch, and archive enqueue superseded or archived storage keys into deletion outbox`() =
+        runBlocking {
+            val outbox = FakeMediaDeletionOutboxRepository()
+            val fx = VehicleServiceFixture(mediaDeletionOutboxRepository = outbox)
+            fx.membershipRepository.seed(companyId = 1, userId = 10, role = CompanyRole.ADMIN)
+            val vehicle =
+                fx.service.createVehicle(10, 1, "Truck", "PLATE-OUTBOX").fold(
+                    onSuccess = { it },
+                    onError = { fail("$it") },
+                )
+            val first =
+                withTempUploadFile(byteArrayOf(1)) { file ->
+                    fx.service.uploadVehiclePicture(10, 1, vehicle.id, file)
+                }.fold(onSuccess = { it }, onError = { fail("$it") })
+            val firstKey = requireNotNull(first.pictureStorageKey)
+
+            // Preserving the self-route via PATCH does not enqueue or clear the uploaded picture.
+            val preserved =
+                fx.service
+                    .updateVehicle(
+                        adminUserId = 10,
+                        companyId = 1,
+                        vehicleId = vehicle.id,
+                        update = VehicleUpdate(pictureUrl = PatchField.Value("/api/v1/vehicles/${vehicle.id}/picture")),
+                        expectedVersion = first.version,
+                    ).fold(onSuccess = { it }, onError = { fail("$it") })
+            assertEquals(firstKey, preserved.pictureStorageKey)
+            assertTrue(outbox.enqueuedKeys.isEmpty())
+
+            val second =
+                withTempUploadFile(byteArrayOf(2)) { file ->
+                    fx.service.uploadVehiclePicture(10, 1, vehicle.id, file)
+                }.fold(onSuccess = { it }, onError = { fail("$it") })
+            val secondKey = requireNotNull(second.pictureStorageKey)
+            assertEquals(listOf(firstKey), outbox.enqueuedKeys)
+
+            fx.service.archiveVehicle(10, 1, vehicle.id).fold(onSuccess = {}, onError = { fail("$it") })
+            assertEquals(listOf(firstKey, secondKey), outbox.enqueuedKeys)
+        }
+
+    @Test
+    fun `orphan cleanup failure during upload rollback falls back to durable outbox enqueue`() =
+        runBlocking {
+            val outbox = FakeMediaDeletionOutboxRepository()
+            val storedKeys = mutableMapOf<String, ByteArray>()
+            var onStoreHook: (suspend () -> Unit)? = null
+            val deleteFailingStorage =
+                object : ImageStorage {
+                    override suspend fun store(
+                        key: String,
+                        bytes: ByteArray,
+                    ) {
+                        storedKeys[key] = bytes
+                        onStoreHook?.invoke()
+                    }
+
+                    override suspend fun read(key: String): ByteArray? = storedKeys[key]
+
+                    override suspend fun deleteKeys(keys: List<String>): Set<String> =
+                        throw ImageStorageUnavailableException("delete failed during rollback")
+
+                    override suspend fun deleteBestEffort(keys: List<String>) = Unit
+                }
+            val fx = VehicleServiceFixture(imageStorage = deleteFailingStorage, mediaDeletionOutboxRepository = outbox)
+            fx.membershipRepository.seed(companyId = 1, userId = 10, role = CompanyRole.ADMIN)
+            val vehicle =
+                fx.service.createVehicle(10, 1, "Truck", "PLATE-ORPHAN").fold(
+                    onSuccess = { it },
+                    onError = { fail("$it") },
+                )
+
+            // Simulate a concurrent version bump occurring after precheck passed and S3 store succeeded.
+            onStoreHook = {
+                fx.vehicleRepository.updateDetails(
+                    vehicleId = vehicle.id,
+                    companyId = 1,
+                    licensePlate = "PLATE-CONCURRENT",
+                    pictureUrl = vehicle.pictureUrl,
+                    pictureStorageKey = vehicle.pictureStorageKey,
+                    expectedVersion = vehicle.version,
+                )
+            }
+
+            withTempUploadFile(byteArrayOf(8)) { file ->
+                fx.service.uploadVehiclePicture(10, 1, vehicle.id, file, expectedVersion = vehicle.version)
+            }.fold(
+                onSuccess = { fail("expected PRECONDITION_FAILED") },
+                onError = { assertEquals(VehicleError.PRECONDITION_FAILED, it) },
+            )
+
+            assertEquals(1, storedKeys.size)
+            assertEquals(storedKeys.keys.toList(), outbox.enqueuedKeys)
+        }
 }

@@ -124,6 +124,13 @@ class VehiclePictureUrlValidationTest {
         assertAllRejected(invalidHosts)
     }
 
+    @Test
+    fun `update DTO accepts own vehicle picture route syntax while create DTO rejects it`() {
+        val selfRoute = "/api/v1/vehicles/42/picture"
+        assertTrue(CreateVehicleRequestDto("Truck", "ABC-123", selfRoute).validate().isNotEmpty())
+        assertTrue(UpdateVehicleRequestDto(PatchField.Omitted, PatchField.Value(selfRoute)).validate().isEmpty())
+    }
+
     private fun assertAllRejected(invalidUrls: List<String>) {
         for (url in invalidUrls) {
             assertTrue(

@@ -112,6 +112,13 @@ ALTER TABLE sync_hint_outbox SET (
     vacuum_truncate = off
 );
 
+ALTER TABLE media_deletion_outbox SET (
+    fillfactor = 80,
+    autovacuum_vacuum_scale_factor = 0.05,
+    autovacuum_analyze_scale_factor = 0.02,
+    vacuum_truncate = off
+);
+
 CREATE OR REPLACE FUNCTION ensure_vehicle_locations_partition_for(target_ts TIMESTAMPTZ)
 RETURNS TEXT
 LANGUAGE plpgsql

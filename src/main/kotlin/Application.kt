@@ -10,6 +10,7 @@ import com.mozgobolt.core.di.ApplicationLifecycleState
 import com.mozgobolt.core.di.configureDatabaseRecoveryHealthCollector
 import com.mozgobolt.core.di.configureDependencyInjection
 import com.mozgobolt.core.di.configureIdempotencyRetentionPurger
+import com.mozgobolt.core.di.configureMediaDeletionOutboxWorker
 import com.mozgobolt.core.di.configureMessageRelay
 import com.mozgobolt.core.di.configureSecurityAuditLogRetentionPurger
 import com.mozgobolt.core.modules.AppConfig
@@ -51,6 +52,7 @@ fun Application.rootModule() {
     configureIdempotencyRetentionPurger()
     configureSecurityAuditLogRetentionPurger()
     configureDatabaseRecoveryHealthCollector()
+    configureMediaDeletionOutboxWorker()
     configureUserEmailOutboxWorker()
     configureUserSecurityDataRetentionPurger()
     configureSyncEventListener()

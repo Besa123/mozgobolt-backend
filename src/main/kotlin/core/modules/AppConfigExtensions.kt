@@ -4,6 +4,9 @@
 
 package com.mozgobolt.core.modules
 
+import java.net.URI
+import java.util.Locale
+
 /** Returns [AppConfig.Database.directUrl] when configured, otherwise the pooled [AppConfig.Database.url]. */
 fun AppConfig.Database.effectiveDirectUrl(): String = directUrl.ifBlank { url }
 
@@ -51,4 +54,45 @@ fun AppConfig.Security.parsedTokenHmacPreviousKeys(): List<String> {
                 trimmed
             }
     return parsedKeys.distinct()
+}
+
+/**
+ * Returns the lowercase set of first-party hosts allowed in vehicle `pictureUrl` fields,
+ * combining [AppConfig.Media.allowedPictureHosts] with the HTTPS host of [AppConfig.baseUrl]
+ * when configured.
+ */
+fun AppConfig.allowedPictureHosts(): Set<String> =
+    buildSet {
+        media.allowedPictureHosts
+            .split(',')
+            .map { it.trim().lowercase(Locale.ROOT) }
+            .filter(String::isNotBlank)
+            .forEach(::add)
+        parseHttpsHostOrNull(baseUrl)?.let(::add)
+    }
+
+private fun parseHttpsHostOrNull(rawUrl: String): String? {
+    val trimmed = rawUrl.trim()
+    if (trimmed.isEmpty()) return null
+    val uri =
+        try {
+            URI.create(trimmed)
+        } catch (_: IllegalArgumentException) {
+            return null
+        }
+    val host = if (uri.scheme.equals("https", ignoreCase = true)) uri.host?.trim() else null
+    return if (host.isNullOrEmpty()) null else host.lowercase(Locale.ROOT)
+}
+
+internal fun AppConfig.ObjectStorage.validateTimeouts() {
+    require(apiCallTimeoutMs > 0L) {
+        "OBJECT_STORAGE_API_CALL_TIMEOUT_MS must be greater than zero"
+    }
+    require(apiCallAttemptTimeoutMs > 0L) {
+        "OBJECT_STORAGE_API_CALL_ATTEMPT_TIMEOUT_MS must be greater than zero"
+    }
+    require(apiCallTimeoutMs >= apiCallAttemptTimeoutMs) {
+        "OBJECT_STORAGE_API_CALL_TIMEOUT_MS must be greater than or equal to " +
+            "OBJECT_STORAGE_API_CALL_ATTEMPT_TIMEOUT_MS"
+    }
 }

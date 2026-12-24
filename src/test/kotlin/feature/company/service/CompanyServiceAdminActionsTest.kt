@@ -168,7 +168,7 @@ class CompanyServiceAdminActionsTest {
             fx.service.deleteCompany(1, company.id).fold(onSuccess = {}, onError = { fail("$it") })
 
             assertEquals(setOf(1L, 2L), fx.erasedIdempotencyUserIds.toSet())
-            assertEquals(listOf("vehicles/${vehicle.id}/pic.jpg"), fx.deletedPictureKeys)
+            assertEquals(listOf("vehicles/${vehicle.id}/pic.jpg"), fx.enqueuedPictureDeletionKeys)
         }
     }
 

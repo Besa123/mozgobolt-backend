@@ -7,16 +7,16 @@ package com.mozgobolt.feature.vehicle.service
 import com.mozgobolt.core.database.TransactionalRunner
 import com.mozgobolt.core.database.setTenantCompanyIdInCurrentTransaction
 import com.mozgobolt.core.domain.AppResult
-import com.mozgobolt.core.domain.media.ImageStorage
+import com.mozgobolt.core.domain.media.MediaDeletionOutboxRepository
 import com.mozgobolt.core.domain.patch.PatchField
 import com.mozgobolt.core.domain.patch.applyNonNullTo
-import com.mozgobolt.core.domain.patch.map
 import com.mozgobolt.feature.company.domain.CompanyMembershipRepository
 import com.mozgobolt.feature.sync.domain.SyncService
 import com.mozgobolt.feature.sync.domain.model.SyncChange
 import com.mozgobolt.feature.sync.domain.model.SyncEntityType
 import com.mozgobolt.feature.sync.domain.model.SyncOperation
 import com.mozgobolt.feature.vehicle.domain.VehicleRepository
+import com.mozgobolt.feature.vehicle.domain.model.PictureUrl
 import com.mozgobolt.feature.vehicle.domain.model.Vehicle
 import com.mozgobolt.feature.vehicle.domain.model.VehicleConstraints
 import com.mozgobolt.feature.vehicle.domain.model.VehicleError
@@ -28,13 +28,15 @@ private data class PictureUpdate(
     val storageKeyToDelete: String?,
 )
 
+@Suppress("LongParameterList")
 internal class VehiclePatchUpdater(
     private val vehicleRepository: VehicleRepository,
     private val membershipRepository: CompanyMembershipRepository,
     private val syncService: SyncService,
-    private val imageStorage: ImageStorage,
+    private val mediaDeletionOutboxRepository: MediaDeletionOutboxRepository,
     private val tx: TransactionalRunner,
     private val requireAdminAccess: suspend (adminUserId: Long, companyId: Long) -> VehicleError?,
+    private val allowedPictureHosts: Set<String> = emptySet(),
 ) {
     suspend fun update(
         adminUserId: Long,
@@ -46,9 +48,11 @@ internal class VehiclePatchUpdater(
         val validatedPlate =
             validatePatchLicensePlate(update.licensePlate)
                 ?: return AppResult.Error(VehicleError.INVALID_LICENSE_PLATE)
-        val trimmedPictureUrl = update.pictureUrl.map { it.trim() }
+        val validatedPictureUrl =
+            validatePatchPictureUrl(update.pictureUrl, vehicleId, allowedPictureHosts)
+                ?: return AppResult.Error(VehicleError.INVALID_IMAGE)
 
-        val (result, pictureKeyToDelete) =
+        val (result, _) =
             tx.transactional {
                 setTenantCompanyIdInCurrentTransaction(companyId)
                 findEditableVehicle(adminUserId, companyId, vehicleId).fold(
@@ -58,16 +62,13 @@ internal class VehiclePatchUpdater(
                             existing = existing,
                             companyId = companyId,
                             validatedPlate = validatedPlate,
-                            pictureUrl = trimmedPictureUrl,
+                            pictureUrl = validatedPictureUrl,
                             expectedVersion = expectedVersion,
                         )
                     },
                 )
             }
 
-        if (result is AppResult.Success) {
-            pictureKeyToDelete?.let { imageStorage.deleteBestEffort(listOf(it)) }
-        }
         return result
     }
 
@@ -88,6 +89,7 @@ internal class VehiclePatchUpdater(
         }
     }
 
+    @Suppress("ReturnCount")
     private suspend fun applyValidatedUpdate(
         existing: Vehicle,
         companyId: Long,
@@ -96,7 +98,9 @@ internal class VehiclePatchUpdater(
         expectedVersion: Long,
     ): Pair<AppResult<Vehicle, VehicleError>, String?> {
         val nextLicensePlate = validatedPlate.applyNonNullTo(existing.licensePlate)
-        val pictureUpdate = existing.pictureUpdate(pictureUrl)
+        val pictureUpdate =
+            existing.resolvePictureUpdate(pictureUrl)
+                ?: return AppResult.Error<VehicleError>(VehicleError.INVALID_IMAGE) to null
         val isPlateTaken =
             nextLicensePlate != existing.licensePlate &&
                 vehicleRepository.findByCompanyAndPlate(companyId, nextLicensePlate)?.run { id != existing.id } == true
@@ -141,6 +145,9 @@ internal class VehiclePatchUpdater(
                 pictureStorageKey = pictureUpdate.storageKey,
                 expectedVersion = expectedVersion,
             ) ?: return AppResult.Error<VehicleError>(VehicleError.PRECONDITION_FAILED) to null
+        if (pictureUpdate.storageKeyToDelete != null) {
+            mediaDeletionOutboxRepository.enqueue(listOf(pictureUpdate.storageKeyToDelete))
+        }
         syncService.recordChanges(
             SyncChange.forUsers(
                 userIds = membershipRepository.findUserIdsForCompany(companyId),
@@ -153,7 +160,7 @@ internal class VehiclePatchUpdater(
     }
 }
 
-private fun Vehicle.pictureUpdate(pictureUrl: PatchField<String>): PictureUpdate =
+private fun Vehicle.resolvePictureUpdate(pictureUrl: PatchField<String>): PictureUpdate? =
     when (pictureUrl) {
         PatchField.Omitted -> {
             PictureUpdate(
@@ -173,19 +180,48 @@ private fun Vehicle.pictureUpdate(pictureUrl: PatchField<String>): PictureUpdate
 
         is PatchField.Value -> {
             val nextUrl = pictureUrl.value
-            if (nextUrl == this.pictureUrl) {
-                PictureUpdate(
-                    url = this.pictureUrl,
-                    storageKey = this.pictureStorageKey,
-                    storageKeyToDelete = null,
-                )
-            } else {
-                PictureUpdate(
-                    url = nextUrl,
-                    storageKey = null,
-                    storageKeyToDelete = this.pictureStorageKey,
-                )
+            val selfRoute = PictureUrl.selfRoute(this.id)
+            when {
+                nextUrl == selfRoute && this.pictureUrl != selfRoute -> {
+                    null
+                }
+
+                nextUrl == this.pictureUrl -> {
+                    PictureUpdate(
+                        url = this.pictureUrl,
+                        storageKey = this.pictureStorageKey,
+                        storageKeyToDelete = null,
+                    )
+                }
+
+                else -> {
+                    PictureUpdate(
+                        url = nextUrl,
+                        storageKey = null,
+                        storageKeyToDelete = this.pictureStorageKey,
+                    )
+                }
             }
+        }
+    }
+
+private fun validatePatchPictureUrl(
+    pictureUrl: PatchField<String>,
+    vehicleId: Long,
+    allowedPictureHosts: Set<String>,
+): PatchField<String>? =
+    when (pictureUrl) {
+        PatchField.Omitted -> {
+            PatchField.Omitted
+        }
+
+        PatchField.Null -> {
+            PatchField.Null
+        }
+
+        is PatchField.Value -> {
+            val parsed = PictureUrl.parseForVehicle(pictureUrl.value, vehicleId, allowedPictureHosts)
+            parsed?.let { PatchField.Value(it.value) }
         }
     }
 

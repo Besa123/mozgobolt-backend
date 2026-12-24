@@ -11,27 +11,21 @@ import com.mozgobolt.core.domain.AppResult
 import com.mozgobolt.core.domain.pagination.IdKeysetCursor
 import com.mozgobolt.core.domain.pagination.PaginationCursorCodec
 import com.mozgobolt.core.domain.pagination.PaginationCursorContext
+import com.mozgobolt.core.domain.patch.PatchField
+import com.mozgobolt.core.domain.validation.ValidationIssue
 import com.mozgobolt.core.modules.plugin.BodyLimit
 import com.mozgobolt.core.modules.plugin.RequestTimeout
-import com.mozgobolt.core.modules.plugin.UPLOAD_BYTES_LIMIT
-import com.mozgobolt.core.modules.plugin.UPLOAD_KIB_MAX_PER_WINDOW
-import com.mozgobolt.core.modules.plugin.UPLOAD_KIB_WINDOW
 import com.mozgobolt.core.modules.plugin.UPLOAD_LIMIT
-import com.mozgobolt.core.modules.plugin.WeightedRateLimitPolicy
-import com.mozgobolt.core.modules.plugin.bytesToRateLimitKib
-import com.mozgobolt.core.modules.plugin.consumeWeightedRateLimit
 import com.mozgobolt.core.modules.plugin.limitedFileUploadPost
 import com.mozgobolt.core.modules.plugin.limitedPost
-import com.mozgobolt.core.modules.plugin.readFileSizeBytes
 import com.mozgobolt.core.modules.plugin.validatedPatch
 import com.mozgobolt.core.modules.plugin.validatedPost
+import com.mozgobolt.core.routing.dto.response.ProblemFieldError
 import com.mozgobolt.core.routing.dto.response.idempotentProblem
 import com.mozgobolt.core.routing.dto.response.respondProblem
-import com.mozgobolt.core.routing.matchesIfNoneMatch
 import com.mozgobolt.core.routing.pagination.parseIdPaginationQueryOrRespond
 import com.mozgobolt.core.routing.pagination.toPaginatedResponseDto
 import com.mozgobolt.core.routing.requireIfMatchVersionOrRespond
-import com.mozgobolt.core.routing.respondNotModifiedWithEtag
 import com.mozgobolt.core.routing.setVersionEtag
 import com.mozgobolt.core.routing.strongVersionEtag
 import com.mozgobolt.core.utility.functions.currentUserIdOrNull
@@ -43,28 +37,24 @@ import com.mozgobolt.feature.user.routing.anyAuthenticatedRole
 import com.mozgobolt.feature.user.routing.requireVerifiedEmail
 import com.mozgobolt.feature.user.routing.vendorOnly
 import com.mozgobolt.feature.vehicle.domain.VehicleService
-import com.mozgobolt.feature.vehicle.domain.model.VehicleError
+import com.mozgobolt.feature.vehicle.domain.model.PictureUrl
 import com.mozgobolt.feature.vehicle.routing.dto.request.CreateVehicleRequestDto
 import com.mozgobolt.feature.vehicle.routing.dto.request.UpdateVehicleRequestDto
 import com.mozgobolt.feature.vehicle.routing.dto.request.toDomain
 import com.mozgobolt.feature.vehicle.routing.dto.response.toResponseDto
 import com.mozgobolt.feature.vehicleAssignment.domain.VehicleAssignmentService
-import io.ktor.http.ContentDisposition
-import io.ktor.http.ContentType
 import io.ktor.http.HttpHeaders
 import io.ktor.http.HttpStatusCode
 import io.ktor.server.application.ApplicationCall
-import io.ktor.server.response.header
 import io.ktor.server.response.respond
-import io.ktor.server.response.respondBytes
 import io.ktor.server.routing.Route
 import io.ktor.server.routing.RoutingContext
 import io.ktor.server.routing.get
 import kotlinx.serialization.json.Json
-import java.nio.file.Path
 
 private const val INVALID_COMPANY_ID = "INVALID_COMPANY_ID"
 private const val INVALID_VEHICLE_ID = "INVALID_VEHICLE_ID"
+private const val VALIDATION_FAILED_CODE = "VALIDATION_FAILED"
 private const val PARAM_COMPANY_ID = "companyId"
 private const val COMPANY_VEHICLES_ENDPOINT = "GET /api/v1/companies/{id}/vehicles"
 private const val COMPANY_VEHICLES_SORT_SPEC = "id:asc"
@@ -77,6 +67,7 @@ data class VehicleRouteDependencies(
     val idempotencyStore: IdempotencyStore,
     val isUserEmailVerified: suspend (Long) -> Boolean,
     val paginationCursorCodec: PaginationCursorCodec,
+    val allowedPictureHosts: Set<String> = emptySet(),
 )
 
 fun Route.vehicleRoutes(dependencies: VehicleRouteDependencies) {
@@ -86,14 +77,15 @@ fun Route.vehicleRoutes(dependencies: VehicleRouteDependencies) {
     val idempotencyStore = dependencies.idempotencyStore
     val isUserEmailVerified = dependencies.isUserEmailVerified
     val paginationCursorCodec = dependencies.paginationCursorCodec
+    val allowedPictureHosts = dependencies.allowedPictureHosts
     protectedApi {
         vendorOnly {
             requireVerifiedEmail(
                 isUserEmailVerified = isUserEmailVerified,
                 message = "Verify your email address before managing vehicles",
             ) {
-                registerCreateVehicleRoute(vehicleService, idempotencyStore)
-                registerUpdateVehicleRoute(vehicleService)
+                registerCreateVehicleRoute(vehicleService, idempotencyStore, allowedPictureHosts)
+                registerUpdateVehicleRoute(vehicleService, allowedPictureHosts)
                 registerArchiveVehicleRoute(vehicleService)
                 registerCompanyVehicleListRoute(
                     vehicleService = vehicleService,
@@ -126,9 +118,10 @@ fun Route.vehicleRoutes(dependencies: VehicleRouteDependencies) {
                 message = "Verify your email address before uploading vehicle pictures",
             ) {
                 limitedFileUploadPost(
-                    "/companies/{companyId}/vehicles/{id}/picture",
-                    BodyLimit.LARGE,
+                    path = "/companies/{companyId}/vehicles/{id}/picture",
+                    limit = BodyLimit.LARGE,
                     timeout = RequestTimeout.UPLOAD,
+                    preCheck = { preCheckUploadVehiclePicture(vehicleService) },
                 ) { file ->
                     handleUploadVehiclePicture(vehicleService, file)
                 }
@@ -140,14 +133,24 @@ fun Route.vehicleRoutes(dependencies: VehicleRouteDependencies) {
 private fun Route.registerCreateVehicleRoute(
     vehicleService: VehicleService,
     idempotencyStore: IdempotencyStore,
+    allowedPictureHosts: Set<String>,
 ) {
     validatedPost<CreateVehicleRequestDto>(
-        "/companies/{id}/vehicles",
-        BodyLimit.TINY,
-        RequestTimeout.STANDARD,
+        path = "/companies/{id}/vehicles",
+        limit = BodyLimit.TINY,
+        timeout = RequestTimeout.STANDARD,
     ) { request ->
         val userId = call.currentUserIdOrNull() ?: return@validatedPost call.respondUnauthorized()
         val companyId = call.requirePositiveLongParam("id", INVALID_COMPANY_ID) ?: return@validatedPost
+        val pictureIssue =
+            PictureUrl.validateAllowlistIssue(
+                pictureUrl = request.pictureUrl,
+                allowedHosts = allowedPictureHosts,
+                vehicleId = null,
+            )
+        if (pictureIssue != null) {
+            return@validatedPost call.respondPictureValidationIssue(pictureIssue)
+        }
         val accessCheck = vehicleService.verifyAdminAccess(adminUserId = userId, companyId = companyId)
         if (accessCheck is AppResult.Error) {
             return@validatedPost call.respondVehicleError(accessCheck.errorType)
@@ -186,15 +189,31 @@ private fun Route.registerCreateVehicleRoute(
     }
 }
 
-private fun Route.registerUpdateVehicleRoute(vehicleService: VehicleService) {
+private fun Route.registerUpdateVehicleRoute(
+    vehicleService: VehicleService,
+    allowedPictureHosts: Set<String>,
+) {
     validatedPatch<UpdateVehicleRequestDto>(
-        "/companies/{companyId}/vehicles/{id}",
-        BodyLimit.TINY,
-        RequestTimeout.STANDARD,
+        path = "/companies/{companyId}/vehicles/{id}",
+        limit = BodyLimit.TINY,
+        timeout = RequestTimeout.STANDARD,
     ) { request ->
         val userId = call.currentUserIdOrNull() ?: return@validatedPatch call.respondUnauthorized()
         val companyId = call.requirePositiveLongParam(PARAM_COMPANY_ID, INVALID_COMPANY_ID) ?: return@validatedPatch
         val vehicleId = call.requirePositiveLongParam("id", INVALID_VEHICLE_ID) ?: return@validatedPatch
+        val domainUpdate = request.toDomain()
+        val pictureUrlValue = domainUpdate.pictureUrl as? PatchField.Value
+        val pictureIssue =
+            pictureUrlValue?.let { field ->
+                PictureUrl.validateAllowlistIssue(
+                    pictureUrl = field.value,
+                    allowedHosts = allowedPictureHosts,
+                    vehicleId = vehicleId,
+                )
+            }
+        if (pictureIssue != null) {
+            return@validatedPatch call.respondPictureValidationIssue(pictureIssue)
+        }
         val expectedVersion = call.requireIfMatchVersionOrRespond() ?: return@validatedPatch
 
         val updateResult =
@@ -202,7 +221,7 @@ private fun Route.registerUpdateVehicleRoute(vehicleService: VehicleService) {
                 adminUserId = userId,
                 companyId = companyId,
                 vehicleId = vehicleId,
-                update = request.toDomain(),
+                update = domainUpdate,
                 expectedVersion = expectedVersion,
             )
         updateResult.fold(
@@ -220,7 +239,7 @@ private fun Route.registerArchiveVehicleRoute(vehicleService: VehicleService) {
     // (an already-archived vehicle short-circuits to Success), the same reasoning already
     // applied to company member promote/demote.
     limitedPost(
-        "/companies/{companyId}/vehicles/{id}/archive",
+        path = "/companies/{companyId}/vehicles/{id}/archive",
         limit = BodyLimit.TINY,
         timeout = RequestTimeout.STANDARD,
     ) {
@@ -274,40 +293,6 @@ private fun Route.registerCompanyVehicleListRoute(
     }
 }
 
-private suspend fun RoutingContext.handleUploadVehiclePicture(
-    vehicleService: VehicleService,
-    file: Path,
-) {
-    val userId = call.currentUserIdOrNull() ?: return call.respondUnauthorized()
-    val companyId = call.requirePositiveLongParam(PARAM_COMPANY_ID, INVALID_COMPANY_ID) ?: return
-    val vehicleId = call.requirePositiveLongParam("id", INVALID_VEHICLE_ID) ?: return
-    val uploadBudget =
-        WeightedRateLimitPolicy(
-            bucket = UPLOAD_BYTES_LIMIT,
-            limit = UPLOAD_KIB_MAX_PER_WINDOW,
-            window = UPLOAD_KIB_WINDOW,
-        )
-    val fileSizeBytes = readFileSizeBytes(file)
-    if (!consumeWeightedRateLimit(call, uploadBudget, weight = bytesToRateLimitKib(fileSizeBytes))) {
-        return
-    }
-
-    val uploadResult =
-        vehicleService.uploadVehiclePicture(
-            adminUserId = userId,
-            companyId = companyId,
-            vehicleId = vehicleId,
-            file = file,
-        )
-    uploadResult.fold(
-        onSuccess = { vehicle ->
-            call.setVersionEtag(vehicle.version)
-            call.respond(HttpStatusCode.OK, vehicle.toResponseDto())
-        },
-        onError = { error -> call.respondVehicleError(error) },
-    )
-}
-
 private suspend fun RoutingContext.handleGetVehicle(
     vehicleService: VehicleService,
     vehicleAssignmentService: VehicleAssignmentService,
@@ -328,30 +313,6 @@ private suspend fun RoutingContext.handleGetVehicle(
     )
 }
 
-private suspend fun RoutingContext.handleGetVehiclePicture(vehicleService: VehicleService) {
-    val userId = call.currentUserIdOrNull() ?: return call.respondUnauthorized()
-    val vehicleId = call.requirePositiveLongParam("id", INVALID_VEHICLE_ID) ?: return
-
-    vehicleService.getVehiclePictureForViewer(userId, vehicleId).fold(
-        onSuccess = { picture ->
-            call.response.header(HttpHeaders.CacheControl, "private, no-cache")
-            if (call.matchesIfNoneMatch(picture.version)) {
-                call.respondNotModifiedWithEtag(picture.version)
-                return@fold
-            }
-            call.setVersionEtag(picture.version)
-            call.response.header(
-                HttpHeaders.ContentDisposition,
-                ContentDisposition.Attachment
-                    .withParameter(ContentDisposition.Parameters.FileName, "vehicle-$vehicleId.jpg")
-                    .toString(),
-            )
-            call.respondBytes(picture.bytes, ContentType.Image.JPEG)
-        },
-        onError = { error -> call.respondVehicleError(error) },
-    )
-}
-
 private suspend fun RoutingContext.handleArchiveVehicle(vehicleService: VehicleService) {
     val userId = call.currentUserIdOrNull() ?: return call.respondUnauthorized()
     val companyId = call.requirePositiveLongParam(PARAM_COMPANY_ID, INVALID_COMPANY_ID) ?: return
@@ -364,21 +325,18 @@ private suspend fun RoutingContext.handleArchiveVehicle(vehicleService: VehicleS
 }
 
 @Suppress("SuspendFunWithCoroutineScopeReceiver")
-private suspend fun ApplicationCall.respondVehicleError(error: VehicleError) {
-    if (error == VehicleError.VIRUS_SCANNER_UNAVAILABLE) {
-        response.headers.append(HttpHeaders.RetryAfter, "5")
-    }
-    respondProblem(status = error.toHttpStatusCode(), code = error.name)
+private suspend fun ApplicationCall.respondPictureValidationIssue(issue: ValidationIssue) {
+    respondProblem(
+        status = HttpStatusCode.BadRequest,
+        code = VALIDATION_FAILED_CODE,
+        detail = "Request validation failed",
+        errors =
+            listOf(
+                ProblemFieldError(
+                    pointer = issue.pointer,
+                    code = issue.code,
+                    detail = issue.detail,
+                ),
+            ),
+    )
 }
-
-private fun VehicleError.toHttpStatusCode() =
-    when (this) {
-        VehicleError.NOT_A_MEMBER -> HttpStatusCode.Forbidden
-        VehicleError.NOT_ADMIN -> HttpStatusCode.Forbidden
-        VehicleError.VEHICLE_NOT_FOUND -> HttpStatusCode.NotFound
-        VehicleError.INVALID_LICENSE_PLATE -> HttpStatusCode.BadRequest
-        VehicleError.LICENSE_PLATE_TAKEN -> HttpStatusCode.Conflict
-        VehicleError.INVALID_IMAGE -> HttpStatusCode.BadRequest
-        VehicleError.VIRUS_SCANNER_UNAVAILABLE -> HttpStatusCode.ServiceUnavailable
-        VehicleError.PRECONDITION_FAILED -> HttpStatusCode.PreconditionFailed
-    }

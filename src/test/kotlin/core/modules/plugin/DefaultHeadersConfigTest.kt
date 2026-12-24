@@ -6,6 +6,7 @@ package com.mozgobolt.core.modules.plugin
 
 import io.ktor.client.request.get
 import io.ktor.http.HttpStatusCode
+import io.ktor.server.config.MapApplicationConfig
 import io.ktor.server.response.respond
 import io.ktor.server.routing.get
 import io.ktor.server.routing.routing
@@ -18,6 +19,9 @@ class DefaultHeadersConfigTest {
     @Test
     fun `security headers are present on every response`() =
         testApplication {
+            environment {
+                config = MapApplicationConfig("ktor.environment" to "local")
+            }
             application {
                 configureDefaultHeaders()
                 routing { get("/headers-test") { call.respond(HttpStatusCode.OK) } }
@@ -42,6 +46,9 @@ class DefaultHeadersConfigTest {
     @Test
     fun `the Server and X-Powered-By headers are blanked out, not left at their defaults`() =
         testApplication {
+            environment {
+                config = MapApplicationConfig("ktor.environment" to "local")
+            }
             application {
                 configureDefaultHeaders()
                 routing { get("/headers-test") { call.respond(HttpStatusCode.OK) } }
@@ -52,4 +59,28 @@ class DefaultHeadersConfigTest {
             assertEquals("", response.headers["X-Powered-By"] ?: "")
             assertEquals("", response.headers["Server"] ?: "")
         }
+
+    @Test
+    fun `Strict-Transport-Security is emitted in production, staging, and when environment is missing`() {
+        listOf("production", "staging", null).forEach { env ->
+            testApplication {
+                if (env != null) {
+                    environment {
+                        config = MapApplicationConfig("ktor.environment" to env)
+                    }
+                }
+                application {
+                    configureDefaultHeaders()
+                    routing { get("/headers-test") { call.respond(HttpStatusCode.OK) } }
+                }
+
+                val response = client.get("/headers-test")
+
+                assertEquals(
+                    "max-age=63072000; includeSubDomains; preload",
+                    response.headers["Strict-Transport-Security"],
+                )
+            }
+        }
+    }
 }

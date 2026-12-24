@@ -13,6 +13,11 @@ import com.mozgobolt.core.domain.pagination.pageResultFromOversized
 import com.mozgobolt.core.domain.patch.PatchField
 import com.mozgobolt.core.domain.validation.ValidationCodes
 import com.mozgobolt.core.installTestModules
+import com.mozgobolt.core.modules.plugin.InMemoryGcraLimiter
+import com.mozgobolt.core.modules.plugin.LOCAL_WEIGHTED_LIMITER_ATTRIBUTE
+import com.mozgobolt.core.modules.plugin.UPLOAD_BYTES_LIMIT
+import com.mozgobolt.core.modules.plugin.UPLOAD_KIB_MAX_PER_WINDOW
+import com.mozgobolt.core.modules.plugin.UPLOAD_KIB_WINDOW
 import com.mozgobolt.core.routing.apiV1
 import com.mozgobolt.core.routing.dto.response.ProblemDetails
 import com.mozgobolt.core.routing.dto.response.ProblemFieldError
@@ -40,14 +45,20 @@ import io.ktor.client.request.forms.submitFormWithBinaryData
 import io.ktor.client.request.get
 import io.ktor.client.request.header
 import io.ktor.client.request.post
+import io.ktor.client.request.setBody
 import io.ktor.client.statement.bodyAsText
+import io.ktor.http.ContentType
 import io.ktor.http.Headers
 import io.ktor.http.HttpHeaders
 import io.ktor.http.HttpStatusCode
+import io.ktor.http.content.OutgoingContent
 import io.ktor.server.routing.routing
 import io.ktor.server.testing.testApplication
+import io.ktor.utils.io.ByteReadChannel
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.jsonObject
+import java.io.ByteArrayOutputStream
+import java.nio.charset.StandardCharsets
 import java.nio.file.Files
 import java.nio.file.Path
 import java.time.Instant
@@ -96,6 +107,11 @@ class VehicleRoutesTest {
             private set
         var archiveVehicleResult: AppResult<Unit, VehicleError> = AppResult.Success(Unit)
         var uploadVehiclePictureCallCount = 0
+            private set
+        var lastUploadExpectedVersion: Long? = null
+            private set
+        var canUploadPictureResult: VehicleError? = null
+        var lastCanUploadExpectedVersion: Long? = null
             private set
         var lastUploadedFile: Path? = null
             private set
@@ -170,23 +186,29 @@ class VehicleRoutesTest {
             return archiveVehicleResult
         }
 
+        override suspend fun canUploadPicture(
+            adminUserId: Long,
+            companyId: Long,
+            vehicleId: Long,
+            expectedVersion: Long?,
+        ): VehicleError? {
+            lastCanUploadExpectedVersion = expectedVersion
+            return canUploadPictureResult
+        }
+
         override suspend fun uploadVehiclePicture(
             adminUserId: Long,
             companyId: Long,
             vehicleId: Long,
             file: Path,
+            expectedVersion: Long?,
         ): AppResult<Vehicle, VehicleError> {
             uploadVehiclePictureCallCount++
+            lastUploadExpectedVersion = expectedVersion
             lastUploadedFile = file
             lastUploadedBytes = Files.readAllBytes(file)
             return uploadVehiclePictureResult
         }
-
-        override suspend fun getVehiclePicture(vehicleId: Long): AppResult<ByteArray, VehicleError> =
-            getVehiclePictureResult.fold(
-                onSuccess = { picture -> AppResult.Success(picture.bytes) },
-                onError = { error -> AppResult.Error(error) },
-            )
 
         override suspend fun getVehiclePictureForViewer(
             viewerUserId: Long,
@@ -710,6 +732,7 @@ class VehicleRoutesTest {
 
             assertEquals(HttpStatusCode.OK, response.status)
             assertEquals("private, no-cache", response.headers[io.ktor.http.HttpHeaders.CacheControl])
+            assertEquals("cross-origin", response.headers["Cross-Origin-Resource-Policy"])
             assertEquals("\"v7\"", response.headers[io.ktor.http.HttpHeaders.ETag])
             assertEquals(
                 "attachment; filename=vehicle-1.jpg",
@@ -723,6 +746,7 @@ class VehicleRoutesTest {
                 }
             assertEquals(HttpStatusCode.NotModified, notModified.status)
             assertEquals("private, no-cache", notModified.headers[io.ktor.http.HttpHeaders.CacheControl])
+            assertEquals("cross-origin", notModified.headers["Cross-Origin-Resource-Policy"])
             assertEquals("\"v7\"", notModified.headers[io.ktor.http.HttpHeaders.ETag])
         }
 
@@ -1111,6 +1135,7 @@ class VehicleRoutesAdditionalTest {
                                 FakeIdempotencyStore(),
                                 isUserEmailVerified = { true },
                                 paginationCursorCodec = testPaginationCursorCodec(),
+                                allowedPictureHosts = setOf("example.com"),
                             ),
                         )
                     }
@@ -1158,6 +1183,7 @@ class VehicleRoutesAdditionalTest {
                                 FakeIdempotencyStore(),
                                 isUserEmailVerified = { true },
                                 paginationCursorCodec = testPaginationCursorCodec(),
+                                allowedPictureHosts = setOf("example.com"),
                             ),
                         )
                     }
@@ -1208,6 +1234,7 @@ class VehicleRoutesAdditionalTest {
                                 FakeIdempotencyStore(),
                                 isUserEmailVerified = { true },
                                 paginationCursorCodec = testPaginationCursorCodec(),
+                                allowedPictureHosts = setOf("example.com"),
                             ),
                         )
                     }
@@ -1257,6 +1284,7 @@ class VehicleRoutesAdditionalTest {
                                 FakeIdempotencyStore(),
                                 isUserEmailVerified = { true },
                                 paginationCursorCodec = testPaginationCursorCodec(),
+                                allowedPictureHosts = setOf("example.com"),
                             ),
                         )
                     }
@@ -1596,6 +1624,7 @@ class VehicleRoutesAdditionalTest {
                                 FakeIdempotencyStore(),
                                 isUserEmailVerified = { true },
                                 paginationCursorCodec = testPaginationCursorCodec(),
+                                allowedPictureHosts = setOf("example.com"),
                             ),
                         )
                     }
@@ -1640,6 +1669,7 @@ class VehicleRoutesAdditionalTest {
                                 FakeIdempotencyStore(),
                                 isUserEmailVerified = { true },
                                 paginationCursorCodec = testPaginationCursorCodec(),
+                                allowedPictureHosts = setOf("example.com"),
                             ),
                         )
                     }
@@ -1693,6 +1723,7 @@ class VehicleRoutesAdditionalTest {
                                 FakeIdempotencyStore(),
                                 isUserEmailVerified = { true },
                                 paginationCursorCodec = testPaginationCursorCodec(),
+                                allowedPictureHosts = setOf("example.com"),
                             ),
                         )
                     }
@@ -1771,5 +1802,321 @@ class VehicleRoutesAdditionalTest {
                 assertEquals("EMAIL_NOT_VERIFIED", Json.decodeFromString<ProblemDetails>(response.bodyAsText()).code)
             }
             assertEquals(null, service.lastUpdateVehicleCall)
+        }
+
+    @Test
+    fun `picture upload preCheck rejects non-admin and malformed If-Match before buffering to temp files`() =
+        testApplication {
+            configureTestEnvironment()
+            val service = VehicleRoutesTest.FakeVehicleService()
+            application {
+                installTestModules()
+                routing {
+                    apiV1 {
+                        vehicleRoutes(
+                            VehicleRouteDependencies(
+                                service,
+                                VehicleRoutesTest.FakeVehicleAssignmentService(),
+                                FakeUserService(),
+                                FakeIdempotencyStore(),
+                                isUserEmailVerified = { true },
+                                paginationCursorCodec = testPaginationCursorCodec(),
+                            ),
+                        )
+                    }
+                }
+            }
+            val token = testAccessTokenFor(userId = 42, role = "VENDOR")
+            val tempDir = Path.of(System.getProperty("java.io.tmpdir"))
+            val before = Files.newDirectoryStream(tempDir, "mozgobolt-upload-*.tmp").use { it.toSet() }
+
+            val malformedIfMatch =
+                client.submitFormWithBinaryData(
+                    url = "/api/v1/companies/5/vehicles/3/picture",
+                    formData =
+                        formData {
+                            append(
+                                "file",
+                                byteArrayOf(1, 2, 3),
+                                Headers.build { append(HttpHeaders.ContentDisposition, "filename=test.jpg") },
+                            )
+                        },
+                ) {
+                    bearerAuth(token)
+                    header(HttpHeaders.IfMatch, "W/\"v1\"")
+                }
+            assertEquals(HttpStatusCode.BadRequest, malformedIfMatch.status)
+            assertEquals("INVALID_IF_MATCH", Json.decodeFromString<ProblemDetails>(malformedIfMatch.bodyAsText()).code)
+
+            service.canUploadPictureResult = VehicleError.NOT_ADMIN
+            val forbidden =
+                client.submitFormWithBinaryData(
+                    url = "/api/v1/companies/5/vehicles/3/picture",
+                    formData =
+                        formData {
+                            append(
+                                "file",
+                                byteArrayOf(1, 2, 3),
+                                Headers.build { append(HttpHeaders.ContentDisposition, "filename=test.jpg") },
+                            )
+                        },
+                ) {
+                    bearerAuth(token)
+                }
+            assertEquals(HttpStatusCode.Forbidden, forbidden.status)
+            assertEquals(0, service.uploadVehiclePictureCallCount)
+
+            service.canUploadPictureResult = VehicleError.PRECONDITION_FAILED
+            val stalePrecheck =
+                client.submitFormWithBinaryData(
+                    url = "/api/v1/companies/5/vehicles/3/picture",
+                    formData =
+                        formData {
+                            append(
+                                "file",
+                                byteArrayOf(1, 2, 3),
+                                Headers.build { append(HttpHeaders.ContentDisposition, "filename=test.jpg") },
+                            )
+                        },
+                ) {
+                    bearerAuth(token)
+                    header(HttpHeaders.IfMatch, "\"v2\"")
+                }
+            assertEquals(HttpStatusCode.PreconditionFailed, stalePrecheck.status)
+            assertEquals(2L, service.lastCanUploadExpectedVersion)
+            assertEquals(0, service.uploadVehiclePictureCallCount)
+            val after = Files.newDirectoryStream(tempDir, "mozgobolt-upload-*.tmp").use { it.toSet() }
+            assertEquals(emptySet(), after - before)
+        }
+
+    @Test
+    fun `chunked picture upload is rejected in preCheck before temp buffering once byte budget is exhausted`() =
+        testApplication {
+            configureTestEnvironment()
+            val service = VehicleRoutesTest.FakeVehicleService()
+            application {
+                installTestModules()
+                val frozenLimiter = InMemoryGcraLimiter(clockMillis = { 1_000_000L })
+                frozenLimiter.tryConsume(
+                    key = "$UPLOAD_BYTES_LIMIT\u0000user:42",
+                    limit = UPLOAD_KIB_MAX_PER_WINDOW,
+                    window = UPLOAD_KIB_WINDOW,
+                    weight = UPLOAD_KIB_MAX_PER_WINDOW,
+                )
+                attributes.put(LOCAL_WEIGHTED_LIMITER_ATTRIBUTE, frozenLimiter)
+                routing {
+                    apiV1 {
+                        vehicleRoutes(
+                            VehicleRouteDependencies(
+                                service,
+                                VehicleRoutesTest.FakeVehicleAssignmentService(),
+                                FakeUserService(),
+                                FakeIdempotencyStore(),
+                                isUserEmailVerified = { true },
+                                paginationCursorCodec = testPaginationCursorCodec(),
+                            ),
+                        )
+                    }
+                }
+            }
+            val token = testAccessTokenFor(userId = 42, role = "VENDOR")
+            val tempDir = Path.of(System.getProperty("java.io.tmpdir"))
+            val before = Files.newDirectoryStream(tempDir, "mozgobolt-upload-*.tmp").use { it.toSet() }
+            val chunkedBody = chunkedMultipartImageBody(byteArrayOf(1, 2, 3))
+            val rateLimited =
+                client.post("/api/v1/companies/5/vehicles/3/picture") {
+                    bearerAuth(token)
+                    setBody(chunkedBody)
+                }
+
+            assertEquals(HttpStatusCode.TooManyRequests, rateLimited.status)
+            assertTrue(rateLimited.headers["RateLimit"].orEmpty().contains("upload-bytes-limit"))
+            assertEquals(0, service.uploadVehiclePictureCallCount)
+            val after = Files.newDirectoryStream(tempDir, "mozgobolt-upload-*.tmp").use { it.toSet() }
+            assertEquals(emptySet(), after - before)
+        }
+
+    private fun chunkedMultipartImageBody(bytes: ByteArray): OutgoingContent.ReadChannelContent {
+        val boundary = "chunked-upload-test-boundary"
+        val body =
+            ByteArrayOutputStream()
+                .apply {
+                    fun writeCrlf(line: String) {
+                        write(line.toByteArray(StandardCharsets.UTF_8))
+                        write('\r'.code)
+                        write('\n'.code)
+                    }
+                    writeCrlf("--$boundary")
+                    writeCrlf("""Content-Disposition: form-data; name="file"; filename="test.jpg"""")
+                    writeCrlf("Content-Type: image/jpeg")
+                    writeCrlf("")
+                    write(bytes)
+                    writeCrlf("")
+                    writeCrlf("--$boundary--")
+                }.toByteArray()
+        return object : OutgoingContent.ReadChannelContent() {
+            override val contentType = ContentType.MultiPart.FormData.withParameter("boundary", boundary)
+            override val contentLength: Long? = null
+
+            override fun readFrom() = ByteReadChannel(body)
+        }
+    }
+
+    @Test
+    fun `picture upload forwards valid If-Match and maps storage outage to 503 with Retry-After`() =
+        testApplication {
+            configureTestEnvironment()
+            val service = VehicleRoutesTest.FakeVehicleService()
+            application {
+                installTestModules()
+                routing {
+                    apiV1 {
+                        vehicleRoutes(
+                            VehicleRouteDependencies(
+                                service,
+                                VehicleRoutesTest.FakeVehicleAssignmentService(),
+                                FakeUserService(),
+                                FakeIdempotencyStore(),
+                                isUserEmailVerified = { true },
+                                paginationCursorCodec = testPaginationCursorCodec(),
+                            ),
+                        )
+                    }
+                }
+            }
+            val token = testAccessTokenFor(userId = 42, role = "VENDOR")
+
+            val ok =
+                client.submitFormWithBinaryData(
+                    url = "/api/v1/companies/5/vehicles/3/picture",
+                    formData =
+                        formData {
+                            append(
+                                "file",
+                                byteArrayOf(1, 2, 3),
+                                Headers.build { append(HttpHeaders.ContentDisposition, "filename=test.jpg") },
+                            )
+                        },
+                ) {
+                    bearerAuth(token)
+                    header(HttpHeaders.IfMatch, "\"v4\"")
+                }
+            assertEquals(HttpStatusCode.OK, ok.status)
+            assertEquals(4L, service.lastUploadExpectedVersion)
+
+            service.uploadVehiclePictureResult = AppResult.Error(VehicleError.PRECONDITION_FAILED)
+            val conflict =
+                client.submitFormWithBinaryData(
+                    url = "/api/v1/companies/5/vehicles/3/picture",
+                    formData =
+                        formData {
+                            append(
+                                "file",
+                                byteArrayOf(1, 2, 3),
+                                Headers.build { append(HttpHeaders.ContentDisposition, "filename=test.jpg") },
+                            )
+                        },
+                ) {
+                    bearerAuth(token)
+                    header(HttpHeaders.IfMatch, "\"v4\"")
+                }
+            assertEquals(HttpStatusCode.PreconditionFailed, conflict.status)
+
+            service.uploadVehiclePictureResult = AppResult.Error(VehicleError.MEDIA_STORAGE_UNAVAILABLE)
+            val unavailable =
+                client.submitFormWithBinaryData(
+                    url = "/api/v1/companies/5/vehicles/3/picture",
+                    formData =
+                        formData {
+                            append(
+                                "file",
+                                byteArrayOf(1, 2, 3),
+                                Headers.build { append(HttpHeaders.ContentDisposition, "filename=test.jpg") },
+                            )
+                        },
+                ) {
+                    bearerAuth(token)
+                }
+            assertEquals(HttpStatusCode.ServiceUnavailable, unavailable.status)
+            assertEquals("5", unavailable.headers[HttpHeaders.RetryAfter])
+            assertEquals(
+                "MEDIA_STORAGE_UNAVAILABLE",
+                Json.decodeFromString<ProblemDetails>(unavailable.bodyAsText()).code,
+            )
+        }
+
+    @Test
+    fun `create and patch enforce configured pictureUrl host allowlist and allow own picture route on patch`() =
+        testApplication {
+            configureTestEnvironment()
+            val service = VehicleRoutesTest.FakeVehicleService()
+            application {
+                installTestModules()
+                routing {
+                    apiV1 {
+                        vehicleRoutes(
+                            VehicleRouteDependencies(
+                                service,
+                                VehicleRoutesTest.FakeVehicleAssignmentService(),
+                                FakeUserService(),
+                                FakeIdempotencyStore(),
+                                isUserEmailVerified = { true },
+                                paginationCursorCodec = testPaginationCursorCodec(),
+                                allowedPictureHosts = setOf("cdn.example.com"),
+                            ),
+                        )
+                    }
+                }
+            }
+            val token = testAccessTokenFor(userId = 42, role = "VENDOR")
+
+            val thirdPartyCreate =
+                postJson(
+                    "/api/v1/companies/5/vehicles",
+                    """{"label":"Truck","licensePlate":"ABC-123","pictureUrl":"https://untrusted.example.org/a.jpg"}""",
+                ) {
+                    bearerAuth(token)
+                    header("Idempotency-Key", UUID.randomUUID().toString())
+                }
+            assertEquals(HttpStatusCode.BadRequest, thirdPartyCreate.status)
+            assertEquals(
+                "VALIDATION_FAILED",
+                Json.decodeFromString<ProblemDetails>(thirdPartyCreate.bodyAsText()).code,
+            )
+
+            val thirdPartyPatch =
+                patchJson(
+                    "/api/v1/companies/5/vehicles/3",
+                    """{"pictureUrl":"https://untrusted.example.org/a.jpg"}""",
+                ) {
+                    bearerAuth(token)
+                    header(HttpHeaders.IfMatch, "\"v1\"")
+                }
+            assertEquals(HttpStatusCode.BadRequest, thirdPartyPatch.status)
+            assertEquals(
+                "VALIDATION_FAILED",
+                Json.decodeFromString<ProblemDetails>(thirdPartyPatch.bodyAsText()).code,
+            )
+
+            val foreignSelfRoutePatch =
+                patchJson(
+                    "/api/v1/companies/5/vehicles/3",
+                    """{"pictureUrl":"/api/v1/vehicles/999/picture"}""",
+                ) {
+                    bearerAuth(token)
+                    header(HttpHeaders.IfMatch, "\"v1\"")
+                }
+            assertEquals(HttpStatusCode.BadRequest, foreignSelfRoutePatch.status)
+
+            val ownSelfRoutePatch =
+                patchJson(
+                    "/api/v1/companies/5/vehicles/3",
+                    """{"pictureUrl":"/api/v1/vehicles/3/picture"}""",
+                ) {
+                    bearerAuth(token)
+                    header(HttpHeaders.IfMatch, "\"v1\"")
+                }
+            assertEquals(HttpStatusCode.OK, ownSelfRoutePatch.status)
+            assertEquals(PatchField.Value("/api/v1/vehicles/3/picture"), service.lastUpdateVehicleCall?.pictureUrl)
         }
 }

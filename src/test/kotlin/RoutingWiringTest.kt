@@ -15,6 +15,7 @@ import com.mozgobolt.core.domain.pagination.JoinedAtIdKeysetCursor
 import com.mozgobolt.core.domain.pagination.PageResult
 import com.mozgobolt.core.domain.pagination.PaginationCursorCodec
 import com.mozgobolt.core.installTestModules
+import com.mozgobolt.core.modules.AppConfig
 import com.mozgobolt.core.routing.dto.response.ProblemDetails
 import com.mozgobolt.core.testAccessTokenFor
 import com.mozgobolt.core.testPaginationCursorCodec
@@ -51,6 +52,7 @@ import com.mozgobolt.feature.user.routing.FakeUserSessionService
 import com.mozgobolt.feature.vehicle.domain.VehicleService
 import com.mozgobolt.feature.vehicle.domain.model.Vehicle
 import com.mozgobolt.feature.vehicle.domain.model.VehicleError
+import com.mozgobolt.feature.vehicle.domain.model.VehiclePicture
 import com.mozgobolt.feature.vehicle.domain.model.VehicleUpdate
 import com.mozgobolt.feature.vehicleAssignment.domain.VehicleAssignmentService
 import com.mozgobolt.feature.vehicleAssignment.domain.model.ActiveVehicleAssignment
@@ -276,6 +278,20 @@ internal fun ApplicationTestBuilder.configureWiredTestApplication(
     application {
         installTestModules()
         dependencies {
+            provide<AppConfig> {
+                AppConfig(
+                    database =
+                        AppConfig.Database(
+                            url = "jdbc:postgresql://localhost:5432/test",
+                            user = "test",
+                            password = "",
+                        ),
+                    jwt = AppConfig.Jwt(secret = "", issuer = "test", audience = "test"),
+                    security = AppConfig.Security(passwordPepper = ""),
+                    cors = AppConfig.Cors(),
+                    email = AppConfig.Email(),
+                )
+            }
             val fakeUserService = FakeUserService().also(configureUserService)
             provide<UserService> { fakeUserService }
             provide<PreparedAccountOperations> { fakeUserService }
@@ -542,10 +558,13 @@ private class FakeVehicleService : VehicleService {
         companyId: Long,
         vehicleId: Long,
         file: Path,
+        expectedVersion: Long?,
     ): AppResult<Vehicle, VehicleError> = AppResult.Error(VehicleError.NOT_A_MEMBER)
 
-    override suspend fun getVehiclePicture(vehicleId: Long): AppResult<ByteArray, VehicleError> =
-        AppResult.Error(VehicleError.VEHICLE_NOT_FOUND)
+    override suspend fun getVehiclePictureForViewer(
+        viewerUserId: Long,
+        vehicleId: Long,
+    ): AppResult<VehiclePicture, VehicleError> = AppResult.Error(VehicleError.VEHICLE_NOT_FOUND)
 }
 
 private class FakeVehicleAssignmentService : VehicleAssignmentService {

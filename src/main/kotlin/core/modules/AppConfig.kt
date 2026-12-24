@@ -13,7 +13,6 @@ import kotlinx.serialization.Serializable
 import java.net.URI
 import java.util.Locale
 
-private const val PRODUCTION_ENVIRONMENT = "production"
 private const val MIN_PRODUCTION_SECRET_BYTES = 32
 private const val MAX_TOKEN_HMAC_PREVIOUS_KEYS = 5
 private const val ACTIVE_HMAC_ENV_NAME = "TOKEN_HMAC_KEY"
@@ -104,6 +103,7 @@ data class AppConfig(
         val maxImageDimensionPixels: Int = 2048,
         val maxImagePixelCount: Long = 16_000_000L,
         val jpegQuality: Float = 0.85f,
+        val allowedPictureHosts: String = "",
     )
 
     @Serializable
@@ -174,6 +174,10 @@ data class AppConfig(
 }
 
 fun AppConfig.validateForEnvironment(environment: String) {
+    val appEnv = AppEnvironment.from(environment)
+    require(appEnv != AppEnvironment.UNKNOWN) {
+        "Unknown ENVIRONMENT '$environment'; expected local, test, staging, or production"
+    }
     require(runtimeCapacity.databasePoolSize > 0) {
         "DB_POOL_SIZE must be greater than zero"
     }
@@ -186,6 +190,7 @@ fun AppConfig.validateForEnvironment(environment: String) {
     require(clamAv.timeoutMs in 1L..Int.MAX_VALUE.toLong()) {
         "CLAMAV_TIMEOUT_MS must be between 1 and ${Int.MAX_VALUE} milliseconds"
     }
+    objectStorage.validateTimeouts()
     require(retention.syncEventsRetentionDays > 0) {
         "RETENTION_SYNC_EVENTS_DAYS must be greater than zero"
     }
@@ -203,8 +208,11 @@ fun AppConfig.validateForEnvironment(environment: String) {
         require(pubNub.secretKey.isNotBlank()) { "PUBNUB_SECRET_KEY must be set when PubNub sync is enabled" }
     }
 
-    if (environment != PRODUCTION_ENVIRONMENT) return
+    if (appEnv.isLocalOrTest) return
+    validateProductionHardening()
+}
 
+private fun AppConfig.validateProductionHardening() {
     database.validateProductionSsl()
     database.validateProductionMigrationRole()
     jwt.validateProductionKeys()
@@ -365,7 +373,9 @@ private object ProductionConfigValidator {
     }
 
     fun validateObjectStorage(objectStorage: AppConfig.ObjectStorage) {
-        if (!objectStorage.enabled) return
+        require(objectStorage.enabled) {
+            "OBJECT_STORAGE_ENABLED must be true in production"
+        }
         require(isStrictHttpsUrl(objectStorage.endpoint)) {
             "OBJECT_STORAGE_ENDPOINT must be an absolute HTTPS URL without credentials, query, or fragment " +
                 "in production"
@@ -497,6 +507,10 @@ private fun AppConfig.Database.validateProductionMigrationRole() {
 
 /** Validates migration-only database settings, enforcing SSL in production and paired credentials. */
 internal fun AppConfig.Database.validateForMigration(environment: String) {
+    val appEnv = AppEnvironment.from(environment)
+    require(appEnv != AppEnvironment.UNKNOWN) {
+        "Unknown ENVIRONMENT '$environment'; expected local, test, staging, or production"
+    }
     val hasRuntimeUrl = url.isNotBlank()
     val hasDirectUrl = directUrl.isNotBlank()
     require(hasRuntimeUrl || hasDirectUrl) {
@@ -510,7 +524,7 @@ internal fun AppConfig.Database.validateForMigration(environment: String) {
     require(migrationUser.isBlank() == migrationPassword.isBlank()) {
         "DB_MIGRATION_USER and DB_MIGRATION_PASSWORD must either both be set or both be blank"
     }
-    if (environment == PRODUCTION_ENVIRONMENT) {
+    if (appEnv.isProductionHardened) {
         val effectiveUrl = effectiveDirectUrl()
         require(effectiveUrl.hasSslVerifyFullParam()) {
             "Migration database URL must include query parameter sslmode=verify-full in production"

@@ -12,6 +12,8 @@ import com.mozgobolt.core.domain.audit.SecurityAuditLog
 import com.mozgobolt.core.domain.email.EmailService
 import com.mozgobolt.core.domain.security.AccessTokenSessionValidator
 import com.mozgobolt.core.modules.AppConfig
+import com.mozgobolt.core.modules.AppEnvironment
+import com.mozgobolt.core.modules.appEnvironment
 import com.mozgobolt.core.modules.metrics.PrometheusMetrics
 import com.mozgobolt.core.modules.parsedEmailOutboxPreviousKeys
 import com.mozgobolt.core.utility.ApplicationBackgroundScope
@@ -50,13 +52,12 @@ import io.ktor.server.plugins.di.dependencies
 import kotlinx.coroutines.launch
 
 private val logger = KotlinLogging.logger {}
-private const val PRODUCTION_ENVIRONMENT = "production"
 
 fun Application.configureAuthDependencyInjection() {
-    val env = environment.config.propertyOrNull("ktor.environment")?.getString() ?: "local"
+    val appEnv = appEnvironment()
     dependencies {
         registerSessionValidatorDependencies()
-        registerEmailCipherDependency(env = env)
+        registerEmailCipherDependency(appEnv = appEnv)
         registerAccountOutboxDependencies()
         provide<AuthJourneyMetrics> {
             resolve<PrometheusMetrics>().registry?.let(::MicrometerAuthJourneyMetrics) ?: NoOpAuthJourneyMetrics
@@ -84,7 +85,7 @@ private fun DependencyRegistry.registerSessionValidatorDependencies() {
     }
 }
 
-private fun DependencyRegistry.registerEmailCipherDependency(env: String) {
+private fun DependencyRegistry.registerEmailCipherDependency(appEnv: AppEnvironment) {
     provide<EmailTokenCipher> {
         val security = resolve<AppConfig>().security
         val configured = security.emailOutboxKey.takeIf(String::isNotBlank)
@@ -94,7 +95,7 @@ private fun DependencyRegistry.registerEmailCipherDependency(env: String) {
                     configured
                 }
 
-                env == PRODUCTION_ENVIRONMENT -> {
+                appEnv.isProductionHardened -> {
                     error("EMAIL_OUTBOX_KEY must be configured in production")
                 }
 
@@ -223,9 +224,9 @@ fun Application.configureUserSecurityDataRetentionPurger() {
 
 fun Application.configureUserEmailOutboxWorker() {
     val appConfig: AppConfig by dependencies
-    val runtimeEnvironment = environment.config.propertyOrNull("ktor.environment")?.getString() ?: "local"
+    val appEnv = appEnvironment()
     if (appConfig.email.resendApiKey.isBlank()) {
-        check(runtimeEnvironment != PRODUCTION_ENVIRONMENT) {
+        check(!appEnv.isProductionHardened) {
             "RESEND_API_KEY must be set in production to deliver queued user emails"
         }
         logger.info { "Email outbox worker is idle because RESEND_API_KEY is not configured" }

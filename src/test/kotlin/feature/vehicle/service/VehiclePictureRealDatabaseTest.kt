@@ -4,6 +4,8 @@
 
 package com.mozgobolt.feature.vehicle.service
 
+import com.mozgobolt.core.data.media.MediaDeletionOutboxRepositoryI
+import com.mozgobolt.core.data.media.MediaDeletionOutboxWorker
 import com.mozgobolt.core.database.TransactionalRunner
 import com.mozgobolt.core.domain.AppResult
 import com.mozgobolt.core.domain.media.ImageSanitizationError
@@ -12,6 +14,7 @@ import com.mozgobolt.core.domain.media.ImageStorage
 import com.mozgobolt.core.domain.media.SanitizedImage
 import com.mozgobolt.core.domain.security.SecureTokenGenerator
 import com.mozgobolt.core.skipIfNoDocker
+import com.mozgobolt.core.utility.ApplicationBackgroundScope
 import com.mozgobolt.core.withRealDatabase
 import com.mozgobolt.feature.company.data.repository.CompanyMembershipRepositoryI
 import com.mozgobolt.feature.company.data.repository.CompanyRepositoryI
@@ -55,8 +58,13 @@ class VehiclePictureRealDatabaseTest {
 
         override suspend fun read(key: String): ByteArray? = stored[key]?.copyOf()
 
-        override suspend fun deleteBestEffort(keys: List<String>) {
+        override suspend fun deleteKeys(keys: List<String>): Set<String> {
             keys.forEach(stored::remove)
+            return emptySet()
+        }
+
+        override suspend fun deleteBestEffort(keys: List<String>) {
+            deleteKeys(keys)
         }
     }
 
@@ -144,11 +152,22 @@ class VehiclePictureRealDatabaseTest {
             val persistedVehicle = requireNotNull(tx.transactional { vehicleRepository.findById(vehicleId) })
             val persistedKey = requireNotNull(persistedVehicle.pictureStorageKey)
             assertTrue(persistedKey in uploadedKeys)
+            val backgroundScope = ApplicationBackgroundScope()
+            try {
+                MediaDeletionOutboxWorker(
+                    outbox = MediaDeletionOutboxRepositoryI(),
+                    imageStorage = imageStorage,
+                    tx = tx,
+                    backgroundScope = backgroundScope,
+                ).processAvailableOnce()
+            } finally {
+                backgroundScope.cancelAndJoin()
+            }
             assertEquals(setOf(persistedKey), imageStorage.stored.keys)
             assertContentEquals(
                 imageStorage.stored[persistedKey],
-                service.getVehiclePicture(vehicleId).fold(
-                    onSuccess = { it },
+                service.getVehiclePictureForViewer(1L, vehicleId).fold(
+                    onSuccess = { it.bytes },
                     onError = { fail("expected committed picture but got $it") },
                 ),
             )
@@ -210,8 +229,8 @@ class VehiclePictureRealDatabaseTest {
             assertEquals(setOf(firstStorageKey), imageStorage.stored.keys)
             assertContentEquals(
                 imageStorage.stored[firstStorageKey],
-                failingUploadService.getVehiclePicture(vehicleId).fold(
-                    onSuccess = { it },
+                failingUploadService.getVehiclePictureForViewer(1L, vehicleId).fold(
+                    onSuccess = { it.bytes },
                     onError = { fail("previous picture should remain available: $it") },
                 ),
             )
@@ -255,5 +274,6 @@ class VehiclePictureRealDatabaseTest {
         virusScanner = FakeVirusScanner(),
         imageStorage = imageStorage,
         tx = tx,
+        mediaDeletionOutboxRepository = MediaDeletionOutboxRepositoryI(),
     )
 }

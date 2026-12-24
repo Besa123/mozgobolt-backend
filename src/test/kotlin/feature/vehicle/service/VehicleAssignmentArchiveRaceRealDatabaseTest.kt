@@ -4,6 +4,7 @@
 
 package com.mozgobolt.feature.vehicle.service
 
+import com.mozgobolt.core.data.media.MediaDeletionOutboxRepositoryI
 import com.mozgobolt.core.domain.security.SecureTokenGenerator
 import com.mozgobolt.core.skipIfNoDocker
 import com.mozgobolt.core.withRealDatabase
@@ -120,6 +121,7 @@ class VehicleAssignmentArchiveRaceRealDatabaseTest {
                     virusScanner = FakeVirusScanner(),
                     imageStorage = FakeImageStorage(),
                     tx = tx,
+                    mediaDeletionOutboxRepository = MediaDeletionOutboxRepositoryI(),
                 )
 
             coroutineScope {

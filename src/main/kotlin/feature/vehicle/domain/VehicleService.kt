@@ -11,6 +11,7 @@ import com.mozgobolt.core.domain.pagination.PageResult
 import com.mozgobolt.feature.vehicle.domain.model.Vehicle
 import com.mozgobolt.feature.vehicle.domain.model.VehicleError
 import com.mozgobolt.feature.vehicle.domain.model.VehiclePicture
+import com.mozgobolt.feature.vehicle.domain.model.VehiclePictureResult
 import com.mozgobolt.feature.vehicle.domain.model.VehicleUpdate
 import java.nio.file.Path
 
@@ -30,6 +31,18 @@ interface VehicleService {
         adminUserId: Long,
         companyId: Long,
     ): AppResult<Unit, VehicleError> = AppResult.Success(Unit)
+
+    /**
+     * Fast read-only check verifying [adminUserId] can upload a picture for active [vehicleId] in
+     * [companyId] (and matches [expectedVersion] when supplied), executed before buffering
+     * multipart upload data to temporary disk.
+     */
+    suspend fun canUploadPicture(
+        adminUserId: Long,
+        companyId: Long,
+        vehicleId: Long,
+        expectedVersion: Long? = null,
+    ): VehicleError? = null
 
     /** Updates a vehicle's details and picture URL when its version matches [expectedVersion]. */
     suspend fun updateVehicle(
@@ -80,27 +93,38 @@ interface VehicleService {
 
     /**
      * Scans, sanitizes (re-encodes to a bounded-size JPEG), and stores [file] under a
-     * versioned private key. The active key is committed with [Vehicle.pictureUrl] so failed or
-     * concurrent uploads cannot overwrite the currently served image. Old objects are deleted
-     * best-effort after commit.
+     * versioned private key. The active key is committed with [Vehicle.pictureUrl] (optionally
+     * guarded by [expectedVersion]) so failed or concurrent uploads cannot overwrite the currently
+     * served image. Old objects are enqueued to the deletion outbox in the same transaction.
      */
     suspend fun uploadVehiclePicture(
         adminUserId: Long,
         companyId: Long,
         vehicleId: Long,
         file: Path,
+        expectedVersion: Long? = null,
     ): AppResult<Vehicle, VehicleError>
-
-    /** The raw bytes behind [Vehicle.pictureUrl] when it points at this backend's own serving route. */
-    suspend fun getVehiclePicture(vehicleId: Long): AppResult<ByteArray, VehicleError>
 
     /** Viewer-scoped picture lookup matching [findVehicleForViewer] visibility rules. */
     suspend fun getVehiclePictureForViewer(
         viewerUserId: Long,
         vehicleId: Long,
-    ): AppResult<VehiclePicture, VehicleError> =
-        getVehiclePicture(vehicleId).fold(
-            onSuccess = { bytes -> AppResult.Success(VehiclePicture(bytes = bytes, version = 1L)) },
-            onError = { error -> AppResult.Error(error) },
-        )
+    ): AppResult<VehiclePicture, VehicleError>
+
+    /**
+     * Viewer-scoped conditional picture lookup that evaluates [isNotModified] against the
+     * vehicle's current version before reading bytes from object storage.
+     */
+    suspend fun getVehiclePictureForViewer(
+        viewerUserId: Long,
+        vehicleId: Long,
+        isNotModified: (Long) -> Boolean,
+    ): AppResult<VehiclePictureResult, VehicleError> =
+        getVehiclePictureForViewer(viewerUserId, vehicleId).map { picture ->
+            if (isNotModified(picture.version)) {
+                VehiclePictureResult.NotModified(picture.version)
+            } else {
+                VehiclePictureResult.Content(picture)
+            }
+        }
 }

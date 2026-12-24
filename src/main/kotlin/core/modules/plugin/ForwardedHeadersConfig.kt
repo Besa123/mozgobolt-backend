@@ -4,6 +4,7 @@
 
 package com.mozgobolt.core.modules.plugin
 
+import com.mozgobolt.core.modules.appEnvironment
 import io.ktor.http.HttpHeaders
 import io.ktor.server.application.Application
 import io.ktor.server.application.ApplicationCallPipeline
@@ -11,7 +12,6 @@ import io.ktor.server.application.call
 import io.ktor.server.plugins.mutableOriginConnectionPoint
 import java.net.InetAddress
 
-private const val PRODUCTION_ENVIRONMENT = "production"
 private const val BITS_PER_BYTE = 8
 private const val FULL_BYTE_MASK = 0xFF
 private const val IPV4_BYTE_COUNT = 4
@@ -130,7 +130,7 @@ internal class TrustedProxyMatcher(
 }
 
 fun Application.configureForwardedHeaders() {
-    val env = environment.config.propertyOrNull("ktor.environment")?.getString() ?: "local"
+    val appEnv = appEnvironment()
     val configuredProxies =
         environment.config
             .propertyOrNull("app.security.trustedProxies")
@@ -144,7 +144,7 @@ fun Application.configureForwardedHeaders() {
     val trustedEntries =
         when {
             configuredProxies.isNotEmpty() -> configuredProxies
-            env != PRODUCTION_ENVIRONMENT -> DEFAULT_DEV_TRUSTED_PROXIES
+            appEnv.isLocalOrTest -> DEFAULT_DEV_TRUSTED_PROXIES
             else -> emptySet()
         }
     val matcher = TrustedProxyMatcher(trustedEntries)

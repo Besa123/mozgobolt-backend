@@ -4,12 +4,14 @@
 
 package com.mozgobolt.core.data.media
 
+import com.mozgobolt.core.domain.media.ImageStorageUnavailableException
 import com.mozgobolt.core.modules.AppConfig
 import com.mozgobolt.core.resilience.ExternalServiceResiliencePolicies
 import com.mozgobolt.core.resilience.ResiliencePolicy
 import io.github.resilience4j.circuitbreaker.CircuitBreaker
 import kotlinx.coroutines.runBlocking
 import software.amazon.awssdk.core.ResponseInputStream
+import software.amazon.awssdk.core.exception.SdkClientException
 import software.amazon.awssdk.core.sync.RequestBody
 import software.amazon.awssdk.services.s3.S3Client
 import software.amazon.awssdk.services.s3.model.DeleteObjectsRequest
@@ -25,6 +27,7 @@ import java.net.ServerSocket
 import kotlin.system.measureTimeMillis
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
@@ -38,6 +41,7 @@ class S3ImageStorageTest {
         val stored = mutableMapOf<String, ByteArray>()
         var lastPutBucket: String? = null
         var lastDeleteObjectKeys: List<String>? = null
+        val deleteBatches = mutableListOf<List<String>>()
         var deleteErrors: List<S3Error> = emptyList()
         var closed = false
 
@@ -64,6 +68,7 @@ class S3ImageStorageTest {
         override fun deleteObjects(deleteObjectsRequest: DeleteObjectsRequest): DeleteObjectsResponse {
             val keys = deleteObjectsRequest.delete().objects().map { it.key() }
             lastDeleteObjectKeys = keys
+            deleteBatches += keys
             val failedKeys = deleteErrors.map { it.key() }.toSet()
             keys.filterNot { it in failedKeys }.forEach(stored::remove)
             return DeleteObjectsResponse.builder().errors(deleteErrors).build()
@@ -216,6 +221,77 @@ class S3ImageStorageTest {
         } finally {
             serverSocket.close()
             acceptThread.join(1_000)
+        }
+    }
+
+    @Test
+    fun `store, read, deleteKeys, and deleteBestEffort enforce key validation parity`() {
+        runBlocking {
+            val storage = S3ImageStorage(FakeS3Client(), "test-bucket", freshResilience())
+
+            listOf("../escape", "not safe!", "").forEach { badKey ->
+                assertFailsWith<IllegalArgumentException> { storage.store(badKey, byteArrayOf(1)) }
+                assertFailsWith<IllegalArgumentException> { storage.read(badKey) }
+                assertFailsWith<IllegalArgumentException> { storage.deleteKeys(listOf(badKey)) }
+                assertFailsWith<IllegalArgumentException> { storage.deleteBestEffort(listOf(badKey)) }
+            }
+        }
+    }
+
+    @Test
+    fun `deleteKeys chunks requests at 1000 keys and returns failed keys`() {
+        runBlocking {
+            val client =
+                FakeS3Client().apply {
+                    deleteErrors = listOf(S3Error.builder().key("vehicles/1/k-5").code("InternalError").build())
+                }
+            val storage = S3ImageStorage(client, "test-bucket", freshResilience())
+            val keys = (1..1_005).map { idx -> "vehicles/1/k-$idx" }
+
+            val failed = storage.deleteKeys(keys)
+
+            assertEquals(listOf(1_000, 5), client.deleteBatches.map { it.size })
+            assertEquals(setOf("vehicles/1/k-5"), failed)
+        }
+    }
+
+    @Test
+    fun `deleteKeys fails closed on entire batch when S3Error key is null`() {
+        runBlocking {
+            val client =
+                FakeS3Client().apply {
+                    deleteErrors = listOf(S3Error.builder().code("InternalError").build())
+                }
+            val storage = S3ImageStorage(client, "test-bucket", freshResilience())
+            val keys = listOf("vehicles/1/a", "vehicles/1/b")
+
+            val failed = storage.deleteKeys(keys)
+
+            assertEquals(keys.toSet(), failed)
+        }
+    }
+
+    @Test
+    fun `transport failures map to ImageStorageUnavailableException on store, read, and deleteKeys`() {
+        runBlocking {
+            val failingClient =
+                object : S3Client by FakeS3Client() {
+                    override fun putObject(
+                        putObjectRequest: PutObjectRequest,
+                        requestBody: RequestBody,
+                    ): PutObjectResponse = throw SdkClientException.create("s3 down")
+
+                    override fun getObject(getObjectRequest: GetObjectRequest): ResponseInputStream<GetObjectResponse> =
+                        throw SdkClientException.create("s3 down")
+
+                    override fun deleteObjects(deleteObjectsRequest: DeleteObjectsRequest): DeleteObjectsResponse =
+                        throw SdkClientException.create("s3 down")
+                }
+            val storage = S3ImageStorage(failingClient, "test-bucket", freshResilience())
+
+            assertFailsWith<ImageStorageUnavailableException> { storage.store("vehicles/1/a", byteArrayOf(1)) }
+            assertFailsWith<ImageStorageUnavailableException> { storage.read("vehicles/1/a") }
+            assertFailsWith<ImageStorageUnavailableException> { storage.deleteKeys(listOf("vehicles/1/a")) }
         }
     }
 }
