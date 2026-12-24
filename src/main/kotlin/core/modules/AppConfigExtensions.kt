@@ -38,3 +38,17 @@ fun AppConfig.Security.parsedEmailOutboxPreviousKeys(): Map<String, String> {
     }
     return keys.toMap()
 }
+
+/** Parses the comma-separated rotation keys of [AppConfig.Security.tokenHmacPreviousKeys]. */
+fun AppConfig.Security.parsedTokenHmacPreviousKeys(): List<String> {
+    if (tokenHmacPreviousKeys.isBlank()) return emptyList()
+    val parsedKeys =
+        tokenHmacPreviousKeys
+            .split(',')
+            .map { rawEntry ->
+                val trimmed = rawEntry.trim()
+                require(trimmed.isNotBlank()) { "TOKEN_HMAC_PREVIOUS_KEYS entry must not be blank" }
+                trimmed
+            }
+    return parsedKeys.distinct()
+}

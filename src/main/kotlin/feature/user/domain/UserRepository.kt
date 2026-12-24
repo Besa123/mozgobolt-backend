@@ -76,6 +76,20 @@ interface UserRepository {
         token: String,
     ): TokenValidationResult
 
+    /** Validates any candidate refresh token hash and atomically revokes it when accepted. */
+    suspend fun validateAndRevokeRefreshToken(
+        userId: Long,
+        candidateTokenHashes: List<String>,
+    ): TokenValidationResult {
+        for (tokenHash in candidateTokenHashes.distinct()) {
+            val result = validateAndRevokeRefreshToken(userId, tokenHash)
+            if (result !is TokenValidationResult.NotFound) {
+                return result
+            }
+        }
+        return TokenValidationResult.NotFound
+    }
+
     /**
      * Returns the fixed expiry of [familyId] when it has an active refresh token at [databaseNow],
      * or `null` otherwise. [databaseNow] must come from [currentDatabaseTime] within this transaction.
@@ -127,6 +141,14 @@ interface UserRepository {
     /** Finds the record associated with a verification token. */
     suspend fun findVerificationToken(token: String): VerificationTokenRecord?
 
+    /** Finds the record associated with any candidate verification token hash. */
+    suspend fun findVerificationToken(candidateTokenHashes: List<String>): VerificationTokenRecord? {
+        for (tokenHash in candidateTokenHashes.distinct()) {
+            findVerificationToken(tokenHash)?.let { return it }
+        }
+        return null
+    }
+
     /** Returns the creation timestamp of the most recent verification token issued for [userId], if any. */
     suspend fun latestVerificationTokenCreatedAt(userId: Long): Instant?
 
@@ -148,6 +170,14 @@ interface UserRepository {
 
     /** Finds the record associated with a password-reset token. */
     suspend fun findPasswordResetToken(token: String): PasswordResetToken?
+
+    /** Finds the record associated with any candidate password-reset token hash. */
+    suspend fun findPasswordResetToken(candidateTokenHashes: List<String>): PasswordResetToken? {
+        for (tokenHash in candidateTokenHashes.distinct()) {
+            findPasswordResetToken(tokenHash)?.let { return it }
+        }
+        return null
+    }
 
     /** Marks a password-reset token as used at [usedAt]. */
     suspend fun markPasswordResetTokenUsed(

@@ -28,6 +28,7 @@ import com.mozgobolt.core.routing.setVersionEtag
 import com.mozgobolt.core.routing.strongVersionEtag
 import com.mozgobolt.core.utility.functions.currentUserIdOrNull
 import com.mozgobolt.core.utility.functions.protectedApi
+import com.mozgobolt.core.utility.functions.requirePositiveLongParam
 import com.mozgobolt.core.utility.functions.respondUnauthorized
 import com.mozgobolt.feature.company.domain.CompanyService
 import com.mozgobolt.feature.company.domain.model.CompanyDetail
@@ -139,9 +140,7 @@ private fun Route.registerCompanyReadRoutes(
 
     get(COMPANY_BY_ID_PATH) {
         val userId = call.currentUserIdOrNull() ?: return@get call.respondUnauthorized()
-        val companyId =
-            call.parameters["id"]?.run { toLongOrNull()?.takeIf { it > 0L } }
-                ?: return@get call.respondProblem(status = HttpStatusCode.BadRequest, code = INVALID_COMPANY_ID)
+        val companyId = call.requirePositiveLongParam("id", INVALID_COMPANY_ID) ?: return@get
 
         companyService.getCompany(userId = userId, companyId = companyId).fold(
             onSuccess = { detail -> respondCompanyDetail(detail) },
@@ -151,9 +150,7 @@ private fun Route.registerCompanyReadRoutes(
 
     get("/companies/{id}/invite-code") {
         val adminUserId = call.currentUserIdOrNull() ?: return@get call.respondUnauthorized()
-        val companyId =
-            call.parameters["id"]?.toLongOrNull()
-                ?: return@get call.respondProblem(status = HttpStatusCode.BadRequest, code = INVALID_COMPANY_ID)
+        val companyId = call.requirePositiveLongParam("id", INVALID_COMPANY_ID) ?: return@get
 
         companyService.getCurrentInviteCode(adminUserId, companyId).fold(
             onSuccess = { inviteCode ->
@@ -221,12 +218,7 @@ private fun Route.registerCompanyJoinRoute(
 private fun Route.registerCompanyRenameRoute(companyService: CompanyService) {
     validatedPatch<RenameCompanyRequestDto>(COMPANY_BY_ID_PATH, BodyLimit.TINY, RequestTimeout.STANDARD) { request ->
         val userId = call.currentUserIdOrNull() ?: return@validatedPatch call.respondUnauthorized()
-        val companyId =
-            call.parameters["id"]?.toLongOrNull()
-                ?: return@validatedPatch call.respondProblem(
-                    status = HttpStatusCode.BadRequest,
-                    code = INVALID_COMPANY_ID,
-                )
+        val companyId = call.requirePositiveLongParam("id", INVALID_COMPANY_ID) ?: return@validatedPatch
         val expectedVersion = call.requireIfMatchVersionOrRespond() ?: return@validatedPatch
 
         val renameResult =
@@ -256,12 +248,7 @@ private fun Route.registerInviteCodeRegenerationRoute(
         timeout = RequestTimeout.STANDARD,
     ) {
         val userId = call.currentUserIdOrNull() ?: return@limitedPost call.respondUnauthorized()
-        val companyId =
-            call.parameters["id"]?.toLongOrNull()
-                ?: return@limitedPost call.respondProblem(
-                    status = HttpStatusCode.BadRequest,
-                    code = INVALID_COMPANY_ID,
-                )
+        val companyId = call.requirePositiveLongParam("id", INVALID_COMPANY_ID) ?: return@limitedPost
 
         // A network retry re-sending the same "regenerate my invite code" request must replay the
         // one new code already generated, not silently mint a second one the caller never saw.
@@ -283,12 +270,7 @@ private fun Route.registerInviteCodeRegenerationRoute(
 private fun Route.registerCompanyDeleteRoute(companyService: CompanyService) {
     limitedDelete(COMPANY_BY_ID_PATH, limit = BodyLimit.TINY, timeout = RequestTimeout.STANDARD) {
         val userId = call.currentUserIdOrNull() ?: return@limitedDelete call.respondUnauthorized()
-        val companyId =
-            call.parameters["id"]?.toLongOrNull()
-                ?: return@limitedDelete call.respondProblem(
-                    status = HttpStatusCode.BadRequest,
-                    code = INVALID_COMPANY_ID,
-                )
+        val companyId = call.requirePositiveLongParam("id", INVALID_COMPANY_ID) ?: return@limitedDelete
 
         companyService.deleteCompany(adminUserId = userId, companyId = companyId).fold(
             onSuccess = { call.respond(HttpStatusCode.NoContent) },
@@ -303,9 +285,7 @@ private fun Route.registerCompanyMembersListRoute(
 ) {
     get("/companies/{id}/members") {
         val userId = call.currentUserIdOrNull() ?: return@get call.respondUnauthorized()
-        val companyId =
-            call.parameters["id"]?.toLongOrNull()
-                ?: return@get call.respondProblem(status = HttpStatusCode.BadRequest, code = INVALID_COMPANY_ID)
+        val companyId = call.requirePositiveLongParam("id", INVALID_COMPANY_ID) ?: return@get
         val context =
             PaginationCursorContext(
                 endpoint = COMPANY_MEMBERS_ENDPOINT,
@@ -365,18 +345,8 @@ private fun Route.registerCompanyMembershipRoutes(
         timeout = RequestTimeout.STANDARD,
     ) {
         val adminUserId = call.currentUserIdOrNull() ?: return@limitedDelete call.respondUnauthorized()
-        val companyId =
-            call.parameters["id"]?.toLongOrNull()
-                ?: return@limitedDelete call.respondProblem(
-                    status = HttpStatusCode.BadRequest,
-                    code = INVALID_COMPANY_ID,
-                )
-        val targetUserId =
-            call.parameters["userId"]?.toLongOrNull()
-                ?: return@limitedDelete call.respondProblem(
-                    status = HttpStatusCode.BadRequest,
-                    code = INVALID_USER_ID,
-                )
+        val companyId = call.requirePositiveLongParam("id", INVALID_COMPANY_ID) ?: return@limitedDelete
+        val targetUserId = call.requirePositiveLongParam("userId", INVALID_USER_ID) ?: return@limitedDelete
 
         companyService.removeMember(adminUserId = adminUserId, companyId = companyId, targetUserId = targetUserId).fold(
             onSuccess = { call.respond(HttpStatusCode.NoContent) },
@@ -390,12 +360,7 @@ private fun Route.registerCompanyMembershipRoutes(
         timeout = RequestTimeout.STANDARD,
     ) {
         val userId = call.currentUserIdOrNull() ?: return@limitedDelete call.respondUnauthorized()
-        val companyId =
-            call.parameters["id"]?.toLongOrNull()
-                ?: return@limitedDelete call.respondProblem(
-                    status = HttpStatusCode.BadRequest,
-                    code = INVALID_COMPANY_ID,
-                )
+        val companyId = call.requirePositiveLongParam("id", INVALID_COMPANY_ID) ?: return@limitedDelete
 
         companyService.leaveCompany(userId = userId, companyId = companyId).fold(
             onSuccess = { call.respond(HttpStatusCode.NoContent) },
@@ -411,12 +376,8 @@ private suspend fun RoutingContext.handleRoleChange(
     change: RoleChange,
 ) {
     val adminUserId = call.currentUserIdOrNull() ?: return call.respondUnauthorized()
-    val companyId =
-        call.parameters["id"]?.toLongOrNull()
-            ?: return call.respondProblem(status = HttpStatusCode.BadRequest, code = INVALID_COMPANY_ID)
-    val targetUserId =
-        call.parameters["userId"]?.toLongOrNull()
-            ?: return call.respondProblem(status = HttpStatusCode.BadRequest, code = INVALID_USER_ID)
+    val companyId = call.requirePositiveLongParam("id", INVALID_COMPANY_ID) ?: return
+    val targetUserId = call.requirePositiveLongParam("userId", INVALID_USER_ID) ?: return
 
     val result =
         when (change) {

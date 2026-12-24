@@ -41,6 +41,7 @@ class JwtTokenManager(
     private val clock: Clock = Clock.systemUTC(),
     private val clockSkewLeewaySeconds: Long = DEFAULT_CLOCK_SKEW_LEEWAY_SECONDS,
     tokenHashKey: String,
+    previousTokenHashKeys: List<String> = emptyList(),
 ) : TokenManager {
     private val accessAlgorithm =
         Ed25519JwtAlgorithm(
@@ -57,6 +58,7 @@ class JwtTokenManager(
         )
 
     private val tokenHashKeySpec: SecretKeySpec
+    private val previousTokenHashKeySpecs: List<SecretKeySpec>
 
     private val refreshTokenVerifier: JWTVerifier by lazy {
         verifierFor(AuthConstants.TOKEN_TYPE_REFRESH, refreshAlgorithm)
@@ -72,7 +74,17 @@ class JwtTokenManager(
         }
         require(clockSkewLeewaySeconds >= 0) { "clockSkewLeewaySeconds must be non-negative" }
         require(tokenHashKey.isNotBlank()) { "tokenHashKey must not be blank" }
+        require(previousTokenHashKeys.all(String::isNotBlank)) {
+            "previousTokenHashKeys entries must not be blank"
+        }
         tokenHashKeySpec = SecretKeySpec(tokenHashKey.toByteArray(Charsets.UTF_8), HMAC_SHA256_ALGORITHM)
+        previousTokenHashKeySpecs =
+            previousTokenHashKeys
+                .asSequence()
+                .filter { it != tokenHashKey }
+                .distinct()
+                .map { SecretKeySpec(it.toByteArray(Charsets.UTF_8), HMAC_SHA256_ALGORITHM) }
+                .toList()
         val activePublicKey =
             requireNotNull(verificationKeys[activeKeyId]) {
                 "verificationKeys must contain activeKeyId '$activeKeyId'"
@@ -90,6 +102,7 @@ class JwtTokenManager(
         refreshTokenExpiration: Duration = DEFAULT_REFRESH_TOKEN_EXPIRATION,
         clock: Clock = Clock.systemUTC(),
         tokenHashKey: String = secret,
+        previousTokenHashKeys: List<String> = emptyList(),
     ) : this(
         activeKeyId = LOCAL_KEY_ID,
         signingPrivateKey = localKeyPairFor(secret).private,
@@ -100,6 +113,7 @@ class JwtTokenManager(
         refreshTokenExpiration = refreshTokenExpiration,
         clock = clock,
         tokenHashKey = tokenHashKey,
+        previousTokenHashKeys = previousTokenHashKeys,
     )
 
     private fun verifierFor(
@@ -195,9 +209,22 @@ class JwtTokenManager(
             null
         }
 
-    override fun hashTokenForStorage(token: String): String {
+    override fun hashTokenForStorage(token: String): String = hashTokenWithKeySpec(token, tokenHashKeySpec)
+
+    override fun candidateTokenHashesForLookup(rawToken: String): List<String> =
+        buildList(1 + previousTokenHashKeySpecs.size) {
+            add(hashTokenWithKeySpec(rawToken, tokenHashKeySpec))
+            previousTokenHashKeySpecs.forEach { keySpec ->
+                add(hashTokenWithKeySpec(rawToken, keySpec))
+            }
+        }.distinct()
+
+    private fun hashTokenWithKeySpec(
+        token: String,
+        keySpec: SecretKeySpec,
+    ): String {
         val mac = Mac.getInstance(HMAC_SHA256_ALGORITHM)
-        mac.init(tokenHashKeySpec)
+        mac.init(keySpec)
         val message = "$DB_TOKEN_HASH_DOMAIN$token".toByteArray(Charsets.UTF_8)
         return mac.doFinal(message).toHexString()
     }
@@ -227,6 +254,7 @@ class JwtTokenManager(
         fun fromConfig(
             jwt: AppConfig.Jwt,
             tokenHashKey: String,
+            previousTokenHashKeys: List<String> = emptyList(),
             clock: Clock = Clock.systemUTC(),
             runtimeEnvironment: String = "local",
         ): JwtTokenManager {
@@ -251,6 +279,7 @@ class JwtTokenManager(
                     refreshTokenExpiration = jwt.refreshTokenExpiration.minutes,
                     clock = clock,
                     tokenHashKey = tokenHashKey,
+                    previousTokenHashKeys = previousTokenHashKeys,
                 )
             }
             require(jwt.keyId.isNotBlank() && jwt.keyId.trim() == jwt.keyId) {
@@ -277,6 +306,7 @@ class JwtTokenManager(
                 refreshTokenExpiration = jwt.refreshTokenExpiration.minutes,
                 clock = clock,
                 tokenHashKey = tokenHashKey,
+                previousTokenHashKeys = previousTokenHashKeys,
             )
         }
 

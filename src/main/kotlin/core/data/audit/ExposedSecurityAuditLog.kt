@@ -7,6 +7,8 @@ package com.mozgobolt.core.data.audit
 import com.mozgobolt.core.data.audit.database.SecurityAuditLogTable
 import com.mozgobolt.core.domain.audit.SecurityAuditEntry
 import com.mozgobolt.core.domain.audit.SecurityAuditLog
+import com.mozgobolt.core.observability.currentAuditRequestContextFromThread
+import com.mozgobolt.core.observability.sanitizeAuditToken
 import kotlinx.serialization.json.Json
 import org.jetbrains.exposed.v1.jdbc.insert
 
@@ -30,6 +32,9 @@ private val AuditJson = Json
  */
 class ExposedSecurityAuditLog : SecurityAuditLog {
     override fun appendInCurrentTransaction(entry: SecurityAuditEntry) {
+        val ambientContext = currentAuditRequestContextFromThread()
+        val resolvedRequestId = entry.requestId ?: ambientContext?.requestId
+        val resolvedSourceIpHash = entry.sourceIpHash ?: ambientContext?.sourceIpHash
         val redactedFields =
             entry.changedFields
                 .asSequence()
@@ -45,13 +50,13 @@ class ExposedSecurityAuditLog : SecurityAuditLog {
             row[outcome] = entry.outcome
             row[actorRole] = sanitizeToken(entry.actorRole, ACTOR_ROLE_MAX_LENGTH)
             row[sessionId] = sanitizeToken(entry.sessionId, SESSION_ID_MAX_LENGTH)
-            row[requestId] = sanitizeToken(entry.requestId, REQUEST_ID_MAX_LENGTH)
+            row[requestId] = sanitizeToken(resolvedRequestId, REQUEST_ID_MAX_LENGTH)
             row[targetType] = sanitizeToken(entry.targetType, TARGET_TYPE_MAX_LENGTH)
             row[targetId] = sanitizeToken(entry.targetId, TARGET_ID_MAX_LENGTH)
             row[changedFields] =
                 if (redactedFields.isEmpty()) null else AuditJson.encodeToString(redactedFields)
             row[reasonCode] = sanitizeToken(entry.reasonCode, REASON_CODE_MAX_LENGTH)
-            row[sourceIpHash] = sanitizeToken(entry.sourceIpHash, SOURCE_IP_HASH_MAX_LENGTH)
+            row[sourceIpHash] = sanitizeToken(resolvedSourceIpHash, SOURCE_IP_HASH_MAX_LENGTH)
         }
     }
 
@@ -59,17 +64,6 @@ class ExposedSecurityAuditLog : SecurityAuditLog {
         fun sanitizeToken(
             raw: String?,
             maxLength: Int,
-        ): String? {
-            if (raw == null) return null
-            val cleaned =
-                buildString(raw.length.coerceAtMost(maxLength)) {
-                    for (ch in raw) {
-                        if (!ch.isISOControl() && length < maxLength) {
-                            append(ch)
-                        }
-                    }
-                }.trim()
-            return cleaned.takeIf { it.isNotEmpty() }
-        }
+        ): String? = sanitizeAuditToken(raw, maxLength)
     }
 }

@@ -6,6 +6,8 @@ package com.mozgobolt.feature.user.service
 
 import com.mozgobolt.core.data.security.JwtTokenManager
 import com.mozgobolt.core.data.validator.StandardEmailValidator
+import com.mozgobolt.core.domain.audit.SecurityAuditEventType
+import com.mozgobolt.core.domain.audit.SecurityAuditOutcome
 import com.mozgobolt.feature.user.domain.model.RefreshError
 import kotlinx.coroutines.runBlocking
 import java.time.Clock
@@ -270,9 +272,74 @@ class UserServiceRefreshTokenTest {
 
             val reuseResult = harness.service.refreshToken(signIn.refreshToken)
             assertError(RefreshError.TOKEN_REUSE_DETECTED, reuseResult)
+            val reuseAudit =
+                harness.auditEntries.single { it.eventType == SecurityAuditEventType.TOKEN_REFRESH_REUSE_DETECTED }
+            assertEquals(SecurityAuditOutcome.DENIED, reuseAudit.outcome)
+            assertEquals("TOKEN_REUSE_DETECTED", reuseAudit.reasonCode)
 
             val secondUseOfRotated = harness.service.refreshToken(rotated.refreshToken)
             assertError(RefreshError.TOKEN_REUSE_DETECTED, secondUseOfRotated)
+        }
+    }
+
+    @Test
+    fun `refreshing succeeds across TOKEN_HMAC_KEY rotation when previous key is configured`() {
+        runBlocking {
+            val harness = newHarness()
+            val user =
+                harness.repository.seedVerifiedUser(
+                    email = "user@example.com",
+                    password = UUID.randomUUID().toString(),
+                )
+            val databaseNow = Instant.parse("2030-01-02T03:04:05Z")
+            harness.repository.databaseNow = databaseNow
+            val signingSecret = UUID.randomUUID().toString()
+            val oldHmacKey = UUID.randomUUID().toString()
+            val newHmacKey = UUID.randomUUID().toString()
+
+            val oldManager =
+                JwtTokenManager(
+                    secret = signingSecret,
+                    audience = "unit-test-audience",
+                    issuer = "unit-test-issuer",
+                    clock = Clock.fixed(databaseNow, ZoneOffset.UTC),
+                    tokenHashKey = oldHmacKey,
+                )
+            val rotatedManager =
+                JwtTokenManager(
+                    secret = signingSecret,
+                    audience = "unit-test-audience",
+                    issuer = "unit-test-issuer",
+                    clock = Clock.fixed(databaseNow, ZoneOffset.UTC),
+                    tokenHashKey = newHmacKey,
+                    previousTokenHashKeys = listOf(oldHmacKey),
+                )
+            val service =
+                UserServiceI(
+                    userRepository = harness.repository,
+                    passwordService = harness.passwordService,
+                    tokenManager = rotatedManager,
+                    passwordValidator = harness.passwordValidator,
+                    emailValidator = StandardEmailValidator(),
+                    emailOutboxRepository = harness.emailOutbox,
+                    appConfig = harness.appConfig,
+                    syncService = harness.syncService,
+                    tx = NoopTransactionalRunner(),
+                )
+            val issuedBeforeRotation = oldManager.generateRefreshToken(userId = user.id, issuedAt = databaseNow)
+            harness.repository.saveRefreshToken(
+                userId = user.id,
+                token = oldManager.hashTokenForStorage(issuedBeforeRotation.token),
+                familyId = "pre-rotation-family",
+                tokenExpiresAt = issuedBeforeRotation.expiresAt,
+                familyExpiresAt = issuedBeforeRotation.expiresAt,
+            )
+
+            val refreshed =
+                service
+                    .refreshToken(issuedBeforeRotation.token)
+                    .fold(onSuccess = { it }, onError = { fail("expected rotated refresh to succeed, got $it") })
+            assertNotEquals(issuedBeforeRotation.token, refreshed.refreshToken)
         }
     }
 

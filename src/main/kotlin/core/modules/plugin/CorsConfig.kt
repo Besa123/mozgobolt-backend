@@ -43,6 +43,8 @@ fun Application.configureCors() {
         allowHeader(IDEMPOTENCY_KEY_HEADER)
         allowHeader(DEVICE_ID_HEADER)
         allowHeader(HttpHeaders.XRequestId)
+        allowHeader("Last-Event-ID")
+        allowHeader(HttpHeaders.CacheControl)
 
         exposeHeader(HttpHeaders.XRequestId)
         exposeHeader(HttpHeaders.ETag)
@@ -50,6 +52,12 @@ fun Application.configureCors() {
         exposeHeader("RateLimit")
         exposeHeader("RateLimit-Policy")
         exposeHeader(HttpHeaders.RetryAfter)
+        exposeHeader("X-Idempotency-Replayed")
+        exposeHeader(HttpHeaders.ContentDisposition)
+        exposeHeader(HttpHeaders.Allow)
+        exposeHeader("Accept-Post")
+        exposeHeader("Accept-Patch")
+        exposeHeader(HttpHeaders.WWWAuthenticate)
 
         allowMethod(HttpMethod.Get)
         allowMethod(HttpMethod.Post)

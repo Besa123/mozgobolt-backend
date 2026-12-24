@@ -19,6 +19,7 @@ import com.mozgobolt.core.routing.pagination.parseIdPaginationQueryOrRespond
 import com.mozgobolt.core.routing.pagination.toPaginatedResponseDto
 import com.mozgobolt.core.utility.functions.currentUserIdOrNull
 import com.mozgobolt.core.utility.functions.protectedApi
+import com.mozgobolt.core.utility.functions.requirePositiveLongParam
 import com.mozgobolt.core.utility.functions.respondUnauthorized
 import com.mozgobolt.feature.savedLocation.domain.SavedLocationService
 import com.mozgobolt.feature.savedLocation.domain.model.SavedLocationError
@@ -93,12 +94,7 @@ private fun Route.registerListSavedLocationsRoute(
 private fun Route.registerDeleteSavedLocationRoute(savedLocationService: SavedLocationService) {
     limitedDelete("/saved-locations/{id}", limit = BodyLimit.TINY, timeout = RequestTimeout.FAST) {
         val userId = call.currentUserIdOrNull() ?: return@limitedDelete call.respondUnauthorized()
-        val savedLocationId =
-            call.parameters["id"]?.toLongOrNull()
-                ?: return@limitedDelete call.respondProblem(
-                    status = HttpStatusCode.BadRequest,
-                    code = INVALID_SAVED_LOCATION_ID,
-                )
+        val savedLocationId = call.requirePositiveLongParam("id", INVALID_SAVED_LOCATION_ID) ?: return@limitedDelete
 
         savedLocationService.deleteSavedLocation(userId, savedLocationId).fold(
             onSuccess = { call.respond(HttpStatusCode.NoContent) },

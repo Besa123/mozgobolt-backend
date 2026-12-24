@@ -68,6 +68,17 @@ interface CompanyMembershipRepository {
     /** Counts administrators currently assigned to a company. */
     suspend fun countAdmins(companyId: Long): Int
 
+    /**
+     * Acquires a transaction-scoped lock (`FOR NO KEY UPDATE`) on [userId]'s row in `users` and
+     * returns how many companies the user currently belongs to.
+     *
+     * Lock-ordering contract: callers that also lock a `companies` row (`FOR UPDATE`) in the same
+     * transaction MUST call this method first so the lock order is always `users -> companies`,
+     * preventing AB/BA deadlocks between `createCompany` and `joinCompany`.
+     */
+    suspend fun countCompaniesForUserForUpdate(userId: Long): Int =
+        error("countCompaniesForUserForUpdate not implemented")
+
     /** Replaces a member's role in a company. */
     suspend fun updateRole(
         companyId: Long,

@@ -1306,4 +1306,90 @@ class CompanyRoutesTest {
             assertEquals(List(5) { HttpStatusCode.OK }, statuses.take(5))
             assertEquals(HttpStatusCode.TooManyRequests, statuses.last())
         }
+
+    @Test
+    fun `creating a company when COMPANY_LIMIT_REACHED returns 409 Conflict`() =
+        testApplication {
+            configureTestEnvironment()
+            val service = FakeCompanyService()
+            service.createCompanyResult = AppResult.Error(CompanyError.COMPANY_LIMIT_REACHED)
+            application {
+                installTestModules()
+                routing {
+                    apiV1 {
+                        companyRoutes(
+                            service,
+                            FakeIdempotencyStore(),
+                            testPaginationCursorCodec(),
+                            isUserEmailVerified = { true },
+                        )
+                    }
+                }
+            }
+
+            val response =
+                postJson("/api/v1/companies", """{"name":"Capped Company"}""") {
+                    bearerAuth(testAccessTokenFor(userId = 1, role = "VENDOR"))
+                    header("Idempotency-Key", UUID.randomUUID().toString())
+                }
+
+            assertEquals(HttpStatusCode.Conflict, response.status)
+            assertEquals("COMPANY_LIMIT_REACHED", Json.decodeFromString<ProblemDetails>(response.bodyAsText()).code)
+        }
+
+    @Test
+    fun `non-positive path IDs (0 and -1) fail fast with 400 across all company routes`() =
+        testApplication {
+            configureTestEnvironment()
+            val service = FakeCompanyService()
+            application {
+                installTestModules()
+                routing {
+                    apiV1 {
+                        companyRoutes(
+                            service,
+                            FakeIdempotencyStore(),
+                            testPaginationCursorCodec(),
+                            isUserEmailVerified = { true },
+                        )
+                    }
+                }
+            }
+            val token = testAccessTokenFor(userId = 1, role = "VENDOR")
+
+            listOf("0", "-1", "+1", "001").forEach { badId ->
+                val responses =
+                    listOf(
+                        client.get("/api/v1/companies/$badId") { bearerAuth(token) },
+                        client.get("/api/v1/companies/$badId/invite-code") { bearerAuth(token) },
+                        patchJson("/api/v1/companies/$badId", """{"name":"X"}""") {
+                            bearerAuth(token)
+                            header(HttpHeaders.IfMatch, "\"1\"")
+                        },
+                        client.post("/api/v1/companies/$badId/invite-code/regenerate") { bearerAuth(token) },
+                        client.delete("/api/v1/companies/$badId") { bearerAuth(token) },
+                        client.get("/api/v1/companies/$badId/members") { bearerAuth(token) },
+                        client.post("/api/v1/companies/$badId/members/2/promote") { bearerAuth(token) },
+                        client.post("/api/v1/companies/1/members/$badId/promote") { bearerAuth(token) },
+                        client.post("/api/v1/companies/$badId/members/2/demote") { bearerAuth(token) },
+                        client.post("/api/v1/companies/1/members/$badId/demote") { bearerAuth(token) },
+                        client.delete("/api/v1/companies/$badId/members/2") { bearerAuth(token) },
+                        client.delete("/api/v1/companies/1/members/$badId") { bearerAuth(token) },
+                        client.delete("/api/v1/companies/$badId/members/me") { bearerAuth(token) },
+                    )
+                responses.forEach { response ->
+                    assertEquals(HttpStatusCode.BadRequest, response.status)
+                }
+            }
+            assertNull(service.lastGetCompanyCall)
+            assertNull(service.lastCurrentInviteCodeCall)
+            assertNull(service.lastRenameCompanyCall)
+            assertEquals(0, service.regenerateInviteCodeCallCount)
+            assertNull(service.lastDeleteCompanyCall)
+            assertNull(service.lastListMembersCall)
+            assertNull(service.lastPromoteMemberCall)
+            assertNull(service.lastDemoteMemberCall)
+            assertNull(service.lastRemoveMemberCall)
+            assertNull(service.lastLeaveCompanyCall)
+        }
 }

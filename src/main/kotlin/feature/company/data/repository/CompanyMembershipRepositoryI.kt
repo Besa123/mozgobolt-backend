@@ -26,6 +26,7 @@ import org.jetbrains.exposed.v1.core.greater
 import org.jetbrains.exposed.v1.core.greaterEq
 import org.jetbrains.exposed.v1.core.inList
 import org.jetbrains.exposed.v1.core.or
+import org.jetbrains.exposed.v1.core.vendors.ForUpdateOption
 import org.jetbrains.exposed.v1.jdbc.andWhere
 import org.jetbrains.exposed.v1.jdbc.deleteWhere
 import org.jetbrains.exposed.v1.jdbc.insertIgnore
@@ -211,6 +212,21 @@ class CompanyMembershipRepositoryI : CompanyMembershipRepository {
             .where {
                 (CompanyMembershipsTable.companyId eq companyId) and (CompanyMembershipsTable.role eq CompanyRole.ADMIN)
             }.single()[adminCount]
+            .toInt()
+    }
+
+    override suspend fun countCompaniesForUserForUpdate(userId: Long): Int {
+        UsersTable
+            .select(UsersTable.id)
+            .where { UsersTable.id eq userId }
+            .forUpdate(ForUpdateOption.PostgreSQL.ForNoKeyUpdate())
+            .singleOrNull()
+            ?: return 0
+        val membershipCount = CompanyMembershipsTable.id.count()
+        return CompanyMembershipsTable
+            .select(membershipCount)
+            .where { CompanyMembershipsTable.userId eq userId }
+            .single()[membershipCount]
             .toInt()
     }
 

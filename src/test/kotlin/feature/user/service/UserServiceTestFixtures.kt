@@ -8,6 +8,8 @@ import com.mozgobolt.core.data.validator.StandardEmailValidator
 import com.mozgobolt.core.database.TransactionOutcome
 import com.mozgobolt.core.database.TransactionalRunner
 import com.mozgobolt.core.domain.AppResult
+import com.mozgobolt.core.domain.audit.SecurityAuditEntry
+import com.mozgobolt.core.domain.audit.SecurityAuditLog
 import com.mozgobolt.core.domain.security.GeneratedRefreshToken
 import com.mozgobolt.core.domain.security.PasswordBreachCheckError
 import com.mozgobolt.core.domain.security.PasswordPolicy
@@ -49,6 +51,7 @@ data class Harness(
     val syncService: FakeSyncService,
     val appConfig: AppConfig,
     val deviceInstallationRepository: FakeDeviceInstallationRepository,
+    val auditEntries: MutableList<SecurityAuditEntry>,
 )
 
 fun newHarness(): Harness {
@@ -60,6 +63,13 @@ fun newHarness(): Harness {
     val assignmentTerminator = FakeVehicleAssignmentSessionTerminator()
     val syncService = FakeSyncService()
     val deviceInstallationRepository = FakeDeviceInstallationRepository()
+    val auditEntries = mutableListOf<SecurityAuditEntry>()
+    val auditLog =
+        object : SecurityAuditLog {
+            override fun appendInCurrentTransaction(entry: SecurityAuditEntry) {
+                auditEntries += entry
+            }
+        }
     val emailValidator = StandardEmailValidator()
     val appConfig =
         AppConfig(
@@ -82,6 +92,7 @@ fun newHarness(): Harness {
             tx = tx,
             deviceInstallationRepository = deviceInstallationRepository,
             syncService = syncService,
+            auditLog = auditLog,
         )
     val service =
         UserServiceI(
@@ -94,6 +105,7 @@ fun newHarness(): Harness {
             appConfig = appConfig,
             syncService = syncService,
             tx = tx,
+            auditLog = auditLog,
             preparedAccountOperations = preparedAccountOperations,
         )
     val sessionService =
@@ -104,6 +116,7 @@ fun newHarness(): Harness {
             accountDeletionSyncChangePlanner = { emptyList() },
             syncService = syncService,
             tx = tx,
+            auditLog = auditLog,
         )
     return Harness(
         service,
@@ -117,6 +130,7 @@ fun newHarness(): Harness {
         syncService,
         appConfig,
         deviceInstallationRepository,
+        auditEntries,
     )
 }
 

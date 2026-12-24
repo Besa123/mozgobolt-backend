@@ -593,6 +593,51 @@ class UserRepositoryRealDatabaseTest {
         }
     }
 
+    @Test
+    fun `candidate token hash lookups resolve tokens persisted under rotated previous HMAC keys`() {
+        skipIfNoDocker()
+
+        withRealDatabase { _, tx ->
+            val repository = UserRepositoryI()
+            val now = Instant.parse("2030-01-01T00:00:00Z")
+            val activeRefreshHash = "active-refresh-hash"
+            val previousRefreshHash = "previous-refresh-hash"
+            val previousVerifyHash = "previous-verify-hash"
+            val previousResetHash = "previous-reset-hash"
+
+            tx.transactional {
+                repository.saveRefreshToken(
+                    userId = 1,
+                    token = previousRefreshHash,
+                    familyId = "rotated-family",
+                    tokenExpiresAt = now.plusSeconds(300),
+                    familyExpiresAt = now.plusSeconds(600),
+                )
+                repository.createVerificationToken(1, previousVerifyHash, now.plusSeconds(300))
+                repository.createPasswordResetToken(1, previousResetHash, now.plusSeconds(300))
+            }
+
+            val refreshResult =
+                tx.transactional {
+                    repository.validateAndRevokeRefreshToken(1, listOf(activeRefreshHash, previousRefreshHash))
+                }
+            val valid = assertIs<TokenValidationResult.Valid>(refreshResult)
+            assertEquals("rotated-family", valid.familyId)
+
+            val verifyRecord =
+                tx.transactional {
+                    repository.findVerificationToken(listOf("active-verify-hash", previousVerifyHash))
+                }
+            assertEquals(previousVerifyHash, assertNotNull(verifyRecord).token)
+
+            val resetRecord =
+                tx.transactional {
+                    repository.findPasswordResetToken(listOf("active-reset-hash", previousResetHash))
+                }
+            assertEquals(previousResetHash, assertNotNull(resetRecord).token)
+        }
+    }
+
     private suspend fun concurrentClaims(action: suspend () -> Boolean): List<Boolean> {
         val start = CyclicBarrier(2)
         return coroutineScope {

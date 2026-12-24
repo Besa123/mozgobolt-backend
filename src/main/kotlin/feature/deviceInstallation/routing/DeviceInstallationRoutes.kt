@@ -12,6 +12,7 @@ import com.mozgobolt.core.modules.plugin.validatedPost
 import com.mozgobolt.core.routing.dto.response.respondProblem
 import com.mozgobolt.core.utility.functions.currentUserIdOrNull
 import com.mozgobolt.core.utility.functions.protectedApi
+import com.mozgobolt.core.utility.functions.requirePositiveLongParam
 import com.mozgobolt.core.utility.functions.respondUnauthorized
 import com.mozgobolt.feature.deviceInstallation.domain.DeviceInstallationService
 import com.mozgobolt.feature.deviceInstallation.domain.model.DeviceInstallationError
@@ -88,13 +89,7 @@ private fun Route.registerUninstallRoutes(deviceInstallationService: DeviceInsta
         timeout = RequestTimeout.FAST,
     ) {
         val userId = call.currentUserIdOrNull() ?: return@limitedDelete call.respondUnauthorized()
-        val id = call.parameters["id"]?.toLongOrNull()
-        if (id == null || id <= 0L) {
-            return@limitedDelete call.respondProblem(
-                status = HttpStatusCode.BadRequest,
-                code = INVALID_DEVICE_INSTALLATION_ID,
-            )
-        }
+        val id = call.requirePositiveLongParam("id", INVALID_DEVICE_INSTALLATION_ID) ?: return@limitedDelete
 
         respondUnregisterResult(call, deviceInstallationService.unregisterInstallationById(userId, id))
     }

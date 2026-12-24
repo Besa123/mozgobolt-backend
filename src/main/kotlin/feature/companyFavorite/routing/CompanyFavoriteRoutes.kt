@@ -16,6 +16,7 @@ import com.mozgobolt.core.routing.pagination.parseIdPaginationQueryOrRespond
 import com.mozgobolt.core.routing.pagination.toPaginatedResponseDto
 import com.mozgobolt.core.utility.functions.currentUserIdOrNull
 import com.mozgobolt.core.utility.functions.protectedApi
+import com.mozgobolt.core.utility.functions.requirePositiveLongParam
 import com.mozgobolt.core.utility.functions.respondUnauthorized
 import com.mozgobolt.feature.companyFavorite.domain.CompanyFavoriteService
 import com.mozgobolt.feature.companyFavorite.domain.model.CompanyFavoriteError
@@ -58,12 +59,7 @@ fun Route.companyFavoriteRoutes(
 private fun Route.registerFavoriteCompanyRoutes(companyFavoriteService: CompanyFavoriteService) {
     limitedPost("/companies/{id}/favorite", limit = BodyLimit.TINY, timeout = RequestTimeout.STANDARD) {
         val userId = call.currentUserIdOrNull() ?: return@limitedPost call.respondUnauthorized()
-        val companyId =
-            call.parameters["id"]?.toLongOrNull()
-                ?: return@limitedPost call.respondProblem(
-                    status = HttpStatusCode.BadRequest,
-                    code = INVALID_COMPANY_ID,
-                )
+        val companyId = call.requirePositiveLongParam("id", INVALID_COMPANY_ID) ?: return@limitedPost
 
         companyFavoriteService.favoriteCompany(userId, companyId).fold(
             onSuccess = { call.respond(HttpStatusCode.NoContent) },
@@ -73,12 +69,7 @@ private fun Route.registerFavoriteCompanyRoutes(companyFavoriteService: CompanyF
 
     limitedDelete("/companies/{id}/favorite", limit = BodyLimit.TINY, timeout = RequestTimeout.FAST) {
         val userId = call.currentUserIdOrNull() ?: return@limitedDelete call.respondUnauthorized()
-        val companyId =
-            call.parameters["id"]?.toLongOrNull()
-                ?: return@limitedDelete call.respondProblem(
-                    status = HttpStatusCode.BadRequest,
-                    code = INVALID_COMPANY_ID,
-                )
+        val companyId = call.requirePositiveLongParam("id", INVALID_COMPANY_ID) ?: return@limitedDelete
 
         companyFavoriteService.unfavoriteCompany(userId, companyId).fold(
             onSuccess = { call.respond(HttpStatusCode.NoContent) },

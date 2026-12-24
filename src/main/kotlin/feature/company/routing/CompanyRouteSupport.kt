@@ -41,4 +41,5 @@ internal fun CompanyError.toHttpStatusCode() =
         CompanyError.TARGET_NOT_A_MEMBER -> HttpStatusCode.NotFound
         CompanyError.LAST_ADMIN -> HttpStatusCode.Conflict
         CompanyError.PRECONDITION_FAILED -> HttpStatusCode.PreconditionFailed
+        CompanyError.COMPANY_LIMIT_REACHED -> HttpStatusCode.Conflict
     }

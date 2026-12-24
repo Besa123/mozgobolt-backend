@@ -18,7 +18,7 @@ class StandardEmailValidator : EmailValidator {
         if (!EMAIL_REGEX.matches(normalized)) return false
 
         val domain = normalized.substringAfter("@")
-        return domain !in disposableDomains
+        return domainSuffixes(domain).none { suffix -> suffix in disposableDomains }
     }
 
     companion object {
@@ -43,5 +43,15 @@ class StandardEmailValidator : EmailValidator {
                     .toHashSet()
             }
         }
+
+        internal fun domainSuffixes(domain: String): Sequence<String> =
+            generateSequence(domain) { current ->
+                val dotIndex = current.indexOf('.')
+                if (dotIndex < 0) {
+                    null
+                } else {
+                    current.substring(dotIndex + 1).takeIf { '.' in it }
+                }
+            }
     }
 }

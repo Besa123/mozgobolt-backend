@@ -13,4 +13,5 @@ enum class CompanyError {
     TARGET_NOT_A_MEMBER,
     LAST_ADMIN,
     PRECONDITION_FAILED,
+    COMPANY_LIMIT_REACHED,
 }

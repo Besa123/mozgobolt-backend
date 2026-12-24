@@ -18,6 +18,11 @@ import com.mozgobolt.feature.proximityNotification.domain.ProximityNotificationR
 import com.mozgobolt.feature.sync.domain.SyncService
 import com.mozgobolt.feature.sync.domain.model.SyncEntityType
 import com.mozgobolt.feature.sync.domain.model.SyncOperation
+import org.postgresql.util.PSQLException
+import java.sql.SQLException
+
+private const val FOREIGN_KEY_VIOLATION_SQL_STATE = "23503"
+private const val COMPANY_FAVORITES_COMPANY_FK_CONSTRAINT = "fk_company_favorites_company_id__id"
 
 class CompanyFavoriteServiceI(
     private val favoriteRepository: CompanyFavoriteRepository,
@@ -31,23 +36,31 @@ class CompanyFavoriteServiceI(
         userId: Long,
         companyId: Long,
     ): AppResult<Unit, CompanyFavoriteError> =
-        tx.transactional {
-            companyRepository.findByIdForUpdate(companyId)
-                ?: return@transactional AppResult.Error(CompanyFavoriteError.COMPANY_NOT_FOUND)
+        try {
+            tx.transactional {
+                companyRepository.findById(companyId)
+                    ?: return@transactional AppResult.Error(CompanyFavoriteError.COMPANY_NOT_FOUND)
 
-            // Idempotent: favoriting an already-favorited company is a no-op success, not an
-            // error — addIfAbsent returning null just means it was already there.
-            if (favoriteRepository.addIfAbsent(userId, companyId) != null) {
-                // The company ID is the stable favorite key exposed to clients; the row ID is internal.
-                syncService.recordChange(
-                    userId = userId,
-                    entityType = SyncEntityType.COMPANY_FAVORITE,
-                    entityId = companyId,
-                    operation = SyncOperation.UPSERT,
-                )
+                // Idempotent: favoriting an already-favorited company is a no-op success, not an
+                // error — addIfAbsent returning null just means it was already there.
+                if (favoriteRepository.addIfAbsent(userId, companyId) != null) {
+                    // The company ID is the stable favorite key exposed to clients; the row ID is internal.
+                    syncService.recordChange(
+                        userId = userId,
+                        entityType = SyncEntityType.COMPANY_FAVORITE,
+                        entityId = companyId,
+                        operation = SyncOperation.UPSERT,
+                    )
+                }
+
+                AppResult.Success(Unit)
             }
-
-            AppResult.Success(Unit)
+        } catch (failure: SQLException) {
+            if (failure.isDeletedCompanyForeignKeyViolation()) {
+                AppResult.Error(CompanyFavoriteError.COMPANY_NOT_FOUND)
+            } else {
+                throw failure
+            }
         }
 
     override suspend fun unfavoriteCompany(
@@ -55,7 +68,7 @@ class CompanyFavoriteServiceI(
         companyId: Long,
     ): AppResult<Unit, CompanyFavoriteError> =
         tx.transactional {
-            companyRepository.findByIdForUpdate(companyId)
+            companyRepository.findById(companyId)
                 ?: return@transactional AppResult.Error(CompanyFavoriteError.COMPANY_NOT_FOUND)
 
             val wasRemoved = favoriteRepository.remove(userId, companyId)
@@ -81,3 +94,11 @@ class CompanyFavoriteServiceI(
         return tx.transactional { favoriteRepository.findPageForUser(userId, boundedLimit, cursor) }
     }
 }
+
+private fun Throwable.isDeletedCompanyForeignKeyViolation(): Boolean =
+    generateSequence<Throwable>(this) { it.cause }
+        .filterIsInstance<PSQLException>()
+        .any {
+            it.sqlState == FOREIGN_KEY_VIOLATION_SQL_STATE &&
+                it.serverErrorMessage?.constraint == COMPANY_FAVORITES_COMPANY_FK_CONSTRAINT
+        }

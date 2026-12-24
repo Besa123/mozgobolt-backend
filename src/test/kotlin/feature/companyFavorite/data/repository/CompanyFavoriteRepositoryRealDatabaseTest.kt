@@ -10,9 +10,9 @@ import com.mozgobolt.core.domain.security.SecureTokenGenerator
 import com.mozgobolt.core.skipIfNoDocker
 import com.mozgobolt.core.withRealDatabase
 import com.mozgobolt.feature.company.data.repository.CompanyRepositoryI
-import com.mozgobolt.feature.company.domain.CompanyRepository
-import com.mozgobolt.feature.company.domain.model.Company
 import com.mozgobolt.feature.company.domain.model.CompanyConstraints
+import com.mozgobolt.feature.companyFavorite.domain.CompanyFavoriteRepository
+import com.mozgobolt.feature.companyFavorite.domain.model.CompanyFavorite
 import com.mozgobolt.feature.companyFavorite.domain.model.CompanyFavoriteError
 import com.mozgobolt.feature.companyFavorite.service.CompanyFavoriteServiceI
 import com.mozgobolt.feature.proximityNotification.data.repository.ProximityNotificationRepositoryI
@@ -51,21 +51,21 @@ import kotlin.test.fail
  * behavior — exactly the class of bug invisible to fakes, only caught by a real DB.
  */
 class CompanyFavoriteRepositoryRealDatabaseTest {
-    private class ObservedCompanyRepository(
-        private val delegate: CompanyRepository,
-        private val lookupStarted: CompletableDeferred<Unit>,
-        private val lookupCompleted: CompletableDeferred<Company?>,
-    ) : CompanyRepository by delegate {
-        override suspend fun findById(companyId: Long): Company? = observe { delegate.findById(companyId) }
-
-        override suspend fun findByIdForUpdate(companyId: Long): Company? =
-            observe { delegate.findByIdForUpdate(companyId) }
-
-        private suspend fun observe(lookup: suspend () -> Company?): Company? {
-            lookupStarted.complete(Unit)
-            val company = lookup()
-            lookupCompleted.complete(company)
-            return company
+    private class ObservedFavoriteRepository(
+        private val delegate: CompanyFavoriteRepository,
+        private val addStarted: CompletableDeferred<Unit>,
+        private val addCompleted: CompletableDeferred<Unit>,
+    ) : CompanyFavoriteRepository by delegate {
+        override suspend fun addIfAbsent(
+            userId: Long,
+            companyId: Long,
+        ): CompanyFavorite? {
+            addStarted.complete(Unit)
+            return try {
+                delegate.addIfAbsent(userId, companyId)
+            } finally {
+                addCompleted.complete(Unit)
+            }
         }
     }
 
@@ -241,17 +241,17 @@ class CompanyFavoriteRepositoryRealDatabaseTest {
                             inviteCode = SecureTokenGenerator.generate(CompanyConstraints.INVITE_CODE_BYTE_LENGTH),
                         ).id
                 }
-            val lookupStarted = CompletableDeferred<Unit>()
-            val lookupCompleted = CompletableDeferred<Company?>()
-            val observedCompanyRepository =
-                ObservedCompanyRepository(companyRepository, lookupStarted, lookupCompleted)
+            val addStarted = CompletableDeferred<Unit>()
+            val addCompleted = CompletableDeferred<Unit>()
             val favoriteRepository = CompanyFavoriteRepositoryI()
+            val observedFavoriteRepository =
+                ObservedFavoriteRepository(favoriteRepository, addStarted, addCompleted)
             val syncService = FakeSyncService()
             val service =
                 CompanyFavoriteServiceI(
-                    favoriteRepository = favoriteRepository,
+                    favoriteRepository = observedFavoriteRepository,
                     proximityNotificationRepository = ProximityNotificationRepositoryI(),
-                    companyRepository = observedCompanyRepository,
+                    companyRepository = companyRepository,
                     syncService = syncService,
                     tx = tx,
                 )
@@ -274,16 +274,16 @@ class CompanyFavoriteRepositoryRealDatabaseTest {
                         async(Dispatchers.IO) {
                             service.favoriteCompany(userId = 1, companyId = companyId)
                         }
-                    withTimeout(5_000) { lookupStarted.await() }
+                    withTimeout(5_000) { addStarted.await() }
 
                     assertNull(
-                        withTimeoutOrNull(250) { lookupCompleted.await() },
-                        "the favorite must wait for the in-flight company deletion",
+                        withTimeoutOrNull(250) { addCompleted.await() },
+                        "the favorite insert FK check must wait for the in-flight company deletion",
                     )
 
                     allowDeletionToCommit.complete(Unit)
                     deletion.await()
-                    withTimeout(5_000) { lookupCompleted.await() }
+                    withTimeout(5_000) { addCompleted.await() }
                     favorite.await().fold(
                         onSuccess = { fail("expected COMPANY_NOT_FOUND after the concurrent delete") },
                         onError = { assertEquals(CompanyFavoriteError.COMPANY_NOT_FOUND, it) },

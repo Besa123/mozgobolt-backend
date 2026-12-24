@@ -4,6 +4,7 @@
 
 package com.mozgobolt.core.modules
 
+import com.mozgobolt.core.modules.plugin.configureAuditRequestContext
 import com.mozgobolt.core.modules.plugin.configureCallId
 import com.mozgobolt.core.modules.plugin.configureCallLogging
 import com.mozgobolt.core.modules.plugin.configureContentNegotiation
@@ -36,14 +37,15 @@ fun Application.configureModules() {
     configureDefaultHeaders()
     configureForwardedHeaders()
     configureSwagger()
+    configureCors()
     configureGlobalBodyLimit()
     configureSse()
     configureRequestTimeout()
     configureSecurity()
-    configureCors()
     configureContentNegotiation()
     configureRateLimit()
     configureCallId()
+    configureAuditRequestContext()
     configureEarlyDataGuard()
     configureCallLogging()
     configureRequestValidation()

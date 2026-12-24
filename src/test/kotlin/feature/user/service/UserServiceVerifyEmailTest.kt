@@ -4,13 +4,19 @@
 
 package com.mozgobolt.feature.user.service
 
+import com.mozgobolt.core.data.security.JwtTokenManager
+import com.mozgobolt.core.data.validator.StandardEmailValidator
+import com.mozgobolt.core.domain.audit.SecurityAuditEventType
+import com.mozgobolt.core.domain.audit.SecurityAuditOutcome
 import com.mozgobolt.feature.sync.domain.model.SyncEntityType
 import com.mozgobolt.feature.sync.domain.model.SyncOperation
 import com.mozgobolt.feature.user.domain.model.UserRole
 import com.mozgobolt.feature.user.domain.model.VerifyEmailError
 import kotlinx.coroutines.runBlocking
 import java.time.Instant
+import java.util.UUID
 import kotlin.test.Test
+import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertNotNull
 import kotlin.test.assertTrue
@@ -45,6 +51,65 @@ class UserServiceVerifyEmailTest {
                         it.operation == SyncOperation.UPSERT
                 },
             )
+            val audit =
+                harness.auditEntries.single { it.eventType == SecurityAuditEventType.EMAIL_VERIFICATION_COMPLETED }
+            assertEquals(SecurityAuditOutcome.SUCCEEDED, audit.outcome)
+            assertEquals(user.id, audit.actorUserId)
+            assertEquals(listOf("is_email_verified"), audit.changedFields)
+        }
+    }
+
+    @Test
+    fun `verifying email succeeds across TOKEN_HMAC_KEY rotation when previous key is configured`() {
+        runBlocking {
+            val harness = newHarness()
+            val user =
+                harness.repository.seedVerifiedUser(
+                    email = "rotated-verify@example.com",
+                    password = UUID.randomUUID().toString(),
+                    verified = false,
+                )
+            val signingSecret = UUID.randomUUID().toString()
+            val oldHmacKey = UUID.randomUUID().toString()
+            val newHmacKey = UUID.randomUUID().toString()
+            val oldManager =
+                JwtTokenManager(
+                    secret = signingSecret,
+                    audience = "unit-test-audience",
+                    issuer = "unit-test-issuer",
+                    tokenHashKey = oldHmacKey,
+                )
+            val rotatedManager =
+                JwtTokenManager(
+                    secret = signingSecret,
+                    audience = "unit-test-audience",
+                    issuer = "unit-test-issuer",
+                    tokenHashKey = newHmacKey,
+                    previousTokenHashKeys = listOf(oldHmacKey),
+                )
+            val service =
+                UserServiceI(
+                    userRepository = harness.repository,
+                    passwordService = harness.passwordService,
+                    tokenManager = rotatedManager,
+                    passwordValidator = harness.passwordValidator,
+                    emailValidator = StandardEmailValidator(),
+                    emailOutboxRepository = harness.emailOutbox,
+                    appConfig = harness.appConfig,
+                    syncService = harness.syncService,
+                    tx = NoopTransactionalRunner(),
+                )
+            val rawToken = UUID.randomUUID().toString()
+            harness.repository.createVerificationToken(
+                user.id,
+                oldManager.hashTokenForStorage(rawToken),
+                Instant.now().plusSeconds(3600),
+            )
+
+            val result = service.verifyEmail(rawToken)
+
+            result.fold(onSuccess = {}, onError = { fail("expected rotated verification to succeed, got $it") })
+            assertTrue(assertNotNull(harness.repository.findUserById(user.id)).isEmailVerified)
         }
     }
 

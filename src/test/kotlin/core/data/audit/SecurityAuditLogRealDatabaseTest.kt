@@ -8,6 +8,9 @@ import com.mozgobolt.core.data.audit.database.SecurityAuditLogTable
 import com.mozgobolt.core.domain.audit.SecurityAuditEntry
 import com.mozgobolt.core.domain.audit.SecurityAuditEventType
 import com.mozgobolt.core.domain.audit.SecurityAuditOutcome
+import com.mozgobolt.core.observability.AuditRequestContext
+import com.mozgobolt.core.observability.AuditSourceIpHasher
+import com.mozgobolt.core.observability.withAuditRequestContext
 import com.mozgobolt.core.skipIfNoDocker
 import com.mozgobolt.core.withRealDatabase
 import kotlinx.coroutines.runBlocking
@@ -98,6 +101,66 @@ class SecurityAuditLogRealDatabaseTest {
                     }
                 assertEquals(0, fkCount)
                 assertTrue(insertedId > 0L)
+            }
+        }
+
+    @Test
+    fun `ExposedSecurityAuditLog enriches requestId and sourceIpHash from AuditRequestContext unless overridden`() =
+        runBlocking {
+            skipIfNoDocker()
+            withRealDatabase { db, _ ->
+                val ambientRequestId = UUID.randomUUID().toString()
+                val overrideRequestId = UUID.randomUUID().toString()
+                val hasher = AuditSourceIpHasher(UUID.randomUUID().toString())
+                val ambientIpHash = hasher.hash("ip:203.0.113.10")
+                val overrideIpHash = hasher.hash("ip:203.0.113.99")
+
+                withAuditRequestContext(AuditRequestContext(ambientRequestId, ambientIpHash)) {
+                    suspendTransaction(db = db) {
+                        auditLog.appendInCurrentTransaction(
+                            SecurityAuditEntry(
+                                occurredAt = Instant.now(),
+                                eventType = SecurityAuditEventType.PASSWORD_RESET_REQUESTED,
+                                outcome = SecurityAuditOutcome.SUCCEEDED,
+                                actorUserId = 1L,
+                                targetType = "USER",
+                                targetId = "1",
+                            ),
+                        )
+                        auditLog.appendInCurrentTransaction(
+                            SecurityAuditEntry(
+                                occurredAt = Instant.now(),
+                                eventType = SecurityAuditEventType.ADMIN_ACTION,
+                                outcome = SecurityAuditOutcome.SUCCEEDED,
+                                actorUserId = 1L,
+                                requestId = overrideRequestId,
+                                targetType = "COMPANY",
+                                targetId = "9",
+                                sourceIpHash = overrideIpHash,
+                            ),
+                        )
+                    }
+                }
+
+                val ambientRow =
+                    suspendTransaction(db = db) {
+                        SecurityAuditLogTable
+                            .selectAll()
+                            .where { SecurityAuditLogTable.requestId eq ambientRequestId }
+                            .single()
+                    }
+                assertEquals(ambientRequestId, ambientRow[SecurityAuditLogTable.requestId])
+                assertEquals(ambientIpHash, ambientRow[SecurityAuditLogTable.sourceIpHash])
+
+                val overrideRow =
+                    suspendTransaction(db = db) {
+                        SecurityAuditLogTable
+                            .selectAll()
+                            .where { SecurityAuditLogTable.requestId eq overrideRequestId }
+                            .single()
+                    }
+                assertEquals(overrideRequestId, overrideRow[SecurityAuditLogTable.requestId])
+                assertEquals(overrideIpHash, overrideRow[SecurityAuditLogTable.sourceIpHash])
             }
         }
 }

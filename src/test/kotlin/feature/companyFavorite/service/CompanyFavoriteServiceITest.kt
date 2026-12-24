@@ -25,20 +25,29 @@ import com.mozgobolt.feature.sync.domain.model.SyncOperation
 import com.mozgobolt.feature.sync.routing.FakeSyncService
 import com.mozgobolt.feature.user.service.NoopTransactionalRunner
 import kotlinx.coroutines.runBlocking
+import org.postgresql.util.PSQLException
+import org.postgresql.util.ServerErrorMessage
+import java.sql.SQLException
 import java.time.Instant
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
 import kotlin.test.assertTrue
 import kotlin.test.fail
 
 class CompanyFavoriteServiceITest {
     private class FakeCompanyFavoriteRepository : CompanyFavoriteRepository {
         private val favorites = mutableListOf<CompanyFavorite>()
+        var throwSqlExceptionOnNextAdd: SQLException? = null
 
         override suspend fun addIfAbsent(
             userId: Long,
             companyId: Long,
         ): CompanyFavorite? {
+            throwSqlExceptionOnNextAdd?.let { failure ->
+                throwSqlExceptionOnNextAdd = null
+                throw failure
+            }
             if (favorites.any { it.userId == userId && it.companyId == companyId }) return null
             val favorite =
                 CompanyFavorite(userId = userId, companyId = companyId, createdAt = Instant.now())
@@ -126,6 +135,8 @@ class CompanyFavoriteServiceITest {
 
     private class FakeCompanyRepository : CompanyRepository {
         private val companiesById = mutableMapOf<Long, Company>()
+        val findByIdCalls = mutableListOf<Long>()
+        val findByIdForUpdateCalls = mutableListOf<Long>()
 
         fun seed(id: Long): Company {
             val company = Company(id = id, name = "Company $id", inviteCode = "code-$id", createdAt = Instant.now())
@@ -140,9 +151,15 @@ class CompanyFavoriteServiceITest {
 
         override suspend fun findByInviteCode(inviteCode: String) = error("not exercised by this test")
 
-        override suspend fun findById(companyId: Long): Company? = companiesById[companyId]
+        override suspend fun findById(companyId: Long): Company? {
+            findByIdCalls += companyId
+            return companiesById[companyId]
+        }
 
-        override suspend fun findByIdForUpdate(companyId: Long): Company? = findById(companyId)
+        override suspend fun findByIdForUpdate(companyId: Long): Company? {
+            findByIdForUpdateCalls += companyId
+            return companiesById[companyId]
+        }
 
         override suspend fun rename(
             companyId: Long,
@@ -327,6 +344,64 @@ class CompanyFavoriteServiceITest {
                     .items
                     .isEmpty(),
             )
+        }
+    }
+
+    @Test
+    fun `favoriteCompany and unfavoriteCompany use read-only findById without findByIdForUpdate`() {
+        runBlocking {
+            val fx = Fixture()
+            fx.companyRepository.seed(42)
+
+            fx.service.favoriteCompany(userId = 10, companyId = 42).fold(onSuccess = {}, onError = { fail("$it") })
+            fx.service.unfavoriteCompany(userId = 10, companyId = 42).fold(onSuccess = {}, onError = { fail("$it") })
+
+            assertEquals(listOf(42L, 42L), fx.companyRepository.findByIdCalls)
+            assertTrue(
+                fx.companyRepository.findByIdForUpdateCalls.isEmpty(),
+                "favorites must not acquire exclusive FOR UPDATE locks on companies",
+            )
+        }
+    }
+
+    @Test
+    fun `favoriteCompany maps deleted-company FK violation to COMPANY_NOT_FOUND`() {
+        runBlocking {
+            val fx = Fixture()
+            fx.companyRepository.seed(42)
+            fx.favoriteRepository.throwSqlExceptionOnNextAdd =
+                PSQLException(
+                    ServerErrorMessage(
+                        "Mfk violation\u0000C23503\u0000nfk_company_favorites_company_id__id\u0000",
+                    ),
+                )
+
+            val result = fx.service.favoriteCompany(userId = 10, companyId = 42)
+
+            result.fold(
+                onSuccess = { fail("expected COMPANY_NOT_FOUND on FK violation") },
+                onError = { assertEquals(CompanyFavoriteError.COMPANY_NOT_FOUND, it) },
+            )
+            assertTrue(fx.syncService.recorded.isEmpty())
+        }
+    }
+
+    @Test
+    fun `favoriteCompany propagates unrelated user FK violation instead of mapping COMPANY_NOT_FOUND`() {
+        runBlocking {
+            val fx = Fixture()
+            fx.companyRepository.seed(42)
+            fx.favoriteRepository.throwSqlExceptionOnNextAdd =
+                PSQLException(
+                    ServerErrorMessage(
+                        "Muser fk violation\u0000C23503\u0000nfk_company_favorites_user_id__id\u0000",
+                    ),
+                )
+
+            assertFailsWith<PSQLException> {
+                fx.service.favoriteCompany(userId = 10, companyId = 42)
+            }
+            assertTrue(fx.syncService.recorded.isEmpty())
         }
     }
 }

@@ -6,7 +6,10 @@ package com.mozgobolt.feature.user.service
 
 import com.mozgobolt.core.database.TransactionalRunner
 import com.mozgobolt.core.domain.AppResult
+import com.mozgobolt.core.domain.audit.SecurityAuditEntry
+import com.mozgobolt.core.domain.audit.SecurityAuditEventType
 import com.mozgobolt.core.domain.audit.SecurityAuditLog
+import com.mozgobolt.core.domain.audit.SecurityAuditOutcome
 import com.mozgobolt.core.domain.patch.PatchField
 import com.mozgobolt.core.domain.security.PasswordService
 import com.mozgobolt.core.domain.security.SecureTokenGenerator
@@ -111,6 +114,7 @@ class UserServiceI(
     private val syncService: SyncService,
     private val tx: TransactionalRunner,
     private val revocationBus: SessionRevocationBus? = null,
+    private val auditLog: SecurityAuditLog? = null,
     private val preparedAccountOperations: PreparedAccountOperations =
         PreparedAccountOperationsI(
             userRepository = userRepository,
@@ -123,8 +127,8 @@ class UserServiceI(
             tx = tx,
             revocationBus = revocationBus,
             syncService = syncService,
+            auditLog = auditLog,
         ),
-    private val auditLog: SecurityAuditLog? = null,
 ) : UserService {
     private val contactInfoUpdater = UserContactInfoUpdater(userRepository, syncService, tx)
 
@@ -184,66 +188,6 @@ class UserServiceI(
             }
         }
 
-    private class UserContactInfoUpdater(
-        private val userRepository: UserRepository,
-        private val syncService: SyncService,
-        private val tx: TransactionalRunner,
-    ) {
-        suspend fun update(
-            userId: Long,
-            patch: UserContactInfoPatch,
-            expectedVersion: Long,
-        ): AppResult<UserContactInfo, ContactInfoError> =
-            validateAndNormalizePatch(patch).foldSuspend(
-                onError = { error -> AppResult.Error(error) },
-                onSuccess = { normalizedPatch -> applyNormalizedPatch(userId, normalizedPatch, expectedVersion) },
-            )
-
-        private suspend fun applyNormalizedPatch(
-            userId: Long,
-            normalizedPatch: UserContactInfoPatch,
-            expectedVersion: Long,
-        ): AppResult<UserContactInfo, ContactInfoError> =
-            tx.transactional {
-                val currentUser =
-                    userRepository.findUserByIdForUpdate(userId)
-                        ?: return@transactional AppResult.Error(ContactInfoError.USER_NOT_FOUND)
-                if (currentUser.version != expectedVersion) {
-                    return@transactional AppResult.Error(ContactInfoError.PRECONDITION_FAILED)
-                }
-                val currentContactInfo = currentUser.toUserContactInfo()
-                val merged = normalizedPatch.applyTo(currentContactInfo)
-                if (currentContactInfo == merged) {
-                    return@transactional AppResult.Success(currentContactInfo)
-                }
-
-                persistContactInfoChange(userId, merged, expectedVersion)
-            }
-
-        private suspend fun persistContactInfoChange(
-            userId: Long,
-            merged: UserContactInfo,
-            expectedVersion: Long,
-        ): AppResult<UserContactInfo, ContactInfoError> {
-            val isUpdated =
-                userRepository.updateContactInfo(
-                    userId = userId,
-                    contactInfo = merged,
-                    expectedVersion = expectedVersion,
-                )
-            if (!isUpdated) {
-                return AppResult.Error(ContactInfoError.PRECONDITION_FAILED)
-            }
-            syncService.recordChange(
-                userId = userId,
-                entityType = SyncEntityType.USER_PROFILE,
-                entityId = userId,
-                operation = SyncOperation.UPSERT,
-            )
-            return AppResult.Success(merged.copy(version = expectedVersion + 1L))
-        }
-    }
-
     override suspend fun findCurrentUser(userId: Long): CurrentUserProfile? =
         tx.transactional {
             userRepository.findUserById(userId)?.let { user ->
@@ -279,7 +223,7 @@ class UserServiceI(
             tokenManager.verifyAndGetUserIdFromRefreshToken(oldRefreshToken)
                 ?: return AppResult.Error(RefreshError.INVALID_CREDENTIALS)
 
-        val hashedOldToken = tokenManager.hashTokenForStorage(oldRefreshToken)
+        val candidateHashes = tokenManager.candidateTokenHashesForLookup(oldRefreshToken)
 
         val (outcome, reusedFamilyId) =
             tx.transactional {
@@ -287,47 +231,13 @@ class UserServiceI(
                     userRepository.findUserByIdForUpdate(userId)
                         ?: return@transactional AppResult.Error(RefreshError.INVALID_CREDENTIALS) to null
 
-                when (val result = userRepository.validateAndRevokeRefreshToken(userId, hashedOldToken)) {
+                when (val result = userRepository.validateRefreshTokenCandidates(userId, candidateHashes)) {
                     is TokenValidationResult.Valid -> {
-                        val issuedAt = userRepository.currentDatabaseTime()
-                        val familyExpiresAt = result.familyExpiresAt
-                        if (familyExpiresAt <= issuedAt) {
-                            return@transactional AppResult.Error(RefreshError.INVALID_CREDENTIALS) to null
-                        }
-                        val refreshToken =
-                            tokenManager.generateRefreshToken(
-                                userId = user.id,
-                                issuedAt = issuedAt,
-                                familyExpiresAt = familyExpiresAt,
-                            )
-
-                        userRepository.saveRefreshToken(
-                            userId = user.id,
-                            token = tokenManager.hashTokenForStorage(refreshToken.token),
-                            familyId = result.familyId,
-                            tokenExpiresAt = refreshToken.expiresAt,
-                            familyExpiresAt = familyExpiresAt,
-                        )
-                        val accessToken =
-                            tokenManager.generateAccessToken(
-                                userId = user.id,
-                                role = user.role.name,
-                                familyId = result.familyId,
-                                issuedAt = issuedAt,
-                            )
-
-                        AppResult.Success(
-                            AuthResponse(accessToken = accessToken, refreshToken = refreshToken.token),
-                        ) to null
+                        issueRotatedTokens(user, result)
                     }
 
                     is TokenValidationResult.AlreadyRevoked -> {
-                        logger.warn {
-                            "Refresh token reuse detected for user $userId. " +
-                                "Revoking the token family — possible token theft."
-                        }
-                        userRepository.revokeTokenFamily(result.familyId)
-                        AppResult.Error(RefreshError.TOKEN_REUSE_DETECTED) to result.familyId
+                        handleAlreadyRevokedRefreshToken(user, result.familyId)
                     }
 
                     is TokenValidationResult.NotFound -> {
@@ -339,11 +249,72 @@ class UserServiceI(
         return outcome
     }
 
+    private suspend fun issueRotatedTokens(
+        user: User,
+        valid: TokenValidationResult.Valid,
+    ): Pair<AppResult<AuthResponse, RefreshError>, String?> {
+        val issuedAt = userRepository.currentDatabaseTime()
+        val familyExpiresAt = valid.familyExpiresAt
+        if (familyExpiresAt <= issuedAt) {
+            return AppResult.Error(RefreshError.INVALID_CREDENTIALS) to null
+        }
+        val refreshToken =
+            tokenManager.generateRefreshToken(
+                userId = user.id,
+                issuedAt = issuedAt,
+                familyExpiresAt = familyExpiresAt,
+            )
+
+        userRepository.saveRefreshToken(
+            userId = user.id,
+            token = tokenManager.hashTokenForStorage(refreshToken.token),
+            familyId = valid.familyId,
+            tokenExpiresAt = refreshToken.expiresAt,
+            familyExpiresAt = familyExpiresAt,
+        )
+        val accessToken =
+            tokenManager.generateAccessToken(
+                userId = user.id,
+                role = user.role.name,
+                familyId = valid.familyId,
+                issuedAt = issuedAt,
+            )
+
+        return AppResult.Success(
+            AuthResponse(accessToken = accessToken, refreshToken = refreshToken.token),
+        ) to null
+    }
+
+    private suspend fun handleAlreadyRevokedRefreshToken(
+        user: User,
+        familyId: String,
+    ): Pair<AppResult<AuthResponse, RefreshError>, String> {
+        logger.warn {
+            "Refresh token reuse detected for user ${user.id}. " +
+                "Revoking the token family — possible token theft."
+        }
+        userRepository.revokeTokenFamily(familyId)
+        auditLog?.appendInCurrentTransaction(
+            SecurityAuditEntry(
+                occurredAt = userRepository.currentDatabaseTime(),
+                eventType = SecurityAuditEventType.TOKEN_REFRESH_REUSE_DETECTED,
+                outcome = SecurityAuditOutcome.DENIED,
+                actorUserId = user.id,
+                actorRole = user.role.name,
+                sessionId = familyId,
+                targetType = "USER",
+                targetId = user.id.toString(),
+                reasonCode = "TOKEN_REUSE_DETECTED",
+            ),
+        )
+        return AppResult.Error(RefreshError.TOKEN_REUSE_DETECTED) to familyId
+    }
+
     override suspend fun verifyEmail(token: String): AppResult<Unit, VerifyEmailError> {
-        val hashedToken = tokenManager.hashTokenForStorage(token)
+        val candidateHashes = tokenManager.candidateTokenHashesForLookup(token)
         return tx.transactional {
             val record =
-                userRepository.findVerificationToken(hashedToken)
+                userRepository.findVerificationTokenCandidates(candidateHashes)
                     ?: return@transactional AppResult.Error(VerifyEmailError.INVALID_TOKEN)
 
             record.validationErrorAt(userRepository.currentDatabaseTime())?.let {
@@ -354,7 +325,7 @@ class UserServiceI(
                 userRepository.findUserByIdForUpdate(record.userId)
                     ?: return@transactional AppResult.Error(VerifyEmailError.INVALID_TOKEN)
             val currentRecord =
-                userRepository.findVerificationToken(hashedToken)
+                userRepository.findVerificationToken(record.token)
                     ?: return@transactional AppResult.Error(VerifyEmailError.INVALID_TOKEN)
 
             currentRecord.validationErrorAt(userRepository.currentDatabaseTime())?.let {
@@ -365,24 +336,39 @@ class UserServiceI(
                 return@transactional AppResult.Error(VerifyEmailError.ALREADY_VERIFIED)
             }
 
-            val wasClaimed = userRepository.markTokenUsed(currentRecord.id)
-            if (!wasClaimed) {
+            if (!userRepository.markTokenUsed(currentRecord.id)) {
                 return@transactional AppResult.Error(VerifyEmailError.INVALID_TOKEN)
             }
 
-            userRepository.markEmailVerified(user.id)
-            userRepository.invalidateVerificationTokens(user.id)
-            emailOutboxRepository.cancelPending(user.id, UserEmailType.VERIFICATION)
-            syncService.recordChange(
-                userId = user.id,
-                entityType = SyncEntityType.USER_PROFILE,
-                entityId = user.id,
-                operation = SyncOperation.UPSERT,
-            )
-
-            logger.info { "Email verified for user ${user.id}" }
+            completeEmailVerification(user)
             AppResult.Success(Unit)
         }
+    }
+
+    private suspend fun completeEmailVerification(user: User) {
+        val verifiedAt = userRepository.currentDatabaseTime()
+        userRepository.markEmailVerified(user.id)
+        userRepository.invalidateVerificationTokens(user.id)
+        emailOutboxRepository.cancelPending(user.id, UserEmailType.VERIFICATION)
+        syncService.recordChange(
+            userId = user.id,
+            entityType = SyncEntityType.USER_PROFILE,
+            entityId = user.id,
+            operation = SyncOperation.UPSERT,
+        )
+        auditLog?.appendInCurrentTransaction(
+            SecurityAuditEntry(
+                occurredAt = verifiedAt,
+                eventType = SecurityAuditEventType.EMAIL_VERIFICATION_COMPLETED,
+                outcome = SecurityAuditOutcome.SUCCEEDED,
+                actorUserId = user.id,
+                actorRole = user.role.name,
+                targetType = "USER",
+                targetId = user.id.toString(),
+                changedFields = listOf("is_email_verified"),
+            ),
+        )
+        logger.info { "Email verified for user ${user.id}" }
     }
 
     @Suppress("ReturnCount")
@@ -443,15 +429,26 @@ class UserServiceI(
                 rawToken = resetToken,
                 expiresAt = expiresAt,
             )
+            auditLog?.appendInCurrentTransaction(
+                SecurityAuditEntry(
+                    occurredAt = databaseNow,
+                    eventType = SecurityAuditEventType.PASSWORD_RESET_REQUESTED,
+                    outcome = SecurityAuditOutcome.SUCCEEDED,
+                    actorUserId = user.id,
+                    actorRole = user.role.name,
+                    targetType = "USER",
+                    targetId = user.id.toString(),
+                ),
+            )
         }
     }
 
     override suspend fun validatePasswordResetToken(token: String): AppResult<String, PasswordResetError> {
-        val hashedToken = tokenManager.hashTokenForStorage(token)
+        val candidateHashes = tokenManager.candidateTokenHashesForLookup(token)
         val recordAndNow =
             tx.transactional {
                 val record =
-                    userRepository.findPasswordResetToken(hashedToken)
+                    userRepository.findPasswordResetTokenCandidates(candidateHashes)
                         ?: return@transactional null
                 record to userRepository.currentDatabaseTime()
             }
@@ -480,3 +477,89 @@ class UserServiceI(
             onError = { AppResult.Error(it) },
         )
 }
+
+private class UserContactInfoUpdater(
+    private val userRepository: UserRepository,
+    private val syncService: SyncService,
+    private val tx: TransactionalRunner,
+) {
+    suspend fun update(
+        userId: Long,
+        patch: UserContactInfoPatch,
+        expectedVersion: Long,
+    ): AppResult<UserContactInfo, ContactInfoError> =
+        validateAndNormalizePatch(patch).foldSuspend(
+            onError = { error -> AppResult.Error(error) },
+            onSuccess = { normalizedPatch -> applyNormalizedPatch(userId, normalizedPatch, expectedVersion) },
+        )
+
+    private suspend fun applyNormalizedPatch(
+        userId: Long,
+        normalizedPatch: UserContactInfoPatch,
+        expectedVersion: Long,
+    ): AppResult<UserContactInfo, ContactInfoError> =
+        tx.transactional {
+            val currentUser =
+                userRepository.findUserByIdForUpdate(userId)
+                    ?: return@transactional AppResult.Error(ContactInfoError.USER_NOT_FOUND)
+            if (currentUser.version != expectedVersion) {
+                return@transactional AppResult.Error(ContactInfoError.PRECONDITION_FAILED)
+            }
+            val currentContactInfo = currentUser.toUserContactInfo()
+            val merged = normalizedPatch.applyTo(currentContactInfo)
+            if (currentContactInfo == merged) {
+                return@transactional AppResult.Success(currentContactInfo)
+            }
+
+            persistContactInfoChange(userId, merged, expectedVersion)
+        }
+
+    private suspend fun persistContactInfoChange(
+        userId: Long,
+        merged: UserContactInfo,
+        expectedVersion: Long,
+    ): AppResult<UserContactInfo, ContactInfoError> {
+        val isUpdated =
+            userRepository.updateContactInfo(
+                userId = userId,
+                contactInfo = merged,
+                expectedVersion = expectedVersion,
+            )
+        if (!isUpdated) {
+            return AppResult.Error(ContactInfoError.PRECONDITION_FAILED)
+        }
+        syncService.recordChange(
+            userId = userId,
+            entityType = SyncEntityType.USER_PROFILE,
+            entityId = userId,
+            operation = SyncOperation.UPSERT,
+        )
+        return AppResult.Success(merged.copy(version = expectedVersion + 1L))
+    }
+}
+
+private suspend fun UserRepository.validateRefreshTokenCandidates(
+    userId: Long,
+    candidateHashes: List<String>,
+): TokenValidationResult =
+    if (candidateHashes.size == 1) {
+        validateAndRevokeRefreshToken(userId, candidateHashes.single())
+    } else {
+        validateAndRevokeRefreshToken(userId, candidateHashes)
+    }
+
+private suspend fun UserRepository.findVerificationTokenCandidates(
+    candidateHashes: List<String>,
+): VerificationTokenRecord? =
+    if (candidateHashes.size == 1) {
+        findVerificationToken(candidateHashes.single())
+    } else {
+        findVerificationToken(candidateHashes)
+    }
+
+private suspend fun UserRepository.findPasswordResetTokenCandidates(candidateHashes: List<String>) =
+    if (candidateHashes.size == 1) {
+        findPasswordResetToken(candidateHashes.single())
+    } else {
+        findPasswordResetToken(candidateHashes)
+    }

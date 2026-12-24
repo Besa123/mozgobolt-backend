@@ -255,6 +255,8 @@ internal class FakeCompanyMembershipRepository(
     override suspend fun countAdmins(companyId: Long): Int =
         memberships.count { it.companyId == companyId && it.role == CompanyRole.ADMIN }
 
+    override suspend fun countCompaniesForUserForUpdate(userId: Long): Int = memberships.count { it.userId == userId }
+
     override suspend fun updateRole(
         companyId: Long,
         userId: Long,

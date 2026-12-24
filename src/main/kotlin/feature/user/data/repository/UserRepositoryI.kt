@@ -21,11 +21,13 @@ import com.mozgobolt.feature.user.domain.model.User
 import com.mozgobolt.feature.user.domain.model.UserContactInfo
 import com.mozgobolt.feature.user.domain.model.UserRole
 import com.mozgobolt.feature.user.domain.model.VerificationTokenRecord
+import org.jetbrains.exposed.v1.core.ResultRow
 import org.jetbrains.exposed.v1.core.SortOrder
 import org.jetbrains.exposed.v1.core.and
 import org.jetbrains.exposed.v1.core.booleanLiteral
 import org.jetbrains.exposed.v1.core.eq
 import org.jetbrains.exposed.v1.core.greater
+import org.jetbrains.exposed.v1.core.inList
 import org.jetbrains.exposed.v1.core.less
 import org.jetbrains.exposed.v1.core.lessEq
 import org.jetbrains.exposed.v1.core.lowerCase
@@ -141,16 +143,30 @@ class UserRepositoryI : UserRepository {
         }
     }
 
-    @Suppress("ReturnCount")
     override suspend fun validateAndRevokeRefreshToken(
         userId: Long,
         token: String,
+    ): TokenValidationResult = validateAndRevokeRefreshToken(userId, listOf(token))
+
+    @Suppress("ReturnCount")
+    override suspend fun validateAndRevokeRefreshToken(
+        userId: Long,
+        candidateTokenHashes: List<String>,
     ): TokenValidationResult {
+        val distinctHashes = candidateTokenHashes.distinct()
+        if (distinctHashes.isEmpty()) return TokenValidationResult.NotFound
+
         val now = PostgresDatabaseClock.now()
+        val tokenCondition =
+            if (distinctHashes.size == 1) {
+                RefreshTokensTable.token eq distinctHashes.single()
+            } else {
+                RefreshTokensTable.token inList distinctHashes
+            }
         val tokenRow =
             RefreshTokenEntity
-                .find { (RefreshTokensTable.userId eq userId) and (RefreshTokensTable.token eq token) }
-                .singleOrNull()
+                .find { (RefreshTokensTable.userId eq userId) and tokenCondition }
+                .firstOrNull()
                 ?: return TokenValidationResult.NotFound
 
         val isTokenAndFamilyUnexpired =
@@ -273,15 +289,16 @@ class UserRepositoryI : UserRepository {
             .selectAll()
             .where { EmailVerificationTokensTable.token eq token }
             .singleOrNull()
-            ?.let { row ->
-                VerificationTokenRecord(
-                    id = row[EmailVerificationTokensTable.id].value,
-                    userId = row[EmailVerificationTokensTable.userId].value,
-                    token = row[EmailVerificationTokensTable.token],
-                    expiresAt = row[EmailVerificationTokensTable.expiresAt],
-                    used = row[EmailVerificationTokensTable.used],
-                )
-            }
+            ?.toVerificationTokenRecord()
+
+    override suspend fun findVerificationToken(candidateTokenHashes: List<String>): VerificationTokenRecord? {
+        val distinctHashes = candidateTokenHashes.distinct()
+        return when {
+            distinctHashes.isEmpty() -> null
+            distinctHashes.size == 1 -> findVerificationToken(distinctHashes.single())
+            else -> findVerificationTokenInList(distinctHashes)
+        }
+    }
 
     override suspend fun latestVerificationTokenCreatedAt(userId: Long): Instant? =
         EmailVerificationTokensTable
@@ -340,17 +357,16 @@ class UserRepositoryI : UserRepository {
             .selectAll()
             .where { PasswordResetTokensTable.token eq token }
             .singleOrNull()
-            ?.let { row ->
-                PasswordResetToken(
-                    id = row[PasswordResetTokensTable.id].value,
-                    userId = row[PasswordResetTokensTable.userId].value,
-                    token = row[PasswordResetTokensTable.token],
-                    expiresAt = row[PasswordResetTokensTable.expiresAt],
-                    used = row[PasswordResetTokensTable.used],
-                    usedAt = row[PasswordResetTokensTable.usedAt],
-                    createdAt = row[PasswordResetTokensTable.createdAt],
-                )
-            }
+            ?.toPasswordResetToken()
+
+    override suspend fun findPasswordResetToken(candidateTokenHashes: List<String>): PasswordResetToken? {
+        val distinctHashes = candidateTokenHashes.distinct()
+        return when {
+            distinctHashes.isEmpty() -> null
+            distinctHashes.size == 1 -> findPasswordResetToken(distinctHashes.single())
+            else -> findPasswordResetTokenInList(distinctHashes)
+        }
+    }
 
     override suspend fun markPasswordResetTokenUsed(
         tokenId: Long,
@@ -408,3 +424,37 @@ class UserRepositoryI : UserRepository {
         return updated > 0
     }
 }
+
+private fun findVerificationTokenInList(hashes: List<String>): VerificationTokenRecord? =
+    EmailVerificationTokensTable
+        .selectAll()
+        .where { EmailVerificationTokensTable.token inList hashes }
+        .firstOrNull()
+        ?.toVerificationTokenRecord()
+
+private fun findPasswordResetTokenInList(hashes: List<String>): PasswordResetToken? =
+    PasswordResetTokensTable
+        .selectAll()
+        .where { PasswordResetTokensTable.token inList hashes }
+        .firstOrNull()
+        ?.toPasswordResetToken()
+
+private fun ResultRow.toVerificationTokenRecord(): VerificationTokenRecord =
+    VerificationTokenRecord(
+        id = this[EmailVerificationTokensTable.id].value,
+        userId = this[EmailVerificationTokensTable.userId].value,
+        token = this[EmailVerificationTokensTable.token],
+        expiresAt = this[EmailVerificationTokensTable.expiresAt],
+        used = this[EmailVerificationTokensTable.used],
+    )
+
+private fun ResultRow.toPasswordResetToken(): PasswordResetToken =
+    PasswordResetToken(
+        id = this[PasswordResetTokensTable.id].value,
+        userId = this[PasswordResetTokensTable.userId].value,
+        token = this[PasswordResetTokensTable.token],
+        expiresAt = this[PasswordResetTokensTable.expiresAt],
+        used = this[PasswordResetTokensTable.used],
+        usedAt = this[PasswordResetTokensTable.usedAt],
+        createdAt = this[PasswordResetTokensTable.createdAt],
+    )

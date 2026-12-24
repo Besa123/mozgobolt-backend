@@ -15,6 +15,8 @@ import java.util.Locale
 
 private const val PRODUCTION_ENVIRONMENT = "production"
 private const val MIN_PRODUCTION_SECRET_BYTES = 32
+private const val MAX_TOKEN_HMAC_PREVIOUS_KEYS = 5
+private const val ACTIVE_HMAC_ENV_NAME = "TOKEN_HMAC_KEY"
 private const val DEFAULT_FROM_ADDRESS = "noreply@example.com"
 
 @Suppress("HardcodedCredentials") // This is a known placeholder checked to prevent accidental production use.
@@ -73,6 +75,8 @@ data class AppConfig(
         val emailOutboxKey: String = "",
         val emailOutboxPreviousKeys: String = "",
         val tokenHmacKey: String = "",
+        val tokenHmacPreviousKeys: String = "",
+        val auditIpHmacKey: String = "",
         val rateLimitHmacKey: String = "",
         val idempotencyHmacKey: String = "",
         val paginationCursorKey: String = "",
@@ -223,7 +227,7 @@ private object ProductionConfigValidator {
     ) {
         requireProductionSecret("PASSWORD_PEPPER", security.passwordPepper)
         validateEmailOutboxKeys(security)
-        requireProductionSecret("TOKEN_HMAC_KEY", security.tokenHmacKey)
+        requireProductionSecret("AUDIT_IP_HMAC_KEY", security.auditIpHmacKey)
         requireProductionSecret("IDEMPOTENCY_HMAC_KEY", security.idempotencyHmacKey)
         requireProductionSecret("PAGINATION_CURSOR_KEY", security.paginationCursorKey)
         if (hasRedis) {
@@ -241,12 +245,14 @@ private object ProductionConfigValidator {
                 add("JWT_PRIVATE_KEY" to jwt.privateKey)
                 add("PASSWORD_PEPPER" to security.passwordPepper)
                 add("EMAIL_OUTBOX_KEY" to security.emailOutboxKey)
-                add("TOKEN_HMAC_KEY" to security.tokenHmacKey)
+                add(ACTIVE_HMAC_ENV_NAME to security.tokenHmacKey)
+                add("AUDIT_IP_HMAC_KEY" to security.auditIpHmacKey)
                 add("IDEMPOTENCY_HMAC_KEY" to security.idempotencyHmacKey)
                 add("PAGINATION_CURSOR_KEY" to security.paginationCursorKey)
                 if (hasRedis) add("RATE_LIMIT_HMAC_KEY" to security.rateLimitHmacKey)
                 if (metrics.enabled) add("METRICS_AUTH_TOKEN" to metrics.authToken)
             }
+        validateTokenHmacKeys(security, distinctSecrets)
         val uniqueValues = distinctSecrets.map { it.second }.toSet()
         require(uniqueValues.size == distinctSecrets.size) {
             "Production cryptographic secrets (${distinctSecrets.joinToString { it.first }}) must all be distinct"
@@ -273,6 +279,30 @@ private object ProductionConfigValidator {
             val existingForActiveKid = previousKeys[security.emailOutboxKeyId]
             require(existingForActiveKid == null || existingForActiveKid == security.emailOutboxKey) {
                 "EMAIL_OUTBOX_PREVIOUS_KEYS entry for '${security.emailOutboxKeyId}' conflicts with EMAIL_OUTBOX_KEY"
+            }
+        }
+    }
+
+    fun validateTokenHmacKeys(
+        security: AppConfig.Security,
+        distinctSecrets: List<Pair<String, String>>,
+    ) {
+        requireProductionSecret(ACTIVE_HMAC_ENV_NAME, security.tokenHmacKey)
+        if (security.tokenHmacPreviousKeys.isBlank()) return
+
+        val previousKeys = security.parsedTokenHmacPreviousKeys()
+        require(previousKeys.size <= MAX_TOKEN_HMAC_PREVIOUS_KEYS) {
+            "TOKEN_HMAC_PREVIOUS_KEYS must contain at most $MAX_TOKEN_HMAC_PREVIOUS_KEYS entries in production"
+        }
+        val otherSecretValues =
+            distinctSecrets
+                .filterNot { (name, _) -> name == "TOKEN_HMAC_KEY" }
+                .map { (_, value) -> value }
+                .toSet()
+        previousKeys.forEachIndexed { index, previousKey ->
+            requireProductionSecret("TOKEN_HMAC_PREVIOUS_KEYS[$index]", previousKey)
+            require(previousKey !in otherSecretValues) {
+                "TOKEN_HMAC_PREVIOUS_KEYS[$index] must not reuse another production secret"
             }
         }
     }

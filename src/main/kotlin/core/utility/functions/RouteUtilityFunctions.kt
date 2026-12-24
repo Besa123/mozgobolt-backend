@@ -33,6 +33,28 @@ suspend fun ApplicationCall.respondUnauthorized() {
     respondProblem(status = HttpStatusCode.Unauthorized, code = "UNAUTHORIZED")
 }
 
+/** Pure parser for strictly positive (`> 0L`) canonical decimal [Long] identifiers. */
+fun parsePositiveLongOrNull(raw: String?): Long? {
+    if (raw.isNullOrEmpty() || raw[0] !in '1'..'9') return null
+    return if (raw.all { it in '0'..'9' }) raw.toLongOrNull() else null
+}
+
+/**
+ * Extracts and validates a strictly positive (`> 0L`) [Long] path parameter [name], responding
+ * with `400 Bad Request` and [errorCode] when absent, malformed, or non-positive.
+ */
+@Suppress("SuspendFunWithCoroutineScopeReceiver")
+suspend fun ApplicationCall.requirePositiveLongParam(
+    name: String,
+    errorCode: String = "INVALID_PARAMETER",
+): Long? {
+    val parsed = parsePositiveLongOrNull(parameters[name])
+    if (parsed == null) {
+        respondProblem(status = HttpStatusCode.BadRequest, code = errorCode)
+    }
+    return parsed
+}
+
 /** Returns the authenticated user's identifier from the JWT principal. */
 fun ApplicationCall.currentUserIdOrNull(): Long? =
     principal<JWTPrincipal>()?.run { payload.getClaim(AuthConstants.CLAIM_USER_ID)?.asLong() }

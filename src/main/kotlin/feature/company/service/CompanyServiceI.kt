@@ -53,6 +53,7 @@ class CompanyServiceI(
             vehicleAssignmentService = vehicleAssignmentService,
             syncService = syncService,
             tx = tx,
+            auditLog = auditLog,
         )
 
     override suspend fun createCompany(
@@ -62,6 +63,11 @@ class CompanyServiceI(
         val trimmedName = name.trim()
 
         return tx.transactional {
+            if (membershipRepository.countCompaniesForUserForUpdate(creatorUserId) >=
+                CompanyConstraints.MAX_COMPANIES_PER_USER
+            ) {
+                return@transactional AppResult.Error(CompanyError.COMPANY_LIMIT_REACHED)
+            }
             val company =
                 companyRepository.create(
                     name = trimmedName,
@@ -114,12 +120,20 @@ class CompanyServiceI(
     ): AppResult<Company, CompanyError> =
         tx.transactional {
             val companyFoundByInviteCode = companyRepository.findByInviteCode(inviteCode)
+            if (companyFoundByInviteCode == null) {
+                recordInvalidInviteAttempt(userId)
+                return@transactional AppResult.Error(CompanyError.INVALID_INVITE_CODE)
+            }
+            // Acquire users FOR NO KEY UPDATE before companies FOR UPDATE (users -> companies order).
+            if (membershipRepository.countCompaniesForUserForUpdate(userId) >=
+                CompanyConstraints.MAX_COMPANIES_PER_USER
+            ) {
+                return@transactional AppResult.Error(CompanyError.COMPANY_LIMIT_REACHED)
+            }
             val company =
-                companyFoundByInviteCode?.run {
-                    companyRepository
-                        .findByIdForUpdate(id)
-                        ?.takeIf { it.inviteCode == inviteCode }
-                }
+                companyRepository
+                    .findByIdForUpdate(companyFoundByInviteCode.id)
+                    ?.takeIf { it.inviteCode == inviteCode }
             if (company == null) {
                 recordInvalidInviteAttempt(userId)
                 return@transactional AppResult.Error(CompanyError.INVALID_INVITE_CODE)
@@ -239,6 +253,11 @@ class CompanyServiceI(
                         ),
                     )
                 syncService.recordChanges(syncChanges)
+                appendAdminActionAudit(
+                    adminUserId = adminUserId,
+                    companyId = companyId,
+                    reasonCode = "COMPANY_DELETED",
+                )
 
                 AppResult.Success(Unit) to endedAssignments
             }
@@ -276,6 +295,12 @@ class CompanyServiceI(
                     entityId = companyId,
                     operation = SyncOperation.UPSERT,
                 ),
+            )
+            appendAdminActionAudit(
+                adminUserId = adminUserId,
+                companyId = companyId,
+                reasonCode = "INVITE_CODE_REGENERATED",
+                changedFields = listOf("invite_code"),
             )
 
             AppResult.Success(updated)
@@ -352,6 +377,27 @@ class CompanyServiceI(
         companyId: Long,
     ): AppResult<Unit, CompanyError> =
         membershipOperations.removeMembership(companyId, userId, requireAdminUserId = null)
+
+    private suspend fun appendAdminActionAudit(
+        adminUserId: Long,
+        companyId: Long,
+        reasonCode: String,
+        changedFields: List<String> = emptyList(),
+    ) {
+        auditLog?.appendInCurrentTransaction(
+            SecurityAuditEntry(
+                occurredAt = companyRepository.currentDatabaseTime(),
+                eventType = SecurityAuditEventType.ADMIN_ACTION,
+                outcome = SecurityAuditOutcome.SUCCEEDED,
+                actorUserId = adminUserId,
+                actorRole = CompanyRole.ADMIN.name,
+                targetType = "COMPANY",
+                targetId = companyId.toString(),
+                changedFields = changedFields,
+                reasonCode = reasonCode,
+            ),
+        )
+    }
 
     private suspend fun recordInvalidInviteAttempt(userId: Long) {
         logger.warn { "Rejected invalid invite-code attempt for userId=$userId" }

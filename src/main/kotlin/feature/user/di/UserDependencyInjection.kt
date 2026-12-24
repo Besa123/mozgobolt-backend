@@ -160,6 +160,7 @@ private fun DependencyRegistry.registerAccountServices() {
             revocationBus = resolve<SessionRevocationBus>(),
             deviceInstallationRepository = resolve<DeviceInstallationRepository>(),
             syncService = resolve<SyncService>(),
+            auditLog = resolve<SecurityAuditLog>(),
         )
     }
     provide<UserSessionService> {
@@ -195,8 +196,8 @@ private fun DependencyRegistry.registerAccountServices() {
             syncService = resolve<SyncService>(),
             tx = resolve<TransactionalRunner>(),
             revocationBus = resolve<SessionRevocationBus>(),
-            preparedAccountOperations = resolve(),
             auditLog = resolve<SecurityAuditLog>(),
+            preparedAccountOperations = resolve(),
         )
     }
 }

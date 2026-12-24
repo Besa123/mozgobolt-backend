@@ -4,7 +4,11 @@
 
 package com.mozgobolt.feature.user.service
 
+import com.mozgobolt.core.data.security.JwtTokenManager
+import com.mozgobolt.core.data.validator.StandardEmailValidator
 import com.mozgobolt.core.domain.AppResult
+import com.mozgobolt.core.domain.audit.SecurityAuditEventType
+import com.mozgobolt.core.domain.audit.SecurityAuditOutcome
 import com.mozgobolt.core.domain.security.PasswordBreachCheckError
 import com.mozgobolt.feature.deviceInstallation.domain.model.DevicePlatform
 import com.mozgobolt.feature.sync.domain.model.SyncEntityType
@@ -101,6 +105,10 @@ class UserServicePasswordResetTest {
             assertEquals(user.id, queued.userId)
             assertEquals(queued.tokenHash, harness.tokenManager.hashTokenForStorage(queued.rawToken))
             assertTrue(harness.repository.hasPasswordResetToken(user.id))
+            val audit =
+                harness.auditEntries.single { it.eventType == SecurityAuditEventType.PASSWORD_RESET_REQUESTED }
+            assertEquals(SecurityAuditOutcome.SUCCEEDED, audit.outcome)
+            assertEquals(user.id, audit.actorUserId)
         }
     }
 
@@ -701,6 +709,76 @@ class UserServicePasswordResetTest {
                 }
             assertEquals(user.id, syncChange.entityId)
             assertEquals(SyncOperation.UPSERT, syncChange.operation)
+            val completedAudit =
+                harness.auditEntries.single { it.eventType == SecurityAuditEventType.PASSWORD_RESET_COMPLETED }
+            assertEquals(SecurityAuditOutcome.SUCCEEDED, completedAudit.outcome)
+            assertEquals(user.id, completedAudit.actorUserId)
+            val verifiedAudit =
+                harness.auditEntries.single { it.eventType == SecurityAuditEventType.EMAIL_VERIFICATION_COMPLETED }
+            assertEquals(SecurityAuditOutcome.SUCCEEDED, verifiedAudit.outcome)
+            assertEquals("PASSWORD_RESET", verifiedAudit.reasonCode)
+        }
+    }
+
+    @Test
+    fun `password reset validation and confirmation succeed across TOKEN_HMAC_KEY rotation`() {
+        runBlocking {
+            val harness = newHarness()
+            val oldPassword = UUID.randomUUID().toString()
+            val newPassword = "Rotated-${UUID.randomUUID()}-Pass1!"
+            val user =
+                harness.repository.seedVerifiedUser(
+                    email = "rotated-reset@example.com",
+                    password = oldPassword,
+                    verified = true,
+                )
+            val signingSecret = UUID.randomUUID().toString()
+            val oldHmacKey = UUID.randomUUID().toString()
+            val newHmacKey = UUID.randomUUID().toString()
+            val oldManager =
+                JwtTokenManager(
+                    secret = signingSecret,
+                    audience = "unit-test-audience",
+                    issuer = "unit-test-issuer",
+                    tokenHashKey = oldHmacKey,
+                )
+            val rotatedManager =
+                JwtTokenManager(
+                    secret = signingSecret,
+                    audience = "unit-test-audience",
+                    issuer = "unit-test-issuer",
+                    tokenHashKey = newHmacKey,
+                    previousTokenHashKeys = listOf(oldHmacKey),
+                )
+            val service =
+                UserServiceI(
+                    userRepository = harness.repository,
+                    passwordService = harness.passwordService,
+                    tokenManager = rotatedManager,
+                    passwordValidator = harness.passwordValidator,
+                    emailValidator = StandardEmailValidator(),
+                    emailOutboxRepository = harness.emailOutbox,
+                    appConfig = harness.appConfig,
+                    syncService = harness.syncService,
+                    tx = NoopTransactionalRunner(),
+                )
+            val rawResetToken = UUID.randomUUID().toString()
+            harness.repository.createPasswordResetToken(
+                user.id,
+                oldManager.hashTokenForStorage(rawResetToken),
+                Instant.now().plusSeconds(3600),
+            )
+
+            val validatedEmail =
+                service
+                    .validatePasswordResetToken(rawResetToken)
+                    .fold(onSuccess = { it }, onError = { fail("expected validate to succeed, got $it") })
+            assertEquals(user.email, validatedEmail)
+
+            service
+                .confirmPasswordReset(rawResetToken, newPassword)
+                .fold(onSuccess = {}, onError = { fail("expected confirm to succeed, got $it") })
+            assertEquals("hashed:$newPassword", assertNotNull(harness.repository.findUserById(user.id)).passwordHash)
         }
     }
 }

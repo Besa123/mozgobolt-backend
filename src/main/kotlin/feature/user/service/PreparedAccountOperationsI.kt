@@ -6,6 +6,10 @@ package com.mozgobolt.feature.user.service
 
 import com.mozgobolt.core.database.TransactionalRunner
 import com.mozgobolt.core.domain.AppResult
+import com.mozgobolt.core.domain.audit.SecurityAuditEntry
+import com.mozgobolt.core.domain.audit.SecurityAuditEventType
+import com.mozgobolt.core.domain.audit.SecurityAuditLog
+import com.mozgobolt.core.domain.audit.SecurityAuditOutcome
 import com.mozgobolt.core.domain.security.PasswordPolicy
 import com.mozgobolt.core.domain.security.PasswordService
 import com.mozgobolt.core.domain.security.SecureTokenGenerator
@@ -73,6 +77,7 @@ internal class PreparedAccountOperationsI(
     private val revocationBus: SessionRevocationBus? = null,
     private val deviceInstallationRepository: DeviceInstallationRepository? = null,
     private val syncService: SyncService? = null,
+    private val auditLog: SecurityAuditLog? = null,
 ) : PreparedAccountOperations {
     @Suppress("ReturnCount")
     override suspend fun prepareUserRegistration(
@@ -168,15 +173,16 @@ internal class PreparedAccountOperationsI(
         token: String,
         newPassword: String,
     ): AppResult<PreparedPasswordReset, PasswordResetError> {
-        val hashedToken = tokenManager.hashTokenForStorage(token)
+        val candidateHashes = tokenManager.candidateTokenHashesForLookup(token)
         val recordAndNow =
             tx.transactional {
                 val record =
-                    userRepository.findPasswordResetToken(hashedToken)
+                    findPasswordResetTokenCandidates(candidateHashes)
                         ?: return@transactional null
                 record to userRepository.currentDatabaseTime()
             } ?: return AppResult.Error(PasswordResetError.INVALID_TOKEN)
         val (record, now) = recordAndNow
+        val matchedHash = record.token
 
         record.validationErrorAt(now)?.let { return AppResult.Error(it) }
         passwordValidator.validate(newPassword).fold(
@@ -185,7 +191,7 @@ internal class PreparedAccountOperationsI(
         )
 
         val userForPasswordCheck =
-            findCurrentPasswordResetUser(hashedToken, record.userId).fold(
+            findCurrentPasswordResetUser(matchedHash, record.userId).fold(
                 onSuccess = { it },
                 onError = { error -> return AppResult.Error(error) },
             )
@@ -205,7 +211,7 @@ internal class PreparedAccountOperationsI(
         return AppResult.Success(
             PreparedPasswordReset(
                 userId = record.userId,
-                hashedToken = hashedToken,
+                hashedToken = matchedHash,
                 expectedPasswordHash = userForPasswordCheck.passwordHash,
                 isSameAsOld = isSameAsOld,
                 newPasswordHash = newHashedPassword,
@@ -241,7 +247,7 @@ internal class PreparedAccountOperationsI(
                     return@transactional AppResult.Error(PasswordResetError.INVALID_TOKEN)
                 }
 
-                applyCompletedPasswordReset(user, checkNotNull(prepared.newPasswordHash))
+                applyCompletedPasswordReset(user, checkNotNull(prepared.newPasswordHash), usedAt)
                 AppResult.Success(Unit)
             }
         if (result is AppResult.Success) {
@@ -253,6 +259,7 @@ internal class PreparedAccountOperationsI(
     private suspend fun applyCompletedPasswordReset(
         user: User,
         newPasswordHash: String,
+        completedAt: Instant,
     ) {
         userRepository.updatePassword(user.id, newPasswordHash)
         if (!user.isEmailVerified) {
@@ -263,6 +270,19 @@ internal class PreparedAccountOperationsI(
                 entityId = user.id,
                 operation = SyncOperation.UPSERT,
             )
+            auditLog?.appendInCurrentTransaction(
+                SecurityAuditEntry(
+                    occurredAt = completedAt,
+                    eventType = SecurityAuditEventType.EMAIL_VERIFICATION_COMPLETED,
+                    outcome = SecurityAuditOutcome.SUCCEEDED,
+                    actorUserId = user.id,
+                    actorRole = user.role.name,
+                    targetType = "USER",
+                    targetId = user.id.toString(),
+                    changedFields = listOf("is_email_verified"),
+                    reasonCode = "PASSWORD_RESET",
+                ),
+            )
         }
         userRepository.invalidateVerificationTokens(user.id)
         emailOutboxRepository.cancelPending(user.id, UserEmailType.VERIFICATION)
@@ -271,8 +291,27 @@ internal class PreparedAccountOperationsI(
         emailOutboxRepository.cancelPending(user.id, UserEmailType.PASSWORD_RESET)
         userRepository.revokeAllTokensForUser(user.id)
         deviceInstallationRepository?.deleteAllForUser(user.id)
+        auditLog?.appendInCurrentTransaction(
+            SecurityAuditEntry(
+                occurredAt = completedAt,
+                eventType = SecurityAuditEventType.PASSWORD_RESET_COMPLETED,
+                outcome = SecurityAuditOutcome.SUCCEEDED,
+                actorUserId = user.id,
+                actorRole = user.role.name,
+                targetType = "USER",
+                targetId = user.id.toString(),
+                changedFields = listOf("password_hash"),
+            ),
+        )
         logger.info { "Password reset completed for user ${user.id}" }
     }
+
+    private suspend fun findPasswordResetTokenCandidates(candidateHashes: List<String>): PasswordResetToken? =
+        if (candidateHashes.size == 1) {
+            userRepository.findPasswordResetToken(candidateHashes.single())
+        } else {
+            userRepository.findPasswordResetToken(candidateHashes)
+        }
 
     private suspend fun findCurrentPasswordResetUser(
         hashedToken: String,

@@ -6,6 +6,10 @@ package com.mozgobolt.feature.company.service
 
 import com.mozgobolt.core.database.TransactionalRunner
 import com.mozgobolt.core.domain.AppResult
+import com.mozgobolt.core.domain.audit.SecurityAuditEntry
+import com.mozgobolt.core.domain.audit.SecurityAuditEventType
+import com.mozgobolt.core.domain.audit.SecurityAuditLog
+import com.mozgobolt.core.domain.audit.SecurityAuditOutcome
 import com.mozgobolt.core.domain.pagination.JoinedAtIdKeysetCursor
 import com.mozgobolt.core.domain.pagination.MAX_ALLOWED_PAGE_SIZE
 import com.mozgobolt.core.domain.pagination.PageResult
@@ -42,6 +46,7 @@ internal class CompanyMembershipOperations(
     private val vehicleAssignmentService: VehicleAssignmentService,
     private val syncService: SyncService,
     private val tx: TransactionalRunner,
+    private val auditLog: SecurityAuditLog? = null,
 ) {
     @Suppress("ReturnCount")
     suspend fun listMembers(
@@ -128,6 +133,7 @@ internal class CompanyMembershipOperations(
                     operation = SyncOperation.UPSERT,
                 ),
             )
+            appendRoleChangedAudit(adminUserId, companyId, targetUserId, newRole)
 
             AppResult.Success(Unit)
         }
@@ -152,38 +158,50 @@ internal class CompanyMembershipOperations(
                     }
                 }
 
-                val target =
-                    membershipRepository.find(companyId, targetUserId)
-                        ?: return@transactional AppResult.Error(CompanyError.TARGET_NOT_A_MEMBER) to null
-                val memberUserIds = membershipRepository.findUserIdsForCompany(companyId).toSet()
-
-                if (target.role == CompanyRole.ADMIN) {
-                    requireNotLastAdmin(companyId)?.let {
-                        return@transactional it to null
-                    }
-                }
-
-                // The assignment service mutates durable state and returns the ended row, but
-                // live-map notification is deferred until this owning transaction commits.
-                val endedAssignment =
-                    vehicleAssignmentService.endActiveAssignmentForVendorInCompany(targetUserId, companyId)
-
-                membershipRepository.remove(companyId, targetUserId)
-                syncService.recordChanges(
-                    buildMembershipRemovalSyncChanges(
-                        companyId = companyId,
-                        membershipRecipients = memberUserIds + targetUserId,
-                        endedAssignment = endedAssignment,
-                    ),
-                )
-
-                AppResult.Success(Unit) to endedAssignment
+                applyMembershipRemoval(companyId, targetUserId, requireAdminUserId)
             }
 
         if (result is AppResult.Success) {
             endedAssignment?.let { vehicleAssignmentService.notifyEndedAssignments(listOf(it)) }
         }
         return result
+    }
+
+    @Suppress("ReturnCount")
+    private suspend fun applyMembershipRemoval(
+        companyId: Long,
+        targetUserId: Long,
+        requireAdminUserId: Long?,
+    ): Pair<AppResult<Unit, CompanyError>, VehicleAssignment?> {
+        val target =
+            membershipRepository.find(companyId, targetUserId)
+                ?: return AppResult.Error(CompanyError.TARGET_NOT_A_MEMBER) to null
+        val memberUserIds = membershipRepository.findUserIdsForCompany(companyId).toSet()
+
+        if (target.role == CompanyRole.ADMIN) {
+            requireNotLastAdmin(companyId)?.let {
+                return it to null
+            }
+        }
+
+        // The assignment service mutates durable state and returns the ended row, but
+        // live-map notification is deferred until this owning transaction commits.
+        val endedAssignment =
+            vehicleAssignmentService.endActiveAssignmentForVendorInCompany(targetUserId, companyId)
+
+        membershipRepository.remove(companyId, targetUserId)
+        syncService.recordChanges(
+            buildMembershipRemovalSyncChanges(
+                companyId = companyId,
+                membershipRecipients = memberUserIds + targetUserId,
+                endedAssignment = endedAssignment,
+            ),
+        )
+        if (requireAdminUserId != null && requireAdminUserId != targetUserId) {
+            appendMemberRemovedAudit(requireAdminUserId, companyId, targetUserId)
+        }
+
+        return AppResult.Success(Unit) to endedAssignment
     }
 
     private suspend fun authorizeMembershipRemoval(
@@ -203,6 +221,46 @@ internal class CompanyMembershipOperations(
         AppResult.Error(CompanyError.LAST_ADMIN).takeIf {
             membershipRepository.countAdmins(companyId) < MIN_ADMINS_BEFORE_REMOVING_ONE_MORE
         }
+
+    private suspend fun appendRoleChangedAudit(
+        adminUserId: Long,
+        companyId: Long,
+        targetUserId: Long,
+        newRole: CompanyRole,
+    ) {
+        auditLog?.appendInCurrentTransaction(
+            SecurityAuditEntry(
+                occurredAt = companyRepository.currentDatabaseTime(),
+                eventType = SecurityAuditEventType.ROLE_CHANGED,
+                outcome = SecurityAuditOutcome.SUCCEEDED,
+                actorUserId = adminUserId,
+                actorRole = CompanyRole.ADMIN.name,
+                targetType = "COMPANY_MEMBERSHIP",
+                targetId = "$companyId:$targetUserId",
+                changedFields = listOf("role"),
+                reasonCode = newRole.name,
+            ),
+        )
+    }
+
+    private suspend fun appendMemberRemovedAudit(
+        adminUserId: Long,
+        companyId: Long,
+        targetUserId: Long,
+    ) {
+        auditLog?.appendInCurrentTransaction(
+            SecurityAuditEntry(
+                occurredAt = companyRepository.currentDatabaseTime(),
+                eventType = SecurityAuditEventType.ADMIN_ACTION,
+                outcome = SecurityAuditOutcome.SUCCEEDED,
+                actorUserId = adminUserId,
+                actorRole = CompanyRole.ADMIN.name,
+                targetType = "COMPANY_MEMBERSHIP",
+                targetId = "$companyId:$targetUserId",
+                reasonCode = "MEMBER_REMOVED",
+            ),
+        )
+    }
 }
 
 private fun buildMembershipRemovalSyncChanges(

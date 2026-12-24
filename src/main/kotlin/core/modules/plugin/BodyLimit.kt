@@ -64,7 +64,7 @@ internal fun Route.withRequestBodyLimit(
 }
 
 fun Application.configureGlobalBodyLimit() {
-    intercept(ApplicationCallPipeline.Plugins) {
+    intercept(ApplicationCallPipeline.Call) {
         val contentLength = call.request.contentLength()
         if (contentLength != null && contentLength > BodyLimit.GLOBAL.bytes) {
             call.respondPayloadTooLarge()

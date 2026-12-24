@@ -31,6 +31,12 @@ interface TokenManager {
 
     /** Produces the one-way digest used to persist a token safely. */
     fun hashTokenForStorage(token: String): String
+
+    /**
+     * Produces ordered candidate storage digests for [rawToken] (active key first, followed by any
+     * configured rotation keys without duplicates) for zero-downtime lookup across key rotation.
+     */
+    fun candidateTokenHashesForLookup(rawToken: String): List<String> = listOf(hashTokenForStorage(rawToken))
 }
 
 /** A signed refresh token paired with the exact expiry encoded in its JWT. */

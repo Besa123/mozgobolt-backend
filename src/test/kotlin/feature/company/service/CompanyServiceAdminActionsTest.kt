@@ -654,4 +654,34 @@ class CompanyServiceAdminActionsTest {
             assertEquals("INVALID_INVITE_CODE", entry.reasonCode)
         }
     }
+
+    @Test
+    fun `promote, demote, regenerateInviteCode, and deleteCompany record ROLE_CHANGED and ADMIN_ACTION audits`() {
+        runBlocking {
+            val fx = CompanyServiceFixture()
+            val created = fx.service.createCompany(1, "FamilyFrost").fold(onSuccess = { it }, onError = { fail("$it") })
+            fx.service.joinCompany(2, created.inviteCode).fold(onSuccess = {}, onError = { fail("$it") })
+
+            fx.service.promoteMember(adminUserId = 1, companyId = created.id, targetUserId = 2)
+                .fold(onSuccess = {}, onError = { fail("$it") })
+            // No-op repeat promote must not append a duplicate ROLE_CHANGED event.
+            fx.service.promoteMember(adminUserId = 1, companyId = created.id, targetUserId = 2)
+                .fold(onSuccess = {}, onError = { fail("$it") })
+            fx.service.demoteMember(adminUserId = 1, companyId = created.id, targetUserId = 2)
+                .fold(onSuccess = {}, onError = { fail("$it") })
+            fx.service.regenerateInviteCode(adminUserId = 1, companyId = created.id)
+                .fold(onSuccess = {}, onError = { fail("$it") })
+            fx.service.deleteCompany(adminUserId = 1, companyId = created.id)
+                .fold(onSuccess = {}, onError = { fail("$it") })
+
+            val roleChanges = fx.auditEntries.filter { it.eventType == SecurityAuditEventType.ROLE_CHANGED }
+            assertEquals(listOf("ADMIN", "MEMBER"), roleChanges.map { it.reasonCode })
+            assertTrue(roleChanges.all { it.outcome == SecurityAuditOutcome.SUCCEEDED && it.actorUserId == 1L })
+            assertTrue(roleChanges.all { it.targetId == "${created.id}:2" })
+
+            val adminActions = fx.auditEntries.filter { it.eventType == SecurityAuditEventType.ADMIN_ACTION }
+            assertEquals(listOf("INVITE_CODE_REGENERATED", "COMPANY_DELETED"), adminActions.map { it.reasonCode })
+            assertTrue(adminActions.all { it.outcome == SecurityAuditOutcome.SUCCEEDED && it.actorUserId == 1L })
+        }
+    }
 }

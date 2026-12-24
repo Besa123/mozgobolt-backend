@@ -43,6 +43,8 @@ class AppConfigValidationTest {
         emailOutboxKey: String = newSecret(),
         emailOutboxPreviousKeys: String = "",
         tokenHmacKey: String = newSecret(),
+        tokenHmacPreviousKeys: String = "",
+        auditIpHmacKey: String = newSecret(),
         idempotencyHmacKey: String = newSecret(),
         paginationCursorKey: String = newSecret(),
         rateLimitHmacKey: String = "",
@@ -94,6 +96,8 @@ class AppConfigValidationTest {
                     emailOutboxKey = emailOutboxKey,
                     emailOutboxPreviousKeys = emailOutboxPreviousKeys,
                     tokenHmacKey = tokenHmacKey,
+                    tokenHmacPreviousKeys = tokenHmacPreviousKeys,
+                    auditIpHmacKey = auditIpHmacKey,
                     rateLimitHmacKey = rateLimitHmacKey,
                     idempotencyHmacKey = idempotencyHmacKey,
                     paginationCursorKey = paginationCursorKey,
@@ -610,6 +614,63 @@ class AppConfigValidationTest {
                     .copy(clamAv = AppConfig.ClamAv(enabled = true, timeoutMs = timeoutMs))
                     .validateForEnvironment(env)
             }
+        }
+    }
+
+    @Test
+    fun `production validates tokenHmacPreviousKeys and parses comma-separated rotation keys`() {
+        val prev1 = newSecret()
+        val prev2 = newSecret()
+        val valid = validProdConfig(tokenHmacPreviousKeys = " $prev1 , $prev2 , $prev1 ")
+        valid.validateForEnvironment("production")
+        assertEquals(listOf(prev1, prev2), valid.security.parsedTokenHmacPreviousKeys())
+
+        assertFailsWith<IllegalArgumentException> {
+            validProdConfig(tokenHmacPreviousKeys = "$prev1, ,$prev2").validateForEnvironment("production")
+        }
+        assertFailsWith<IllegalArgumentException> {
+            validProdConfig(tokenHmacPreviousKeys = "too-short").validateForEnvironment("production")
+        }
+
+        val fiveKeys = (1..5).joinToString(",") { newSecret() }
+        validProdConfig(tokenHmacPreviousKeys = fiveKeys).validateForEnvironment("production")
+
+        val sixKeys = (1..6).joinToString(",") { newSecret() }
+        assertFailsWith<IllegalArgumentException> {
+            validProdConfig(tokenHmacPreviousKeys = sixKeys).validateForEnvironment("production")
+        }
+
+        // Staged rotation: active TOKEN_HMAC_KEY also appearing in TOKEN_HMAC_PREVIOUS_KEYS is allowed.
+        val activeKey = newSecret()
+        validProdConfig(tokenHmacKey = activeKey, tokenHmacPreviousKeys = "$activeKey,$prev1")
+            .validateForEnvironment("production")
+
+        // Cross-secret reuse: previous key matching another secret (e.g., passwordPepper or auditIpHmacKey) fails.
+        val pepper = newSecret()
+        assertFailsWith<IllegalArgumentException> {
+            validProdConfig(passwordPepper = pepper, tokenHmacPreviousKeys = "$prev1,$pepper")
+                .validateForEnvironment("production")
+        }
+        val auditKey = newSecret()
+        assertFailsWith<IllegalArgumentException> {
+            validProdConfig(auditIpHmacKey = auditKey, tokenHmacPreviousKeys = auditKey)
+                .validateForEnvironment("production")
+        }
+    }
+
+    @Test
+    fun `production requires strong distinct auditIpHmacKey`() {
+        validProdConfig(auditIpHmacKey = newSecret()).validateForEnvironment("production")
+
+        assertFailsWith<IllegalArgumentException> {
+            validProdConfig(auditIpHmacKey = "").validateForEnvironment("production")
+        }
+        assertFailsWith<IllegalArgumentException> {
+            validProdConfig(auditIpHmacKey = newSecretOfBytes(31)).validateForEnvironment("production")
+        }
+        val shared = newSecret()
+        assertFailsWith<IllegalArgumentException> {
+            validProdConfig(tokenHmacKey = shared, auditIpHmacKey = shared).validateForEnvironment("production")
         }
     }
 }

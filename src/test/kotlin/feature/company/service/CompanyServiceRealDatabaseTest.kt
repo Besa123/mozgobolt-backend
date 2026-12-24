@@ -10,6 +10,7 @@ import com.mozgobolt.feature.company.CompanyTestHarness
 import com.mozgobolt.feature.company.data.repository.CompanyRepositoryI
 import com.mozgobolt.feature.company.domain.CompanyRepository
 import com.mozgobolt.feature.company.domain.model.Company
+import com.mozgobolt.feature.company.domain.model.CompanyConstraints
 import com.mozgobolt.feature.company.domain.model.CompanyError
 import com.mozgobolt.feature.company.domain.model.CompanyRole
 import com.mozgobolt.feature.company.withRealCompanyDatabase
@@ -864,5 +865,46 @@ class CompanyServiceRealDatabaseTest {
             harness.tx.transactional { savedLocationRepository.findById(fixture.savedLocationId)?.id },
             "a user's saved location is not owned by the company and must survive",
         )
+    }
+
+    @Test
+    fun `concurrent createCompany requests serialize under user lock and enforce MAX_COMPANIES_PER_USER`() {
+        skipIfNoDocker()
+
+        withRealCompanyDatabase { harness ->
+            repeat(CompanyConstraints.MAX_COMPANIES_PER_USER - 1) { index ->
+                harness.service.createCompany(creatorUserId = 1, name = "Co $index").fold(
+                    onSuccess = {},
+                    onError = { error("setup failed at $index: $it") },
+                )
+            }
+
+            val outcomes =
+                coroutineScope {
+                    val start = CompletableDeferred<Unit>()
+                    val first =
+                        async(Dispatchers.IO) {
+                            start.await()
+                            harness.service.createCompany(creatorUserId = 1, name = "Race A")
+                        }
+                    val second =
+                        async(Dispatchers.IO) {
+                            start.await()
+                            harness.service.createCompany(creatorUserId = 1, name = "Race B")
+                        }
+                    start.complete(Unit)
+                    listOf(first.await(), second.await())
+                }
+
+            assertEquals(1, outcomes.count { it is AppResult.Success })
+            assertEquals(
+                1,
+                outcomes.count { it is AppResult.Error && it.errorType == CompanyError.COMPANY_LIMIT_REACHED },
+            )
+            assertEquals(
+                CompanyConstraints.MAX_COMPANIES_PER_USER,
+                harness.tx.transactional { harness.membershipRepository.countCompaniesForUserForUpdate(1) },
+            )
+        }
     }
 }

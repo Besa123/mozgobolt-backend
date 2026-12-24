@@ -4,6 +4,8 @@
 
 package com.mozgobolt.feature.company.service
 
+import com.mozgobolt.core.domain.audit.SecurityAuditEventType
+import com.mozgobolt.core.domain.audit.SecurityAuditOutcome
 import com.mozgobolt.feature.company.domain.model.CompanyError
 import com.mozgobolt.feature.sync.domain.model.SyncEntityType
 import com.mozgobolt.feature.sync.domain.model.SyncOperation
@@ -213,6 +215,30 @@ class CompanyServiceMembershipRemovalTest {
             assertEquals(setOf(1L, 2L), membershipChanges.map { it.userId }.toSet())
             assertEquals(setOf(created.id), membershipChanges.map { it.entityId }.toSet())
             assertTrue(membershipChanges.all { it.operation == SyncOperation.DELETE })
+        }
+    }
+
+    @Test
+    fun `removeMember records ADMIN_ACTION audit when removing another member while leaveCompany does not`() {
+        runBlocking {
+            val fx = CompanyServiceFixture()
+            val created = fx.service.createCompany(1, "FamilyFrost").fold(onSuccess = { it }, onError = { fail("$it") })
+            fx.service.joinCompany(2, created.inviteCode).fold(onSuccess = {}, onError = { fail("$it") })
+            fx.service.joinCompany(3, created.inviteCode).fold(onSuccess = {}, onError = { fail("$it") })
+
+            fx.service.removeMember(adminUserId = 1, companyId = created.id, targetUserId = 2)
+                .fold(onSuccess = {}, onError = { fail("$it") })
+            fx.service.leaveCompany(userId = 3, companyId = created.id)
+                .fold(onSuccess = {}, onError = { fail("$it") })
+
+            val adminActions = fx.auditEntries.filter { it.eventType == SecurityAuditEventType.ADMIN_ACTION }
+            assertEquals(1, adminActions.size)
+            val entry = adminActions.single()
+            assertEquals(SecurityAuditOutcome.SUCCEEDED, entry.outcome)
+            assertEquals(1L, entry.actorUserId)
+            assertEquals("COMPANY_MEMBERSHIP", entry.targetType)
+            assertEquals("${created.id}:2", entry.targetId)
+            assertEquals("MEMBER_REMOVED", entry.reasonCode)
         }
     }
 }

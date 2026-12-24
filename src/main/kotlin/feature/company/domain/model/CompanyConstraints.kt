@@ -23,4 +23,7 @@ object CompanyConstraints {
     /** Longest [CompanyRole] name is "MEMBER" (6 chars) — rounded up with headroom the same way
      * [com.mozgobolt.feature.user.domain.model.UserRole]'s column width already is. */
     const val ROLE_COLUMN_LENGTH = 10
+
+    /** Maximum number of companies a single user can create or belong to. */
+    const val MAX_COMPANIES_PER_USER = 20
 }

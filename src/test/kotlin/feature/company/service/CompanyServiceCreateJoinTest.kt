@@ -4,6 +4,7 @@
 
 package com.mozgobolt.feature.company.service
 
+import com.mozgobolt.feature.company.domain.model.CompanyConstraints
 import com.mozgobolt.feature.company.domain.model.CompanyError
 import com.mozgobolt.feature.company.domain.model.CompanyRole
 import com.mozgobolt.feature.sync.domain.model.SyncEntityType
@@ -65,6 +66,57 @@ class CompanyServiceCreateJoinTest {
 
             assertEquals(CompanyRole.ADMIN, fx.membershipRepository.find(companyA.id, 1)?.role)
             assertEquals(CompanyRole.ADMIN, fx.membershipRepository.find(companyB.id, 1)?.role)
+        }
+    }
+
+    @Test
+    fun `creating more than MAX_COMPANIES_PER_USER companies returns COMPANY_LIMIT_REACHED without blocking others`() {
+        runBlocking {
+            val fx = CompanyServiceFixture()
+
+            repeat(CompanyConstraints.MAX_COMPANIES_PER_USER) { index ->
+                fx.service
+                    .createCompany(creatorUserId = 1, name = "Co $index")
+                    .fold(onSuccess = {}, onError = { fail("expected success at $index but got $it") })
+            }
+
+            val rejected = fx.service.createCompany(creatorUserId = 1, name = "One Too Many")
+            rejected.fold(
+                onSuccess = { fail("expected COMPANY_LIMIT_REACHED") },
+                onError = { assertEquals(CompanyError.COMPANY_LIMIT_REACHED, it) },
+            )
+
+            fx.service
+                .createCompany(creatorUserId = 2, name = "Other User Co")
+                .fold(onSuccess = {}, onError = { fail("other user should not be capped: $it") })
+        }
+    }
+
+    @Test
+    fun `joining more than MAX_COMPANIES_PER_USER companies returns COMPANY_LIMIT_REACHED before locking company`() {
+        runBlocking {
+            val fx = CompanyServiceFixture()
+            repeat(CompanyConstraints.MAX_COMPANIES_PER_USER) { index ->
+                fx.service
+                    .createCompany(creatorUserId = 1, name = "Co $index")
+                    .fold(onSuccess = {}, onError = { fail("expected success at $index but got $it") })
+            }
+            val otherUsersCompany =
+                fx.service
+                    .createCompany(creatorUserId = 2, name = "Target Co")
+                    .fold(onSuccess = { it }, onError = { fail("$it") })
+            fx.companyRepository.findByIdForUpdateCalls.clear()
+
+            val rejected = fx.service.joinCompany(userId = 1, inviteCode = otherUsersCompany.inviteCode)
+
+            rejected.fold(
+                onSuccess = { fail("expected COMPANY_LIMIT_REACHED") },
+                onError = { assertEquals(CompanyError.COMPANY_LIMIT_REACHED, it) },
+            )
+            assertTrue(
+                fx.companyRepository.findByIdForUpdateCalls.isEmpty(),
+                "cap check must reject before locking the target company row",
+            )
         }
     }
 

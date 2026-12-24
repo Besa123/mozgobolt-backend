@@ -14,7 +14,6 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.nio.file.Files
 import java.nio.file.Path
-import java.util.concurrent.ConcurrentHashMap
 import kotlin.math.ceil
 import kotlin.math.floor
 import kotlin.math.max
@@ -34,6 +33,7 @@ private const val BYTES_PER_KIB = 1024.0
 private const val MILLIS_PER_SECOND = 1000.0
 private const val MILLIS_PER_SECOND_LONG = 1000L
 private const val LOCAL_GCRA_MAX_ENTRIES = 10_000
+private const val EVICTION_BATCH_DIVISOR = 10
 private val LOCAL_WEIGHTED_LIMITER_ATTRIBUTE = AttributeKey<InMemoryGcraLimiter>("local-weighted-gcra-limiter")
 
 /** Policy descriptor for atomic cost/byte-weighted GCRA rate-limit buckets. */
@@ -143,7 +143,11 @@ internal class InMemoryGcraLimiter(
     private val maxEntries: Int = LOCAL_GCRA_MAX_ENTRIES,
 ) {
     private val lock = Any()
-    private val tatByKey = ConcurrentHashMap<String, Double>()
+    private val tatByKey = HashMap<String, Double>()
+
+    init {
+        require(maxEntries > 0) { "Rate limiter maxEntries must be greater than zero" }
+    }
 
     fun tryConsume(
         key: String,
@@ -161,10 +165,7 @@ internal class InMemoryGcraLimiter(
         return synchronized(lock) {
             val now = clockMillis().toDouble()
             if (tatByKey.size >= maxEntries && !tatByKey.containsKey(key)) {
-                tatByKey.entries.removeIf { it.value <= now }
-                if (tatByKey.size >= maxEntries) {
-                    tatByKey.clear()
-                }
+                evictIfAtCapacityLocked(now)
             }
             val emission = periodMs / limit
             val increment = emission * weight
@@ -180,5 +181,21 @@ internal class InMemoryGcraLimiter(
                 RateLimiter.State.Available(remaining, limit, ceil(newTat).toLong())
             }
         }
+    }
+
+    private fun evictIfAtCapacityLocked(now: Double) {
+        tatByKey.entries.removeIf { it.value <= now }
+        if (tatByKey.size < maxEntries) return
+
+        val excess = tatByKey.size - maxEntries + 1
+        val batchTarget = (maxEntries / EVICTION_BATCH_DIVISOR).coerceAtLeast(1)
+        val toEvictCount = maxOf(excess, batchTarget).coerceAtMost(tatByKey.size)
+        tatByKey.entries
+            .asSequence()
+            .sortedBy { it.value }
+            .take(toEvictCount)
+            .map { it.key }
+            .toList()
+            .forEach { evictKey -> tatByKey.remove(evictKey) }
     }
 }

@@ -345,17 +345,20 @@ class CompanyFavoriteRoutesTest {
             }
             val token = testAccessTokenFor(userId = 1)
 
-            val favorite =
-                client.post("/api/v1/companies/not-a-number/favorite") {
-                    bearerAuth(token)
-                }
-            val unfavorite =
-                client.delete("/api/v1/companies/not-a-number/favorite") {
-                    bearerAuth(token)
-                }
+            val invalidIds = listOf("not-a-number", "0", "-1")
+            invalidIds.forEach { badId ->
+                val favorite =
+                    client.post("/api/v1/companies/$badId/favorite") {
+                        bearerAuth(token)
+                    }
+                val unfavorite =
+                    client.delete("/api/v1/companies/$badId/favorite") {
+                        bearerAuth(token)
+                    }
 
-            assertEquals(HttpStatusCode.BadRequest, favorite.status)
-            assertEquals(HttpStatusCode.BadRequest, unfavorite.status)
+                assertEquals(HttpStatusCode.BadRequest, favorite.status)
+                assertEquals(HttpStatusCode.BadRequest, unfavorite.status)
+            }
             assertEquals(0, service.favoriteCallCount)
             assertEquals(0, service.unfavoriteCallCount)
         }

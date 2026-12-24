@@ -816,6 +816,77 @@ class JwtTokenManagerTest {
         }
     }
 
+    @Test
+    fun `candidateTokenHashesForLookup returns active hash plus deduplicated previous rotation hashes`() {
+        val kp = newKeyPair()
+        val activeKey = UUID.randomUUID().toString()
+        val prevKey1 = UUID.randomUUID().toString()
+        val prevKey2 = UUID.randomUUID().toString()
+        val rawToken = "opaque-${UUID.randomUUID()}"
+
+        val activeOnly =
+            JwtTokenManager(
+                activeKeyId = "v1",
+                signingPrivateKey = kp.private,
+                verificationKeys = mapOf("v1" to kp.public),
+                audience = TEST_AUDIENCE,
+                issuer = TEST_ISSUER,
+                tokenHashKey = activeKey,
+            )
+        val prev1Only =
+            JwtTokenManager(
+                activeKeyId = "v1",
+                signingPrivateKey = kp.private,
+                verificationKeys = mapOf("v1" to kp.public),
+                audience = TEST_AUDIENCE,
+                issuer = TEST_ISSUER,
+                tokenHashKey = prevKey1,
+            )
+        val prev2Only =
+            JwtTokenManager(
+                activeKeyId = "v1",
+                signingPrivateKey = kp.private,
+                verificationKeys = mapOf("v1" to kp.public),
+                audience = TEST_AUDIENCE,
+                issuer = TEST_ISSUER,
+                tokenHashKey = prevKey2,
+            )
+        val rotated =
+            JwtTokenManager(
+                activeKeyId = "v1",
+                signingPrivateKey = kp.private,
+                verificationKeys = mapOf("v1" to kp.public),
+                audience = TEST_AUDIENCE,
+                issuer = TEST_ISSUER,
+                tokenHashKey = activeKey,
+                previousTokenHashKeys = listOf(prevKey1, activeKey, prevKey2, prevKey1),
+            )
+
+        assertEquals(
+            listOf(activeOnly.hashTokenForStorage(rawToken)),
+            activeOnly.candidateTokenHashesForLookup(rawToken),
+        )
+        assertEquals(
+            listOf(
+                activeOnly.hashTokenForStorage(rawToken),
+                prev1Only.hashTokenForStorage(rawToken),
+                prev2Only.hashTokenForStorage(rawToken),
+            ),
+            rotated.candidateTokenHashesForLookup(rawToken),
+        )
+        assertFailsWith<IllegalArgumentException> {
+            JwtTokenManager(
+                activeKeyId = "v1",
+                signingPrivateKey = kp.private,
+                verificationKeys = mapOf("v1" to kp.public),
+                audience = TEST_AUDIENCE,
+                issuer = TEST_ISSUER,
+                tokenHashKey = activeKey,
+                previousTokenHashKeys = listOf("   "),
+            )
+        }
+    }
+
     private fun craftEd25519Token(
         keyPair: KeyPair,
         kid: String?,

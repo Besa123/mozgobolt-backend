@@ -125,6 +125,27 @@ class WeightedRateLimitTest {
     }
 
     @Test
+    fun `gcra limiter bounded eviction preserves active throttled caller debt under sybil key rotation`() {
+        val now = AtomicLong(10_000L)
+        val limiter = InMemoryGcraLimiter(clockMillis = now::get, maxEntries = 10)
+        val window = 60.seconds
+
+        // Exhaust attacker's full 10-token budget so their TAT is far in the future (now + 60s).
+        assertIs<RateLimiter.State.Available>(limiter.tryConsume("attacker", limit = 10, window = window, weight = 10))
+        assertIs<RateLimiter.State.Exhausted>(limiter.tryConsume("attacker", limit = 10, window = window, weight = 1))
+
+        // Flood with 25 distinct Sybil keys consuming small weights (smaller TAT than attacker).
+        repeat(25) { idx ->
+            assertIs<RateLimiter.State.Available>(
+                limiter.tryConsume("sybil:$idx", limit = 10, window = window, weight = 1),
+            )
+        }
+
+        // Attacker must STILL be exhausted (debt was not wiped by bounded eviction).
+        assertIs<RateLimiter.State.Exhausted>(limiter.tryConsume("attacker", limit = 10, window = window, weight = 1))
+    }
+
+    @Test
     fun `loadMigrationDatabaseConfig accepts standalone direct creds and enforces production ssl`() {
         val directOnly =
             mapOf(

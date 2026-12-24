@@ -366,6 +366,36 @@ class SavedLocationRoutesTest {
         }
 
     @Test
+    fun `deleting a saved location with invalid or non-positive id fails fast with 400`() =
+        testApplication {
+            configureTestEnvironment()
+            val service = FakeSavedLocationService()
+            application {
+                installTestModules()
+                routing {
+                    apiV1 {
+                        savedLocationRoutes(
+                            service,
+                            FakeIdempotencyStore(),
+                            testPaginationCursorCodec(),
+                            isUserEmailVerified = { true },
+                        )
+                    }
+                }
+            }
+            val token = testAccessTokenFor(userId = 1, role = "BUYER")
+
+            listOf("not-a-number", "0", "-1").forEach { badId ->
+                val response = client.delete("/api/v1/saved-locations/$badId") { bearerAuth(token) }
+                assertEquals(HttpStatusCode.BadRequest, response.status)
+                assertEquals(
+                    "INVALID_SAVED_LOCATION_ID",
+                    Json.decodeFromString<ProblemDetails>(response.bodyAsText()).code,
+                )
+            }
+        }
+
+    @Test
     fun `unverified buyer and vendor receive 403 EMAIL_NOT_VERIFIED on saved location routes`() =
         testApplication {
             configureTestEnvironment()

@@ -11,6 +11,7 @@ import com.mozgobolt.core.domain.pagination.PaginationCursorCodec
 import com.mozgobolt.core.domain.security.AccessTokenSessionValidator
 import com.mozgobolt.core.domain.security.TokenManager
 import com.mozgobolt.core.modules.metrics.PrometheusMetrics
+import com.mozgobolt.core.modules.plugin.configureAuditRequestContext
 import com.mozgobolt.core.modules.plugin.configureCallId
 import com.mozgobolt.core.modules.plugin.configureCallLogging
 import com.mozgobolt.core.modules.plugin.configureContentNegotiation
@@ -71,12 +72,14 @@ fun testAccessTokenFor(
 fun ApplicationTestBuilder.configureTestEnvironment(
     corsAllowedHosts: String = "",
     environmentName: String = "local",
+    auditIpHmacKey: String = if (environmentName == "production") UUID.randomUUID().toString() else "",
 ) {
     environment {
         config =
             MapApplicationConfig(
                 "app.cors.allowedHosts" to corsAllowedHosts,
                 "ktor.environment" to environmentName,
+                "app.security.auditIpHmacKey" to auditIpHmacKey,
             )
     }
 }
@@ -90,6 +93,7 @@ fun Application.installTestModules(
     install(AutoHeadResponse)
     configureDefaultHeaders()
     configureForwardedHeaders()
+    configureCors()
     configureGlobalBodyLimit()
     configureSse()
     configureRequestTimeout()
@@ -100,10 +104,10 @@ fun Application.installTestModules(
         provide<PrometheusMetrics> { prometheusMetrics }
     }
     configureSecurity()
-    configureCors()
     configureContentNegotiation()
     configureRateLimit()
     configureCallId()
+    configureAuditRequestContext()
     configureEarlyDataGuard()
     configureCallLogging()
     configureRequestValidation()

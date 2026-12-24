@@ -53,6 +53,7 @@ import com.mozgobolt.core.modules.AppConfig
 import com.mozgobolt.core.modules.RuntimeExecutionDispatchers
 import com.mozgobolt.core.modules.createDispatchers
 import com.mozgobolt.core.modules.metrics.PrometheusMetrics
+import com.mozgobolt.core.modules.parsedTokenHmacPreviousKeys
 import com.mozgobolt.core.modules.validateForEnvironment
 import com.mozgobolt.core.observability.DatabaseRecoveryHealthCollector
 import com.mozgobolt.core.observability.DatabaseRecoveryMetrics
@@ -169,6 +170,7 @@ private fun Application.configureSecurityDependencies(
         JwtTokenManager.fromConfig(
             jwt = appConfig.jwt,
             tokenHashKey = tokenHmacKey,
+            previousTokenHashKeys = appConfig.security.parsedTokenHmacPreviousKeys(),
             runtimeEnvironment = runtimeEnvironment,
         )
 

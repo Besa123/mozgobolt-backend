@@ -34,6 +34,18 @@ class StandardEmailValidatorTest {
     }
 
     @Test
+    fun `rejects subdomains of disposable domains via suffix walk while keeping legitimate domains valid`() {
+        assertEquals(
+            listOf("a.b.mailinator.com", "b.mailinator.com", "mailinator.com"),
+            StandardEmailValidator.domainSuffixes("a.b.mailinator.com").toList(),
+        )
+        assertFalse(validator.isValid("user@sub.mailinator.com"))
+        assertFalse(validator.isValid("user@a.b.mailinator.com"))
+        assertFalse(validator.isValid("USER@SUB.0-MAIL.COM"))
+        assertTrue(validator.isValid("user@mail.example.com"))
+    }
+
+    @Test
     fun `accepts plus-addressing in the local part`() {
         assertTrue(validator.isValid("user+newsletter@example.com"))
     }
