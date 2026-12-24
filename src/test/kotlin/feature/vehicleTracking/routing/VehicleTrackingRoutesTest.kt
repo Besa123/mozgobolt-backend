@@ -12,6 +12,7 @@ import com.mozgobolt.core.data.idempotency.FakeIdempotencyStore
 import com.mozgobolt.core.data.idempotency.IDEMPOTENCY_KEY_HEADER
 import com.mozgobolt.core.data.security.JwtTokenManager
 import com.mozgobolt.core.domain.AppResult
+import com.mozgobolt.core.domain.security.AccessTokenSessionValidator
 import com.mozgobolt.core.installTestModules
 import com.mozgobolt.core.modules.plugin.SSE_VALUE_CACHE_CONTROL
 import com.mozgobolt.core.modules.plugin.SseConnectionLimiter
@@ -507,6 +508,58 @@ class VehicleTrackingRoutesTest {
     }
 
     @Test
+    fun `an inactive session at stream delivery receives no location snapshot`() =
+        testApplication {
+            configureTestEnvironment()
+            val update =
+                VehicleLocationUpdate(
+                    vehicleId = 12,
+                    vendorUserId = 42,
+                    latitude = 47.5,
+                    longitude = 19.0,
+                    recordedAt = Instant.now(),
+                    cellId = CellId("opaque-cell"),
+                    assignmentId = 99,
+                    sharesLocationWithCustomers = true,
+                )
+            val validator =
+                object : AccessTokenSessionValidator {
+                    override suspend fun remainingValidity(
+                        userId: Long,
+                        familyId: String,
+                        expiresAt: Instant,
+                    ) = 10.seconds
+
+                    override suspend fun isActive(
+                        userId: Long,
+                        familyId: String,
+                        expiresAt: Instant,
+                    ) = false
+                }
+            application {
+                installTestModules()
+                routing {
+                    apiV1 {
+                        vehicleTrackingRoutes(
+                            FakeVehicleTrackingService(),
+                            LocationEventHub(update),
+                            validator,
+                            FakeIdempotencyStore(),
+                            isUserEmailVerified = { true },
+                        )
+                    }
+                }
+            }
+
+            val response =
+                client.get("/api/v1/vehicle-tracking/live?lat=47.5&lon=19.0") {
+                    bearerAuth(testAccessTokenFor(userId = 42, role = "BUYER"))
+                }
+
+            assertFalse(response.bodyAsText().contains("event: snapshot"))
+        }
+
+    @Test
     fun `live route emits one snapshot and update batches`() =
         testApplication {
             configureTestEnvironment()
@@ -555,9 +608,9 @@ class VehicleTrackingRoutesTest {
 
             assertEquals(HttpStatusCode.OK, response.status)
             val events = response.bodyAsText()
+            assertEquals("event: snapshot", events.lineSequence().first { it.startsWith("event:") })
             assertEquals(1, events.lineSequence().count { it == "event: snapshot" })
             assertEquals(2, events.lineSequence().count { it == "event: updates" })
-            assertTrue(events.contains("reconnect"))
             assertTrue(events.contains("\"vehicleId\":12"))
             assertTrue(events.contains("\"offlineVehicleIds\":[12]"))
             assertFalse(events.contains("assignmentId"))

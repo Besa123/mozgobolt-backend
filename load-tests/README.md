@@ -45,7 +45,7 @@ It is a correctness test first and a measurement second; there are no invented l
 - static-session runs fail if the requested number of connections is not concurrently established; the report records
   the peak successfully connected stream count;
 - the snapshot reports the requested center and the effective radius tier (5, 10, 15, or 25 km, rounded up);
-  subsequent pins are checked against that area, with an 8 m tolerance for rounding of the public pin coordinates;
+  nearby membership uses the same four-decimal vendor pin as the public response, not the raw GPS fix;
 - **map convergence:** after receiving a snapshot, each open map must show every vehicle whose last accepted position
   is in radius and no vehicle that is not. The final check also requires a valid snapshot and verifies that visible
   pins match their latest accepted positions, within public pin rounding. The SSE stream sends one `snapshot` frame containing

@@ -600,7 +600,7 @@
           },
           "area": {
             "type": "object",
-            "description": "Present on the initial snapshot only. The center is the one supplied by the caller; radiusKm is the effective distance tier.",
+            "description": "Present on the initial snapshot only. The center is the one supplied by the caller; radiusKm is the effective distance tier. Membership uses the same four-decimal public coordinates as the returned pins.",
             "properties": {
               "latitude": { "type": "number", "format": "double" },
               "longitude": { "type": "number", "format": "double" },

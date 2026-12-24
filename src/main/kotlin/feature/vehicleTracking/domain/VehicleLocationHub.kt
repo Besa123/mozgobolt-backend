@@ -19,9 +19,16 @@ class NearbyLocationFeed(
     val snapshot: List<VehicleLocationUpdate>,
     /** Batches of position/offline changes, or a resync request, captured after the snapshot handoff. */
     val eventBatches: Flow<VehicleLiveEventBatch>,
+    private val currentSnapshot: () -> List<VehicleLocationUpdate> = { snapshot },
+    private val isSnapshotAuthorized: (List<VehicleLocationUpdate>) -> Boolean = { true },
     private val onClose: () -> Unit = {},
 ) : AutoCloseable {
     private val closed = AtomicBoolean(false)
+
+    /** Reads the current public projection before delivery, so a captured pin cannot outlive known withdrawal. */
+    internal fun snapshotForDelivery(): List<VehicleLocationUpdate> = currentSnapshot()
+
+    internal fun canDeliverSnapshot(positions: List<VehicleLocationUpdate>): Boolean = isSnapshotAuthorized(positions)
 
     /** Flattens the batches for consumers that need individual hub events. */
     internal fun individualEvents(): Flow<VehicleLiveEvent> =
@@ -48,8 +55,8 @@ class NearbyLocationFeed(
  * A Facade over geospatial partitioning on the read side: [subscribeNear]/[snapshotNear] callers
  * ask "what's near this point" in plain lat/lon and never know a [CellIndexer] is involved —
  * that's an implementation detail, swappable without touching routes or this feature's DI wiring
- * beyond `di/`. [publish] takes the [com.mozgobolt.feature.vehicleTracking.domain.model.CellId]
- * that's already on the update (computed once, at ingestion) rather than recomputing it here.
+ * beyond `di/`. Nearby snapshots and events use the buyer-visible coordinate projection. Raw
+ * telemetry stays available to [lastKnownLocation] for internal movement validation.
  */
 interface VehicleLocationHub {
     /** Publishes a location update to the in-memory live-location state. */

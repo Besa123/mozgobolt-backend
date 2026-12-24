@@ -11,7 +11,9 @@ import com.mozgobolt.feature.vehicleTracking.domain.VehicleTrackingMetrics
 import com.mozgobolt.feature.vehicleTracking.domain.model.CellId
 import com.mozgobolt.feature.vehicleTracking.domain.model.VehicleLiveChange
 import com.mozgobolt.feature.vehicleTracking.domain.model.VehicleLiveEvent
+import com.mozgobolt.feature.vehicleTracking.domain.model.VehicleLiveEventBatch
 import com.mozgobolt.feature.vehicleTracking.domain.model.VehicleLocationUpdate
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.onCompletion
 
 /**
@@ -45,6 +47,11 @@ internal class NearbySubscriberRegistry(
         val subscribers = ArrayList<Subscriber>()
 
         fun snapshot(): List<VehicleLocationUpdate> = snapshotCache ?: currentSnapshot().also { snapshotCache = it }
+
+        fun canDeliverPosition(position: VehicleLocationUpdate): Boolean {
+            val current = visibleLocationsByVehicle[position.vehicleId] ?: return false
+            return current.assignmentId == position.assignmentId
+        }
 
         fun putVisibleLocation(update: VehicleLocationUpdate): VehicleLocationUpdate? {
             val previous = visibleLocationsByVehicle.put(update.vehicleId, update)
@@ -91,9 +98,49 @@ internal class NearbySubscriberRegistry(
         group.subscribers.add(subscriber)
         metrics.liveMapSubscriberOpened()
 
-        val events = subscriber.pending.asBatches().onCompletion { remove(subscriber) }
-        return NearbyLocationFeed(snapshot, events) { remove(subscriber) }
+        val events =
+            subscriber.pending
+                .asBatches()
+                .map { batch -> recheckVisibility(group, batch) }
+                .onCompletion { remove(subscriber) }
+        return NearbyLocationFeed(
+            snapshot = snapshot,
+            eventBatches = events,
+            currentSnapshot = { synchronized(stateLock) { group.snapshot() } },
+            isSnapshotAuthorized = { positions ->
+                synchronized(stateLock) {
+                    positions.all { group.canDeliverPosition(it) }
+                }
+            },
+            onClose = { remove(subscriber) },
+        )
     }
+
+    private fun recheckVisibility(
+        group: SubscriberGroup,
+        batch: VehicleLiveEventBatch,
+    ): VehicleLiveEventBatch {
+        if (batch !is VehicleLiveEventBatch.Changes) return batch
+        return synchronized(stateLock) {
+            if (batch.events.all { group.canDeliver(it) }) return@synchronized batch
+            VehicleLiveEventBatch.Changes(
+                batch.events.map { event ->
+                    if (group.canDeliver(event)) event else VehicleLiveEvent.Offline(event.vehicleId)
+                },
+            )
+        }
+    }
+
+    private fun SubscriberGroup.canDeliver(event: VehicleLiveChange): Boolean =
+        when (event) {
+            is VehicleLiveEvent.Offline -> {
+                true
+            }
+
+            is VehicleLiveEvent.Position -> {
+                canDeliverPosition(event.update)
+            }
+        }
 
     private fun createGroup(
         query: NearbyQuery,

@@ -6,6 +6,7 @@ package com.mozgobolt.feature.vehicleTracking.service
 
 import com.mozgobolt.feature.vehicleTracking.domain.CellIndexer
 import com.mozgobolt.feature.vehicleTracking.domain.EARTH_RADIUS_KM
+import com.mozgobolt.feature.vehicleTracking.domain.haversineKm
 import com.mozgobolt.feature.vehicleTracking.domain.model.CellId
 import com.mozgobolt.feature.vehicleTracking.domain.model.GeoPoint
 import com.mozgobolt.feature.vehicleTracking.domain.model.VehicleLiveEvent
@@ -27,6 +28,43 @@ import kotlin.time.Duration.Companion.seconds
 
 class NearbySpatialCoverageTest {
     private val h3Indexer = H3CellIndexer()
+
+    @Test
+    fun `nearby snapshots and updates select the same coarsened pin while keeping the raw fix internal`() =
+        runBlocking {
+            val hub = InMemoryVehicleLocationHub(h3Indexer)
+            val publicPoint = GeoPoint(0.01, 0.0)
+            val first = updateAt(vehicleId = 1L, point = publicPoint)
+            val later = updateAt(vehicleId = 1L, point = GeoPoint(0.01004, 0.0), sequence = 2L)
+            val radiusKm = 1.1125
+            hub.publish(first)
+
+            hub.openNearby(0.0, 0.0, radiusKm).use { feed ->
+                hub.publish(later)
+                val event = withTimeout(2.seconds) { feed.individualEvents().first() }
+                val visible = hub.snapshotNear(0.0, 0.0, radiusKm).single()
+
+                assertEquals(VehicleLiveEvent.Position(visible), event)
+                assertEquals(publicPoint, GeoPoint(visible.latitude, visible.longitude))
+                assertEquals(later, hub.lastKnownLocation(later.vehicleId))
+            }
+        }
+
+    @Test
+    fun `the snapshot delivered after sharing ends does not contain a captured pin`() {
+        val hub = InMemoryVehicleLocationHub(h3Indexer)
+        val fix = updateAt(vehicleId = 1L, point = GeoPoint(47.50, 19.04))
+        hub.publish(fix)
+
+        hub.openNearby(47.50, 19.04, 5.0).use { feed ->
+            assertEquals(listOf(fix.vehicleId), feed.snapshot.map { it.vehicleId })
+            val captured = feed.snapshotForDelivery()
+            assertTrue(hub.markOffline(fix.vehicleId, requireNotNull(fix.assignmentId)))
+
+            assertFalse(feed.canDeliverSnapshot(captured))
+            assertTrue(feed.snapshotForDelivery().isEmpty())
+        }
+    }
 
     private fun pointAtEastwardDistance(
         center: GeoPoint,
@@ -127,19 +165,25 @@ class NearbySpatialCoverageTest {
         val hub = InMemoryVehicleLocationHub(h3Indexer)
         val longitude = 19.045
         val latitude = 47.50
-        val eastEdge = pointAtEastwardDistance(GeoPoint(latitude, longitude), 5.0)
-        hub.publish(updateAt(vehicleId = 1L, point = eastEdge))
+        val publicPin = GeoPoint(47.50, 19.1116)
+        hub.publish(updateAt(vehicleId = 1L, point = GeoPoint(47.50, 19.11162)))
 
-        val feeds =
+        val viewports =
             (0 until 100).map { buyer ->
                 val buyerLongitude = longitude + (buyer - 50) * 0.00001
                 val radiusKm = if (buyer % 2 == 0) 5.0 else 10.0
+                buyerLongitude to radiusKm
+            }
+        val feeds =
+            viewports.map { (buyerLongitude, radiusKm) ->
                 hub.openNearby(latitude, buyerLongitude, radiusKm)
             }
         try {
             feeds.forEachIndexed { buyer, feed ->
-                val expectedInside = buyer % 2 == 1 || buyer > 50
-                if (buyer != 50) assertEquals(expectedInside, feed.snapshot.any { it.vehicleId == 1L }, "buyer $buyer")
+                val (buyerLongitude, radiusKm) = viewports[buyer]
+                val expectedInside =
+                    haversineKm(latitude, buyerLongitude, publicPin.latitude, publicPin.longitude) <= radiusKm
+                assertEquals(expectedInside, feed.snapshot.any { it.vehicleId == 1L }, "buyer $buyer")
             }
         } finally {
             feeds.forEach { it.close() }

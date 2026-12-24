@@ -6,6 +6,7 @@ package com.mozgobolt.feature.vehicleTracking.service
 
 import com.mozgobolt.feature.vehicleTracking.domain.CellIndexer
 import com.mozgobolt.feature.vehicleTracking.domain.EARTH_RADIUS_KM
+import com.mozgobolt.feature.vehicleTracking.domain.buyerVisiblePoint
 import com.mozgobolt.feature.vehicleTracking.domain.haversineKm
 import com.mozgobolt.feature.vehicleTracking.domain.model.ActiveVehicleLocationAssignmentSnapshot
 import com.mozgobolt.feature.vehicleTracking.domain.model.CellId
@@ -675,8 +676,10 @@ class InMemoryVehicleLocationHubTest {
             hub.publish(h3Update(indexer, vehicleId = 1, point = inside, second = 2))
 
             val latest = feed.individualEvents().firstWithTimeout().expectPosition()
-            assertEquals(inside.latitude, latest.latitude)
-            assertEquals(inside.longitude, latest.longitude)
+            assertEquals(
+                buyerVisiblePoint(inside.latitude, inside.longitude),
+                GeoPoint(latest.latitude, latest.longitude),
+            )
             feed.close()
         }
 

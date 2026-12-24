@@ -7,6 +7,7 @@ package com.mozgobolt.loadtest
 import com.mozgobolt.feature.vehicleTracking.domain.model.GeoPoint
 import com.mozgobolt.feature.vehicleTracking.domain.model.TelemetryPoint
 import java.time.Instant
+import kotlin.math.round
 
 // A map is checked a few seconds after connecting while trucks keep moving: the check tolerates a
 // vehicle sitting this close to the radius edge, since it may have crossed it since the snapshot.
@@ -17,6 +18,13 @@ private const val MILLIS_PER_SECOND = 1_000.0
 private const val DELIVERY_RATIO_WARNING = 0.99
 private const val NO_MARGIN_KM = 0.0
 private const val PIN_ROUNDING_MARGIN_KM = 0.008 // Four decimal places can shift a public pin by up to 8 m.
+private const val PUBLIC_PIN_SCALE = 10_000.0
+
+private fun TelemetryPoint.publicPin() =
+    GeoPoint(
+        round(latitude * PUBLIC_PIN_SCALE) / PUBLIC_PIN_SCALE,
+        round(longitude * PUBLIC_PIN_SCALE) / PUBLIC_PIN_SCALE,
+    )
 
 private data class PointKey(
     val vehicleId: Long,
@@ -195,7 +203,7 @@ internal class RunLedger {
 
     private fun recordTelemetrySent(observation: Observation.TelemetrySent) {
         val finalPoint = observation.points.last()
-        val finalPosition = GeoPoint(finalPoint.latitude, finalPoint.longitude)
+        val finalPosition = finalPoint.publicPin()
         sentAt[PointKey(observation.vehicleId, finalPoint.recordedAt)] = observation.sentAt
         inFlightBatches[observation.vehicleId] = observation.points
         for (session in sessions.values) {
@@ -213,7 +221,7 @@ internal class RunLedger {
             lastAcceptedByVehicle[observation.vehicleId] =
                 VehicleFix(
                     observation.vehicleId,
-                    GeoPoint(point.latitude, point.longitude),
+                    point.publicPin(),
                     point.recordedAt,
                 )
         } else {

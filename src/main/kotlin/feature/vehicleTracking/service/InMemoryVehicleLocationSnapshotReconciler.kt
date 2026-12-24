@@ -184,12 +184,14 @@ internal class InMemoryVehicleLocationSnapshotReconciler(
         var subscriberCandidates = 0
 
         if (!isFenced && current?.isNewerThanSnapshot(update, snapshotStartedAtNanos) != true) {
-            val previous = current?.update
-            val finalLocation = hub.publishCurrentLocationLocked(update, previous, fence)
+            val finalLocation = hub.publishCurrentLocationLocked(update, current, fence)
             if (finalLocation != null) {
                 subscriberCandidates =
                     hub.publishFinalBatchChangeLocked(
-                        InMemoryVehicleLocationHub.BatchVehicleChange(previous, finalLocation),
+                        InMemoryVehicleLocationHub.BatchVehicleChange(
+                            current?.buyerLocation,
+                            finalLocation.buyerLocation,
+                        ),
                     )
                 acceptedUpdateCount = 1
             }
@@ -229,15 +231,8 @@ internal class InMemoryVehicleLocationSnapshotReconciler(
     ) {
         val startedAt = TimeSource.Monotonic.markNow()
         val privateLocation = location.update.copy(sharesLocationWithCustomers = false)
-        hub.latestByVehicleId[vehicleId] = location.copy(update = privateLocation)
-        val subscriberCandidates =
-            if (hub.removePubliclyVisibleVehicleLocked(location.update)) {
-                hub.publishFinalBatchChangeLocked(
-                    InMemoryVehicleLocationHub.BatchVehicleChange(location.update, privateLocation),
-                )
-            } else {
-                0
-            }
+        hub.latestByVehicleId[vehicleId] = location.copy(update = privateLocation, buyerLocation = null)
+        val subscriberCandidates = hub.removeBuyerVisibilityLocked(location.buyerLocation)
         hub.metrics.recordLiveMapPublication(
             updateCount = 1,
             acceptedUpdateCount = 1,
@@ -253,14 +248,7 @@ internal class InMemoryVehicleLocationSnapshotReconciler(
         markAssignmentEnded: Boolean = true,
     ) {
         locations.remove()
-        if (hub.removePubliclyVisibleVehicleLocked(location.update)) {
-            hub.publishFinalBatchChangeLocked(
-                InMemoryVehicleLocationHub.BatchVehicleChange(
-                    previousLocation = location.update,
-                    finalLocation = location.update.copy(sharesLocationWithCustomers = false),
-                ),
-            )
-        }
+        hub.removeBuyerVisibilityLocked(location.buyerLocation)
         if (markAssignmentEnded) {
             location.update.assignmentId?.let { hub.markAssignmentEndedLocked(vehicleId, it, location.update) }
         }
