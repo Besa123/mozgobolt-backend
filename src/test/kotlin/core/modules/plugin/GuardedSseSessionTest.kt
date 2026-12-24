@@ -20,11 +20,16 @@ import io.ktor.utils.io.ByteWriteChannel
 import io.ktor.utils.io.InternalAPI
 import io.ktor.utils.io.readRemaining
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.io.Sink
 import kotlinx.io.readString
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
@@ -108,6 +113,49 @@ class GuardedSseSessionTest {
             }
 
             assertEquals("closed", client.get("/stalled-frame").bodyAsText())
+        }
+
+    @Test
+    fun `a frame waiting for the writer checks admission when the writer becomes available`() =
+        testApplication {
+            application {
+                routing {
+                    get("/queued-frame") {
+                        val output = ByteChannel()
+                        coroutineScope {
+                            val flushStarted = CompletableDeferred<Unit>()
+                            val releaseFlush = CompletableDeferred<Unit>()
+                            val isAllowed = AtomicBoolean(true)
+                            val gatedOutput =
+                                object : ByteWriteChannel by output {
+                                    override suspend fun flush() {
+                                        flushStarted.complete(Unit)
+                                        releaseFlush.await()
+                                        output.flush()
+                                    }
+                                }
+                            val session = GuardedSseSession(gatedOutput, call, coroutineContext)
+                            val first = async { session.send(ServerSentEvent(data = "first")) }
+                            flushStarted.await()
+                            val queued =
+                                async(start = CoroutineStart.UNDISPATCHED) {
+                                    session.sendGuarded(ServerSentEvent(data = "not visible")) { handoff ->
+                                        isAllowed.get().also { if (it) handoff() }
+                                    }
+                                }
+
+                            isAllowed.set(false)
+                            releaseFlush.complete(Unit)
+                            first.await()
+                            assertFalse(queued.await())
+                            session.close()
+                        }
+                        call.respondText(output.readRemaining().readString())
+                    }
+                }
+            }
+
+            assertEquals("data: first\r\n\r\n", client.get("/queued-frame").bodyAsText())
         }
 
     @OptIn(InternalAPI::class)

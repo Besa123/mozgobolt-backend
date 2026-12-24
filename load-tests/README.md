@@ -70,6 +70,12 @@ single in-flight request per truck prevented the requested cadence.
 
 ## Two-node relay capacity run
 
+The smaller `NearbyFanoutRealValkeyTest` regression opens 100 mixed-tier streams, reconnects half of them while
+updates are in flight, then checks that a sharing withdrawal and later telemetry leave no stale pins.
+Its `NEARBY_FANOUT` timings use Kotlin's monotonic clock and are diagnostic, not pass/fail latency limits.
+It uses two independent tracking hubs behind Ktor's in-process test engine with real Valkey, not a deployment
+capacity benchmark. Run it with `./gradlew test --tests '*NearbyFanoutRealValkeyTest' --rerun`.
+
 The same runner can drive a two-process topology: `--base-url` is node A, `--node-b-url` is node B, and each
 vehicle's successive telemetry requests alternate between both nodes. Viewers are distributed evenly across the
 nodes. Its report requires telemetry posts and the requested static SSE connections on **each** node, and records
