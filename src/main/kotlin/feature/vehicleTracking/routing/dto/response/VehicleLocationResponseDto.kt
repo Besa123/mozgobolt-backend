@@ -4,15 +4,17 @@
 
 package com.mozgobolt.feature.vehicleTracking.routing.dto.response
 
+import com.mozgobolt.feature.vehicleTracking.domain.LiveVehicleAliasCodec
 import com.mozgobolt.feature.vehicleTracking.domain.liveLocationExpiresAt
 import com.mozgobolt.feature.vehicleTracking.domain.model.VehicleLocationUpdate
 import com.mozgobolt.feature.vehicleTracking.domain.roundBuyerCoordinate
+import com.mozgobolt.feature.vehicleTracking.domain.roundBuyerTimestamp
 import kotlinx.serialization.Serializable
 import java.time.Instant
 
 @Serializable
 data class VehicleLocationResponseDto(
-    val vehicleId: Long,
+    val vehicleAlias: String,
     val latitude: Double,
     val longitude: Double,
     val recordedAt: String,
@@ -29,19 +31,22 @@ data class LiveDiscoveryAreaResponseDto(
 @Serializable
 data class VehicleLocationBatchResponseDto(
     val positions: List<VehicleLocationResponseDto>,
-    val offlineVehicleIds: List<Long>,
+    val offlineVehicleAliases: List<String>,
     val area: LiveDiscoveryAreaResponseDto? = null,
 )
 
-internal fun VehicleLocationUpdate.toLiveResponseDto(asOf: Instant): VehicleLocationResponseDto? {
+internal fun VehicleLocationUpdate.toLiveResponseDto(
+    asOf: Instant,
+    aliasCodec: LiveVehicleAliasCodec,
+): VehicleLocationResponseDto? {
     val expiresAt = liveLocationExpiresAt()
     if (expiresAt <= asOf) return null
 
     return VehicleLocationResponseDto(
-        vehicleId = vehicleId,
+        vehicleAlias = aliasCodec.encode(vehicleId = vehicleId, assignmentId = assignmentId, asOf = asOf),
         latitude = roundBuyerCoordinate(latitude),
         longitude = roundBuyerCoordinate(longitude),
-        recordedAt = recordedAt.toString(),
-        expiresAt = expiresAt.toString(),
+        recordedAt = roundBuyerTimestamp(recordedAt).toString(),
+        expiresAt = roundBuyerTimestamp(expiresAt).toString(),
     )
 }

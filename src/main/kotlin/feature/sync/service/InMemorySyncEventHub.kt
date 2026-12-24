@@ -6,59 +6,89 @@ package com.mozgobolt.feature.sync.service
 
 import com.mozgobolt.feature.sync.domain.SyncEventHub
 import com.mozgobolt.feature.sync.domain.model.SyncHint
-import kotlinx.coroutines.channels.BufferOverflow
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.Flow
-import kotlinx.coroutines.flow.MutableSharedFlow
-import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.flow.flow
 
 class InMemorySyncEventHub : SyncEventHub {
-    private class UserChannel {
-        val flow =
-            MutableSharedFlow<SyncHint>(
-                replay = 0,
-                extraBufferCapacity = 1,
-                onBufferOverflow = BufferOverflow.DROP_OLDEST,
-            )
-        var subscriberCount = 0
+    private class SubscriberSlot {
+        private val lock = Any()
+        private val wakeups = Channel<Unit>(Channel.CONFLATED)
+        private var pending: SyncHint? = null
+
+        fun offer(hint: SyncHint) {
+            synchronized(lock) {
+                pending = pending?.conflateWith(hint) ?: hint
+            }
+            wakeups.trySend(Unit)
+        }
+
+        suspend fun drain(emitHint: suspend (SyncHint) -> Unit) {
+            while (true) {
+                val next =
+                    synchronized(lock) {
+                        pending.also { pending = null }
+                    }
+                if (next != null) {
+                    emitHint(next)
+                } else if (wakeups.receiveCatching().isClosed) {
+                    return
+                }
+            }
+        }
+
+        fun close() {
+            wakeups.close()
+        }
     }
 
     private val channelsLock = Any()
-    private val channels = mutableMapOf<Long, UserChannel>()
+    private val subscribersByUser = mutableMapOf<Long, MutableSet<SubscriberSlot>>()
 
     internal val activeUserChannelCount: Int
-        get() = synchronized(channelsLock) { channels.size }
+        get() = synchronized(channelsLock) { subscribersByUser.size }
 
     internal fun activeSubscriberCountForUser(userId: Long): Int =
-        synchronized(channelsLock) { channels[userId]?.subscriberCount ?: 0 }
+        synchronized(channelsLock) { subscribersByUser[userId]?.size ?: 0 }
 
     override fun publish(
         userId: Long,
         eventId: Long,
         originDeviceId: String?,
     ) {
-        val channel = synchronized(channelsLock) { channels[userId] } ?: return
-        channel.flow.tryEmit(SyncHint(eventId, originDeviceId))
+        val slots = synchronized(channelsLock) { subscribersByUser[userId]?.toList() } ?: return
+        val hint = SyncHint(eventId, originDeviceId)
+        slots.forEach { slot -> slot.offer(hint) }
     }
 
     override fun subscribe(userId: Long): Flow<SyncHint> =
         flow {
-            val channel =
-                synchronized(channelsLock) {
-                    channels
-                        .getOrPut(userId) { UserChannel() }
-                        .also { it.subscriberCount++ }
-                }
-
+            val slot = SubscriberSlot()
+            synchronized(channelsLock) {
+                subscribersByUser.getOrPut(userId) { LinkedHashSet() }.add(slot)
+            }
             try {
-                channel.flow.collect { emit(it) }
+                slot.drain { hint -> emit(hint) }
             } finally {
+                slot.close()
                 synchronized(channelsLock) {
-                    channel.subscriberCount--
-                    if (channel.subscriberCount == 0 && channels[userId] === channel) {
-                        channels.remove(userId)
+                    val userSlots = subscribersByUser[userId]
+                    if (userSlots != null) {
+                        userSlots.remove(slot)
+                        if (userSlots.isEmpty()) subscribersByUser.remove(userId)
                     }
                 }
             }
         }
+}
+
+private fun SyncHint.conflateWith(incoming: SyncHint): SyncHint {
+    val latestEventId = maxOf(eventId, incoming.eventId)
+    val coalescedOrigin =
+        if (originDeviceId != null && originDeviceId == incoming.originDeviceId) {
+            originDeviceId
+        } else {
+            null
+        }
+    return SyncHint(eventId = latestEventId, originDeviceId = coalescedOrigin)
 }

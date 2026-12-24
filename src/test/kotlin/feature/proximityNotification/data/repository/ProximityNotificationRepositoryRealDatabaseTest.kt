@@ -33,6 +33,7 @@ import kotlinx.coroutines.withTimeout
 import org.jetbrains.exposed.v1.core.IntegerColumnType
 import org.jetbrains.exposed.v1.core.eq
 import org.jetbrains.exposed.v1.core.statements.StatementType
+import org.jetbrains.exposed.v1.jdbc.batchInsert
 import org.jetbrains.exposed.v1.jdbc.insert
 import org.jetbrains.exposed.v1.jdbc.select
 import org.jetbrains.exposed.v1.jdbc.selectAll
@@ -674,20 +675,6 @@ class ProximityNotificationRepositoryRealDatabaseTest {
             val candidate = ProximityNotificationCandidate(1, savedLocationId)
             val attemptedAt = Instant.parse("2026-01-01T00:00:00Z")
 
-            val staleClaims =
-                tx.transactional {
-                    repository.claimEntryNotifications(
-                        batch = olderBatch,
-                        point = olderPoint,
-                        candidates = listOf(candidate),
-                        attemptedAt = attemptedAt,
-                        cooldownCutoff = attemptedAt.minusSeconds(30 * 60),
-                    )
-                }
-            assertEquals(ProximityNotificationClaimResult.Stale, staleClaims)
-            assertNull(tx.transactional { repository.find(1, savedLocationId, vehicleId) })
-            assertEquals(0L, lastProximitySequence(tx, sequenceRange.assignmentId))
-
             val currentClaims =
                 tx.transactional {
                     repository
@@ -700,6 +687,91 @@ class ProximityNotificationRepositoryRealDatabaseTest {
                         ).claimedLocationIds
                 }
             assertEquals(setOf(savedLocationId), currentClaims)
+            assertEquals(2L, lastProximitySequence(tx, sequenceRange.assignmentId))
+
+            val staleClaims =
+                tx.transactional {
+                    repository.claimEntryNotifications(
+                        batch = olderBatch,
+                        point = olderPoint,
+                        candidates = listOf(candidate),
+                        attemptedAt = attemptedAt,
+                        cooldownCutoff = attemptedAt.minusSeconds(30 * 60),
+                    )
+                }
+            assertEquals(ProximityNotificationClaimResult.Stale, staleClaims)
+            assertEquals(2L, lastProximitySequence(tx, sequenceRange.assignmentId))
+        }
+    }
+
+    @Test
+    fun `async sequential batches can evaluate earlier reservations after later reservations arrive`() {
+        skipIfNoDocker()
+
+        withRealDatabase { _, tx ->
+            val repository = ProximityNotificationRepositoryI()
+            val (vehicleId, savedLocationId) =
+                tx.transactional {
+                    val company =
+                        CompanyRepositoryI().create(
+                            name = "Async Sequence Company",
+                            inviteCode = SecureTokenGenerator.generate(CompanyConstraints.INVITE_CODE_BYTE_LENGTH),
+                        )
+                    val vehicle =
+                        VehicleRepositoryI().create(
+                            companyId = company.id,
+                            label = "Async Sequence Truck",
+                            licensePlate = "PROX-ASYNC-SEQ",
+                        )!!
+                    val savedLocation =
+                        SavedLocationRepositoryI().create(
+                            userId = 1,
+                            label = "Home",
+                            latitude = 47.4979,
+                            longitude = 19.0402,
+                            radiusKm = 1.0,
+                        )
+                    vehicle.id to savedLocation.id
+                }
+            val sequenceRange = reserveSequences(tx, vehicleId, pointCount = 2)
+            val batch1 =
+                ProximityAlertBatch(
+                    vehicleId = vehicleId,
+                    assignmentId = sequenceRange.assignmentId,
+                    companyId = 1,
+                    latestReservedLocationSequence = sequenceRange.point(0).locationSequence,
+                    points = listOf(sequenceRange.point(0)),
+                )
+            val batch2 = sequenceRange.batch(vehicleId)
+            val candidate = ProximityNotificationCandidate(1, savedLocationId)
+            val attemptedAt = Instant.parse("2026-01-01T00:00:00Z")
+
+            val firstBatchClaims =
+                tx.transactional {
+                    repository
+                        .claimEntryNotifications(
+                            batch = batch1,
+                            point = sequenceRange.point(0),
+                            candidates = listOf(candidate),
+                            attemptedAt = attemptedAt,
+                            cooldownCutoff = attemptedAt.minusSeconds(30 * 60),
+                        ).claimedLocationIds
+                }
+            assertEquals(setOf(savedLocationId), firstBatchClaims)
+            assertEquals(1L, lastProximitySequence(tx, sequenceRange.assignmentId))
+
+            val secondBatchClaims =
+                tx.transactional {
+                    repository
+                        .claimEntryNotifications(
+                            batch = batch2,
+                            point = sequenceRange.point(1),
+                            candidates = listOf(candidate),
+                            attemptedAt = attemptedAt.plusSeconds(5),
+                            cooldownCutoff = attemptedAt.minusSeconds(30 * 60),
+                        ).claimedLocationIds
+                }
+            assertEquals(emptySet(), secondBatchClaims)
             assertEquals(2L, lastProximitySequence(tx, sequenceRange.assignmentId))
         }
     }
@@ -821,6 +893,28 @@ class ProximityNotificationRepositoryRealDatabaseTest {
                     assertNotNull(reservation)
                     assertEquals(sequenceRange.latestSequence + 1, reservation.firstSequence)
                     assertEquals(sequenceRange.latestSequence, lastProximitySequence(tx, sequenceRange.assignmentId))
+                    val newerPoint =
+                        ProximityAlertPoint(
+                            locationSequence = reservation.firstSequence,
+                            geoPoint = GeoPoint(47.4979, 19.0402),
+                        )
+                    val newerBatch =
+                        ProximityAlertBatch(
+                            vehicleId = vehicleId,
+                            assignmentId = sequenceRange.assignmentId,
+                            companyId = 1,
+                            latestReservedLocationSequence = reservation.firstSequence,
+                            points = listOf(newerPoint),
+                        )
+                    tx.transactional {
+                        repository.claimEntryNotifications(
+                            batch = newerBatch,
+                            point = newerPoint,
+                            candidates = listOf(candidate),
+                            attemptedAt = attemptedAt.plusSeconds(1),
+                            cooldownCutoff = attemptedAt.minusSeconds(30 * 60),
+                        )
+                    }
                     val staleClaims =
                         tx.transactional {
                             repository.claimEntryNotifications(
@@ -835,7 +929,7 @@ class ProximityNotificationRepositoryRealDatabaseTest {
                     assertEquals(
                         ProximityNotificationClaimResult.Stale,
                         staleClaims,
-                        "a committed fence must not bypass a newer reservation",
+                        "a committed fence must not replay behind an evaluated newer reservation",
                     )
                     assertNull(tx.transactional { repository.find(1, staleLocationId, vehicleId) })
                 } finally {
@@ -1135,25 +1229,37 @@ class ProximityNotificationRepositoryRealDatabaseTest {
                             licensePlate = "PROX-BATCH-ROLLBACK",
                         )!!
                     val savedLocationRepository = SavedLocationRepositoryI()
+                    val extraBuyerIds =
+                        UsersTable
+                            .batchInsert(1..500) { index ->
+                                this[UsersTable.email] =
+                                    "rollback-buyer-$index-${SecureTokenGenerator.generate(8)}@example.com"
+                                this[UsersTable.name] = "Rollback Buyer $index"
+                                this[UsersTable.passwordHash] = SecureTokenGenerator.generate(32)
+                                this[UsersTable.role] = UserRole.BUYER
+                            }.map { it[UsersTable.id].value }
+                    val chunkBuyerIds = listOf(1L) + extraBuyerIds.take(499)
                     val locations =
                         // Keep one current 500-candidate chunk valid before the invalid second chunk.
-                        List(500) { index ->
-                            savedLocationRepository.create(
-                                userId = 1,
-                                label = "Rollback $index",
-                                latitude = 47.4979,
-                                longitude = 19.0402,
-                                radiusKm = 1.0,
-                            )
+                        chunkBuyerIds.mapIndexed { index, buyerId ->
+                            val saved =
+                                savedLocationRepository.create(
+                                    userId = buyerId,
+                                    label = "Rollback $index",
+                                    latitude = 47.4979,
+                                    longitude = 19.0402,
+                                    radiusKm = 1.0,
+                                )
+                            ProximityNotificationCandidate(buyerId, saved.id)
                         }
-                    vehicle.id to locations.map { ProximityNotificationCandidate(1, it.id) }
+                    vehicle.id to locations
                 }
             val sequenceRange = reserveSequences(tx, vehicleId, pointCount = 1)
             val batch = sequenceRange.batch(vehicleId)
             val attemptedAt = Instant.parse("2026-01-01T00:00:00Z")
             val invalidCandidate =
                 ProximityNotificationCandidate(
-                    buyerUserId = 1,
+                    buyerUserId = Long.MAX_VALUE,
                     savedLocationId = Long.MAX_VALUE,
                 )
 
@@ -1425,4 +1531,73 @@ class ProximityNotificationRepositoryRealDatabaseTest {
                 }
             attempts.awaitAll().map(ProximityNotificationClaimResult::claimedLocationIds)
         }
+
+    @Test
+    fun `overlapping saved locations enforce per buyer and vehicle cooldown across locations`() {
+        skipIfNoDocker()
+
+        withRealDatabase { _, tx ->
+            val repository = ProximityNotificationRepositoryI()
+            val (vehicleId, firstLocationId, secondLocationId) =
+                tx.transactional {
+                    val company =
+                        CompanyRepositoryI().create(
+                            name = "Cooldown Overlap Company",
+                            inviteCode = SecureTokenGenerator.generate(CompanyConstraints.INVITE_CODE_BYTE_LENGTH),
+                        )
+                    val vehicle =
+                        VehicleRepositoryI().create(
+                            companyId = company.id,
+                            label = "Overlap Truck",
+                            licensePlate = "PROX-OVERLAP-1",
+                        )!!
+                    val first =
+                        SavedLocationRepositoryI().create(
+                            userId = 1,
+                            label = "Home",
+                            latitude = 47.4979,
+                            longitude = 19.0402,
+                            radiusKm = 1.0,
+                        )
+                    val second =
+                        SavedLocationRepositoryI().create(
+                            userId = 1,
+                            label = "Work Overlap",
+                            latitude = 47.4980,
+                            longitude = 19.0403,
+                            radiusKm = 1.5,
+                        )
+                    Triple(vehicle.id, first.id, second.id)
+                }
+            val sequenceRange = reserveSequences(tx, vehicleId, pointCount = 2)
+            val batch = sequenceRange.batch(vehicleId)
+            val firstAttemptAt = Instant.parse("2026-01-01T00:00:00Z")
+            val firstClaims =
+                tx.transactional {
+                    repository
+                        .claimEntryNotifications(
+                            batch = batch,
+                            point = sequenceRange.point(0),
+                            candidates = listOf(ProximityNotificationCandidate(1, firstLocationId)),
+                            attemptedAt = firstAttemptAt,
+                            cooldownCutoff = firstAttemptAt.minusSeconds(30 * 60),
+                        ).claimedLocationIds
+                }
+            assertEquals(setOf(firstLocationId), firstClaims)
+
+            val tenMinutesLater = firstAttemptAt.plusSeconds(10 * 60)
+            val overlappingClaims =
+                tx.transactional {
+                    repository
+                        .claimEntryNotifications(
+                            batch = batch,
+                            point = sequenceRange.point(1),
+                            candidates = listOf(ProximityNotificationCandidate(1, secondLocationId)),
+                            attemptedAt = tenMinutesLater,
+                            cooldownCutoff = tenMinutesLater.minusSeconds(30 * 60),
+                        ).claimedLocationIds
+                }
+            assertEquals(emptySet(), overlappingClaims)
+        }
+    }
 }

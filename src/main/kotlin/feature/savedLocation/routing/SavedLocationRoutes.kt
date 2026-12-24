@@ -14,6 +14,7 @@ import com.mozgobolt.core.modules.plugin.BodyLimit
 import com.mozgobolt.core.modules.plugin.RequestTimeout
 import com.mozgobolt.core.modules.plugin.limitedDelete
 import com.mozgobolt.core.modules.plugin.validatedPost
+import com.mozgobolt.core.routing.dto.response.idempotentProblem
 import com.mozgobolt.core.routing.dto.response.respondProblem
 import com.mozgobolt.core.routing.pagination.parseIdPaginationQueryOrRespond
 import com.mozgobolt.core.routing.pagination.toPaginatedResponseDto
@@ -121,7 +122,7 @@ private fun Route.registerCreateSavedLocationRoute(
             requestFingerprint = "$userId:${Json.encodeToString(request)}",
             shouldRequireKey = true,
         ) {
-            val savedLocation =
+            val createResult =
                 savedLocationService.createSavedLocation(
                     userId = userId,
                     label = request.label,
@@ -129,10 +130,18 @@ private fun Route.registerCreateSavedLocationRoute(
                     longitude = request.longitude,
                     radiusKm = request.radiusKm,
                 )
-            idempotentResult(
-                statusCode = HttpStatusCode.Created,
-                body = savedLocation.toResponseDto(),
-                responseHeaders = mapOf(HttpHeaders.Location to "/api/v1/saved-locations/${savedLocation.id}"),
+            createResult.fold(
+                onSuccess = { savedLocation ->
+                    idempotentResult(
+                        statusCode = HttpStatusCode.Created,
+                        body = savedLocation.toResponseDto(),
+                        responseHeaders =
+                            mapOf(HttpHeaders.Location to "/api/v1/saved-locations/${savedLocation.id}"),
+                    )
+                },
+                onError = { error ->
+                    idempotentProblem(statusCode = error.toHttpStatusCode(), code = error.name)
+                },
             )
         }
     }
@@ -141,4 +150,5 @@ private fun Route.registerCreateSavedLocationRoute(
 private fun SavedLocationError.toHttpStatusCode() =
     when (this) {
         SavedLocationError.NOT_FOUND -> HttpStatusCode.NotFound
+        SavedLocationError.LIMIT_REACHED -> HttpStatusCode.Conflict
     }

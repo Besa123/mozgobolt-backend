@@ -20,4 +20,7 @@ interface ProximityMetrics {
 
     /** Records post-commit device lookup and push delivery for one state chunk. */
     fun recordProximityNotificationDispatch(elapsedNanos: Long)
+
+    /** Records a proximity-alert batch dropped because the bounded async queue was full. */
+    fun recordProximityAlertDropped()
 }

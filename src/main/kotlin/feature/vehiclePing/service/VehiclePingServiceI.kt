@@ -24,6 +24,7 @@ import com.mozgobolt.feature.vehiclePing.domain.model.PingError
 import com.mozgobolt.feature.vehiclePing.domain.model.VehiclePingNotification
 import com.mozgobolt.feature.vehiclePing.domain.model.VehiclePingOutcome
 import com.mozgobolt.feature.vehicleTracking.domain.CellIndexer
+import com.mozgobolt.feature.vehicleTracking.domain.model.GeoPoint
 import io.github.oshai.kotlinlogging.KotlinLogging
 import kotlin.time.Duration.Companion.minutes
 import kotlin.time.toJavaDuration
@@ -36,6 +37,7 @@ private val logger = KotlinLogging.logger {}
 // LiveRequestParser's MAX_RADIUS_KM is, so tests can assert the exact cooldown boundary rather
 // than approximating it.
 internal val PING_COOLDOWN = 5.minutes
+internal const val MAX_INBOUND_PINGS_PER_VEHICLE_WINDOW = 10L
 
 // Privacy coarsening for the buyer's location on a ping — a different concern from
 // H3CellIndexer.DEFAULT_RESOLUTION (tuned for the live-map's search-radius query), so it gets its
@@ -72,47 +74,67 @@ class VehiclePingServiceI(
                 setSystemRlsScopeInCurrentTransaction()
                 // This stable parent-row lock serializes cooldown checks even before a ping row
                 // exists, and shares the vehicle lock used by assignment/archive mutations.
-                val vehicle =
-                    vehicleRepository
-                        .findByIdForUpdate(vehicleId)
-                        ?: return@transactional AppResult.Error(PingError.VEHICLE_NOT_FOUND)
-                if (vehicle.archivedAt != null) {
-                    return@transactional AppResult.Error(PingError.VEHICLE_NOT_ACTIVE)
+                when (val vendorResult = findEligibleVendorUserId(vehicleId)) {
+                    is AppResult.Error -> {
+                        vendorResult
+                    }
+
+                    is AppResult.Success -> {
+                        buildPingOutcome(
+                            vehicleId = vehicleId,
+                            buyerUserId = buyerUserId,
+                            vendorUserId = vendorResult.data,
+                            approxLocation = approxLocation,
+                        )
+                    }
                 }
-
-                val activeAssignment =
-                    vehicleAssignmentService.findActiveForVehicle(vehicleId)
-                        ?: return@transactional AppResult.Error(PingError.VEHICLE_NOT_ACTIVE)
-
-                // Cooldown is scoped to the buyer and vehicle, not the current driver, so changing
-                // assignments cannot reset it. The vehicle lock serializes concurrent checks.
-                val lastSentAt = pingRepository.lastSentAt(vehicleId, buyerUserId)
-                val now = pingRepository.currentDatabaseTime()
-                if (lastSentAt != null && now.isBefore(lastSentAt.plus(PING_COOLDOWN.toJavaDuration()))) {
-                    return@transactional AppResult.Error(PingError.COOLDOWN_ACTIVE)
-                }
-
-                // Never persisted, on purpose: even the coarsened point is only needed for the
-                // two transient delivery paths below (SSE + push), not as durable history tied to
-                // a buyer. vehicle_pings stays exactly what it was before this feature — no
-                // location column at all.
-                val ping = pingRepository.recordLatest(vehicleId, buyerUserId, now)
-                AppResult.Success(
-                    VehiclePingOutcome(
-                        ping = ping,
-                        vendorUserId = activeAssignment.vendorUserId,
-                        notification =
-                            VehiclePingNotification(
-                                vehicleId = vehicleId,
-                                sentAt = ping.sentAt,
-                                latitude = approxLocation.latitude,
-                                longitude = approxLocation.longitude,
-                            ),
-                    ),
-                )
             }
 
         return result
+    }
+
+    private suspend fun findEligibleVendorUserId(vehicleId: Long): AppResult<Long, PingError> {
+        val vehicle =
+            vehicleRepository.findByIdForUpdate(vehicleId)
+                ?: return AppResult.Error(PingError.VEHICLE_NOT_FOUND)
+        if (vehicle.archivedAt != null) return AppResult.Error(PingError.VEHICLE_NOT_ACTIVE)
+        val activeAssignment =
+            vehicleAssignmentService.findActiveForVehicle(vehicleId)
+                ?: return AppResult.Error(PingError.VEHICLE_NOT_ACTIVE)
+        if (!activeAssignment.sharesLocationWithCustomers) return AppResult.Error(PingError.VEHICLE_NOT_ACTIVE)
+        return AppResult.Success(activeAssignment.vendorUserId)
+    }
+
+    private suspend fun buildPingOutcome(
+        vehicleId: Long,
+        buyerUserId: Long,
+        vendorUserId: Long,
+        approxLocation: GeoPoint,
+    ): AppResult<VehiclePingOutcome, PingError> {
+        val now = pingRepository.currentDatabaseTime()
+        val windowStart = now.minus(PING_COOLDOWN.toJavaDuration())
+        val lastSentAt = pingRepository.lastSentAt(vehicleId, buyerUserId)
+        val hasBuyerCooldown = lastSentAt != null && lastSentAt.isAfter(windowStart)
+        val hasVehicleQuotaExceeded =
+            pingRepository.countRecentPingsForVehicle(vehicleId, windowStart) >= MAX_INBOUND_PINGS_PER_VEHICLE_WINDOW
+        if (hasBuyerCooldown || hasVehicleQuotaExceeded) {
+            return AppResult.Error(PingError.COOLDOWN_ACTIVE)
+        }
+        // Never persisted, on purpose: only coarsened coordinates exist transiently for SSE + push.
+        val ping = pingRepository.recordLatest(vehicleId, buyerUserId, now)
+        return AppResult.Success(
+            VehiclePingOutcome(
+                ping = ping,
+                vendorUserId = vendorUserId,
+                notification =
+                    VehiclePingNotification(
+                        vehicleId = vehicleId,
+                        sentAt = ping.sentAt,
+                        latitude = approxLocation.latitude,
+                        longitude = approxLocation.longitude,
+                    ),
+            ),
+        )
     }
 
     override suspend fun dispatchPing(outcome: VehiclePingOutcome) {

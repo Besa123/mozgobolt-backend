@@ -189,4 +189,36 @@ class RedisRelayVehiclePingHubTest {
                 withTimeoutOrNull(NEGATIVE_CHECK_BUDGET) { hubB.subscribe(vendorUserId = 5).first() }
             assertNull(arrivedAnyway)
         }
+
+    @Test
+    fun `malformed ping relay coordinates are rejected with warning instead of reaching subscriber`() =
+        runBlocking {
+            val relay = FakeMessageRelay()
+            val hubB = relayHub(relay)
+            hubB.start()
+            withTimeout(TEST_AWAIT_TIMEOUT) { relay.awaitSubscriber(VEHICLE_PING_CHANNEL) }
+
+            val collected = Channel<VehiclePingNotification>(Channel.UNLIMITED)
+            val collector = launch { hubB.subscribe(vendorUserId = 5).collect(collected::send) }
+            yield()
+
+            val now = Instant.now().toString()
+            relay.publish(
+                VEHICLE_PING_CHANNEL,
+                """{"vendorUserId":5,"vehicleId":99,"sentAt":"$now","latitude":91.0,"longitude":19.0}""",
+            )
+            relay.publish(
+                VEHICLE_PING_CHANNEL,
+                """{"vendorUserId":5,"vehicleId":99,"sentAt":"$now","latitude":47.5,"longitude":-181.0}""",
+            )
+
+            assertNull(withTimeoutOrNull(NEGATIVE_CHECK_BUDGET) { collected.receive() })
+
+            val hubA = relayHub(relay)
+            hubA.publish(vendorUserId = 5, notification = notification(vehicleId = 7))
+            assertEquals(7L, withTimeout(TEST_AWAIT_TIMEOUT) { collected.receive() }.vehicleId)
+
+            collector.cancel()
+            hubB.stop()
+        }
 }

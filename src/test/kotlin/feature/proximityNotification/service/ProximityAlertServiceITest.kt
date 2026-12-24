@@ -106,6 +106,9 @@ class ProximityAlertServiceITest {
         var findAllForUsersCallCount = 0
             private set
 
+        override suspend fun countForUser(userId: Long): Long =
+            locationsById.values.count { it.userId == userId }.toLong()
+
         fun seed(
             userId: Long,
             label: String,
@@ -286,8 +289,24 @@ class ProximityAlertServiceITest {
                 return ProximityNotificationClaimResult.Stale
             }
 
+            val recentLocationsByBuyer =
+                records.values
+                    .filter { record ->
+                        record.vehicleId == batch.vehicleId && record.lastAttemptedAt.isAfter(cooldownCutoff)
+                    }.groupBy(
+                        keySelector = ProximityNotificationRecord::buyerUserId,
+                        valueTransform = ProximityNotificationRecord::savedLocationId,
+                    ).mapValues { (_, ids) -> ids.toSet() }
+            val eligibleCandidates =
+                candidates
+                    .sortedBy(ProximityNotificationCandidate::savedLocationId)
+                    .filter { candidate ->
+                        recentLocationsByBuyer[candidate.buyerUserId]
+                            .orEmpty()
+                            .none { it != candidate.savedLocationId }
+                    }.distinctBy(ProximityNotificationCandidate::buyerUserId)
             val claimedLocationIds =
-                candidates.mapNotNull { candidate ->
+                eligibleCandidates.mapNotNull { candidate ->
                     candidate.savedLocationId.takeIf {
                         claimEntryNotification(
                             candidate.buyerUserId,
@@ -328,7 +347,7 @@ class ProximityAlertServiceITest {
             val sequenceAccepted =
                 transactionIdentity != null &&
                     sequenceFence.matches(batch, transactionIdentity) &&
-                    latestReservedSequence == batch.latestReservedLocationSequence &&
+                    latestReservedSequence >= batch.latestReservedLocationSequence &&
                     (update == null || lastProcessedSequence == update.expectedSequence)
             if (sequenceAccepted && update != null) {
                 lastProcessedSequenceByAssignment[batch.assignmentId] = update.highestSuccessfulSequence
@@ -419,7 +438,7 @@ class ProximityAlertServiceITest {
                     batch.latestReservedLocationSequence,
                 )
             latestReservedSequenceByAssignment[batch.assignmentId] = latestReservedSequence
-            if (batch.latestReservedLocationSequence != latestReservedSequence) return false
+            if (latestReservedSequence < batch.latestReservedLocationSequence) return false
 
             val lastProcessedSequence = lastProcessedSequenceByAssignment[batch.assignmentId] ?: 0L
             if (point.locationSequence < lastProcessedSequence) return false
@@ -1395,6 +1414,39 @@ class ProximityAlertServiceITest {
             fx.evaluate(latitude = insideLat, longitude = insideLon)
 
             assertTrue(fx.deviceInstallationRepository.findAllForUser(10).isEmpty(), "stale token should self-heal out")
+        }
+    }
+
+    @Test
+    fun `overlapping saved locations share a per buyer and vehicle 30-minute cooldown`() {
+        runBlocking {
+            val fx = Fixture()
+            fx.favoriteRepository.seedFavorite(companyId = 1, userId = 10)
+            val (savedLat, savedLon) = savedPoint
+            fx.savedLocationRepository.seed(
+                userId = 10,
+                label = "Home",
+                latitude = savedLat,
+                longitude = savedLon,
+                radiusKm = 1.0,
+            )
+            fx.savedLocationRepository.seed(
+                userId = 10,
+                label = "Home Overlap",
+                latitude = savedLat,
+                longitude = savedLon,
+                radiusKm = 1.5,
+            )
+            fx.deviceInstallationRepository.seed(userId = 10, installationId = "buyer-device")
+            val (insideLat, insideLon) = insidePoint
+
+            fx.evaluate(latitude = insideLat, longitude = insideLon)
+
+            assertEquals(
+                1,
+                fx.pushSender.sent.size,
+                "overlapping saved locations for the same buyer and vehicle must emit only one push",
+            )
         }
     }
 }

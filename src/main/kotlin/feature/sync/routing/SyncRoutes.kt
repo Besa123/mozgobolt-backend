@@ -27,6 +27,7 @@ import com.mozgobolt.feature.sync.domain.PubNubSyncService
 import com.mozgobolt.feature.sync.domain.SyncEventHub
 import com.mozgobolt.feature.sync.domain.SyncService
 import com.mozgobolt.feature.sync.domain.model.PubNubSyncError
+import com.mozgobolt.feature.sync.domain.model.SyncHint
 import com.mozgobolt.feature.sync.routing.dto.response.toResponseDto
 import com.mozgobolt.feature.user.routing.anyAuthenticatedRole
 import com.mozgobolt.feature.user.routing.requireVerifiedEmail
@@ -39,15 +40,23 @@ import io.ktor.server.response.respond
 import io.ktor.server.routing.Route
 import io.ktor.server.routing.get
 import io.ktor.server.routing.route
+import io.ktor.server.sse.ServerSSESession
 import io.ktor.server.sse.heartbeat
 import io.ktor.sse.ServerSentEvent
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
+import java.time.Instant
+import kotlin.time.Duration
 
 const val SYNC_LIVE_PATH = "/sync/live"
 const val PUBNUB_SYNC_ACCESS_PATH = "/sync/pubnub-access"
 
 private const val SSE_EVENT_CHANGED = "changed"
-private const val PUBNUB_SYNC_TOKEN_TTL_MINUTES = 15L
+private const val LAST_EVENT_ID_HEADER = "Last-Event-ID"
+private const val PUBNUB_SYNC_TOKEN_TTL_MINUTES = 5L
 private const val INVALID_SYNC_CURSOR_CODE = "INVALID_SYNC_CURSOR"
 private const val INVALID_SYNC_LIMIT_CODE = "INVALID_SYNC_LIMIT"
 private const val SINCE_PARAM = "since"
@@ -73,20 +82,16 @@ fun Route.syncRoutes(
                 get(PUBNUB_SYNC_ACCESS_PATH) {
                     respondPubNubSyncAccess(call, pubNubSyncService, accessTokenSessionValidator)
                 }
-                registerSyncPullRoute(syncService)
-                registerSyncLiveRoute(syncEventHub, accessTokenSessionValidator, sseLimiter)
+                get("/sync") {
+                    val userId = call.currentUserIdOrNull() ?: return@get call.respondUnauthorized()
+                    val query = parseSyncQueryOrRespond(call) ?: return@get
+
+                    val page = syncService.changesSince(userId = userId, cursor = query.since, limit = query.limit)
+                    call.respond(HttpStatusCode.OK, page.toResponseDto())
+                }
+                registerSyncLiveRoute(syncService, syncEventHub, accessTokenSessionValidator, sseLimiter)
             }
         }
-    }
-}
-
-private fun Route.registerSyncPullRoute(syncService: SyncService) {
-    get("/sync") {
-        val userId = call.currentUserIdOrNull() ?: return@get call.respondUnauthorized()
-        val query = parseSyncQueryOrRespond(call) ?: return@get
-
-        val page = syncService.changesSince(userId = userId, cursor = query.since, limit = query.limit)
-        call.respond(HttpStatusCode.OK, page.toResponseDto())
     }
 }
 
@@ -108,6 +113,7 @@ private fun Route.installDeviceIdHeaderValidation() {
 }
 
 private fun Route.registerSyncLiveRoute(
+    syncService: SyncService,
     syncEventHub: SyncEventHub,
     accessTokenSessionValidator: AccessTokenSessionValidator,
     sseLimiter: SseConnectionLimiter,
@@ -120,6 +126,8 @@ private fun Route.registerSyncLiveRoute(
             val familyId = call.currentTokenFamilyIdOrNull() ?: return@sseWithConventions
             val accessTokenExpiresAt = call.currentJwtExpiresAtOrNull() ?: return@sseWithConventions
             val myDeviceId = (call.parseDeviceIdHeader() as? DeviceIdHeaderResult.Valid)?.value
+            val rawLastEventId = call.request.headers[LAST_EVENT_ID_HEADER]?.trim().orEmpty()
+            val lastEventId = rawLastEventId.toLongOrNull()?.takeIf { it >= 0L }
             val remainingTokenValidity =
                 accessTokenSessionValidator.remainingValidity(
                     userId = userId,
@@ -129,32 +137,106 @@ private fun Route.registerSyncLiveRoute(
 
             heartbeat { period = SSE_HEARTBEAT_PERIOD }
             send(ServerSentEvent(retry = defaultSseRetryMillis()))
-
-            withTimeoutOrNull(remainingTokenValidity) {
-                runSseCollectionWithReconnectWarning(
+            val sessionContext =
+                SyncLiveContext(
+                    userId = userId,
+                    familyId = familyId,
+                    accessTokenExpiresAt = accessTokenExpiresAt,
+                    myDeviceId = myDeviceId,
+                    lastEventId = lastEventId,
                     remainingTokenValidity = remainingTokenValidity,
-                    sendReconnectEvent = { send(ServerSentEvent(event = SSE_EVENT_RECONNECT)) },
-                ) {
-                    syncEventHub.subscribe(userId).collectWhileAccessSessionActive(
-                        userId = userId,
-                        familyId = familyId,
-                        accessTokenExpiresAt = accessTokenExpiresAt,
-                        validator = accessTokenSessionValidator,
-                    ) { hint ->
-                        if (!hint.isOwnAction(myDeviceId)) {
-                            val eventId = hint.eventId.toString()
-                            send(
-                                ServerSentEvent(
-                                    id = eventId,
-                                    data = eventId,
-                                    event = SSE_EVENT_CHANGED,
-                                ),
-                            )
-                        }
-                    }
+                )
+            streamSyncLiveEvents(
+                session = this,
+                syncService = syncService,
+                syncEventHub = syncEventHub,
+                accessTokenSessionValidator = accessTokenSessionValidator,
+                context = sessionContext,
+            )
+        }
+    }
+}
+
+private data class SyncLiveContext(
+    val userId: Long,
+    val familyId: String,
+    val accessTokenExpiresAt: Instant,
+    val myDeviceId: String?,
+    val lastEventId: Long?,
+    val remainingTokenValidity: Duration,
+)
+
+private suspend fun streamSyncLiveEvents(
+    session: ServerSSESession,
+    syncService: SyncService,
+    syncEventHub: SyncEventHub,
+    accessTokenSessionValidator: AccessTokenSessionValidator,
+    context: SyncLiveContext,
+) {
+    coroutineScope {
+        val incomingHints = Channel<SyncHint>(Channel.UNLIMITED)
+        // Start collecting before catch-up so concurrent commits are buffered instead of dropped.
+        val collectorJob =
+            launch(start = CoroutineStart.UNDISPATCHED) {
+                syncEventHub.subscribe(context.userId).collectWhileAccessSessionActive(
+                    userId = context.userId,
+                    familyId = context.familyId,
+                    accessTokenExpiresAt = context.accessTokenExpiresAt,
+                    validator = accessTokenSessionValidator,
+                ) { hint ->
+                    incomingHints.trySend(hint)
+                }
+                incomingHints.close()
+            }
+        try {
+            val lastEventId = context.lastEventId
+            if (lastEventId != null) {
+                emitCatchUpChangedIfNeeded(syncService, context.userId, lastEventId) { session.send(it) }
+            }
+            collectBufferedHints(
+                session = session,
+                incomingHints = incomingHints,
+                myDeviceId = context.myDeviceId,
+                remainingTokenValidity = context.remainingTokenValidity,
+            )
+        } finally {
+            collectorJob.cancel()
+            incomingHints.close()
+        }
+    }
+}
+
+private suspend fun collectBufferedHints(
+    session: ServerSSESession,
+    incomingHints: Channel<SyncHint>,
+    myDeviceId: String?,
+    remainingTokenValidity: Duration,
+) {
+    withTimeoutOrNull(remainingTokenValidity) {
+        runSseCollectionWithReconnectWarning(
+            remainingTokenValidity = remainingTokenValidity,
+            sendReconnectEvent = { session.send(ServerSentEvent(event = SSE_EVENT_RECONNECT)) },
+        ) {
+            for (hint in incomingHints) {
+                if (!hint.isOwnAction(myDeviceId)) {
+                    val encodedId = hint.eventId.toString()
+                    session.send(ServerSentEvent(id = encodedId, data = encodedId, event = SSE_EVENT_CHANGED))
                 }
             }
         }
+    }
+}
+
+private suspend fun emitCatchUpChangedIfNeeded(
+    syncService: SyncService,
+    userId: Long,
+    lastEventId: Long,
+    sendEvent: suspend (ServerSentEvent) -> Unit,
+) {
+    val newerEvent = syncService.changesSince(userId = userId, cursor = lastEventId, limit = 1).events.lastOrNull()
+    if (newerEvent != null) {
+        val encodedId = newerEvent.id.toString()
+        sendEvent(ServerSentEvent(id = encodedId, data = encodedId, event = SSE_EVENT_CHANGED))
     }
 }
 

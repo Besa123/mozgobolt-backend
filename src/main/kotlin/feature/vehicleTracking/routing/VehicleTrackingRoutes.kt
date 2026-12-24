@@ -34,6 +34,7 @@ import com.mozgobolt.core.utility.functions.respondUnauthorized
 import com.mozgobolt.feature.user.routing.buyerOnly
 import com.mozgobolt.feature.user.routing.requireVerifiedEmail
 import com.mozgobolt.feature.user.routing.vendorOnly
+import com.mozgobolt.feature.vehicleTracking.domain.LiveVehicleAliasCodec
 import com.mozgobolt.feature.vehicleTracking.domain.NearbyLocationFeed
 import com.mozgobolt.feature.vehicleTracking.domain.VehicleLocationHub
 import com.mozgobolt.feature.vehicleTracking.domain.VehicleTrackingService
@@ -85,6 +86,7 @@ fun Route.vehicleTrackingRoutes(
     idempotencyStore: IdempotencyStore,
     isUserEmailVerified: suspend (Long) -> Boolean,
     sseLimiter: SseConnectionLimiter = SseConnectionLimiter(),
+    liveVehicleAliasCodec: LiveVehicleAliasCodec = LiveVehicleAliasCodec.ephemeralFallback(),
 ) {
     protectedApi {
         vendorOnly {
@@ -100,7 +102,7 @@ fun Route.vehicleTrackingRoutes(
                 isUserEmailVerified = isUserEmailVerified,
                 message = "Verify your email address before subscribing to the live map",
             ) {
-                vehicleTrackingLiveRoute(hub, accessTokenSessionValidator, sseLimiter)
+                vehicleTrackingLiveRoute(hub, accessTokenSessionValidator, sseLimiter, liveVehicleAliasCodec)
             }
         }
     }
@@ -157,6 +159,7 @@ private fun Route.vehicleTrackingLiveRoute(
     hub: VehicleLocationHub,
     accessTokenSessionValidator: AccessTokenSessionValidator,
     sseLimiter: SseConnectionLimiter,
+    liveVehicleAliasCodec: LiveVehicleAliasCodec,
 ) {
     route(VEHICLE_TRACKING_LIVE_PATH) {
         install(ValidateNearbyLiveQuery)
@@ -175,6 +178,7 @@ private fun Route.vehicleTrackingLiveRoute(
 
             val session = this
             val nearbyRequest = call.attributes[nearbyLiveRequestKey]
+            val aliasTracker = LiveStreamAliasTracker(liveVehicleAliasCodec)
 
             val events =
                 flow {
@@ -183,9 +187,27 @@ private fun Route.vehicleTrackingLiveRoute(
                         nearbyRequest.longitude,
                         nearbyRequest.radiusKm,
                     ).use { feed ->
-                        if (!sendSnapshot(session, nearbyRequest, feed)) return@flow
+                        if (
+                            !sendSnapshot(
+                                session = session,
+                                area = nearbyRequest,
+                                feed = feed,
+                                aliasTracker = aliasTracker,
+                            )
+                        ) {
+                            return@flow
+                        }
                         runSseCollectionWithReconnectWarning(remainingTokenValidity, { sendResync(session) }) {
-                            emitAll(feed.eventBatches.takeWhile { batch -> sendLiveBatch(session, feed, batch) })
+                            emitAll(
+                                feed.eventBatches.takeWhile { batch ->
+                                    sendLiveBatch(
+                                        session = session,
+                                        feed = feed,
+                                        batch = batch,
+                                        aliasTracker = aliasTracker,
+                                    )
+                                },
+                            )
                         }
                     }
                 }
@@ -203,15 +225,11 @@ private suspend fun sendSnapshot(
     session: GuardedSseSession,
     area: LiveRequest.Nearby,
     feed: NearbyLocationFeed,
+    aliasTracker: LiveStreamAliasTracker,
 ): Boolean {
     val asOf = Instant.now()
     val updates = feed.snapshotForDelivery()
-    val batch =
-        VehicleLocationBatchResponseDto(
-            positions = updates.mapNotNull { it.toLiveResponseDto(asOf) },
-            offlineVehicleIds = emptyList(),
-            area = LiveDiscoveryAreaResponseDto(area.latitude, area.longitude, area.radiusKm),
-        )
+    val batch = aliasTracker.buildSnapshotBatch(updates = updates, area = area, asOf = asOf)
     val snapshot =
         ServerSentEvent(
             data = Json.encodeToString(batch),
@@ -225,31 +243,11 @@ private suspend fun sendUpdates(
     session: GuardedSseSession,
     feed: NearbyLocationFeed,
     events: List<VehicleLiveChange>,
+    aliasTracker: LiveStreamAliasTracker,
 ): Boolean {
     if (events.isEmpty()) return true
 
-    val asOf = Instant.now()
-    val positions = mutableListOf<VehicleLocationResponseDto>()
-    val visible = mutableListOf<VehicleLocationUpdate>()
-    val offlineVehicleIds = mutableListOf<Long>()
-    for (event in events) {
-        val position =
-            when (event) {
-                is VehicleLiveEvent.Position -> event.update.toLiveResponseDto(asOf)?.also { visible += event.update }
-                is VehicleLiveEvent.Offline -> null
-            }
-        if (position == null) {
-            offlineVehicleIds += event.vehicleId
-        } else {
-            positions += position
-        }
-    }
-
-    val batch =
-        VehicleLocationBatchResponseDto(
-            positions = positions,
-            offlineVehicleIds = offlineVehicleIds,
-        )
+    val (batch, visible) = aliasTracker.buildUpdatesBatch(events = events, asOf = Instant.now())
     val update = ServerSentEvent(data = Json.encodeToString(batch), event = SSE_EVENT_UPDATES)
     return sendLocationFrame(session = session, feed = feed, frame = update, positions = visible)
 }
@@ -330,10 +328,16 @@ private suspend fun sendLiveBatch(
     session: GuardedSseSession,
     feed: NearbyLocationFeed,
     batch: VehicleLiveEventBatch,
+    aliasTracker: LiveStreamAliasTracker,
 ): Boolean =
     when (batch) {
         is VehicleLiveEventBatch.Changes -> {
-            sendUpdates(session, feed, batch.events)
+            sendUpdates(
+                session = session,
+                feed = feed,
+                events = batch.events,
+                aliasTracker = aliasTracker,
+            )
         }
 
         VehicleLiveEventBatch.ResyncRequired -> {
@@ -341,6 +345,86 @@ private suspend fun sendLiveBatch(
             false
         }
     }
+
+private class LiveStreamAliasTracker(
+    private val aliasCodec: LiveVehicleAliasCodec,
+) {
+    private val activeAliasByVehicleId = HashMap<Long, String>()
+
+    fun buildSnapshotBatch(
+        updates: List<VehicleLocationUpdate>,
+        area: LiveRequest.Nearby,
+        asOf: Instant,
+    ): VehicleLocationBatchResponseDto {
+        val positions =
+            updates.mapNotNull { update ->
+                update.toLiveResponseDto(asOf = asOf, aliasCodec = aliasCodec)?.also { dto ->
+                    activeAliasByVehicleId[update.vehicleId] = dto.vehicleAlias
+                }
+            }
+        return VehicleLocationBatchResponseDto(
+            positions = positions,
+            offlineVehicleAliases = emptyList(),
+            area = LiveDiscoveryAreaResponseDto(area.latitude, area.longitude, area.radiusKm),
+        )
+    }
+
+    fun buildUpdatesBatch(
+        events: List<VehicleLiveChange>,
+        asOf: Instant,
+    ): Pair<VehicleLocationBatchResponseDto, List<VehicleLocationUpdate>> {
+        val positions = mutableListOf<VehicleLocationResponseDto>()
+        val visible = mutableListOf<VehicleLocationUpdate>()
+        val offlineAliases = LinkedHashSet<String>()
+        for (event in events) {
+            when (event) {
+                is VehicleLiveEvent.Position -> {
+                    recordPositionEvent(
+                        update = event.update,
+                        asOf = asOf,
+                        positions = positions,
+                        visible = visible,
+                        offlineAliases = offlineAliases,
+                    )
+                }
+
+                is VehicleLiveEvent.Offline -> {
+                    val alias =
+                        activeAliasByVehicleId.remove(event.vehicleId)
+                            ?: aliasCodec.encode(vehicleId = event.vehicleId, assignmentId = null, asOf = asOf)
+                    offlineAliases += alias
+                }
+            }
+        }
+        return VehicleLocationBatchResponseDto(
+            positions = positions,
+            offlineVehicleAliases = offlineAliases.toList(),
+        ) to visible
+    }
+
+    private fun recordPositionEvent(
+        update: VehicleLocationUpdate,
+        asOf: Instant,
+        positions: MutableList<VehicleLocationResponseDto>,
+        visible: MutableList<VehicleLocationUpdate>,
+        offlineAliases: MutableSet<String>,
+    ) {
+        val dto = update.toLiveResponseDto(asOf = asOf, aliasCodec = aliasCodec)
+        if (dto == null) {
+            val expiredAlias =
+                activeAliasByVehicleId.remove(update.vehicleId)
+                    ?: aliasCodec.encode(vehicleId = update.vehicleId, assignmentId = update.assignmentId, asOf = asOf)
+            offlineAliases += expiredAlias
+            return
+        }
+        val previousAlias = activeAliasByVehicleId.put(update.vehicleId, dto.vehicleAlias)
+        if (previousAlias != null && previousAlias != dto.vehicleAlias) {
+            offlineAliases += previousAlias
+        }
+        visible += update
+        positions += dto
+    }
+}
 
 private fun TelemetryError.toHttpStatusCode() =
     when (this) {

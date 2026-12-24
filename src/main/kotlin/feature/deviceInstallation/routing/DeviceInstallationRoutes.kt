@@ -59,13 +59,18 @@ private fun Route.registerInstallRoute(deviceInstallationService: DeviceInstalla
     ) { request ->
         val userId = call.currentUserIdOrNull() ?: return@validatedPost call.respondUnauthorized()
 
-        val deviceInstallation =
+        val registerResult =
             deviceInstallationService.registerInstallation(
                 userId = userId,
                 installationId = request.installationId,
                 platform = DevicePlatform.valueOf(request.platform),
             )
-        call.respond(HttpStatusCode.OK, deviceInstallation.toResponseDto())
+        registerResult.fold(
+            onSuccess = { deviceInstallation ->
+                call.respond(HttpStatusCode.OK, deviceInstallation.toResponseDto())
+            },
+            onError = { error -> call.respondProblem(status = error.toHttpStatusCode(), code = error.name) },
+        )
     }
 }
 
@@ -108,4 +113,5 @@ private suspend fun respondUnregisterResult(
 private fun DeviceInstallationError.toHttpStatusCode() =
     when (this) {
         DeviceInstallationError.NOT_FOUND -> HttpStatusCode.NotFound
+        DeviceInstallationError.INSTALLATION_OWNED_BY_ANOTHER_USER -> HttpStatusCode.Conflict
     }

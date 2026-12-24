@@ -17,8 +17,9 @@ private const val SCHEDULER_LAG_WARNING_MS = 50.0
 private const val MILLIS_PER_SECOND = 1_000.0
 private const val DELIVERY_RATIO_WARNING = 0.99
 private const val NO_MARGIN_KM = 0.0
-private const val PIN_ROUNDING_MARGIN_KM = 0.008 // Four decimal places can shift a public pin by up to 8 m.
-private const val PUBLIC_PIN_SCALE = 10_000.0
+private const val PIN_ROUNDING_MARGIN_KM = 0.08 // Three decimal places can shift a public pin by up to ~80 m.
+private const val PUBLIC_PIN_SCALE = 1_000.0
+private const val TIMESTAMP_BUCKET_SECONDS = 30L
 
 private fun TelemetryPoint.publicPin() =
     GeoPoint(
@@ -26,8 +27,23 @@ private fun TelemetryPoint.publicPin() =
         round(longitude * PUBLIC_PIN_SCALE) / PUBLIC_PIN_SCALE,
     )
 
+private fun GeoPoint.roundedPublicPin() =
+    GeoPoint(
+        round(latitude * PUBLIC_PIN_SCALE) / PUBLIC_PIN_SCALE,
+        round(longitude * PUBLIC_PIN_SCALE) / PUBLIC_PIN_SCALE,
+    )
+
+private fun Instant.bucketedTimestamp(): Instant =
+    Instant.ofEpochSecond(Math.floorDiv(epochSecond, TIMESTAMP_BUCKET_SECONDS) * TIMESTAMP_BUCKET_SECONDS)
+
 private data class PointKey(
+    val position: GeoPoint,
+    val recordedAtBucket: Instant,
+)
+
+private data class AcceptedVehiclePosition(
     val vehicleId: Long,
+    val position: GeoPoint,
     val recordedAt: Instant,
 )
 
@@ -37,7 +53,7 @@ private data class SessionLog(
     val radiusKm: Double,
     val connected: Boolean = false,
     val liveFrom: MonotonicMark? = null,
-    val lastEventByVehicle: MutableMap<Long, LiveFeedEvent> = HashMap(),
+    val lastEventByAlias: MutableMap<String, LiveFeedEvent> = HashMap(),
 )
 
 private val LiveFeedEvent.failureReason: String?
@@ -89,7 +105,7 @@ internal class RunLedger {
 
     private val sentAt = HashMap<PointKey, MonotonicMark>()
     private val inFlightBatches = HashMap<Long, List<TelemetryPoint>>()
-    private val lastAcceptedByVehicle = HashMap<Long, VehicleFix>()
+    private val lastAcceptedByVehicle = HashMap<Long, AcceptedVehiclePosition>()
     private val sessions = HashMap<Int, SessionLog>()
     private val connectedConnectionsByNode = sortedMapOf<String, Int>()
     private val concurrentConnectionsByNode = HashMap<String, Int>()
@@ -204,7 +220,7 @@ internal class RunLedger {
     private fun recordTelemetrySent(observation: Observation.TelemetrySent) {
         val finalPoint = observation.points.last()
         val finalPosition = finalPoint.publicPin()
-        sentAt[PointKey(observation.vehicleId, finalPoint.recordedAt)] = observation.sentAt
+        sentAt[PointKey(finalPosition, finalPoint.recordedAt.bucketedTimestamp())] = observation.sentAt
         inFlightBatches[observation.vehicleId] = observation.points
         for (session in sessions.values) {
             if (!session.isLiveAt(observation.sentAt)) continue
@@ -219,7 +235,7 @@ internal class RunLedger {
         if (observation.status == HTTP_ACCEPTED && batch != null) {
             val point = batch.last()
             lastAcceptedByVehicle[observation.vehicleId] =
-                VehicleFix(
+                AcceptedVehiclePosition(
                     observation.vehicleId,
                     point.publicPin(),
                     point.recordedAt,
@@ -302,7 +318,7 @@ internal class RunLedger {
             return
         }
         requestLatency.getOrPut(SSE_SNAPSHOT, ::LatencyHistogram).record(snapshot.latency)
-        session.lastEventByVehicle.clear()
+        session.lastEventByAlias.clear()
         sessions[observation.sessionId] = session.copy(radiusKm = snapshot.radiusKm, liveFrom = observation.at)
     }
 
@@ -313,12 +329,12 @@ internal class RunLedger {
     ) {
         when (event) {
             is LiveFeedEvent.Location -> {
-                session.lastEventByVehicle[event.fix.vehicleId] = event
+                session.lastEventByAlias[event.fix.vehicleAlias] = event
                 recordLocation(session, event.fix, receivedAt)
             }
 
             is LiveFeedEvent.Offline -> {
-                session.lastEventByVehicle[event.vehicleId] = event
+                session.lastEventByAlias[event.vehicleAlias] = event
             }
 
             is LiveFeedEvent.Connected,
@@ -341,7 +357,7 @@ internal class RunLedger {
             outsideRadiusEvents++
             fail("live event outside the requested radius")
         }
-        val sentTime = sentAt[PointKey(fix.vehicleId, fix.recordedAt)]
+        val sentTime = sentAt[PointKey(fix.position.roundedPublicPin(), fix.recordedAt.bucketedTimestamp())]
         if (sentTime != null && session.isLiveAt(sentTime)) {
             observedDeliveries++
             deliveryLatency.record(receivedAt - sentTime)
@@ -358,24 +374,29 @@ internal class RunLedger {
         }
         val margin = if (observation.phase == CheckPhase.SETTLED) SETTLED_MARGIN_KM else NO_MARGIN_KM
 
-        fun distanceKm(vehicleId: Long) =
-            lastAcceptedByVehicle
-                .getValue(vehicleId)
-                .position
-                .let(session.center::distanceKmTo)
-
-        val shown = observation.map.vehicles.keys
+        val shownPins = observation.map.vehicles.values
         val requiredRadiusKm = session.radiusKm - margin
         val allowedRadiusKm = session.radiusKm + margin
         val missingVehicleIds = ArrayList<Long>()
         val mayShow = HashSet<Long>()
-        lastAcceptedByVehicle.keys.forEach { vehicleId ->
-            val distance = distanceKm(vehicleId)
-            if (distance <= requiredRadiusKm && vehicleId !in shown) missingVehicleIds += vehicleId
-            if (distance <= allowedRadiusKm) mayShow += vehicleId
+        lastAcceptedByVehicle.values.forEach { expected ->
+            val distance = session.center.distanceKmTo(expected.position)
+            val isMissing =
+                distance <= requiredRadiusKm &&
+                    shownPins.none { it.position.distanceKmTo(expected.position) <= PIN_ROUNDING_MARGIN_KM }
+            if (isMissing) {
+                missingVehicleIds += expected.vehicleId
+            }
+            if (distance <= allowedRadiusKm) mayShow += expected.vehicleId
         }
         val missing = missingVehicleIds.sorted()
-        val unexpected = shown.filterNot(mayShow::contains).sorted()
+        val unexpected =
+            shownPins
+                .filter { pin ->
+                    session.center.distanceKmTo(pin.position) > allowedRadiusKm + PIN_ROUNDING_MARGIN_KM ||
+                        lastAcceptedByVehicle.isEmpty()
+                }.map(VehicleFix::vehicleAlias)
+                .sorted()
 
         val context =
             "session=${observation.sessionId}, center=${session.center}, radiusKm=${session.radiusKm}"
@@ -399,12 +420,17 @@ internal class RunLedger {
         map: LiveMapState,
         expectedVisible: Set<Long>,
     ) {
+        val expectedPositions =
+            lastAcceptedByVehicle.values
+                .filter { it.vehicleId in expectedVisible }
+                .map(AcceptedVehiclePosition::position)
         val hasStalePin =
-            map.vehicles.any { (vehicleId, pin) ->
-                if (vehicleId !in expectedVisible) return@any false
-                val latestPosition = lastAcceptedByVehicle.getValue(vehicleId).position
-                latestPosition.distanceKmTo(pin.position) > PIN_ROUNDING_MARGIN_KM
-            }
+            expectedPositions.isNotEmpty() &&
+                map.vehicles.values.any { pin ->
+                    expectedPositions.none { expected ->
+                        expected.distanceKmTo(pin.position) <= PIN_ROUNDING_MARGIN_KM
+                    }
+                }
         if (hasStalePin) fail("final map check: a visible van is not at its latest accepted position")
     }
 
@@ -415,27 +441,22 @@ internal class RunLedger {
         missing.map { vehicleId ->
             val expected = lastAcceptedByVehicle.getValue(vehicleId)
             "$vehicleId(expected=${expected.position}@${expected.recordedAt}, " +
-                "distance=${session.center.distanceKmTo(expected.position)}km, " +
-                "lastEvent=${session.lastEventByVehicle[vehicleId] ?: "none"})"
+                "distance=${session.center.distanceKmTo(expected.position)}km)"
         }
 
     private fun unexpectedDetails(
-        unexpected: List<Long>,
+        unexpected: List<String>,
         observation: Observation.MapChecked,
         session: SessionLog,
     ): List<String> =
-        unexpected.map { vehicleId ->
-            val shownVehicle = observation.map.vehicles.getValue(vehicleId)
+        unexpected.map { vehicleAlias ->
+            val shownVehicle = observation.map.vehicles.getValue(vehicleAlias)
             val shownPosition = shownVehicle.position
             val shownDistance = session.center.distanceKmTo(shownPosition)
             val expectedDetails =
-                lastAcceptedByVehicle[vehicleId]
-                    ?.let { expected ->
-                        "${expected.position}@${expected.recordedAt}, " +
-                            "expectedDistance=${session.center.distanceKmTo(expected.position)}km"
-                    } ?: "no accepted telemetry in this run"
-            "$vehicleId(shown=$shownPosition, shownDistance=${shownDistance}km, " +
-                "expected=$expectedDetails, lastEvent=${session.lastEventByVehicle[vehicleId] ?: "none"})"
+                if (lastAcceptedByVehicle.isEmpty()) "no accepted telemetry in this run" else "out of radius"
+            "$vehicleAlias(shown=$shownPosition, shownDistance=${shownDistance}km, " +
+                "expected=$expectedDetails, lastEvent=${session.lastEventByAlias[vehicleAlias] ?: "none"})"
         }
 
     private fun SessionLog.isLiveAt(mark: MonotonicMark): Boolean = liveFrom?.let { mark >= it } == true
@@ -478,7 +499,7 @@ internal class RunLedger {
     companion object {
         const val SSE_CONNECT = "sse.connect"
         const val SSE_SNAPSHOT = "sse.snapshot"
-        private val DISCOVERY_TIERS_KM = doubleArrayOf(5.0, 10.0, 15.0, 25.0)
+        private val DISCOVERY_TIERS_KM = doubleArrayOf(5.0, 10.0, 15.0)
         const val HTTP_OK = 200
         const val HTTP_ACCEPTED = 202
         private const val PERCENT = 100

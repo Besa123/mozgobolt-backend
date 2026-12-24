@@ -73,6 +73,7 @@ fun ApplicationTestBuilder.configureTestEnvironment(
     corsAllowedHosts: String = "",
     environmentName: String = "local",
     auditIpHmacKey: String = if (environmentName == "production") UUID.randomUUID().toString() else "",
+    liveVehicleAliasKey: String = if (environmentName == "production") UUID.randomUUID().toString() else "",
 ) {
     environment {
         config =
@@ -80,6 +81,7 @@ fun ApplicationTestBuilder.configureTestEnvironment(
                 "app.cors.allowedHosts" to corsAllowedHosts,
                 "ktor.environment" to environmentName,
                 "app.security.auditIpHmacKey" to auditIpHmacKey,
+                "app.security.liveVehicleAliasKey" to liveVehicleAliasKey,
             )
     }
 }

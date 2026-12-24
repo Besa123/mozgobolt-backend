@@ -229,12 +229,12 @@ private fun VehicleLocationBatchResponseDto.toLiveFeedEvents(): List<LiveFeedEve
             add(
                 LiveFeedEvent.Location(
                     VehicleFix(
-                        dto.vehicleId,
+                        dto.vehicleAlias,
                         GeoPoint(dto.latitude, dto.longitude),
                         Instant.parse(dto.recordedAt),
                     ),
                 ),
             )
         }
-        offlineVehicleIds.forEach { add(LiveFeedEvent.Offline(it)) }
+        offlineVehicleAliases.forEach { add(LiveFeedEvent.Offline(it)) }
     }

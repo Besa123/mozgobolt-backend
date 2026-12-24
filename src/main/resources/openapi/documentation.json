@@ -551,9 +551,9 @@
       "VehicleLocation": {
         "type": "object",
         "properties": {
-          "vehicleId": {
-            "type": "integer",
-            "format": "int64"
+          "vehicleAlias": {
+            "type": "string",
+            "description": "Ephemeral 16-hex-char HMAC alias rotating on a 15-minute window and per assignment."
           },
           "latitude": {
             "type": "number",
@@ -574,7 +574,7 @@
           }
         },
         "required": [
-          "vehicleId",
+          "vehicleAlias",
           "latitude",
           "longitude",
           "recordedAt"
@@ -590,21 +590,20 @@
               "$ref": "#/components/schemas/VehicleLocation"
             }
           },
-          "offlineVehicleIds": {
+          "offlineVehicleAliases": {
             "type": "array",
-            "description": "Pins to remove from this view, not necessarily vehicles that went offline. A position that expires before an update is sent is reported as a removal instead.",
+            "description": "Ephemeral vehicle aliases to remove from this view, not necessarily vehicles that went offline. A position that expires before an update is sent is reported as a removal instead.",
             "items": {
-              "type": "integer",
-              "format": "int64"
+              "type": "string"
             }
           },
           "area": {
             "type": "object",
-            "description": "Present on the initial snapshot only. The center is the one supplied by the caller; radiusKm is the effective distance tier. Membership uses the same four-decimal public coordinates as the returned pins.",
+            "description": "Present on the initial snapshot only. The center is the one supplied by the caller; radiusKm is the effective distance tier. Membership uses the same three-decimal public coordinates as the returned pins.",
             "properties": {
               "latitude": { "type": "number", "format": "double" },
               "longitude": { "type": "number", "format": "double" },
-              "radiusKm": { "type": "number", "enum": [5, 10, 15, 25] }
+              "radiusKm": { "type": "number", "enum": [5, 10, 15] }
             },
             "required": ["latitude", "longitude", "radiusKm"],
             "additionalProperties": false
@@ -612,7 +611,7 @@
         },
         "required": [
           "positions",
-          "offlineVehicleIds"
+          "offlineVehicleAliases"
         ],
         "additionalProperties": false
       },
@@ -6433,7 +6432,7 @@
     "/api/v1/vehicle-tracking/live": {
       "get": {
         "summary": "Live vehicle positions (SSE)",
-        "description": "Server-Sent Events stream. Buyer-only and verified-BUYER email required. Only `scope=nearby` is supported (the default); there is no nationwide `scope=all` mode. `lat` ([-90,90]) and `lon` ([-180,180]) are required; `radiusKm` defaults to 5 and must be greater than 0 and no more than 25. The search uses the supplied center and the effective straight-line distance tier (5, 10, 15, or 25 km, rounded up).\n\nResponse headers: `Content-Type: text/event-stream`, a single combined `Cache-Control: no-store, private, no-cache, no-transform`, `X-Accel-Buffering: no`, and `Connection: keep-alive` on HTTP/1.x. The initial snapshot carries a jittered `retry:` of 3000â€“6000 ms; heartbeat comments are sent every 30 seconds.\n\nOn connect, sends one `snapshot` event and then `updates` events. Both use the `VehicleLocationBatch` shape; snapshots additionally include `area` with the supplied center and effective radius. Example using the shared fields: `{\"positions\":[{\"vehicleId\":8,\"latitude\":47.4979,\"longitude\":19.0402,\"recordedAt\":\"<ISO-8601 instant>\"}],\"offlineVehicleIds\":[]}`. Initialize/replace visible state from `snapshot.positions`; for each `updates` event, upsert `positions` and remove every ID in `offlineVehicleIds`. No separate `location` or `offline` SSE events are sent. Only vehicle assignments with customer-sharing consent are included. Intermediate positions may be coalesced to the final state for each vehicle. A position is removed when it leaves the effective circle, has no GPS fix recent enough to be live (five-minute limit), its shift ends, or customer sharing stops. Use `recordedAt` to show update age while the pin is visible. Event types:\n- `snapshot`: data is `VehicleLocationBatch` â€” the current nearby positions with an empty `offlineVehicleIds` list; also carries the initial `retry`.\n- `updates`: data is `VehicleLocationBatch` â€” new positions and/or offline vehicle IDs.\n- `reconnect`: no data â€” sent 60â€“75 seconds before token expiry or when a slow subscriber exceeds the 512-distinct-vehicle pending-state capacity; reopen the stream and apply the fresh snapshot (refresh the token first if expired).\n\nErrors before upgrade are ProblemDetails: 400 for invalid search parameters, 401 for a missing/invalid access token, 403 for a non-buyer or unverified buyer. Opening more than 6 concurrent streams per user or 10,000 total returns `429 TOO_MANY_SSE_CONNECTIONS`; the global/API rate limits can also return `429 RATE_LIMITED` with Retry-After.",
+        "description": "Server-Sent Events stream. Buyer-only and verified-BUYER email required. Only `scope=nearby` is supported (the default); there is no nationwide `scope=all` mode. `lat` ([-90,90]) and `lon` ([-180,180]) are required; `radiusKm` defaults to 5 and must be greater than 0 and no more than 15. The search uses the supplied center and the effective straight-line distance tier (5, 10, or 15 km, rounded up).\n\nResponse headers: `Content-Type: text/event-stream`, a single combined `Cache-Control: no-store, private, no-cache, no-transform`, `X-Accel-Buffering: no`, and `Connection: keep-alive` on HTTP/1.x. The initial snapshot carries a jittered `retry:` of 3000â€“6000 ms; heartbeat comments are sent every 30 seconds.\n\nOn connect, sends one `snapshot` event and then `updates` events. Both use the `VehicleLocationBatch` shape; snapshots additionally include `area` with the supplied center and effective radius. Example using the shared fields: `{\"positions\":[{\"vehicleAlias\":\"a1b2c3d4e5f60708\",\"latitude\":47.498,\"longitude\":19.04,\"recordedAt\":\"<ISO-8601 instant>\"}],\"offlineVehicleAliases\":[]}`. Initialize/replace visible state from `snapshot.positions`; for each `updates` event, upsert `positions` and remove every alias in `offlineVehicleAliases`. No separate `location` or `offline` SSE events are sent. Only vehicle assignments with customer-sharing consent are included. Intermediate positions may be coalesced to the final state for each vehicle. A position is removed when it leaves the effective circle, has no GPS fix recent enough to be live (five-minute limit), its shift ends, or customer sharing stops. Use `recordedAt` to show update age while the pin is visible. Event types:\n- `snapshot`: data is `VehicleLocationBatch` â€” the current nearby positions with an empty `offlineVehicleAliases` list; also carries the initial `retry`.\n- `updates`: data is `VehicleLocationBatch` â€” new positions and/or offline vehicle aliases.\n- `reconnect`: no data â€” sent 60â€“75 seconds before token expiry or when a slow subscriber exceeds the 512-distinct-vehicle pending-state capacity; reopen the stream and apply the fresh snapshot (refresh the token first if expired).\n\nErrors before upgrade are ProblemDetails: 400 for invalid search parameters, 401 for a missing/invalid access token, 403 for a non-buyer or unverified buyer. Opening more than 6 concurrent streams per user, 24 per source IP, or 10,000 total returns `429 TOO_MANY_SSE_CONNECTIONS`; the global/API rate limits can also return `429 RATE_LIMITED` with Retry-After.",
         "tags": [
           "Vehicle Tracking"
         ],
@@ -6481,12 +6480,12 @@
             "name": "radiusKm",
             "in": "query",
             "required": false,
-            "description": "Straight-line distance around the supplied center. Defaults to 5; values in (0, 25] round up to the nearest supported tier (5, 10, 15, 25).",
+            "description": "Straight-line distance around the supplied center. Defaults to 5; values in (0, 15] round up to the nearest supported tier (5, 10, 15).",
             "schema": {
               "type": "number",
               "format": "double",
               "exclusiveMinimum": 0,
-              "maximum": 25,
+              "maximum": 15,
               "default": 5
             }
           }
@@ -7372,7 +7371,7 @@
             "$ref": "#/components/responses/NotAcceptable"
           },
           "409": {
-            "description": "Another request with this Idempotency-Key is still in progress (`REQUEST_IN_PROGRESS`); retry after the Retry-After delta-seconds.",
+            "description": "The user reached the maximum saved-location quota (`LIMIT_REACHED`), or another request with this Idempotency-Key is still in progress (`REQUEST_IN_PROGRESS`); retry after the Retry-After delta-seconds.",
             "headers": {
               "Retry-After": {
                 "description": "Present as 1 when code is REQUEST_IN_PROGRESS; absent for domain conflicts.",

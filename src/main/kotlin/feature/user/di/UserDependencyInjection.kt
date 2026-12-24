@@ -182,6 +182,7 @@ private fun DependencyRegistry.registerAccountServices() {
                 deleteIdempotencyKeysForPrincipalInCurrentTransaction(userPrincipalScope(userId))
             },
             auditLog = resolve<SecurityAuditLog>(),
+            deviceInstallationRepository = resolve<DeviceInstallationRepository>(),
         )
     }
     provide<UserService> {

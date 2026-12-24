@@ -19,10 +19,14 @@ import com.mozgobolt.feature.vehicleAssignment.domain.model.VehicleAssignment
 import com.mozgobolt.feature.vehicleTracking.domain.VehicleLocationHub
 import com.mozgobolt.feature.vehicleTracking.domain.model.VehicleLiveEvent
 import com.mozgobolt.feature.vehicleTracking.domain.model.VehicleLocationUpdate
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.emptyFlow
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import java.time.Instant
+import java.util.concurrent.atomic.AtomicInteger
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
@@ -303,6 +307,65 @@ class VehicleAssignmentStaleSessionReaperTest {
             }
         }
     }
+
+    @Test
+    fun `start applies initialDelay and per-sweep jitter before running periodic sweeps`() =
+        runBlocking {
+            val sweepReady = CompletableDeferred<Unit>()
+            val sweepCalls = AtomicInteger(0)
+            val jitterCalls = AtomicInteger(0)
+            val repository =
+                object : VehicleAssignmentRepository by FakeVehicleAssignmentRepository(emptyList()) {
+                    override suspend fun findStaleActiveBefore(
+                        cutoff: Instant,
+                        limit: Int,
+                    ): List<VehicleAssignment> {
+                        if (sweepCalls.incrementAndGet() >= 1) sweepReady.complete(Unit)
+                        return emptyList()
+                    }
+                }
+            val backgroundScope = ApplicationBackgroundScope()
+            val reaper =
+                VehicleAssignmentStaleSessionReaper(
+                    vehicleAssignmentRepository = repository,
+                    vehicleRepository = FakeVehicleRepository(),
+                    membershipRepository = FakeCompanyMembershipRepository(),
+                    syncService = FakeSyncService(),
+                    hub = RecordingVehicleLocationHub(),
+                    tx = InlineTransactionalRunner,
+                    backgroundScope = backgroundScope,
+                    checkInterval = 10.milliseconds,
+                    inactivityWindow = 1.hours,
+                    initialDelay = 30.milliseconds,
+                    sweepJitter = {
+                        jitterCalls.incrementAndGet()
+                        5.milliseconds
+                    },
+                )
+
+            try {
+                assertFailsWith<IllegalArgumentException> {
+                    VehicleAssignmentStaleSessionReaper(
+                        vehicleAssignmentRepository = repository,
+                        vehicleRepository = FakeVehicleRepository(),
+                        membershipRepository = FakeCompanyMembershipRepository(),
+                        syncService = FakeSyncService(),
+                        hub = RecordingVehicleLocationHub(),
+                        tx = InlineTransactionalRunner,
+                        backgroundScope = backgroundScope,
+                        initialDelay = (-1).milliseconds,
+                    )
+                }
+                reaper.start()
+                delay(20.milliseconds)
+                assertEquals(0, sweepCalls.get(), "sweep must wait for initialDelay")
+                withTimeout(2_000) { sweepReady.await() }
+                assertTrue(jitterCalls.get() >= 1, "periodic sweep must invoke sweepJitter")
+            } finally {
+                reaper.stop()
+                backgroundScope.cancel()
+            }
+        }
 }
 
 private class FakeVehicleAssignmentRepository(

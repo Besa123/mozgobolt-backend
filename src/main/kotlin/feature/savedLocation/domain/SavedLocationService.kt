@@ -20,7 +20,7 @@ interface SavedLocationService {
         latitude: Double,
         longitude: Double,
         radiusKm: Double,
-    ): UserSavedLocation
+    ): AppResult<UserSavedLocation, SavedLocationError>
 
     /** Lists a keyset-paginated slice of saved locations belonging to the user. */
     suspend fun listSavedLocations(

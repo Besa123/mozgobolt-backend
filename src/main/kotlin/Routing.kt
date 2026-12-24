@@ -10,6 +10,7 @@ import com.mozgobolt.core.data.idempotency.IdempotencyStore
 import com.mozgobolt.core.database.TransactionalRunner
 import com.mozgobolt.core.domain.pagination.PaginationCursorCodec
 import com.mozgobolt.core.domain.security.AccessTokenSessionValidator
+import com.mozgobolt.core.modules.plugin.SSE_CONNECTION_LEASE_STORE_ATTRIBUTE
 import com.mozgobolt.core.modules.plugin.SseConnectionLimiter
 import com.mozgobolt.core.modules.plugin.installGlobalRequestBodyLimit
 import com.mozgobolt.core.routing.apiV1
@@ -39,6 +40,7 @@ import com.mozgobolt.feature.vehicleAssignment.routing.vehicleAssignmentRoutes
 import com.mozgobolt.feature.vehiclePing.domain.VehiclePingHub
 import com.mozgobolt.feature.vehiclePing.domain.VehiclePingService
 import com.mozgobolt.feature.vehiclePing.routing.vehiclePingRoutes
+import com.mozgobolt.feature.vehicleTracking.domain.LiveVehicleAliasCodec
 import com.mozgobolt.feature.vehicleTracking.domain.VehicleLocationHub
 import com.mozgobolt.feature.vehicleTracking.domain.VehicleTrackingService
 import com.mozgobolt.feature.vehicleTracking.routing.vehicleTrackingRoutes
@@ -50,7 +52,10 @@ import io.ktor.server.routing.routing
 /** Resolves feature services and registers the application's HTTP routes. */
 fun Application.configureRouting() {
     val wiring = resolveRouteWiring()
-    val sseLimiter = SseConnectionLimiter()
+    val sseLimiter =
+        SseConnectionLimiter(
+            leaseStore = attributes.getOrNull(SSE_CONNECTION_LEASE_STORE_ATTRIBUTE),
+        )
     val isUserEmailVerified: suspend (Long) -> Boolean = { userId ->
         wiring.userService.findCurrentUser(userId)?.emailVerified == true
     }
@@ -144,8 +149,9 @@ private fun Route.configureRealtimeAndFleetRoutes(
         hub = wiring.vehicleLocationHub,
         accessTokenSessionValidator = wiring.accessTokenSessionValidator,
         idempotencyStore = wiring.idempotencyStore,
-        sseLimiter = sseLimiter,
         isUserEmailVerified = isUserEmailVerified,
+        sseLimiter = sseLimiter,
+        liveVehicleAliasCodec = wiring.liveVehicleAliasCodec,
     )
     vehiclePingRoutes(
         vehiclePingService = wiring.vehiclePingService,
@@ -170,6 +176,7 @@ private data class RouteWiring(
     val vehicleService: VehicleService,
     val vehicleAssignmentService: VehicleAssignmentService,
     val vehicleLocationHub: VehicleLocationHub,
+    val liveVehicleAliasCodec: LiveVehicleAliasCodec,
     val vehicleTrackingService: VehicleTrackingService,
     val vehiclePingService: VehiclePingService,
     val vehiclePingHub: VehiclePingHub,
@@ -193,6 +200,7 @@ private fun Application.resolveRouteWiring(): RouteWiring {
     val vehicleService: VehicleService by dependencies
     val vehicleAssignmentService: VehicleAssignmentService by dependencies
     val vehicleLocationHub: VehicleLocationHub by dependencies
+    val liveVehicleAliasCodec: LiveVehicleAliasCodec by dependencies
     val vehicleTrackingService: VehicleTrackingService by dependencies
     val vehiclePingService: VehiclePingService by dependencies
     val vehiclePingHub: VehiclePingHub by dependencies
@@ -214,6 +222,7 @@ private fun Application.resolveRouteWiring(): RouteWiring {
         vehicleService = vehicleService,
         vehicleAssignmentService = vehicleAssignmentService,
         vehicleLocationHub = vehicleLocationHub,
+        liveVehicleAliasCodec = liveVehicleAliasCodec,
         vehicleTrackingService = vehicleTrackingService,
         vehiclePingService = vehiclePingService,
         vehiclePingHub = vehiclePingHub,

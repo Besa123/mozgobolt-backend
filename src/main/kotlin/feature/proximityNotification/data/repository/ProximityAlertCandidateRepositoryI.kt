@@ -19,6 +19,8 @@ import org.jetbrains.exposed.v1.core.inList
 import org.jetbrains.exposed.v1.core.vendors.ForUpdateOption
 import org.jetbrains.exposed.v1.jdbc.select
 
+private const val MAX_SAVED_LOCATION_CANDIDATES_PER_COMPANY = 1_000
+
 class ProximityAlertCandidateRepositoryI : ProximityAlertCandidateRepository {
     override suspend fun findSavedLocationsForCompany(companyId: Long): List<UserSavedLocation> =
         CompanyFavoritesTable
@@ -42,7 +44,9 @@ class ProximityAlertCandidateRepositoryI : ProximityAlertCandidateRepository {
                 UserSavedLocationsTable.createdAt,
             ).where {
                 (CompanyFavoritesTable.companyId eq companyId) and (UsersTable.role eq UserRole.BUYER)
-            }.map { row ->
+            }.orderBy(UserSavedLocationsTable.id to SortOrder.ASC)
+            .limit(MAX_SAVED_LOCATION_CANDIDATES_PER_COMPANY)
+            .map { row ->
                 UserSavedLocation(
                     id = row[UserSavedLocationsTable.id].value,
                     userId = row[UserSavedLocationsTable.userId],

@@ -59,4 +59,10 @@ interface VehicleLocationRepository {
 
     /** Returns the subset of [keys] that already exist in persisted location history. */
     suspend fun findExistingIdempotencyKeys(keys: Set<UUID>): Set<UUID> = emptySet()
+
+    /**
+     * Returns the latest persisted location for [assignmentId] within the caller's transaction,
+     * or `null` when no location has been persisted for that shift yet.
+     */
+    suspend fun findLatestForAssignment(assignmentId: Long): VehicleLocationUpdate? = null
 }

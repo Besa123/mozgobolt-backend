@@ -9,6 +9,7 @@ import com.mozgobolt.core.utility.ApplicationBackgroundScope
 import com.mozgobolt.core.utility.functions.runSuspendCatching
 import com.mozgobolt.feature.vehiclePing.domain.VehiclePingHub
 import com.mozgobolt.feature.vehiclePing.domain.model.VehiclePingNotification
+import com.mozgobolt.feature.vehicleTracking.domain.model.GeoBounds
 import io.github.oshai.kotlinlogging.KotlinLogging
 import kotlinx.coroutines.CoroutineName
 import kotlinx.coroutines.Job
@@ -92,17 +93,34 @@ class RedisRelayVehiclePingHub(
         job =
             backgroundScope.launch(CoroutineName("vehicle-ping-relay-subscriber")) {
                 pings.collect { raw ->
-                    val decodeResult = runSuspendCatching { Json.decodeFromString<VehiclePingRelayMessage>(raw) }
-                    decodeResult.onSuccess { message ->
-                        delegate.publish(
-                            message.vendorUserId,
-                            VehiclePingNotification(
-                                vehicleId = message.vehicleId,
-                                sentAt = Instant.parse(message.sentAt),
-                                latitude = message.latitude,
-                                longitude = message.longitude,
-                            ),
-                        )
+                    val decodeResult =
+                        runSuspendCatching {
+                            val message = Json.decodeFromString<VehiclePingRelayMessage>(raw)
+                            require(message.vendorUserId > 0L && message.vehicleId > 0L) {
+                                "Invalid relayed ping IDs"
+                            }
+                            require(
+                                message.latitude.isFinite() &&
+                                    message.latitude in GeoBounds.MIN_LATITUDE..GeoBounds.MAX_LATITUDE,
+                            ) {
+                                "Malformed relayed ping latitude"
+                            }
+                            require(
+                                message.longitude.isFinite() &&
+                                    message.longitude in GeoBounds.MIN_LONGITUDE..GeoBounds.MAX_LONGITUDE,
+                            ) {
+                                "Malformed relayed ping longitude"
+                            }
+                            message.vendorUserId to
+                                VehiclePingNotification(
+                                    vehicleId = message.vehicleId,
+                                    sentAt = Instant.parse(message.sentAt),
+                                    latitude = message.latitude,
+                                    longitude = message.longitude,
+                                )
+                        }
+                    decodeResult.onSuccess { (vendorUserId, notification) ->
+                        delegate.publish(vendorUserId, notification)
                     }
                     decodeResult.onError { failure ->
                         logger.warn(failure) { "Failed to process a relayed ping; skipping" }

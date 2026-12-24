@@ -40,5 +40,6 @@ data object ProximityNotificationsTable : LongIdTable("proximity_notifications")
         index(false, savedLocationId)
         index(false, vehicleId)
         index("proximity_notifications_last_attempted_at_idx", false, lastAttemptedAt)
+        index("proximity_notifications_buyer_vehicle_attempted_idx", false, buyerUserId, vehicleId, lastAttemptedAt)
     }
 }

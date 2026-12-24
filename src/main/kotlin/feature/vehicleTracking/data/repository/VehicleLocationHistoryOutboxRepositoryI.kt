@@ -9,13 +9,16 @@ import com.mozgobolt.core.database.PostgresDatabaseClock
 import com.mozgobolt.core.database.deleteChunkedBatchByLongId
 import com.mozgobolt.core.database.drainChunkedDeletes
 import com.mozgobolt.core.observability.currentCorrelationId
+import com.mozgobolt.core.utility.functions.runSyncCatching
 import com.mozgobolt.feature.vehicleAssignment.data.database.VehicleAssignmentsTable
 import com.mozgobolt.feature.vehicleTracking.data.database.VehicleLocationHistoryOutboxTable
+import com.mozgobolt.feature.vehicleTracking.domain.ClaimedOutboxBatch
 import com.mozgobolt.feature.vehicleTracking.domain.PendingOutboxTimestamps
 import com.mozgobolt.feature.vehicleTracking.domain.VehicleLocationHistoryOutboxPoint
 import com.mozgobolt.feature.vehicleTracking.domain.VehicleLocationHistoryOutboxRepository
 import com.mozgobolt.feature.vehicleTracking.domain.model.CellId
 import com.mozgobolt.feature.vehicleTracking.domain.model.VehicleLocationUpdate
+import io.github.oshai.kotlinlogging.KotlinLogging
 import org.jetbrains.exposed.v1.core.ResultRow
 import org.jetbrains.exposed.v1.core.SortOrder
 import org.jetbrains.exposed.v1.core.and
@@ -37,8 +40,10 @@ import java.math.BigDecimal
 import java.time.Instant
 import java.util.UUID
 
+private val logger = KotlinLogging.logger {}
 private const val OUTBOX_MUTATION_BATCH_SIZE = 500
 private const val MAX_OUTBOX_ROWS_PER_INSERT = 1_000
+internal const val INVALID_IDEMPOTENCY_KEY_FAILURE = "INVALID_IDEMPOTENCY_KEY"
 
 class VehicleLocationHistoryOutboxRepositoryI : VehicleLocationHistoryOutboxRepository {
     override suspend fun currentDatabaseTime(): Instant = PostgresDatabaseClock.now()
@@ -77,24 +82,26 @@ class VehicleLocationHistoryOutboxRepositoryI : VehicleLocationHistoryOutboxRepo
     override suspend fun claimBatch(
         now: Instant,
         limit: Int,
-    ): List<VehicleLocationHistoryOutboxPoint> {
+    ): ClaimedOutboxBatch {
         require(limit > 0) { "History outbox claim limit must be positive" }
 
-        return VehicleLocationHistoryOutboxTable
-            .select(OUTBOX_CLAIM_COLUMNS)
-            .where {
-                (VehicleLocationHistoryOutboxTable.nextAttemptAt lessEq now) and
-                    VehicleLocationHistoryOutboxTable.failedAt.isNull()
-            }.orderBy(
-                VehicleLocationHistoryOutboxTable.nextAttemptAt to SortOrder.ASC,
-                VehicleLocationHistoryOutboxTable.id to SortOrder.ASC,
-            ).limit(limit)
-            .forUpdate(
-                ForUpdateOption.PostgreSQL.ForUpdate(
-                    mode = ForUpdateOption.PostgreSQL.MODE.SKIP_LOCKED,
-                    VehicleLocationHistoryOutboxTable,
-                ),
-            ).map { row -> row.toOutboxPoint() }
+        val rows =
+            VehicleLocationHistoryOutboxTable
+                .select(OUTBOX_CLAIM_COLUMNS)
+                .where {
+                    (VehicleLocationHistoryOutboxTable.nextAttemptAt lessEq now) and
+                        VehicleLocationHistoryOutboxTable.failedAt.isNull()
+                }.orderBy(
+                    VehicleLocationHistoryOutboxTable.nextAttemptAt to SortOrder.ASC,
+                    VehicleLocationHistoryOutboxTable.id to SortOrder.ASC,
+                ).limit(limit)
+                .forUpdate(
+                    ForUpdateOption.PostgreSQL.ForUpdate(
+                        mode = ForUpdateOption.PostgreSQL.MODE.SKIP_LOCKED,
+                        VehicleLocationHistoryOutboxTable,
+                    ),
+                ).toList()
+        return parseClaimedRows(rows, now)
     }
 
     override suspend fun claimByIds(
@@ -104,41 +111,49 @@ class VehicleLocationHistoryOutboxRepositoryI : VehicleLocationHistoryOutboxRepo
         val distinctIds = ids.distinct()
         if (distinctIds.isEmpty()) return emptyList()
         return distinctIds.chunked(OUTBOX_MUTATION_BATCH_SIZE).flatMap { idBatch ->
-            VehicleLocationHistoryOutboxTable
-                .select(OUTBOX_CLAIM_COLUMNS)
-                .where {
-                    (VehicleLocationHistoryOutboxTable.id inList idBatch) and
-                        (VehicleLocationHistoryOutboxTable.nextAttemptAt lessEq now) and
-                        VehicleLocationHistoryOutboxTable.failedAt.isNull()
-                }.orderBy(VehicleLocationHistoryOutboxTable.id to SortOrder.ASC)
-                .forUpdate(
-                    ForUpdateOption.PostgreSQL.ForUpdate(
-                        mode = ForUpdateOption.PostgreSQL.MODE.SKIP_LOCKED,
-                        VehicleLocationHistoryOutboxTable,
-                    ),
-                ).map { row -> row.toOutboxPoint() }
+            val rows =
+                VehicleLocationHistoryOutboxTable
+                    .select(OUTBOX_CLAIM_COLUMNS)
+                    .where {
+                        (VehicleLocationHistoryOutboxTable.id inList idBatch) and
+                            (VehicleLocationHistoryOutboxTable.nextAttemptAt lessEq now) and
+                            VehicleLocationHistoryOutboxTable.failedAt.isNull()
+                    }.orderBy(VehicleLocationHistoryOutboxTable.id to SortOrder.ASC)
+                    .forUpdate(
+                        ForUpdateOption.PostgreSQL.ForUpdate(
+                            mode = ForUpdateOption.PostgreSQL.MODE.SKIP_LOCKED,
+                            VehicleLocationHistoryOutboxTable,
+                        ),
+                    ).toList()
+            parseClaimedRows(rows, now).points
         }
     }
 
-    private fun ResultRow.toOutboxPoint(): VehicleLocationHistoryOutboxPoint =
-        VehicleLocationHistoryOutboxPoint(
-            id = this[VehicleLocationHistoryOutboxTable.id].value,
-            update =
-                VehicleLocationUpdate(
-                    vehicleId = this[VehicleLocationHistoryOutboxTable.vehicleId],
-                    vendorUserId = this[VehicleLocationHistoryOutboxTable.vendorUserId],
-                    latitude = this[VehicleLocationHistoryOutboxTable.latitude].toDouble(),
-                    longitude = this[VehicleLocationHistoryOutboxTable.longitude].toDouble(),
-                    recordedAt = this[VehicleLocationHistoryOutboxTable.recordedAt],
-                    cellId = CellId(this[VehicleLocationHistoryOutboxTable.cellId]),
-                    assignmentId = this[VehicleLocationHistoryOutboxTable.assignmentId],
-                    idempotencyKey = UUID.fromString(this[VehicleLocationHistoryOutboxTable.idempotencyKey]),
-                    locationSequence = this[VehicleLocationHistoryOutboxTable.locationSequence],
-                    receivedAt = this[VehicleLocationHistoryOutboxTable.receivedAt],
-                ),
-            attemptCount = this[VehicleLocationHistoryOutboxTable.attemptCount],
-            correlationId = this[VehicleLocationHistoryOutboxTable.correlationId],
-        )
+    private suspend fun parseClaimedRows(
+        rows: List<ResultRow>,
+        now: Instant,
+    ): ClaimedOutboxBatch {
+        val points = ArrayList<VehicleLocationHistoryOutboxPoint>(rows.size)
+        var quarantinedCount = 0
+        for (row in rows) {
+            val id = row[VehicleLocationHistoryOutboxTable.id].value
+            val parsedKey =
+                runSyncCatching {
+                    UUID.fromString(row[VehicleLocationHistoryOutboxTable.idempotencyKey])
+                }.getOrNull()
+            if (parsedKey != null) {
+                points += row.toOutboxPoint(parsedKey)
+                continue
+            }
+            if (markFailed(id = id, failedAt = now, failureType = INVALID_IDEMPOTENCY_KEY_FAILURE)) {
+                quarantinedCount++
+            }
+            logger.warn {
+                "Quarantined poisoned vehicle_location_history_outbox row id=$id with invalid idempotency_key"
+            }
+        }
+        return ClaimedOutboxBatch(points = points, quarantinedCount = quarantinedCount)
+    }
 
     override suspend fun deleteProcessed(ids: Collection<Long>): Int =
         ids.chunked(OUTBOX_MUTATION_BATCH_SIZE).sumOf { idBatch ->
@@ -251,3 +266,23 @@ class VehicleLocationHistoryOutboxRepositoryI : VehicleLocationHistoryOutboxRepo
             )
     }
 }
+
+private fun ResultRow.toOutboxPoint(idempotencyKey: UUID): VehicleLocationHistoryOutboxPoint =
+    VehicleLocationHistoryOutboxPoint(
+        id = this[VehicleLocationHistoryOutboxTable.id].value,
+        update =
+            VehicleLocationUpdate(
+                vehicleId = this[VehicleLocationHistoryOutboxTable.vehicleId],
+                vendorUserId = this[VehicleLocationHistoryOutboxTable.vendorUserId],
+                latitude = this[VehicleLocationHistoryOutboxTable.latitude].toDouble(),
+                longitude = this[VehicleLocationHistoryOutboxTable.longitude].toDouble(),
+                recordedAt = this[VehicleLocationHistoryOutboxTable.recordedAt],
+                cellId = CellId(this[VehicleLocationHistoryOutboxTable.cellId]),
+                assignmentId = this[VehicleLocationHistoryOutboxTable.assignmentId],
+                idempotencyKey = idempotencyKey,
+                locationSequence = this[VehicleLocationHistoryOutboxTable.locationSequence],
+                receivedAt = this[VehicleLocationHistoryOutboxTable.receivedAt],
+            ),
+        attemptCount = this[VehicleLocationHistoryOutboxTable.attemptCount],
+        correlationId = this[VehicleLocationHistoryOutboxTable.correlationId],
+    )

@@ -124,6 +124,11 @@ class MicrometerVehicleTrackingMetrics(
             .builder("mozgobolt.vehicle_tracking.live_map.relay.publish.dropped")
             .description("Relay messages dropped because the bounded cross-instance publisher could not accept them")
             .register(registry)
+    private val droppedProximityAlerts =
+        Counter
+            .builder("mozgobolt.vehicle_tracking.proximity.alerts.dropped")
+            .description("Proximity-alert batches dropped because the bounded async dispatcher queue was full")
+            .register(registry)
     private val activeLiveMapSubscribers = AtomicInteger()
     private val lastWriterFlushAt = AtomicReference<TimeMark?>()
     private val historyOutboxProcessingLagSeconds = AtomicReference(0.0)
@@ -270,6 +275,10 @@ class MicrometerVehicleTrackingMetrics(
 
     override fun recordRelayPublishDropped() {
         droppedRelayPublications.increment()
+    }
+
+    override fun recordProximityAlertDropped() {
+        droppedProximityAlerts.increment()
     }
 
     override fun liveMapSubscriberOpened() {

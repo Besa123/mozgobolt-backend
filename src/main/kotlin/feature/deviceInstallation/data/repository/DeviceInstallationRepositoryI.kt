@@ -4,21 +4,26 @@
 
 package com.mozgobolt.feature.deviceInstallation.data.repository
 
+import com.mozgobolt.core.domain.AppResult
 import com.mozgobolt.feature.deviceInstallation.data.database.DeviceInstallationsTable
 import com.mozgobolt.feature.deviceInstallation.data.mapper.toDeviceInstallation
 import com.mozgobolt.feature.deviceInstallation.domain.DeviceInstallationRepository
 import com.mozgobolt.feature.deviceInstallation.domain.model.DeviceInstallation
+import com.mozgobolt.feature.deviceInstallation.domain.model.DeviceInstallationError
 import com.mozgobolt.feature.deviceInstallation.domain.model.DevicePlatform
+import com.mozgobolt.feature.user.data.database.UsersTable
 import org.jetbrains.exposed.v1.core.SortOrder
 import org.jetbrains.exposed.v1.core.and
 import org.jetbrains.exposed.v1.core.eq
 import org.jetbrains.exposed.v1.core.greater
 import org.jetbrains.exposed.v1.core.lessEq
 import org.jetbrains.exposed.v1.core.plus
+import org.jetbrains.exposed.v1.core.vendors.ForUpdateOption
 import org.jetbrains.exposed.v1.jdbc.andWhere
 import org.jetbrains.exposed.v1.jdbc.deleteWhere
+import org.jetbrains.exposed.v1.jdbc.insertIgnore
 import org.jetbrains.exposed.v1.jdbc.select
-import org.jetbrains.exposed.v1.jdbc.upsert
+import org.jetbrains.exposed.v1.jdbc.update
 import java.nio.charset.StandardCharsets
 import java.time.Instant
 import java.util.HexFormat
@@ -49,41 +54,91 @@ class DeviceInstallationRepositoryI(
             SecretKeySpec(installationHashKey.toByteArray(StandardCharsets.UTF_8), HMAC_SHA256_ALGORITHM)
     }
 
+    override suspend fun lockUserScopeForUpdate(userId: Long) {
+        UsersTable
+            .select(UsersTable.id)
+            .where { UsersTable.id eq userId }
+            .forUpdate(ForUpdateOption.PostgreSQL.ForNoKeyUpdate())
+            .singleOrNull()
+            ?.let {}
+    }
+
     override suspend fun register(
         userId: Long,
         installationId: String,
         platform: DevicePlatform,
         now: Instant,
-    ): DeviceInstallation {
+    ): AppResult<DeviceInstallation, DeviceInstallationError> {
         val installationIdHash = hashInstallationId(installationId)
-        DeviceInstallationsTable.upsert(
-            DeviceInstallationsTable.installationIdHash,
-            onUpdate = { update ->
-                update[DeviceInstallationsTable.installationId] = installationId
-                update[DeviceInstallationsTable.platform] = platform
-                update[DeviceInstallationsTable.userId] = userId
-                update[DeviceInstallationsTable.updatedAt] = now
-                update[DeviceInstallationsTable.registrationVersion] =
-                    DeviceInstallationsTable.registrationVersion + 1L
-            },
-        ) {
-            it[DeviceInstallationsTable.userId] = userId
-            it[DeviceInstallationsTable.installationId] = installationId
-            it[DeviceInstallationsTable.installationIdHash] = installationIdHash
-            it[DeviceInstallationsTable.platform] = platform
-            it[DeviceInstallationsTable.createdAt] = now
-            it[DeviceInstallationsTable.updatedAt] = now
-            it[DeviceInstallationsTable.registrationVersion] = 1L
+        val existing = findByHashForUpdate(installationIdHash)
+        if (existing != null) {
+            return updateIfOwned(existing, userId, installationId, platform, now)
         }
 
-        val registered =
+        val insertedCount =
             DeviceInstallationsTable
-                .select(DEVICE_INSTALLATION_COLUMNS)
-                .where { DeviceInstallationsTable.installationIdHash eq installationIdHash }
-                .single()
-                .toDeviceInstallation()
-        check(registered.installationId == installationId) { "Installation ID hash collision" }
-        return registered
+                .insertIgnore {
+                    it[DeviceInstallationsTable.userId] = userId
+                    it[DeviceInstallationsTable.installationId] = installationId
+                    it[DeviceInstallationsTable.installationIdHash] = installationIdHash
+                    it[DeviceInstallationsTable.platform] = platform
+                    it[DeviceInstallationsTable.createdAt] = now
+                    it[DeviceInstallationsTable.updatedAt] = now
+                    it[DeviceInstallationsTable.registrationVersion] = 1L
+                }.insertedCount
+        val current =
+            checkNotNull(findByHashForUpdate(installationIdHash)) {
+                "Registered device installation disappeared"
+            }
+        return if (insertedCount == 0) {
+            updateIfOwned(
+                existing = current,
+                userId = userId,
+                installationId = installationId,
+                platform = platform,
+                now = now,
+            )
+        } else {
+            check(current.installationId == installationId) { "Installation ID hash collision" }
+            AppResult.Success(current)
+        }
+    }
+
+    private fun findByHashForUpdate(installationIdHash: String): DeviceInstallation? =
+        DeviceInstallationsTable
+            .select(DEVICE_INSTALLATION_COLUMNS)
+            .where { DeviceInstallationsTable.installationIdHash eq installationIdHash }
+            .forUpdate(ForUpdateOption.PostgreSQL.ForNoKeyUpdate())
+            .singleOrNull()
+            ?.toDeviceInstallation()
+
+    private fun updateIfOwned(
+        existing: DeviceInstallation,
+        userId: Long,
+        installationId: String,
+        platform: DevicePlatform,
+        now: Instant,
+    ): AppResult<DeviceInstallation, DeviceInstallationError> {
+        if (existing.userId != userId) {
+            return AppResult.Error(DeviceInstallationError.INSTALLATION_OWNED_BY_ANOTHER_USER)
+        }
+        val nextVersion = existing.registrationVersion + 1L
+        DeviceInstallationsTable.update(
+            where = { DeviceInstallationsTable.id eq existing.id },
+        ) {
+            it[DeviceInstallationsTable.installationId] = installationId
+            it[DeviceInstallationsTable.platform] = platform
+            it[DeviceInstallationsTable.updatedAt] = now
+            it[DeviceInstallationsTable.registrationVersion] = nextVersion
+        }
+        return AppResult.Success(
+            existing.copy(
+                installationId = installationId,
+                platform = platform,
+                updatedAt = now,
+                registrationVersion = nextVersion,
+            ),
+        )
     }
 
     override suspend fun findAllForUser(userId: Long): List<DeviceInstallation> =

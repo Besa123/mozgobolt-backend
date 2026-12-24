@@ -43,6 +43,7 @@ private val logger = KotlinLogging.logger {}
 private val DEFAULT_POLL_INTERVAL = 250.milliseconds
 private val DEFAULT_LAG_SAMPLE_INTERVAL = 15.seconds
 private const val DEFAULT_BATCH_SIZE = 1_000
+internal const val MAX_HISTORY_OUTBOX_ATTEMPTS = 8
 internal const val MAX_SAVEPOINTS_PER_TRANSACTION = 16
 internal const val HISTORY_OUTBOX_MICRO_BATCH_SIZE = 8
 private const val MAX_FAILURE_TYPE_LENGTH = 100
@@ -113,13 +114,20 @@ class VehicleLocationHistoryOutboxWorker(
             tx.transactional {
                 setSystemRlsScopeInCurrentTransaction()
                 val now = outbox.currentDatabaseTime()
-                val points = outbox.claimBatch(now = now, limit = batchSize)
-                if (points.isEmpty()) {
+                val claimed = outbox.claimBatch(now = now, limit = batchSize)
+                if (claimed.points.isEmpty() && claimed.quarantinedCount == 0) {
                     null
                 } else {
+                    val summary =
+                        if (claimed.points.isEmpty()) {
+                            FlushSummary()
+                        } else {
+                            persistClaimedPoints(claimed.points, now, SavepointBudget())
+                        }
                     ClaimedBatch(
-                        pointCount = points.size,
-                        summary = persistClaimedPoints(points, now, SavepointBudget()),
+                        pointCount = claimed.points.size,
+                        quarantinedCount = claimed.quarantinedCount,
+                        summary = summary,
                     )
                 }
             }
@@ -127,13 +135,17 @@ class VehicleLocationHistoryOutboxWorker(
         if (claimedBatch == null) return null
 
         val resolvedSummary = resolveDeferredPoints(claimedBatch.summary)
+        val combinedSummary =
+            resolvedSummary.copy(
+                failedPoints = resolvedSummary.failedPoints + claimedBatch.quarantinedCount,
+            )
         val result =
             FlushResult(
                 claimedPoints = claimedBatch.pointCount,
-                summary = resolvedSummary,
+                summary = combinedSummary,
                 elapsedNanos = startedAt.elapsedNow().inWholeNanoseconds,
             )
-        ensureMissingPartitionsOutsideTransaction(resolvedSummary.missingPartitionAnchors)
+        ensureMissingPartitionsOutsideTransaction(combinedSummary.missingPartitionAnchors)
         recordResult(result)
         return result.claimedPoints
     }
@@ -239,24 +251,36 @@ class VehicleLocationHistoryOutboxWorker(
         failure: Throwable,
         failureType: String,
     ): FlushSummary {
-        val maxAttemptCount = points.maxOf(VehicleLocationHistoryOutboxPoint::attemptCount)
+        val (exhaustedPoints, retryablePoints) =
+            points.partition { it.attemptCount + 1 >= MAX_HISTORY_OUTBOX_ATTEMPTS }
+        exhaustedPoints.forEach { point ->
+            markSinglePointFailed(point, databaseNow, failureType)
+        }
+        if (retryablePoints.isEmpty()) {
+            return FlushSummary(failedPoints = exhaustedPoints.size)
+        }
+        val maxAttemptCount = retryablePoints.maxOf(VehicleLocationHistoryOutboxPoint::attemptCount)
         // This outbox increments attempt_count in scheduleRetry, so the first retry
         // sees a stored count of 0. Normalize to the helper's 1-based attempt input.
         val nextAttemptAt = databaseNow.plusMillis(retryDelayMillis(maxAttemptCount + 1))
         val scheduled =
             outbox.scheduleRetry(
-                ids = points.map(VehicleLocationHistoryOutboxPoint::id),
+                ids = retryablePoints.map(VehicleLocationHistoryOutboxPoint::id),
                 nextAttemptAt = nextAttemptAt,
                 failureType = failureType,
             )
-        check(scheduled == points.size) { "Claimed history outbox points changed before retry scheduling" }
+        check(scheduled == retryablePoints.size) { "Claimed history outbox points changed before retry scheduling" }
         val missingAnchors =
             if (failure.isMissingPartitionFailure()) {
-                points.map { point -> utcIsoWeekStart(point.update.receivedAt) }.toSet()
+                retryablePoints.map { point -> utcIsoWeekStart(point.update.receivedAt) }.toSet()
             } else {
                 emptySet()
             }
-        return FlushSummary(retryingPoints = points.size, missingPartitionAnchors = missingAnchors)
+        return FlushSummary(
+            retryingPoints = retryablePoints.size,
+            failedPoints = exhaustedPoints.size,
+            missingPartitionAnchors = missingAnchors,
+        )
     }
 
     private suspend fun markSinglePointFailed(
@@ -346,6 +370,7 @@ private data class FlushResult(
 
 private data class ClaimedBatch(
     val pointCount: Int,
+    val quarantinedCount: Int = 0,
     val summary: FlushSummary,
 )
 

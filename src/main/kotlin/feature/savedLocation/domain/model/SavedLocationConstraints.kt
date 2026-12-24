@@ -15,4 +15,5 @@ package com.mozgobolt.feature.savedLocation.domain.model
 object SavedLocationConstraints {
     const val MIN_RADIUS_KM = 0.1
     const val MAX_RADIUS_KM = 50.0
+    const val MAX_SAVED_LOCATIONS_PER_USER = 20
 }

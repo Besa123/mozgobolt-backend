@@ -5,10 +5,13 @@
 package com.mozgobolt.feature.user.service
 
 import com.mozgobolt.core.domain.security.PasswordService
+import com.mozgobolt.feature.deviceInstallation.domain.FakeDeviceInstallationRepository
+import com.mozgobolt.feature.deviceInstallation.domain.model.DevicePlatform
 import com.mozgobolt.feature.user.domain.model.AccountDeletionError
 import com.mozgobolt.feature.user.domain.model.RefreshError
 import com.mozgobolt.feature.vehicleAssignment.domain.model.VehicleAssignment
 import kotlinx.coroutines.runBlocking
+import java.util.UUID
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertNull
@@ -19,7 +22,11 @@ class UserServiceLogoutTest {
     fun `logging out another login session does not end the starter session shift`() {
         runBlocking {
             val harness = newHarness()
-            val user = harness.repository.seedVerifiedUser(email = "user@example.com", password = "Str0ngPass")
+            val user =
+                harness.repository.seedVerifiedUser(
+                    email = "user@example.com",
+                    password = UUID.randomUUID().toString(),
+                )
             val assignment =
                 VehicleAssignment(
                     id = 12,
@@ -41,7 +48,11 @@ class UserServiceLogoutTest {
     fun `logging out the shift starter ends that session shift`() {
         runBlocking {
             val harness = newHarness()
-            val user = harness.repository.seedVerifiedUser(email = "user@example.com", password = "Str0ngPass")
+            val user =
+                harness.repository.seedVerifiedUser(
+                    email = "user@example.com",
+                    password = UUID.randomUUID().toString(),
+                )
             val assignment =
                 VehicleAssignment(
                     id = 12,
@@ -63,10 +74,15 @@ class UserServiceLogoutTest {
     fun `logging out revokes only the presented refresh token`() {
         runBlocking {
             val harness = newHarness()
-            val user = harness.repository.seedVerifiedUser(email = "user@example.com", password = "Str0ngPass")
+            val password = UUID.randomUUID().toString()
+            val user =
+                harness.repository.seedVerifiedUser(
+                    email = "user@example.com",
+                    password = password,
+                )
             val signIn =
                 harness.service
-                    .signInUser(password = "Str0ngPass", email = "user@example.com")
+                    .signInUser(password = password, email = "user@example.com")
                     .fold(onSuccess = { it }, onError = { fail("expected success but got $it") })
             val familyId = checkNotNull(harness.tokenManager.lastGeneratedAccessFamilyId)
 
@@ -91,14 +107,19 @@ class UserServiceLogoutTest {
     fun `logging out of all sessions revokes every refresh token for that user`() {
         runBlocking {
             val harness = newHarness()
-            val user = harness.repository.seedVerifiedUser(email = "user@example.com", password = "Str0ngPass")
+            val password = UUID.randomUUID().toString()
+            val user =
+                harness.repository.seedVerifiedUser(
+                    email = "user@example.com",
+                    password = password,
+                )
             val sessionA =
                 harness.service
-                    .signInUser(password = "Str0ngPass", email = "user@example.com")
+                    .signInUser(password = password, email = "user@example.com")
                     .fold(onSuccess = { it }, onError = { fail("expected success but got $it") })
             val sessionB =
                 harness.service
-                    .signInUser(password = "Str0ngPass", email = "user@example.com")
+                    .signInUser(password = password, email = "user@example.com")
                     .fold(onSuccess = { it }, onError = { fail("expected success but got $it") })
 
             harness.sessionService.logoutAllSessions(user.id)
@@ -113,10 +134,15 @@ class UserServiceLogoutTest {
     fun `deleting an account verifies the current password revokes sessions and clears the active vehicle`() {
         runBlocking {
             val harness = newHarness()
-            val user = harness.repository.seedVerifiedUser(email = "user@example.com", password = "Str0ngPass")
+            val password = UUID.randomUUID().toString()
+            val user =
+                harness.repository.seedVerifiedUser(
+                    email = "user@example.com",
+                    password = password,
+                )
             val session =
                 harness.service
-                    .signInUser(password = "Str0ngPass", email = "user@example.com")
+                    .signInUser(password = password, email = "user@example.com")
                     .fold(onSuccess = { it }, onError = { fail("expected success but got $it") })
             val assignment =
                 VehicleAssignment(
@@ -127,7 +153,7 @@ class UserServiceLogoutTest {
                 )
             harness.assignmentTerminator.activeAssignment = assignment
 
-            val result = harness.sessionService.deleteAccount(user.id, "Str0ngPass")
+            val result = harness.sessionService.deleteAccount(user.id, password)
 
             result.fold(onSuccess = {}, onError = { fail("expected success but got $it") })
             assertNull(harness.repository.findUserById(user.id))
@@ -140,7 +166,11 @@ class UserServiceLogoutTest {
     fun `deleting an account with the wrong password records a failed attempt without deleting the account`() {
         runBlocking {
             val harness = newHarness()
-            val user = harness.repository.seedVerifiedUser(email = "user@example.com", password = "Str0ngPass")
+            val user =
+                harness.repository.seedVerifiedUser(
+                    email = "user@example.com",
+                    password = UUID.randomUUID().toString(),
+                )
             val assignment =
                 VehicleAssignment(
                     id = 12,
@@ -162,7 +192,11 @@ class UserServiceLogoutTest {
     fun `deleting an account fails if its password changes after verification`() {
         runBlocking {
             val harness = newHarness()
-            val user = harness.repository.seedVerifiedUser(email = "user@example.com", password = "Str0ngPass")
+            val user =
+                harness.repository.seedVerifiedUser(
+                    email = "user@example.com",
+                    password = UUID.randomUUID().toString(),
+                )
             val passwordService =
                 object : PasswordService {
                     override suspend fun hashPassword(password: String): String = "hashed:$password"
@@ -185,10 +219,41 @@ class UserServiceLogoutTest {
                     tx = NoopTransactionalRunner(),
                 )
 
-            val result = sessionService.deleteAccount(user.id, "Str0ngPass")
+            val result = sessionService.deleteAccount(user.id, UUID.randomUUID().toString())
 
             assertError(AccountDeletionError.INVALID_CREDENTIALS, result)
             assertEquals("hashed:changed", harness.repository.findUserById(user.id)?.passwordHash)
+        }
+    }
+
+    @Test
+    fun `logging out of all sessions removes all device installations for that user`() {
+        runBlocking {
+            val harness = newHarness()
+            val user =
+                harness.repository.seedVerifiedUser(
+                    email = "user@example.com",
+                    password = UUID.randomUUID().toString(),
+                )
+            val deviceInstallationRepository = FakeDeviceInstallationRepository()
+            deviceInstallationRepository.seed(user.id, "device-1", DevicePlatform.ANDROID)
+            deviceInstallationRepository.seed(user.id, "device-2", DevicePlatform.IOS)
+            deviceInstallationRepository.seed(user.id + 1, "other-user-device", DevicePlatform.ANDROID)
+            val sessionService =
+                UserSessionServiceI(
+                    userRepository = harness.repository,
+                    passwordService = harness.passwordService,
+                    vehicleAssignmentSessionTerminator = harness.assignmentTerminator,
+                    accountDeletionSyncChangePlanner = { emptyList() },
+                    syncService = harness.syncService,
+                    tx = NoopTransactionalRunner(),
+                    deviceInstallationRepository = deviceInstallationRepository,
+                )
+
+            sessionService.logoutAllSessions(user.id)
+
+            assertEquals(emptyList(), deviceInstallationRepository.findAllForUser(user.id))
+            assertEquals(1, deviceInstallationRepository.findAllForUser(user.id + 1).size)
         }
     }
 }

@@ -16,12 +16,15 @@ import com.mozgobolt.core.skipIfNoDocker
 import com.mozgobolt.core.testAccessTokenFor
 import com.mozgobolt.core.testAccessTokenSessionValidator
 import com.mozgobolt.core.utility.ApplicationBackgroundScope
+import com.mozgobolt.feature.vehicleTracking.domain.LiveVehicleAliasCodec
 import com.mozgobolt.feature.vehicleTracking.domain.VehicleLocationHub
 import com.mozgobolt.feature.vehicleTracking.domain.VehicleTrackingService
 import com.mozgobolt.feature.vehicleTracking.domain.model.TelemetryDispatchPlan
 import com.mozgobolt.feature.vehicleTracking.domain.model.TelemetryError
 import com.mozgobolt.feature.vehicleTracking.domain.model.TelemetryPoint
 import com.mozgobolt.feature.vehicleTracking.domain.model.VehicleLocationUpdate
+import com.mozgobolt.feature.vehicleTracking.domain.roundBuyerCoordinate
+import com.mozgobolt.feature.vehicleTracking.domain.roundBuyerTimestamp
 import com.mozgobolt.feature.vehicleTracking.routing.dto.request.TelemetryBatchRequestDto
 import com.mozgobolt.feature.vehicleTracking.routing.dto.request.TelemetryPointDto
 import com.mozgobolt.feature.vehicleTracking.routing.dto.response.VehicleLocationBatchResponseDto
@@ -105,6 +108,7 @@ class VehicleTrackingRelaySseRealValkeyTest {
                 awaitSubscriberCount(valkey, expectedCount = 2)
 
                 val publisherService = RelayPublishingVehicleTrackingService(hubA)
+                val aliasCodec = LiveVehicleAliasCodec.fromParentKey("shared-valkey-relay-test-key")
                 configureTestEnvironment()
                 application {
                     installTestModules()
@@ -117,6 +121,7 @@ class VehicleTrackingRelaySseRealValkeyTest {
                                     testAccessTokenSessionValidator(),
                                     FakeIdempotencyStore(),
                                     isUserEmailVerified = { true },
+                                    liveVehicleAliasCodec = aliasCodec,
                                 )
                             }
                         }
@@ -128,6 +133,7 @@ class VehicleTrackingRelaySseRealValkeyTest {
                                     testAccessTokenSessionValidator(),
                                     FakeIdempotencyStore(),
                                     isUserEmailVerified = { true },
+                                    liveVehicleAliasCodec = aliasCodec,
                                 )
                             }
                         }
@@ -182,33 +188,42 @@ class VehicleTrackingRelaySseRealValkeyTest {
                             val publishedUpdate = publisherService.publishedUpdates.single()
                             val expectedResponse =
                                 VehicleLocationResponseDto(
-                                    vehicleId = publishedUpdate.vehicleId,
-                                    latitude = publishedUpdate.latitude,
-                                    longitude = publishedUpdate.longitude,
-                                    recordedAt = publishedUpdate.recordedAt.toString(),
-                                    expiresAt = publishedUpdate.recordedAt.plusSeconds(300).toString(),
+                                    vehicleAlias =
+                                        aliasCodec.encode(
+                                            vehicleId = publishedUpdate.vehicleId,
+                                            assignmentId = publishedUpdate.assignmentId,
+                                            asOf = Instant.now(),
+                                        ),
+                                    latitude = roundBuyerCoordinate(publishedUpdate.latitude),
+                                    longitude = roundBuyerCoordinate(publishedUpdate.longitude),
+                                    recordedAt = roundBuyerTimestamp(publishedUpdate.recordedAt).toString(),
+                                    expiresAt =
+                                        roundBuyerTimestamp(publishedUpdate.recordedAt.plusSeconds(300)).toString(),
                                 )
                             assertEquals("updates", nodeAEvent.event)
                             assertEquals("updates", nodeBEvent.event)
                             val nodeAData = requireNotNull(nodeAEvent.data)
                             val decodedBatch = Json.decodeFromString<VehicleLocationBatchResponseDto>(nodeAData)
                             assertEquals(listOf(expectedResponse), decodedBatch.positions)
-                            assertEquals(emptyList(), decodedBatch.offlineVehicleIds)
+                            assertEquals(emptyList(), decodedBatch.offlineVehicleAliases)
                             val decodedResponse = decodedBatch.positions.single()
-                            assertEquals(publishedUpdate.recordedAt, Instant.parse(decodedResponse.recordedAt))
+                            assertEquals(
+                                roundBuyerTimestamp(publishedUpdate.recordedAt),
+                                Instant.parse(decodedResponse.recordedAt),
+                            )
                             assertEquals(nodeAEvent.data, nodeBEvent.data)
                             withTimeout(RELAY_TIMEOUT) {
                                 while (
                                     listOf(relayA.publishedCount, relayA.receivedCount, relayB.receivedCount)
-                                        .any { it < 2 }
+                                        .any { it < 1 }
                                 ) {
                                     delay(50)
                                 }
                             }
-                            assertEquals(2, relayA.publishedCount)
-                            assertEquals(2, relayA.receivedCount)
+                            assertEquals(1, relayA.publishedCount)
+                            assertEquals(1, relayA.receivedCount)
                             assertEquals(0, relayB.publishedCount)
-                            assertEquals(2, relayB.receivedCount)
+                            assertEquals(1, relayB.receivedCount)
                             withTimeout(RELAY_TIMEOUT) {
                                 while (delegateB.lastKnownLocation(publishedUpdate.vehicleId) != publishedUpdate) {
                                     delay(50)

@@ -44,15 +44,17 @@ class SavedLocationRoutesTest {
     private class FakeSavedLocationService : SavedLocationService {
         var createSavedLocationCallCount = 0
             private set
-        var createSavedLocationResult: UserSavedLocation =
-            UserSavedLocation(
-                id = 1,
-                userId = 1,
-                label = "Home",
-                latitude = 47.4979,
-                longitude = 19.0402,
-                radiusKm = 2.5,
-                createdAt = Instant.now(),
+        var createSavedLocationResult: AppResult<UserSavedLocation, SavedLocationError> =
+            AppResult.Success(
+                UserSavedLocation(
+                    id = 1,
+                    userId = 1,
+                    label = "Home",
+                    latitude = 47.4979,
+                    longitude = 19.0402,
+                    radiusKm = 2.5,
+                    createdAt = Instant.now(),
+                ),
             )
         var listSavedLocationsCallCount = 0
             private set
@@ -65,7 +67,7 @@ class SavedLocationRoutesTest {
             latitude: Double,
             longitude: Double,
             radiusKm: Double,
-        ): UserSavedLocation {
+        ): AppResult<UserSavedLocation, SavedLocationError> {
             createSavedLocationCallCount++
             return createSavedLocationResult
         }
@@ -437,5 +439,38 @@ class SavedLocationRoutesTest {
             }
             assertEquals(0, service.createSavedLocationCallCount)
             assertEquals(0, service.listSavedLocationsCallCount)
+        }
+
+    @Test
+    fun `creating a saved location past the per-user limit returns 409 Conflict`() =
+        testApplication {
+            configureTestEnvironment()
+            val service = FakeSavedLocationService()
+            service.createSavedLocationResult = AppResult.Error(SavedLocationError.LIMIT_REACHED)
+            application {
+                installTestModules()
+                routing {
+                    apiV1 {
+                        savedLocationRoutes(
+                            service,
+                            FakeIdempotencyStore(),
+                            testPaginationCursorCodec(),
+                            isUserEmailVerified = { true },
+                        )
+                    }
+                }
+            }
+
+            val response =
+                postJson(
+                    "/api/v1/saved-locations",
+                    """{"label":"Overflow","latitude":47.4979,"longitude":19.0402,"radiusKm":2.5}""",
+                ) {
+                    bearerAuth(testAccessTokenFor(userId = 1))
+                    header("Idempotency-Key", UUID.randomUUID().toString())
+                }
+
+            assertEquals(HttpStatusCode.Conflict, response.status)
+            assertEquals("LIMIT_REACHED", Json.decodeFromString<ProblemDetails>(response.bodyAsText()).code)
         }
 }

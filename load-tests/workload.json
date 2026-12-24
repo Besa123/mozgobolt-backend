@@ -3,7 +3,7 @@
   "buyers": 500,
   "loginBurst": 150,
   "authLimitPerMinute": 5,
-  "maxRadiusKm": 25.0,
+  "maxRadiusKm": 15.0,
   "maxPointsPerBatch": 100,
   "truckRegionSkew": 0.0,
   "buyerRegionSkew": 1.0,

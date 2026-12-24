@@ -7,6 +7,7 @@ package com.mozgobolt.feature.vehicleAssignment.service
 import com.mozgobolt.core.database.TransactionalRunner
 import com.mozgobolt.core.database.setSystemRlsScopeInCurrentTransaction
 import com.mozgobolt.core.utility.ApplicationBackgroundScope
+import com.mozgobolt.core.utility.defaultPerHostJitter
 import com.mozgobolt.core.utility.functions.runSuspendCatching
 import com.mozgobolt.feature.company.domain.CompanyMembershipRepository
 import com.mozgobolt.feature.sync.domain.SyncService
@@ -32,6 +33,7 @@ private val logger = KotlinLogging.logger {}
 
 private const val STALE_ASSIGNMENT_BATCH_SIZE = 100
 private const val DEFAULT_MAX_BATCHES_PER_RUN = 20
+private const val REAPER_JITTER_DIVISOR = 10
 internal val STALE_ASSIGNMENT_INACTIVITY_WINDOW = 12.hours
 private val DEFAULT_CHECK_INTERVAL = 15.minutes
 
@@ -46,6 +48,8 @@ class VehicleAssignmentStaleSessionReaper(
     private val checkInterval: Duration = DEFAULT_CHECK_INTERVAL,
     private val inactivityWindow: Duration = STALE_ASSIGNMENT_INACTIVITY_WINDOW,
     private val maxBatchesPerRun: Int = DEFAULT_MAX_BATCHES_PER_RUN,
+    private val initialDelay: Duration = defaultPerHostJitter(checkInterval / 2),
+    private val sweepJitter: () -> Duration = { defaultPerHostJitter(checkInterval / REAPER_JITTER_DIVISOR) },
 ) {
     init {
         require(checkInterval.isFinite() && checkInterval > Duration.ZERO) {
@@ -55,6 +59,9 @@ class VehicleAssignmentStaleSessionReaper(
             "Stale assignment inactivity window must be finite and positive"
         }
         require(maxBatchesPerRun > 0) { "Stale assignment max batches per run must be positive" }
+        require(initialDelay.isFinite() && initialDelay >= Duration.ZERO) {
+            "Stale assignment initial delay must be finite and non-negative"
+        }
     }
 
     private var job: Job? = null
@@ -65,8 +72,12 @@ class VehicleAssignmentStaleSessionReaper(
 
         job =
             backgroundScope.launch(CoroutineName("vehicle-assignment-stale-session-reaper")) {
+                if (initialDelay > Duration.ZERO) {
+                    delay(initialDelay)
+                }
                 while (isActive) {
-                    delay(checkInterval)
+                    val jitter = sweepJitter().coerceAtLeast(Duration.ZERO)
+                    delay(checkInterval + jitter)
                     runSuspendCatching { expireStaleAssignments() }
                         .onError {
                             logger.error(it) { "Failed to expire stale vehicle assignments; retrying next interval" }

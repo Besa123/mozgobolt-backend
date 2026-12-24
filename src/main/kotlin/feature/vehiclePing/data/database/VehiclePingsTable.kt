@@ -30,5 +30,6 @@ data object VehiclePingsTable : Table("vehicle_pings") {
     init {
         index(false, buyerUserId)
         index(false, sentAt)
+        index(false, vehicleId, sentAt)
     }
 }

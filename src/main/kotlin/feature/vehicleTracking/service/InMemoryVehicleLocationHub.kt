@@ -37,6 +37,7 @@ class InMemoryVehicleLocationHub(
     private val cellIndexer: CellIndexer,
     internal val metrics: VehicleTrackingMetrics = NoOpVehicleTrackingMetrics,
     private val clock: Clock = Clock.systemUTC(),
+    maxSubscriberGroups: Int = MAX_SUBSCRIBER_GROUPS,
 ) : VehicleLocationHub {
     internal data class AssignmentFence(
         val assignmentId: Long,
@@ -74,7 +75,7 @@ class InMemoryVehicleLocationHub(
 
     // Retain one assignment epoch per observed vehicle so a delayed relay cannot resurrect an ended shift.
     internal val assignmentFences = HashMap<Long, AssignmentFence>()
-    private val nearbySubscribers = NearbySubscriberRegistry(stateLock, metrics)
+    private val nearbySubscribers = NearbySubscriberRegistry(stateLock, metrics, maxSubscriberGroups)
     private val coverageCache = NearbySpatialCoverageCache(cellIndexer)
     private val snapshotReconciler = InMemoryVehicleLocationSnapshotReconciler(this)
 

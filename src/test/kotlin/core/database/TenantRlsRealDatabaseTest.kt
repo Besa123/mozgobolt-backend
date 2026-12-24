@@ -371,7 +371,7 @@ class TenantRlsRealDatabaseTest {
                             userId: Long,
                             installationId: String,
                             platform: DevicePlatform,
-                        ): DeviceInstallation = error("unused")
+                        ): AppResult<DeviceInstallation, DeviceInstallationError> = error("unused")
 
                         override suspend fun unregisterInstallation(
                             userId: Long,

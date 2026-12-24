@@ -7,6 +7,7 @@ package com.mozgobolt.feature.vehicleTracking.di
 import com.mozgobolt.core.database.TransactionalRunner
 import com.mozgobolt.core.di.MaintenanceDataSource
 import com.mozgobolt.core.domain.messaging.MessageRelay
+import com.mozgobolt.core.modules.AppConfig
 import com.mozgobolt.core.modules.metrics.PrometheusMetrics
 import com.mozgobolt.core.modules.plugin.exemptFromRequestTimeout
 import com.mozgobolt.core.routing.API_V1_PREFIX
@@ -19,6 +20,7 @@ import com.mozgobolt.feature.vehicleTracking.data.repository.PostgresVehicleLoca
 import com.mozgobolt.feature.vehicleTracking.data.repository.VehicleLocationHistoryOutboxRepositoryI
 import com.mozgobolt.feature.vehicleTracking.data.repository.VehicleLocationRepositoryI
 import com.mozgobolt.feature.vehicleTracking.domain.CellIndexer
+import com.mozgobolt.feature.vehicleTracking.domain.LiveVehicleAliasCodec
 import com.mozgobolt.feature.vehicleTracking.domain.NoOpVehicleTrackingMetrics
 import com.mozgobolt.feature.vehicleTracking.domain.VehicleLocationHistoryOutboxRepository
 import com.mozgobolt.feature.vehicleTracking.domain.VehicleLocationHub
@@ -40,15 +42,18 @@ import io.ktor.server.application.Application
 import io.ktor.server.plugins.di.DependencyRegistry
 import io.ktor.server.plugins.di.dependencies
 
+private const val PRODUCTION_ENVIRONMENT = "production"
+
 fun Application.configureVehicleTrackingDependencyInjection() {
+    val runtimeEnvironment = environment.config.propertyOrNull("ktor.environment")?.getString() ?: "local"
     exemptFromRequestTimeout("$API_V1_PREFIX$VEHICLE_TRACKING_LIVE_PATH")
     dependencies {
-        registerTrackingCoreDependencies()
+        registerTrackingCoreDependencies(runtimeEnvironment)
         registerTrackingWorkerDependencies()
     }
 }
 
-private fun DependencyRegistry.registerTrackingCoreDependencies() {
+private fun DependencyRegistry.registerTrackingCoreDependencies(runtimeEnvironment: String) {
     // H3Core.newInstance() loads a native library — do this once, here, not per request; a
     // failure here should fail application startup loudly rather than degrade silently.
     provide<CellIndexer> { H3CellIndexer() }
@@ -80,6 +85,26 @@ private fun DependencyRegistry.registerTrackingCoreDependencies() {
         )
     }
     provide<VehicleLocationHub> { resolve<RedisRelayVehicleLocationHub>() }
+    provide<LiveVehicleAliasCodec> {
+        val security = resolve<AppConfig>().security
+        when {
+            security.liveVehicleAliasKey.isNotBlank() -> {
+                LiveVehicleAliasCodec(security.liveVehicleAliasKey)
+            }
+
+            runtimeEnvironment == PRODUCTION_ENVIRONMENT -> {
+                error("LIVE_VEHICLE_ALIAS_KEY must be configured in production")
+            }
+
+            security.tokenHmacKey.isNotBlank() -> {
+                LiveVehicleAliasCodec.fromParentKey(security.tokenHmacKey)
+            }
+
+            else -> {
+                LiveVehicleAliasCodec.fromParentKey("non-prod-live-vehicle-alias-v1:${security.passwordPepper}")
+            }
+        }
+    }
     provide<VehicleLocationRepository> { VehicleLocationRepositoryI() }
     provide<VehicleLocationHistoryOutboxRepository> { VehicleLocationHistoryOutboxRepositoryI() }
     provide<VehicleTrackingService> {

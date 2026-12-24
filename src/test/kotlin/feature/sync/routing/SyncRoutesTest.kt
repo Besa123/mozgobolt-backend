@@ -141,7 +141,7 @@ class SyncRoutesTest {
             assertEquals("short-lived-token", body["token"]?.jsonPrimitive?.content)
             assertEquals(7L, pubNub.requestedUserId)
             assertTrue(!pubNub.requestedClientUserId.isNullOrBlank())
-            assertTrue(checkNotNull(pubNub.requestedTtlMinutes) in 1..15)
+            assertTrue(checkNotNull(pubNub.requestedTtlMinutes) in 1..5)
         }
 
     @Test
@@ -159,7 +159,7 @@ class SyncRoutesTest {
                     issuedAt = Instant.now().minus(Duration.ofMinutes(20)),
                 )
             val accessTokenExpiresAt = JWT.decode(accessToken).expiresAt.toInstant()
-            var databaseNow = accessTokenExpiresAt.minus(Duration.ofMinutes(8)).minusSeconds(30)
+            var databaseNow = accessTokenExpiresAt.minus(Duration.ofMinutes(4)).minusSeconds(30)
             assertTrue(accessTokenExpiresAt.isBefore(Instant.now()))
             val sessionValidator = testAccessTokenSessionValidator { databaseNow }
             application {
@@ -177,7 +177,7 @@ class SyncRoutesTest {
                 }
 
             assertEquals(HttpStatusCode.OK, response.status)
-            assertEquals(8, pubNub.requestedTtlMinutes)
+            assertEquals(4, pubNub.requestedTtlMinutes)
             assertEquals(1, pubNub.issueReadAccessCalls)
 
             databaseNow = accessTokenExpiresAt
@@ -187,7 +187,7 @@ class SyncRoutesTest {
                 }
 
             assertEquals(HttpStatusCode.Unauthorized, expiredResponse.status)
-            assertEquals(8, pubNub.requestedTtlMinutes)
+            assertEquals(4, pubNub.requestedTtlMinutes)
             assertEquals(1, pubNub.issueReadAccessCalls)
         }
 
@@ -435,6 +435,95 @@ class SyncRoutesTest {
             assertFalse(body.contains("data: 56"))
             assertTrue(body.contains("data: 57"))
             assertTrue(body.contains("data: 58"))
+        }
+
+    @Test
+    fun `live sync emits immediate changed event on connect when Last-Event-ID is behind`() =
+        testApplication {
+            configureTestEnvironment()
+            val syncService = FakeSyncService()
+            runBlocking {
+                syncService.recordChange(7, SyncEntityType.VEHICLE, 1, SyncOperation.UPSERT)
+                syncService.recordChange(7, SyncEntityType.VEHICLE, 2, SyncOperation.UPSERT)
+            }
+            val emptyHub =
+                object : SyncEventHub {
+                    override fun publish(
+                        userId: Long,
+                        eventId: Long,
+                        originDeviceId: String?,
+                    ) = Unit
+
+                    override fun subscribe(userId: Long): Flow<SyncHint> = kotlinx.coroutines.flow.emptyFlow()
+                }
+            application { installSyncRoutesTestApp(syncService, emptyHub) }
+            val token =
+                JwtTokenManager(
+                    secret = TEST_JWT_SECRET,
+                    audience = TEST_JWT_AUDIENCE,
+                    issuer = TEST_JWT_ISSUER,
+                    accessTokenExpiration = 10.seconds,
+                ).generateAccessToken(
+                    userId = 7,
+                    role = "BUYER",
+                    familyId = "sync-test-family",
+                    issuedAt = Instant.now(),
+                )
+
+            val response =
+                client.get("/api/v1/sync/live") {
+                    bearerAuth(token)
+                    header("Last-Event-ID", "1")
+                }
+
+            assertEquals(HttpStatusCode.OK, response.status)
+            val body = response.bodyAsText()
+            assertTrue(body.contains("event: changed"))
+            assertTrue(body.contains("data: 2"))
+            assertTrue(Regex("(?m)^id: ?2$").containsMatchIn(body))
+        }
+
+    @Test
+    fun `live sync ignores invalid or up-to-date Last-Event-ID headers`() =
+        testApplication {
+            configureTestEnvironment()
+            val syncService = FakeSyncService()
+            runBlocking {
+                syncService.recordChange(7, SyncEntityType.VEHICLE, 1, SyncOperation.UPSERT)
+            }
+            val emptyHub =
+                object : SyncEventHub {
+                    override fun publish(
+                        userId: Long,
+                        eventId: Long,
+                        originDeviceId: String?,
+                    ) = Unit
+
+                    override fun subscribe(userId: Long): Flow<SyncHint> = kotlinx.coroutines.flow.emptyFlow()
+                }
+            application { installSyncRoutesTestApp(syncService, emptyHub) }
+            val token =
+                JwtTokenManager(
+                    secret = TEST_JWT_SECRET,
+                    audience = TEST_JWT_AUDIENCE,
+                    issuer = TEST_JWT_ISSUER,
+                    accessTokenExpiration = 1.seconds,
+                ).generateAccessToken(
+                    userId = 7,
+                    role = "BUYER",
+                    familyId = "sync-test-family",
+                    issuedAt = Instant.now(),
+                )
+
+            listOf("1", "-5", "not-a-number").forEach { headerValue ->
+                val response =
+                    client.get("/api/v1/sync/live") {
+                        bearerAuth(token)
+                        header("Last-Event-ID", headerValue)
+                    }
+                assertEquals(HttpStatusCode.OK, response.status)
+                assertFalse(response.bodyAsText().contains("event: changed"))
+            }
         }
 
     @Test

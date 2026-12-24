@@ -58,8 +58,8 @@ class ViewerCrowdReconnectTest {
                 val reconnectingWatch = assertNotNull(viewer.live.value)
                 assertEquals(2, reconnectingWatch.sessionId)
                 val oldMap = reconnectingWatch.map.value
-                val oldVehicleIds = oldMap.vehicles.keys
-                assertTrue(7L in oldVehicleIds)
+                val oldVehicleAliases = oldMap.vehicles.keys
+                assertTrue("alias-7" in oldVehicleAliases)
 
                 api.allowSecondSnapshot.complete(Unit)
                 withTimeout(2.seconds) { api.secondSnapshotApplied.await() }
@@ -128,7 +128,7 @@ class ViewerCrowdReconnectTest {
                         emit(
                             LiveFeedEvent.Location(
                                 VehicleFix(
-                                    vehicleId = 7L,
+                                    vehicleAlias = "alias-7",
                                     position = center,
                                     recordedAt = Instant.EPOCH,
                                 ),

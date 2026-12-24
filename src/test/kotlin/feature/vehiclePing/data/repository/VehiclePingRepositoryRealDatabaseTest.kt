@@ -20,6 +20,27 @@ import kotlin.test.assertTrue
 
 class VehiclePingRepositoryRealDatabaseTest {
     @Test
+    fun `countRecentPingsForVehicle counts only pings strictly after since for that vehicle`() {
+        skipIfNoDocker()
+
+        withRealVehiclePingDatabase { harness ->
+            val vehicleId = harness.seedActiveVehicleDrivenByUserTwo()
+            val since = Instant.parse("2026-01-01T00:05:00Z")
+            harness.tx.transactional {
+                harness.pingRepository.recordLatest(vehicleId, buyerUserId = 1, sentAt = since)
+                harness.pingRepository.recordLatest(vehicleId, buyerUserId = 2, sentAt = since.plusSeconds(1))
+            }
+
+            val count =
+                harness.tx.transactional {
+                    harness.pingRepository.countRecentPingsForVehicle(vehicleId, since)
+                }
+
+            assertEquals(1L, count)
+        }
+    }
+
+    @Test
     fun `purge removes cooldown rows strictly older than cutoff`() {
         skipIfNoDocker()
 

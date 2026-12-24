@@ -114,13 +114,14 @@ class SavedLocationServiceRealDatabaseTest {
                     tx = tx,
                 )
             val savedLocation =
-                service.createSavedLocation(
-                    userId = 1,
-                    label = "  Home  ",
-                    latitude = 47.4979,
-                    longitude = 19.0402,
-                    radiusKm = 2.5,
-                )
+                service
+                    .createSavedLocation(
+                        userId = 1,
+                        label = "  Home  ",
+                        latitude = 47.4979,
+                        longitude = 19.0402,
+                        radiusKm = 2.5,
+                    ).fold(onSuccess = { it }, onError = { error("create should succeed: $it") })
             val vehicleId =
                 tx.transactional {
                     val company =

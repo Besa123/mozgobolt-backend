@@ -181,4 +181,86 @@ class InMemorySyncEventHubTest {
         // and that's the whole point: a hint that's dropped is never a correctness problem.
         assertEquals(0, hub.activeUserChannelCount)
     }
+
+    @Test
+    fun `own-device mutation after an unconsumed foreign hint preserves wake-up with null origin`() =
+        runBlocking {
+            val hub = InMemorySyncEventHub()
+            val firstHint = CompletableDeferred<SyncHint>()
+            val releaseSubscriber = CompletableDeferred<Unit>()
+            val coalescedHint = CompletableDeferred<SyncHint>()
+            val subscriber =
+                launch {
+                    var seenFirst = false
+                    hub.subscribe(1).collect { hint ->
+                        if (!seenFirst) {
+                            seenFirst = true
+                            firstHint.complete(hint)
+                            releaseSubscriber.await()
+                        } else {
+                            coalescedHint.complete(hint)
+                        }
+                    }
+                }
+
+            try {
+                withTimeout(5.seconds) {
+                    while (hub.activeSubscriberCountForUser(1) != 1) yield()
+                }
+                hub.publish(1, 1L, originDeviceId = "device-A")
+                assertEquals(1L, withTimeout(5.seconds) { firstHint.await() }.eventId)
+
+                hub.publish(1, 2L, originDeviceId = "device-B")
+                hub.publish(1, 3L, originDeviceId = "device-A")
+                releaseSubscriber.complete(Unit)
+
+                val received = withTimeout(5.seconds) { coalescedHint.await() }
+                assertEquals(3L, received.eventId)
+                assertNull(received.originDeviceId)
+            } finally {
+                releaseSubscriber.complete(Unit)
+                subscriber.cancelAndJoin()
+            }
+        }
+
+    @Test
+    fun `multiple unconsumed mutations from the same device retain that origin device id`() =
+        runBlocking {
+            val hub = InMemorySyncEventHub()
+            val firstHint = CompletableDeferred<SyncHint>()
+            val releaseSubscriber = CompletableDeferred<Unit>()
+            val coalescedHint = CompletableDeferred<SyncHint>()
+            val subscriber =
+                launch {
+                    var seenFirst = false
+                    hub.subscribe(1).collect { hint ->
+                        if (!seenFirst) {
+                            seenFirst = true
+                            firstHint.complete(hint)
+                            releaseSubscriber.await()
+                        } else {
+                            coalescedHint.complete(hint)
+                        }
+                    }
+                }
+
+            try {
+                withTimeout(5.seconds) {
+                    while (hub.activeSubscriberCountForUser(1) != 1) yield()
+                }
+                hub.publish(1, 1L, originDeviceId = "device-A")
+                assertEquals(1L, withTimeout(5.seconds) { firstHint.await() }.eventId)
+
+                hub.publish(1, 2L, originDeviceId = "device-A")
+                hub.publish(1, 3L, originDeviceId = "device-A")
+                releaseSubscriber.complete(Unit)
+
+                val received = withTimeout(5.seconds) { coalescedHint.await() }
+                assertEquals(3L, received.eventId)
+                assertEquals("device-A", received.originDeviceId)
+            } finally {
+                releaseSubscriber.complete(Unit)
+                subscriber.cancelAndJoin()
+            }
+        }
 }

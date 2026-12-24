@@ -56,74 +56,6 @@ class VehicleTrackingServiceI(
         val companyId: Long?,
     )
 
-    private data class PlausibleUpdates(
-        val allUpdates: List<VehicleLocationUpdate>,
-        val liveUpdates: List<VehicleLocationUpdate>,
-    )
-
-    private data class PlausibilityContext(
-        val assignment: VehicleAssignment,
-        val vendorUserId: Long,
-        val requestReceivedAt: Instant,
-        val futureTimestampShift: Duration,
-    )
-
-    private data class PlausibilityState(
-        val previousPoint: VehicleLocationUpdate?,
-        val acceptedPoint: VehicleLocationUpdate? = null,
-    )
-
-    private fun PlausibilityState.consider(
-        context: PlausibilityContext,
-        point: TelemetryPoint,
-        cellIndexer: CellIndexer,
-    ): PlausibilityState {
-        val assignment = context.assignment
-        if (point.recordedAt.isBefore(assignment.startedAt)) {
-            logger.warn {
-                "Dropping telemetry recorded before assignment start for vehicle ${assignment.vehicleId}"
-            }
-            return copy(acceptedPoint = null)
-        }
-
-        val effectiveRecordedAt =
-            if (point.recordedAt.isAfter(context.requestReceivedAt)) {
-                context.requestReceivedAt
-            } else {
-                point.recordedAt
-            }
-        val movementRecordedAt = point.recordedAt.plus(context.futureTimestampShift)
-        if (!GpsPlausibility.isPlausibleMovement(
-                previous = previousPoint,
-                candidateLatitude = point.latitude,
-                candidateLongitude = point.longitude,
-                candidateRecordedAt = movementRecordedAt,
-                candidateReceivedAt = context.requestReceivedAt,
-            )
-        ) {
-            logger.warn { "Dropping an implausible GPS jump for vehicle ${assignment.vehicleId}" }
-            return copy(acceptedPoint = null)
-        }
-
-        val acceptedPoint =
-            VehicleLocationUpdate(
-                vehicleId = assignment.vehicleId,
-                vendorUserId = context.vendorUserId,
-                latitude = point.latitude,
-                longitude = point.longitude,
-                recordedAt = effectiveRecordedAt,
-                receivedAt = context.requestReceivedAt,
-                cellId = cellIndexer.cellFor(point.latitude, point.longitude),
-                assignmentId = assignment.id,
-                sharesLocationWithCustomers = assignment.sharesLocationWithCustomers,
-                idempotencyKey = point.clientEventId ?: UUID.randomUUID(),
-            )
-        return PlausibilityState(
-            previousPoint = acceptedPoint.copy(recordedAt = movementRecordedAt),
-            acceptedPoint = acceptedPoint,
-        )
-    }
-
     override suspend fun prepareTelemetry(
         vendorUserId: Long,
         sessionFamilyId: String,
@@ -157,12 +89,14 @@ class VehicleTrackingServiceI(
             return AppResult.Error(resolveAssignmentLockFailure(vendorUserId, context.assignment.id, sessionFamilyId))
         }
         val requestReceivedAt = outbox.currentDatabaseTime()
+        val lastKnown = resolveLastKnownLocation(context.assignment)
         val plausible =
-            buildPlausibleUpdates(
+            TelemetryPlausibilityFilter(cellIndexer).filter(
                 assignment = context.assignment,
                 vendorUserId = vendorUserId,
                 points = filterExistingClientEventIds(points),
                 requestReceivedAt = requestReceivedAt,
+                lastKnown = lastKnown,
             )
         return reserveSequenceRange(
             assignment = context.assignment,
@@ -222,95 +156,17 @@ class VehicleTrackingServiceI(
         return AppResult.Success(TelemetryContext(assignment, companyId))
     }
 
-    @Suppress("SqlInjection")
-    private fun buildPlausibleUpdates(
-        assignment: VehicleAssignment,
-        vendorUserId: Long,
-        points: List<TelemetryPoint>,
-        requestReceivedAt: Instant,
-    ): PlausibleUpdates {
-        val orderedPoints =
-            deduplicateByClientEventId(points)
-                .sortedWith(compareBy<TelemetryPoint> { it.recordedAt }.thenBy { it.clientSequence ?: Long.MAX_VALUE })
-        val latestRecordedAt = orderedPoints.maxOfOrNull(TelemetryPoint::recordedAt)
-        val futureTimestampShift =
-            latestRecordedAt?.run {
-                if (isAfter(requestReceivedAt)) Duration.between(this, requestReceivedAt) else Duration.ZERO
-            } ?: Duration.ZERO
-
-        val lastKnown = hub.lastKnownLocation(assignment.vehicleId)?.normalizeFutureEventTime()
-        val (historicalPoints, forwardPoints) =
-            if (lastKnown == null) {
-                emptyList<TelemetryPoint>() to orderedPoints
-            } else {
-                orderedPoints.partition { it.recordedAt.plus(futureTimestampShift).isBefore(lastKnown.recordedAt) }
-            }
-
-        val plausibilityContext =
-            PlausibilityContext(
-                assignment = assignment,
-                vendorUserId = vendorUserId,
-                requestReceivedAt = requestReceivedAt,
-                futureTimestampShift = futureTimestampShift,
-            )
-        val historicalUpdates =
-            evaluatePlausibility(
-                context = plausibilityContext,
-                points = historicalPoints,
-                initialPreviousPoint = null,
-            )
-        val boundedHistoricalUpdates =
-            if (lastKnown == null) {
-                historicalUpdates
-            } else {
-                historicalUpdates.dropLastWhile { candidate ->
-                    !GpsPlausibility.isPlausibleMovement(
-                        previous = candidate,
-                        candidateLatitude = lastKnown.latitude,
-                        candidateLongitude = lastKnown.longitude,
-                        candidateRecordedAt = lastKnown.recordedAt,
-                        candidateReceivedAt = lastKnown.receivedAt,
-                    )
-                }
-            }
-        val forwardUpdates =
-            evaluatePlausibility(
-                context = plausibilityContext,
-                points = forwardPoints,
-                initialPreviousPoint = lastKnown,
-            )
-        return PlausibleUpdates(
-            allUpdates = boundedHistoricalUpdates + forwardUpdates,
-            liveUpdates = forwardUpdates,
-        )
-    }
-
-    private fun deduplicateByClientEventId(points: List<TelemetryPoint>): List<TelemetryPoint> {
-        val seenEventIds = HashSet<UUID>()
-        return points.filter { point ->
-            val eventId = point.clientEventId
-            eventId == null || seenEventIds.add(eventId)
+    private suspend fun resolveLastKnownLocation(assignment: VehicleAssignment): VehicleLocationUpdate? {
+        val fromHub =
+            hub
+                .lastKnownLocation(assignment.vehicleId)
+                ?.takeIf { it.assignmentId == null || it.assignmentId == assignment.id }
+        val resolved = fromHub ?: locationRepository?.findLatestForAssignment(assignment.id) ?: return null
+        return if (resolved.recordedAt.isAfter(resolved.receivedAt)) {
+            resolved.copy(recordedAt = resolved.receivedAt)
+        } else {
+            resolved
         }
-    }
-
-    private fun evaluatePlausibility(
-        context: PlausibilityContext,
-        points: List<TelemetryPoint>,
-        initialPreviousPoint: VehicleLocationUpdate?,
-    ): List<VehicleLocationUpdate> {
-        if (points.isEmpty()) return emptyList()
-        return points
-            .asSequence()
-            .runningFold(PlausibilityState(previousPoint = initialPreviousPoint)) { state, point ->
-                state.consider(
-                    context = context,
-                    point = point,
-                    cellIndexer = cellIndexer,
-                )
-            }
-            .drop(1)
-            .mapNotNull(PlausibilityState::acceptedPoint)
-            .toList()
     }
 
     private suspend fun reserveSequenceRange(
@@ -338,9 +194,6 @@ class VehicleTrackingServiceI(
             },
         )
     }
-
-    private fun VehicleLocationUpdate.normalizeFutureEventTime(): VehicleLocationUpdate =
-        if (recordedAt.isAfter(receivedAt)) copy(recordedAt = receivedAt) else this
 
     override suspend fun publishTelemetry(plan: TelemetryDispatchPlan) {
         measureTelemetryStage(metrics::recordTelemetryPostCommit) {
@@ -419,4 +272,193 @@ private suspend fun <T> measureTelemetryStage(
         onSuccess = { it },
         onError = { throw it },
     )
+}
+
+private data class PlausibleUpdates(
+    val allUpdates: List<VehicleLocationUpdate>,
+    val liveUpdates: List<VehicleLocationUpdate>,
+)
+
+private class TelemetryPlausibilityFilter(
+    private val cellIndexer: CellIndexer,
+) {
+    private data class Context(
+        val assignment: VehicleAssignment,
+        val vendorUserId: Long,
+        val requestReceivedAt: Instant,
+        val futureTimestampShift: Duration,
+    )
+
+    private data class State(
+        val previousPoint: VehicleLocationUpdate?,
+        val highestClientSequence: Long? = previousPoint?.clientSequence,
+        val acceptedPoint: VehicleLocationUpdate? = null,
+    )
+
+    fun filter(
+        assignment: VehicleAssignment,
+        vendorUserId: Long,
+        points: List<TelemetryPoint>,
+        requestReceivedAt: Instant,
+        lastKnown: VehicleLocationUpdate?,
+    ): PlausibleUpdates {
+        val orderedPoints =
+            deduplicateByClientEventId(points)
+                .sortedWith(compareBy<TelemetryPoint> { it.recordedAt }.thenBy { it.clientSequence ?: Long.MAX_VALUE })
+        val latestRecordedAt = orderedPoints.maxOfOrNull(TelemetryPoint::recordedAt)
+        val futureTimestampShift =
+            latestRecordedAt?.run {
+                if (isAfter(requestReceivedAt)) Duration.between(this, requestReceivedAt) else Duration.ZERO
+            } ?: Duration.ZERO
+        val (historicalPoints, forwardPoints) =
+            if (lastKnown == null) {
+                emptyList<TelemetryPoint>() to orderedPoints
+            } else {
+                orderedPoints.partition { it.recordedAt.plus(futureTimestampShift).isBefore(lastKnown.recordedAt) }
+            }
+        val context =
+            Context(
+                assignment = assignment,
+                vendorUserId = vendorUserId,
+                requestReceivedAt = requestReceivedAt,
+                futureTimestampShift = futureTimestampShift,
+            )
+        val historicalUpdates = evaluatePlausibility(context, historicalPoints, initialPreviousPoint = null)
+        val boundedHistoricalUpdates =
+            if (lastKnown == null) {
+                historicalUpdates
+            } else {
+                historicalUpdates.dropLastWhile { candidate ->
+                    !GpsPlausibility.isPlausibleMovement(
+                        previous = candidate,
+                        candidateLatitude = lastKnown.latitude,
+                        candidateLongitude = lastKnown.longitude,
+                        candidateRecordedAt = lastKnown.recordedAt,
+                        candidateReceivedAt = lastKnown.receivedAt,
+                    )
+                }
+            }
+        val forwardUpdates = evaluatePlausibility(context, forwardPoints, initialPreviousPoint = lastKnown)
+        val allUpdates =
+            buildList {
+                addAll(boundedHistoricalUpdates)
+                addAll(forwardUpdates)
+            }
+        return PlausibleUpdates(
+            allUpdates = allUpdates,
+            liveUpdates = forwardUpdates,
+        )
+    }
+
+    private fun evaluatePlausibility(
+        context: Context,
+        points: List<TelemetryPoint>,
+        initialPreviousPoint: VehicleLocationUpdate?,
+    ): List<VehicleLocationUpdate> {
+        if (points.isEmpty()) return emptyList()
+        return points
+            .asSequence()
+            .runningFold(State(previousPoint = initialPreviousPoint)) { state, point ->
+                state.consider(context, point)
+            }
+            .drop(1)
+            .mapNotNull(State::acceptedPoint)
+            .toList()
+    }
+
+    private fun State.consider(
+        context: Context,
+        point: TelemetryPoint,
+    ): State {
+        val assignment = context.assignment
+        val movementRecordedAt = point.recordedAt.plus(context.futureTimestampShift)
+        val rejection =
+            rejectionReason(
+                context = context,
+                state = this,
+                point = point,
+                movementRecordedAt = movementRecordedAt,
+            )
+        if (rejection != null) {
+            logger.warn { "$rejection for vehicle ${assignment.vehicleId}" }
+            return copy(acceptedPoint = null)
+        }
+
+        val effectiveRecordedAt =
+            if (point.recordedAt.isAfter(context.requestReceivedAt)) {
+                context.requestReceivedAt
+            } else {
+                point.recordedAt
+            }
+        val acceptedPoint =
+            VehicleLocationUpdate(
+                vehicleId = assignment.vehicleId,
+                vendorUserId = context.vendorUserId,
+                latitude = point.latitude,
+                longitude = point.longitude,
+                recordedAt = effectiveRecordedAt,
+                receivedAt = context.requestReceivedAt,
+                cellId = cellIndexer.cellFor(point.latitude, point.longitude),
+                assignmentId = assignment.id,
+                sharesLocationWithCustomers = assignment.sharesLocationWithCustomers,
+                idempotencyKey = point.clientEventId ?: UUID.randomUUID(),
+                clientSequence = point.clientSequence,
+            )
+        return State(
+            previousPoint = acceptedPoint.copy(recordedAt = movementRecordedAt),
+            highestClientSequence = point.clientSequence ?: highestClientSequence,
+            acceptedPoint = acceptedPoint,
+        )
+    }
+
+    private fun rejectionReason(
+        context: Context,
+        state: State,
+        point: TelemetryPoint,
+        movementRecordedAt: Instant,
+    ): String? =
+        when {
+            point.recordedAt.isBefore(context.assignment.startedAt) -> {
+                "Dropping telemetry recorded before assignment start"
+            }
+
+            !GpsPlausibility.isTimestampWithinWindow(point.recordedAt, context.requestReceivedAt) -> {
+                "Dropping telemetry outside allowed offline-age / future-skew window"
+            }
+
+            hasNonMonotonicClientSequence(state.highestClientSequence, point) -> {
+                "Dropping telemetry with non-monotonic client sequence"
+            }
+
+            !GpsPlausibility.isPlausibleMovement(
+                previous = state.previousPoint,
+                candidateLatitude = point.latitude,
+                candidateLongitude = point.longitude,
+                candidateRecordedAt = movementRecordedAt,
+                candidateReceivedAt = context.requestReceivedAt,
+            ) -> {
+                "Dropping an implausible GPS jump"
+            }
+
+            else -> {
+                null
+            }
+        }
+
+    private fun hasNonMonotonicClientSequence(
+        highestClientSequence: Long?,
+        candidate: TelemetryPoint,
+    ): Boolean {
+        val candidateSeq = candidate.clientSequence ?: return false
+        val previousSeq = highestClientSequence ?: return false
+        return candidateSeq <= previousSeq
+    }
+
+    private fun deduplicateByClientEventId(points: List<TelemetryPoint>): List<TelemetryPoint> {
+        val seenEventIds = HashSet<UUID>()
+        return points.filter { point ->
+            val eventId = point.clientEventId
+            eventId == null || seenEventIds.add(eventId)
+        }
+    }
 }

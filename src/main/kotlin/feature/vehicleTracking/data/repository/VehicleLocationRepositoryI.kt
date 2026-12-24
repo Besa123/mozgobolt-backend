@@ -48,6 +48,7 @@ import java.util.UUID
 private val MIN_PERSISTABLE_TIMESTAMP = Instant.parse("0001-01-01T00:00:00Z")
 private val MAX_PERSISTABLE_TIMESTAMP = Instant.parse("+294275-12-31T23:59:59.999999Z")
 private const val MAX_HISTORY_ROWS_PER_INSERT = 1_000
+private val IDEMPOTENCY_KEY_PRUNING_WINDOW: Duration = Duration.ofHours(24)
 
 private data class AssignmentReference(
     val vehicleId: Long,
@@ -217,10 +218,54 @@ class VehicleLocationRepositoryI : VehicleLocationRepository {
     override suspend fun findExistingIdempotencyKeys(keys: Set<UUID>): Set<UUID> {
         if (keys.isEmpty()) return emptySet()
         val keyStrings = keys.map(UUID::toString)
+        val cutoff = PostgresDatabaseClock.now().minus(IDEMPOTENCY_KEY_PRUNING_WINDOW)
         return VehicleLocationsTable
             .select(VehicleLocationsTable.idempotencyKey)
-            .where { VehicleLocationsTable.idempotencyKey inList keyStrings }
-            .mapTo(HashSet()) { row -> UUID.fromString(row[VehicleLocationsTable.idempotencyKey]) }
+            .where {
+                (VehicleLocationsTable.receivedAt greaterEq cutoff) and
+                    (VehicleLocationsTable.idempotencyKey inList keyStrings)
+            }.mapTo(HashSet()) { row -> UUID.fromString(row[VehicleLocationsTable.idempotencyKey]) }
+    }
+
+    override suspend fun findLatestForAssignment(assignmentId: Long): VehicleLocationUpdate? {
+        val cutoff = PostgresDatabaseClock.now().minus(IDEMPOTENCY_KEY_PRUNING_WINDOW)
+        return VehicleLocationsTable
+            .select(
+                VehicleLocationsTable.vehicleId,
+                VehicleLocationsTable.vendorUserId,
+                VehicleLocationsTable.assignmentId,
+                VehicleLocationsTable.latitude,
+                VehicleLocationsTable.longitude,
+                VehicleLocationsTable.recordedAt,
+                VehicleLocationsTable.receivedAt,
+                VehicleLocationsTable.locationSequence,
+                VehicleLocationsTable.cellId,
+                VehicleLocationsTable.idempotencyKey,
+            ).where {
+                (VehicleLocationsTable.receivedAt greaterEq cutoff) and
+                    (VehicleLocationsTable.assignmentId eq assignmentId)
+            }.orderBy(
+                VehicleLocationsTable.recordedAt to SortOrder.DESC,
+                VehicleLocationsTable.locationSequence to SortOrder.DESC,
+                VehicleLocationsTable.id to SortOrder.DESC,
+            ).limit(1)
+            .singleOrNull()
+            ?.let { row ->
+                val vendorUserId = row[VehicleLocationsTable.vendorUserId] ?: return@let null
+                VehicleLocationUpdate(
+                    vehicleId = row[VehicleLocationsTable.vehicleId],
+                    vendorUserId = vendorUserId,
+                    latitude = row[VehicleLocationsTable.latitude].toDouble(),
+                    longitude = row[VehicleLocationsTable.longitude].toDouble(),
+                    recordedAt = row[VehicleLocationsTable.recordedAt],
+                    cellId = CellId(row[VehicleLocationsTable.cellId]),
+                    sharesLocationWithCustomers = false,
+                    assignmentId = assignmentId,
+                    idempotencyKey = UUID.fromString(row[VehicleLocationsTable.idempotencyKey]),
+                    locationSequence = row[VehicleLocationsTable.locationSequence],
+                    receivedAt = row[VehicleLocationsTable.receivedAt],
+                )
+            }
     }
 
     private fun ResultRow.toLiveLocationUpdate(

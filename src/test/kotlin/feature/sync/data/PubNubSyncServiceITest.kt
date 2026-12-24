@@ -78,22 +78,23 @@ class PubNubSyncServiceITest {
     }
 
     @Test
-    fun `read token is scoped to one user's channel and the current client identity`() {
+    fun `read token is scoped to one user's channel and an opaque HMAC client identity`() {
         runBlocking {
             val client = RecordingPubNubSyncClient()
 
-            val result = service(client).issueReadAccess(userId = 42, clientUserId = "session-family", ttlMinutes = 8)
+            val result = service(client).issueReadAccess(userId = 42, clientUserId = "session-family", ttlMinutes = 5)
 
             val access = assertIs<AppResult.Success<PubNubSyncAccess>>(result).data
             val grantCall = checkNotNull(client.grantCall)
-            assertEquals("session-family", grantCall.authorizedUserId)
-            assertEquals(8, grantCall.ttlMinutes)
+            assertOpaqueClientUserId(grantCall.authorizedUserId)
+            assertTrue(grantCall.authorizedUserId != "session-family")
+            assertEquals(5, grantCall.ttlMinutes)
             assertOpaqueChannel(grantCall.channel)
             assertEquals("subscribe-key", access.subscribeKey)
-            assertEquals("session-family", access.userId)
+            assertEquals(grantCall.authorizedUserId, access.userId)
             assertEquals(grantCall.channel, access.channel)
             assertEquals("access-token", access.token)
-            assertEquals(8, access.ttlMinutes)
+            assertEquals(5, access.ttlMinutes)
         }
     }
 
@@ -104,7 +105,7 @@ class PubNubSyncServiceITest {
                 DisabledPubNubSyncService().issueReadAccess(
                     userId = 42,
                     clientUserId = "session-family",
-                    ttlMinutes = 8,
+                    ttlMinutes = 5,
                 )
 
             assertEquals(AppResult.Error(PubNubSyncError.DISABLED), result)
@@ -113,5 +114,9 @@ class PubNubSyncServiceITest {
 
     private fun assertOpaqueChannel(channel: String) {
         assertTrue(Regex("""^sync-[0-9a-f]{32}$""").matches(channel))
+    }
+
+    private fun assertOpaqueClientUserId(userId: String) {
+        assertTrue(Regex("""^client-[0-9a-f]{32}$""").matches(userId))
     }
 }

@@ -47,6 +47,7 @@ class AppConfigValidationTest {
         auditIpHmacKey: String = newSecret(),
         idempotencyHmacKey: String = newSecret(),
         paginationCursorKey: String = newSecret(),
+        liveVehicleAliasKey: String = newSecret(),
         rateLimitHmacKey: String = "",
         redisUrl: String = "",
         metrics: AppConfig.Metrics = AppConfig.Metrics(),
@@ -102,6 +103,7 @@ class AppConfigValidationTest {
                     rateLimitHmacKey = rateLimitHmacKey,
                     idempotencyHmacKey = idempotencyHmacKey,
                     paginationCursorKey = paginationCursorKey,
+                    liveVehicleAliasKey = liveVehicleAliasKey,
                 ),
             cors = AppConfig.Cors(allowedHosts = corsAllowedHosts),
             email = AppConfig.Email(fromAddress = emailFromAddress),
@@ -702,6 +704,22 @@ class AppConfigValidationTest {
         val shared = newSecret()
         assertFailsWith<IllegalArgumentException> {
             validProdConfig(tokenHmacKey = shared, auditIpHmacKey = shared).validateForEnvironment("production")
+        }
+    }
+
+    @Test
+    fun `production requires strong distinct liveVehicleAliasKey`() {
+        validProdConfig(liveVehicleAliasKey = newSecret()).validateForEnvironment("production")
+
+        assertFailsWith<IllegalArgumentException> {
+            validProdConfig(liveVehicleAliasKey = "").validateForEnvironment("production")
+        }
+        assertFailsWith<IllegalArgumentException> {
+            validProdConfig(liveVehicleAliasKey = newSecretOfBytes(31)).validateForEnvironment("production")
+        }
+        val shared = newSecret()
+        assertFailsWith<IllegalArgumentException> {
+            validProdConfig(tokenHmacKey = shared, liveVehicleAliasKey = shared).validateForEnvironment("production")
         }
     }
 }

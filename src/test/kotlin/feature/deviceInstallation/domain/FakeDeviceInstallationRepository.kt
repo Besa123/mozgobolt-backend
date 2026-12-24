@@ -4,7 +4,9 @@
 
 package com.mozgobolt.feature.deviceInstallation.domain
 
+import com.mozgobolt.core.domain.AppResult
 import com.mozgobolt.feature.deviceInstallation.domain.model.DeviceInstallation
+import com.mozgobolt.feature.deviceInstallation.domain.model.DeviceInstallationError
 import com.mozgobolt.feature.deviceInstallation.domain.model.DevicePlatform
 import java.time.Instant
 
@@ -16,6 +18,7 @@ class FakeDeviceInstallationRepository : DeviceInstallationRepository {
         userId: Long,
         installationId: String,
         platform: DevicePlatform = DevicePlatform.ANDROID,
+        updatedAt: Instant = Instant.now(),
     ): DeviceInstallation {
         val installation =
             DeviceInstallation(
@@ -23,8 +26,8 @@ class FakeDeviceInstallationRepository : DeviceInstallationRepository {
                 userId = userId,
                 installationId = installationId,
                 platform = platform,
-                createdAt = Instant.now(),
-                updatedAt = Instant.now(),
+                createdAt = updatedAt,
+                updatedAt = updatedAt,
                 registrationVersion = 1L,
             )
         installationsById[installation.id] = installation
@@ -36,11 +39,13 @@ class FakeDeviceInstallationRepository : DeviceInstallationRepository {
         installationId: String,
         platform: DevicePlatform,
         now: Instant,
-    ): DeviceInstallation {
+    ): AppResult<DeviceInstallation, DeviceInstallationError> {
         val existing = installationsById.values.find { it.installationId == installationId }
+        if (existing != null && existing.userId != userId) {
+            return AppResult.Error(DeviceInstallationError.INSTALLATION_OWNED_BY_ANOTHER_USER)
+        }
         val saved =
             existing?.copy(
-                userId = userId,
                 platform = platform,
                 updatedAt = now,
                 registrationVersion = existing.registrationVersion + 1L,
@@ -54,7 +59,7 @@ class FakeDeviceInstallationRepository : DeviceInstallationRepository {
                 registrationVersion = 1L,
             )
         installationsById[saved.id] = saved
-        return saved
+        return AppResult.Success(saved)
     }
 
     override suspend fun findAllForUser(userId: Long): List<DeviceInstallation> =

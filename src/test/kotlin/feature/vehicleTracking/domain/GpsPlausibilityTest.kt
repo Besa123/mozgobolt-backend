@@ -194,4 +194,73 @@ class GpsPlausibilityTest {
 
         assertTrue(result)
     }
+
+    @Test
+    fun `backdated previous point cannot enable teleportation between two separate requests`() {
+        val (fromLat, fromLon) = budapest
+        val (toLat, toLon) = debrecen
+        val firstReceivedAt = Instant.parse("2026-11-24T12:00:00Z")
+        // Point A backdated 14 minutes before receipt; Point B arrives 1 second later at Debrecen (~180km away).
+        val previous =
+            previousAt(fromLat, fromLon, firstReceivedAt.minusSeconds(14 * 60))
+                .copy(receivedAt = firstReceivedAt)
+        val secondReceivedAt = firstReceivedAt.plusSeconds(1)
+
+        val result =
+            GpsPlausibility.isPlausibleMovement(
+                previous = previous,
+                candidateLatitude = toLat,
+                candidateLongitude = toLon,
+                candidateRecordedAt = secondReceivedAt,
+                candidateReceivedAt = secondReceivedAt,
+            )
+
+        assertFalse(
+            result,
+            "180 km in 1 second of wall-clock receipt time must be rejected even if Point A was backdated",
+        )
+    }
+
+    @Test
+    fun `points older than 15 minutes or more than 2 minutes in the future are rejected`() {
+        val receivedAt = Instant.parse("2026-11-24T12:00:00Z")
+        val (lat, lon) = budapest
+
+        assertFalse(
+            GpsPlausibility.isPlausibleMovement(
+                previous = null,
+                candidateLatitude = lat,
+                candidateLongitude = lon,
+                candidateRecordedAt = receivedAt.minus(GpsPlausibility.MAX_OFFLINE_RECORDED_AGE).minusSeconds(1),
+                candidateReceivedAt = receivedAt,
+            ),
+        )
+        assertTrue(
+            GpsPlausibility.isPlausibleMovement(
+                previous = null,
+                candidateLatitude = lat,
+                candidateLongitude = lon,
+                candidateRecordedAt = receivedAt.minus(GpsPlausibility.MAX_OFFLINE_RECORDED_AGE),
+                candidateReceivedAt = receivedAt,
+            ),
+        )
+        assertFalse(
+            GpsPlausibility.isPlausibleMovement(
+                previous = null,
+                candidateLatitude = lat,
+                candidateLongitude = lon,
+                candidateRecordedAt = receivedAt.plus(GpsPlausibility.MAX_FUTURE_SKEW).plusSeconds(1),
+                candidateReceivedAt = receivedAt,
+            ),
+        )
+        assertTrue(
+            GpsPlausibility.isPlausibleMovement(
+                previous = null,
+                candidateLatitude = lat,
+                candidateLongitude = lon,
+                candidateRecordedAt = receivedAt.plus(GpsPlausibility.MAX_FUTURE_SKEW),
+                candidateReceivedAt = receivedAt,
+            ),
+        )
+    }
 }

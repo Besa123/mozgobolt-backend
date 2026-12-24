@@ -104,15 +104,23 @@ class RunLedgerTest {
         }
 
     private fun received(
-        vehicleId: Long,
+        vehicleAlias: String,
         position: GeoPoint,
         second: Long,
         atMillis: Long,
         sessionId: Int = 1,
     ) {
-        val fix = VehicleFix(vehicleId, position, Instant.EPOCH.plusSeconds(second))
+        val fix = VehicleFix(vehicleAlias, position, Instant.EPOCH.plusSeconds(second))
         ledger.record(Observation.ViewerEventReceived(sessionId, LiveFeedEvent.Location(fix), markAt(atMillis)))
     }
+
+    private fun received(
+        vehicleId: Long,
+        position: GeoPoint,
+        second: Long,
+        atMillis: Long,
+        sessionId: Int = 1,
+    ) = received("alias-$vehicleId", position, second, atMillis, sessionId)
 
     private fun report() = ledger.report(description)
 
@@ -229,10 +237,14 @@ class RunLedgerTest {
         val moved = center.movedBy(2.0, 0.0)
         accept(vehicleId = 7L, position = nearby, second = 1, sentAtMillis = 1_000)
         accept(vehicleId = 7L, position = moved, second = 2, sentAtMillis = 2_000)
-        val stalePin = VehicleFix(7L, nearby, Instant.EPOCH.plusSeconds(1))
+        val stalePin = VehicleFix("alias-7", nearby, Instant.EPOCH.plusSeconds(1))
 
         ledger.record(
-            Observation.MapChecked(sessionId = 1, phase = CheckPhase.FINAL, map = LiveMapState(mapOf(7L to stalePin))),
+            Observation.MapChecked(
+                sessionId = 1,
+                phase = CheckPhase.FINAL,
+                map = LiveMapState(mapOf("alias-7" to stalePin)),
+            ),
         )
 
         val failures = report().functionalFailures
@@ -243,8 +255,8 @@ class RunLedgerTest {
     fun `the final map tolerates coordinate rounding on a visible pin`() {
         connectViewer()
         val point = accept(vehicleId = 7L, position = nearby, second = 1, sentAtMillis = 1_000)
-        val roundedPin = VehicleFix(7L, nearby.movedBy(0.005, 0.0), point.recordedAt)
-        val map = LiveMapState(mapOf(7L to roundedPin))
+        val roundedPin = VehicleFix("alias-7", nearby.movedBy(0.005, 0.0), point.recordedAt)
+        val map = LiveMapState(mapOf("alias-7" to roundedPin))
 
         ledger.record(Observation.MapChecked(sessionId = 1, phase = CheckPhase.FINAL, map = map))
 
@@ -318,7 +330,7 @@ class RunLedgerTest {
             Observation.MapChecked(
                 sessionId = 1,
                 phase = CheckPhase.FINAL,
-                map = LiveMapState(mapOf(7L to VehicleFix(7L, nearby, Instant.EPOCH.plusSeconds(2)))),
+                map = LiveMapState(mapOf("alias-7" to VehicleFix("alias-7", nearby, Instant.EPOCH.plusSeconds(2)))),
             ),
         )
 
@@ -362,7 +374,7 @@ class RunLedgerTest {
         accept(vehicleId = 1L, position = nearby, second = 1, sentAtMillis = 1_000)
         accept(vehicleId = 2L, position = faraway, second = 1, sentAtMillis = 1_000)
         val phantomMap =
-            LiveMapState(mapOf(2L to VehicleFix(2L, faraway, Instant.EPOCH)))
+            LiveMapState(mapOf("alias-2" to VehicleFix("alias-2", faraway, Instant.EPOCH)))
 
         ledger.record(Observation.MapChecked(1, CheckPhase.FINAL, phantomMap))
 
@@ -376,13 +388,13 @@ class RunLedgerTest {
     @Test
     fun `an unknown vehicle in a map is reported instead of crashing diagnostics`() {
         connectViewer()
-        val unknownVehicle = VehicleFix(99L, nearby, Instant.EPOCH)
+        val unknownVehicle = VehicleFix("alias-99", nearby, Instant.EPOCH)
 
         ledger.record(
             Observation.MapChecked(
                 sessionId = 1,
                 phase = CheckPhase.FINAL,
-                map = LiveMapState(mapOf(unknownVehicle.vehicleId to unknownVehicle)),
+                map = LiveMapState(mapOf(unknownVehicle.vehicleAlias to unknownVehicle)),
             ),
         )
 
@@ -424,7 +436,7 @@ class RunLedgerTest {
     fun `a map that matches the fleet passes both checks`() {
         connectViewer()
         accept(vehicleId = 1L, position = nearby, second = 1, sentAtMillis = 1_000)
-        val map = LiveMapState(mapOf(1L to VehicleFix(1L, nearby, Instant.EPOCH)))
+        val map = LiveMapState(mapOf("alias-1" to VehicleFix("alias-1", nearby, Instant.EPOCH)))
 
         ledger.record(Observation.MapChecked(1, CheckPhase.SETTLED, map))
         ledger.record(Observation.MapChecked(1, CheckPhase.FINAL, map))

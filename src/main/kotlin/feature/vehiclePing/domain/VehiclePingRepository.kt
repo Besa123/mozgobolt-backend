@@ -18,6 +18,12 @@ interface VehiclePingRepository {
         buyerUserId: Long,
     ): Instant?
 
+    /** Counts pings sent to [vehicleId] strictly after [since]. */
+    suspend fun countRecentPingsForVehicle(
+        vehicleId: Long,
+        since: Instant,
+    ): Long = 0L
+
     /** Upserts this buyer/vehicle pair's single cooldown-state row and returns its latest state. */
     suspend fun recordLatest(
         vehicleId: Long,

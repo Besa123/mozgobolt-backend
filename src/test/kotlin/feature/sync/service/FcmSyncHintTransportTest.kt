@@ -29,7 +29,7 @@ class FcmSyncHintTransportTest {
             userId: Long,
             installationId: String,
             platform: DevicePlatform,
-        ): DeviceInstallation = error("not used")
+        ): AppResult<DeviceInstallation, DeviceInstallationError> = error("not used")
 
         override suspend fun unregisterInstallation(
             userId: Long,

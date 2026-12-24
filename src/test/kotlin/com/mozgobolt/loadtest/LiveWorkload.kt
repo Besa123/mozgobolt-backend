@@ -368,6 +368,12 @@ private suspend fun LiveApi.isPublishedOnLiveMap(
     buyer: BuyerAccount,
 ): Boolean =
     withTimeoutOrNull(PUBLICATION_PROBE_TIMEOUT) {
-        liveFeed(buyer, truck.positionAt(Duration.ZERO).roundedToWirePrecision(), PUBLICATION_PROBE_RADIUS_KM)
-            .firstOrNull { it is LiveFeedEvent.Location && it.fix.vehicleId == truck.vendor.vehicleId }
+        val expectedCenter = truck.positionAt(Duration.ZERO).roundedToWirePrecision()
+        liveFeed(buyer, expectedCenter, PUBLICATION_PROBE_RADIUS_KM)
+            .firstOrNull {
+                it is LiveFeedEvent.Location &&
+                    it.fix.position.distanceKmTo(expectedCenter) <= PUBLIC_PIN_MATCH_TOLERANCE_KM
+            }
     } != null
+
+private const val PUBLIC_PIN_MATCH_TOLERANCE_KM = 0.08

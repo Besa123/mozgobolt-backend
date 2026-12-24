@@ -13,6 +13,7 @@ import com.mozgobolt.core.utility.functions.runSuspendCatching
 import com.mozgobolt.feature.deviceInstallation.domain.DeviceInstallationRepository
 import com.mozgobolt.feature.deviceInstallation.domain.DeviceInstallationService
 import com.mozgobolt.feature.deviceInstallation.domain.model.DeviceInstallation
+import com.mozgobolt.feature.deviceInstallation.domain.model.DeviceInstallationConstraints
 import com.mozgobolt.feature.deviceInstallation.domain.model.DeviceInstallationDeliveryException
 import com.mozgobolt.feature.deviceInstallation.domain.model.DeviceInstallationError
 import com.mozgobolt.feature.deviceInstallation.domain.model.DevicePlatform
@@ -35,15 +36,38 @@ class DeviceInstallationServiceI(
         userId: Long,
         installationId: String,
         platform: DevicePlatform,
-    ): DeviceInstallation =
+    ): AppResult<DeviceInstallation, DeviceInstallationError> =
         tx.transactional {
-            deviceInstallationRepository.register(
-                userId = userId,
-                installationId = installationId,
-                platform = platform,
-                now = Instant.now(),
-            )
+            deviceInstallationRepository.lockUserScopeForUpdate(userId)
+            val result =
+                deviceInstallationRepository.register(
+                    userId = userId,
+                    installationId = installationId,
+                    platform = platform,
+                    now = Instant.now(),
+                )
+            if (result is AppResult.Success) {
+                evictOverflowInstallations(userId = userId, keepInstallationId = result.data.id)
+            }
+            result
         }
+
+    private suspend fun evictOverflowInstallations(
+        userId: Long,
+        keepInstallationId: Long,
+    ) {
+        val installations = deviceInstallationRepository.findAllForUser(userId)
+        val overflowCount = installations.size - DeviceInstallationConstraints.MAX_INSTALLATIONS_PER_USER
+        if (overflowCount <= 0) return
+
+        installations
+            .filter { it.id != keepInstallationId }
+            .sortedWith(compareBy<DeviceInstallation> { it.updatedAt }.thenBy { it.id })
+            .take(overflowCount)
+            .forEach { oldest ->
+                deviceInstallationRepository.deleteByIdForUser(userId, oldest.id)
+            }
+    }
 
     override suspend fun unregisterInstallation(
         userId: Long,

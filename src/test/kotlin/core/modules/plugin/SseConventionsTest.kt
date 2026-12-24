@@ -4,14 +4,22 @@
 
 package com.mozgobolt.core.modules.plugin
 
+import com.auth0.jwt.JWT
 import com.mozgobolt.core.di.APP_LIFECYCLE_ATTRIBUTE
 import com.mozgobolt.core.di.ApplicationLifecycleState
+import com.mozgobolt.core.testAccessTokenFor
 import io.ktor.client.request.get
+import io.ktor.client.request.header
 import io.ktor.client.request.post
 import io.ktor.client.statement.bodyAsText
 import io.ktor.http.HttpHeaders
 import io.ktor.http.HttpStatusCode
 import io.ktor.server.application.install
+import io.ktor.server.auth.Authentication
+import io.ktor.server.auth.authenticate
+import io.ktor.server.auth.bearer
+import io.ktor.server.auth.jwt.JWTPrincipal
+import io.ktor.server.plugins.forwardedheaders.XForwardedHeaders
 import io.ktor.server.response.respondText
 import io.ktor.server.routing.get
 import io.ktor.server.routing.route
@@ -19,20 +27,26 @@ import io.ktor.server.routing.routing
 import io.ktor.server.sse.SSE
 import io.ktor.server.testing.testApplication
 import io.ktor.sse.ServerSentEvent
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.runTest
+import kotlinx.coroutines.withTimeout
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicInteger
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
+import kotlin.time.Duration
 import kotlin.time.Duration.Companion.minutes
 import kotlin.time.Duration.Companion.seconds
 
@@ -273,6 +287,209 @@ class SseConventionsTest {
 
             assertTrue(body.contains("data: hello"))
             assertTrue(body.contains("event: reconnect"))
+        }
+
+    @Test
+    fun `SseConnectionLimiter enforces maxPerIp across distinct users while allowing distinct IPs`() {
+        val limiter = SseConnectionLimiter(maxPerUser = 6, maxPerIp = 3, maxTotal = 50)
+
+        assertTrue(limiter.tryAcquire(userId = 1, sourceIpKey = "ip:203.0.113.10"))
+        assertTrue(limiter.tryAcquire(userId = 2, sourceIpKey = "ip:203.0.113.10"))
+        assertTrue(limiter.tryAcquire(userId = 3, sourceIpKey = "ip:203.0.113.10"))
+        assertFalse(limiter.tryAcquire(userId = 4, sourceIpKey = "ip:203.0.113.10"))
+        assertTrue(limiter.tryAcquire(userId = 4, sourceIpKey = "ip:203.0.113.11"))
+
+        limiter.release(userId = 2, sourceIpKey = "ip:203.0.113.10")
+        assertTrue(limiter.tryAcquire(userId = 5, sourceIpKey = "ip:203.0.113.10"))
+    }
+
+    @Test
+    fun `SseConnectionLimiter coordinates cluster-wide per-IP and per-user leases via leaseStore`() =
+        runBlocking {
+            val sharedStore =
+                object : SseConnectionLeaseStore {
+                    private val userLeases = ConcurrentHashMap<Long, MutableSet<String>>()
+                    private val ipLeases = ConcurrentHashMap<String, MutableSet<String>>()
+
+                    override suspend fun tryAcquire(request: SseLeaseRequest): Boolean {
+                        synchronized(this) {
+                            val users = userLeases.getOrPut(request.userId) { mutableSetOf() }
+                            val ips = ipLeases.getOrPut(request.sourceIpKey) { mutableSetOf() }
+                            if (users.size >= request.maxPerUser || ips.size >= request.maxPerIp) return false
+                            users.add(request.leaseId)
+                            ips.add(request.leaseId)
+                            return true
+                        }
+                    }
+
+                    override suspend fun renew(
+                        leaseId: String,
+                        userId: Long,
+                        sourceIpKey: String,
+                        ttl: Duration,
+                    ): Boolean = true
+
+                    override suspend fun release(
+                        leaseId: String,
+                        userId: Long,
+                        sourceIpKey: String,
+                    ) {
+                        synchronized(this) {
+                            userLeases[userId]?.remove(leaseId)
+                            ipLeases[sourceIpKey]?.remove(leaseId)
+                        }
+                    }
+                }
+            val nodeA = SseConnectionLimiter(maxPerUser = 6, maxPerIp = 2, leaseStore = sharedStore)
+            val nodeB = SseConnectionLimiter(maxPerUser = 6, maxPerIp = 2, leaseStore = sharedStore)
+
+            val lease1 = checkNotNull(nodeA.tryAcquireLease(userId = 10, sourceIpKey = "ip:198.51.100.1"))
+            val lease2 = checkNotNull(nodeB.tryAcquireLease(userId = 11, sourceIpKey = "ip:198.51.100.1"))
+            assertNull(nodeA.tryAcquireLease(userId = 12, sourceIpKey = "ip:198.51.100.1"))
+            val distinctIp = checkNotNull(nodeA.tryAcquireLease(userId = 12, sourceIpKey = "ip:198.51.100.2"))
+
+            nodeB.releaseLease(lease2)
+            val reacquired = checkNotNull(nodeA.tryAcquireLease(userId = 13, sourceIpKey = "ip:198.51.100.1"))
+
+            nodeA.releaseLease(lease1)
+            nodeA.releaseLease(distinctIp)
+            nodeA.releaseLease(reacquired)
+        }
+
+    @Test
+    fun `enforceSseConnectionLimit blocks Sybil multi-user connections from one canonical IP`() =
+        testApplication {
+            val streamHeld = CompletableDeferred<Unit>()
+            val releaseStreams = CompletableDeferred<Unit>()
+            val limiter = SseConnectionLimiter(maxPerUser = 6, maxPerIp = 1, maxTotal = 10)
+            application {
+                install(XForwardedHeaders)
+                install(SSE)
+                install(Authentication) {
+                    bearer("auth-jwt") {
+                        authenticate { credential -> JWTPrincipal(JWT.decode(credential.token)) }
+                    }
+                }
+                routing {
+                    authenticate("auth-jwt") {
+                        route("/live") {
+                            enforceSseConnectionLimit(limiter)
+                            sseWithConventions {
+                                streamHeld.complete(Unit)
+                                releaseStreams.await()
+                                send(ServerSentEvent(data = "ok"))
+                            }
+                        }
+                    }
+                }
+            }
+
+            val token101 = testAccessTokenFor(userId = 101)
+            val token102 = testAccessTokenFor(userId = 102)
+
+            withTimeout(10.seconds) {
+                coroutineScope {
+                    val firstStream =
+                        async {
+                            client.get("/live") {
+                                header(HttpHeaders.Authorization, "Bearer $token101")
+                                header(HttpHeaders.XForwardedFor, "203.0.113.55")
+                            }
+                        }
+                    try {
+                        streamHeld.await()
+
+                        val blockedSameIpDifferentUser =
+                            client.get("/live") {
+                                header(HttpHeaders.Authorization, "Bearer $token102")
+                                header(HttpHeaders.XForwardedFor, "203.0.113.55")
+                            }
+                        assertEquals(HttpStatusCode.TooManyRequests, blockedSameIpDifferentUser.status)
+
+                        releaseStreams.complete(Unit)
+                        assertEquals(HttpStatusCode.OK, firstStream.await().status)
+                    } finally {
+                        releaseStreams.complete(Unit)
+                        if (!firstStream.isCompleted) firstStream.cancelAndJoin()
+                    }
+                }
+            }
+
+            val allowedAfterRelease =
+                client.get("/live") {
+                    header(HttpHeaders.Authorization, "Bearer $token102")
+                    header(HttpHeaders.XForwardedFor, "203.0.113.55")
+                }
+            assertEquals(HttpStatusCode.OK, allowedAfterRelease.status)
+        }
+
+    @Test
+    fun `cancelling tryAcquireLease mid-flight releases both local and cluster slots`() =
+        runBlocking {
+            val storeEntered = CompletableDeferred<Unit>()
+            val releaseCount = AtomicInteger(0)
+            val blockingStore =
+                object : SseConnectionLeaseStore {
+                    override suspend fun tryAcquire(request: SseLeaseRequest): Boolean {
+                        storeEntered.complete(Unit)
+                        CompletableDeferred<Unit>().await()
+                        return true
+                    }
+
+                    override suspend fun renew(
+                        leaseId: String,
+                        userId: Long,
+                        sourceIpKey: String,
+                        ttl: Duration,
+                    ): Boolean = false
+
+                    override suspend fun release(
+                        leaseId: String,
+                        userId: Long,
+                        sourceIpKey: String,
+                    ) {
+                        releaseCount.incrementAndGet()
+                    }
+                }
+            val limiter = SseConnectionLimiter(maxPerUser = 1, maxPerIp = 1, leaseStore = blockingStore)
+            val acquireJob =
+                launch {
+                    limiter.tryAcquireLease(userId = 77, sourceIpKey = "ip:198.51.100.77")
+                }
+            storeEntered.await()
+            acquireJob.cancelAndJoin()
+
+            assertEquals(1, releaseCount.get(), "cancelled acquire must release any remote lease attempt")
+            assertTrue(
+                limiter.tryAcquire(userId = 77, sourceIpKey = "ip:198.51.100.77"),
+                "local user/IP slots must not leak when remote acquire is cancelled",
+            )
+        }
+
+    @Test
+    fun `renewLease returns false when store reports lost lease`() =
+        runBlocking {
+            val lostStore =
+                object : SseConnectionLeaseStore {
+                    override suspend fun tryAcquire(request: SseLeaseRequest): Boolean = true
+
+                    override suspend fun renew(
+                        leaseId: String,
+                        userId: Long,
+                        sourceIpKey: String,
+                        ttl: Duration,
+                    ): Boolean = false
+
+                    override suspend fun release(
+                        leaseId: String,
+                        userId: Long,
+                        sourceIpKey: String,
+                    ) = Unit
+                }
+            val limiter = SseConnectionLimiter(maxPerUser = 2, maxPerIp = 2, leaseStore = lostStore)
+            val handle = checkNotNull(limiter.tryAcquireLease(userId = 88, sourceIpKey = "ip:198.51.100.88"))
+            assertFalse(limiter.renewLease(handle))
+            limiter.releaseLease(handle)
         }
 
     @Test

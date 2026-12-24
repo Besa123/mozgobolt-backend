@@ -9,21 +9,25 @@ import com.mozgobolt.core.data.push.InvalidPushTargetException
 import com.mozgobolt.core.data.push.TransientPushDeliveryException
 import com.mozgobolt.core.database.TransactionOutcome
 import com.mozgobolt.core.database.TransactionalRunner
+import com.mozgobolt.core.domain.AppResult
 import com.mozgobolt.core.domain.push.PushNotificationSender
 import com.mozgobolt.core.resilience.PUSH_MAX_CONCURRENT_CALLS
 import com.mozgobolt.feature.deviceInstallation.domain.DeviceInstallationRepository
 import com.mozgobolt.feature.deviceInstallation.domain.FakeDeviceInstallationRepository
 import com.mozgobolt.feature.deviceInstallation.domain.model.DeviceInstallation
+import com.mozgobolt.feature.deviceInstallation.domain.model.DeviceInstallationConstraints
 import com.mozgobolt.feature.deviceInstallation.domain.model.DeviceInstallationDeliveryException
 import com.mozgobolt.feature.deviceInstallation.domain.model.DeviceInstallationError
 import com.mozgobolt.feature.deviceInstallation.domain.model.DevicePlatform
 import com.mozgobolt.feature.user.service.NoopTransactionalRunner
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
+import java.time.Instant
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
+import kotlin.test.assertIs
 import kotlin.test.assertTrue
 import kotlin.test.fail
 
@@ -61,11 +65,13 @@ class DeviceInstallationServiceITest {
             val fx = Fixture()
 
             val registered =
-                fx.service.registerInstallation(
-                    userId = 1,
-                    installationId = "device-a",
-                    platform = DevicePlatform.ANDROID,
-                )
+                assertIs<AppResult.Success<DeviceInstallation>>(
+                    fx.service.registerInstallation(
+                        userId = 1,
+                        installationId = "device-a",
+                        platform = DevicePlatform.ANDROID,
+                    ),
+                ).data
 
             assertEquals(1L, registered.userId)
             assertEquals("device-a", registered.installationId)
@@ -106,7 +112,13 @@ class DeviceInstallationServiceITest {
             fx.service.registerInstallation(userId = 1, installationId = "device-a", platform = DevicePlatform.ANDROID)
 
             val updated =
-                fx.service.registerInstallation(userId = 1, installationId = "device-a", platform = DevicePlatform.IOS)
+                assertIs<AppResult.Success<DeviceInstallation>>(
+                    fx.service.registerInstallation(
+                        userId = 1,
+                        installationId = "device-a",
+                        platform = DevicePlatform.IOS,
+                    ),
+                ).data
 
             assertEquals(DevicePlatform.IOS, updated.platform)
             assertEquals(2L, updated.registrationVersion)
@@ -115,35 +127,64 @@ class DeviceInstallationServiceITest {
     }
 
     @Test
-    fun `registering an installation for a different user transfers ownership`() {
+    fun `registering an installation already owned by another user is rejected with conflict`() {
         runBlocking {
             val fx = Fixture()
             val original =
-                fx.service.registerInstallation(
-                    userId = 1,
-                    installationId = "shared-device",
-                    platform = DevicePlatform.ANDROID,
-                )
+                assertIs<AppResult.Success<DeviceInstallation>>(
+                    fx.service.registerInstallation(
+                        userId = 1,
+                        installationId = "shared-device",
+                        platform = DevicePlatform.ANDROID,
+                    ),
+                ).data
 
-            val transferred =
+            val hijackAttempt =
                 fx.service.registerInstallation(
                     userId = 2,
                     installationId = "shared-device",
                     platform = DevicePlatform.IOS,
                 )
-            val oldOwnerUnregister =
-                fx.service.unregisterInstallation(userId = 1, installationId = "shared-device")
+            val otherUserUnregister =
+                fx.service.unregisterInstallation(userId = 2, installationId = "shared-device")
 
-            assertEquals(original.id, transferred.id)
-            assertEquals(2L, transferred.userId)
-            assertEquals(original.registrationVersion + 1, transferred.registrationVersion)
-            assertTrue(fx.repository.findAllForUser(1).isEmpty())
-            assertEquals(listOf(transferred), fx.repository.findAllForUser(2))
-            oldOwnerUnregister.fold(
-                onSuccess = { fail("the former owner must not be able to unregister the transferred installation") },
+            assertEquals(AppResult.Error(DeviceInstallationError.INSTALLATION_OWNED_BY_ANOTHER_USER), hijackAttempt)
+            assertEquals(listOf(original), fx.repository.findAllForUser(1))
+            assertTrue(fx.repository.findAllForUser(2).isEmpty())
+            otherUserUnregister.fold(
+                onSuccess = { fail("a non-owner must not unregister another user's installation") },
                 onError = { assertEquals(DeviceInstallationError.NOT_FOUND, it) },
             )
-            assertEquals(1, fx.repository.findAllForUser(2).size)
+        }
+    }
+
+    @Test
+    fun `registering more than MAX_INSTALLATIONS_PER_USER evicts the oldest installation`() {
+        runBlocking {
+            val fx = Fixture()
+            val baseTime = Instant.parse("2026-06-01T10:00:00Z")
+            val seeded =
+                (1..DeviceInstallationConstraints.MAX_INSTALLATIONS_PER_USER).map { idx ->
+                    fx.repository.seed(
+                        userId = 1,
+                        installationId = "device-$idx",
+                        updatedAt = baseTime.plusSeconds(idx.toLong()),
+                    )
+                }
+
+            val registered =
+                assertIs<AppResult.Success<DeviceInstallation>>(
+                    fx.service.registerInstallation(
+                        userId = 1,
+                        installationId = "device-newest",
+                        platform = DevicePlatform.IOS,
+                    ),
+                ).data
+
+            val remaining = fx.repository.findAllForUser(1).map { it.installationId }.toSet()
+            assertEquals(DeviceInstallationConstraints.MAX_INSTALLATIONS_PER_USER, remaining.size)
+            assertTrue(seeded.first().installationId !in remaining)
+            assertTrue(registered.installationId in remaining)
         }
     }
 
@@ -201,11 +242,13 @@ class DeviceInstallationServiceITest {
                     .randomUUID()
                     .toString()
             val registered =
-                fx.service.registerInstallation(
-                    userId = 1,
-                    installationId = installationId,
-                    platform = DevicePlatform.ANDROID,
-                )
+                assertIs<AppResult.Success<DeviceInstallation>>(
+                    fx.service.registerInstallation(
+                        userId = 1,
+                        installationId = installationId,
+                        platform = DevicePlatform.ANDROID,
+                    ),
+                ).data
 
             val result = fx.service.unregisterInstallationById(userId = 1, id = registered.id)
 
@@ -237,11 +280,13 @@ class DeviceInstallationServiceITest {
                     .randomUUID()
                     .toString()
             val registered =
-                fx.service.registerInstallation(
-                    userId = 1,
-                    installationId = installationId,
-                    platform = DevicePlatform.ANDROID,
-                )
+                assertIs<AppResult.Success<DeviceInstallation>>(
+                    fx.service.registerInstallation(
+                        userId = 1,
+                        installationId = installationId,
+                        platform = DevicePlatform.ANDROID,
+                    ),
+                ).data
 
             val result = fx.service.unregisterInstallationById(userId = 2, id = registered.id)
 
@@ -285,7 +330,7 @@ class DeviceInstallationServiceITest {
             val installationIds =
                 (0..PUSH_MAX_CONCURRENT_CALLS).map { index ->
                     val installationId = if (index == 0) "offline" else "device-$index"
-                    fx.service.registerInstallation(
+                    fx.repository.seed(
                         userId = 1,
                         installationId = installationId,
                         platform = DevicePlatform.ANDROID,
@@ -368,7 +413,7 @@ class DeviceInstallationServiceITest {
     }
 
     @Test
-    fun `sendPush only delivers to the current owner after an installation is transferred`() {
+    fun `sendPush delivers only to the original owner when another user attempts to hijack the installation`() {
         runBlocking {
             val fx = Fixture()
             fx.service.registerInstallation(
@@ -376,20 +421,25 @@ class DeviceInstallationServiceITest {
                 installationId = "shared-device",
                 platform = DevicePlatform.ANDROID,
             )
-            fx.service.registerInstallation(userId = 2, installationId = "shared-device", platform = DevicePlatform.IOS)
-
-            fx.service.sendPush(userId = 1, data = mapOf("k" to "v"))
-
-            assertTrue(fx.pushSender.sent.isEmpty(), "the former owner must not receive pushes on this device")
+            assertEquals(
+                AppResult.Error(DeviceInstallationError.INSTALLATION_OWNED_BY_ANOTHER_USER),
+                fx.service.registerInstallation(
+                    userId = 2,
+                    installationId = "shared-device",
+                    platform = DevicePlatform.IOS,
+                ),
+            )
 
             fx.service.sendPush(userId = 2, data = mapOf("k" to "v"))
+            assertTrue(fx.pushSender.sent.isEmpty(), "the hijack attempt must not receive pushes")
 
+            fx.service.sendPush(userId = 1, data = mapOf("k" to "v"))
             assertEquals(listOf("shared-device"), fx.pushSender.sent.map { it.installationId })
         }
     }
 
     @Test
-    fun `an invalid response from a stale send cannot remove an installation transferred in flight`() {
+    fun `an invalid response from a stale send cannot remove an installation re-registered in flight`() {
         runBlocking {
             val repository = FakeDeviceInstallationRepository()
             val registrationService =
@@ -401,7 +451,7 @@ class DeviceInstallationServiceITest {
                         data: Map<String, String>,
                     ) {
                         registrationService.registerInstallation(
-                            userId = 2,
+                            userId = 1,
                             installationId = installationId,
                             platform = DevicePlatform.IOS,
                         )
@@ -410,18 +460,19 @@ class DeviceInstallationServiceITest {
                 }
             val pushService = DeviceInstallationServiceI(repository, NoopTransactionalRunner(), sender)
             val original =
-                pushService.registerInstallation(
-                    userId = 1,
-                    installationId = "transferred-during-send",
-                    platform = DevicePlatform.ANDROID,
-                )
+                assertIs<AppResult.Success<DeviceInstallation>>(
+                    pushService.registerInstallation(
+                        userId = 1,
+                        installationId = "reregistered-during-send",
+                        platform = DevicePlatform.ANDROID,
+                    ),
+                ).data
 
             pushService.sendPush(userId = 1, data = mapOf("type" to "test"))
 
-            val current = repository.findAllForUser(2).single()
+            val current = repository.findAllForUser(1).single()
             assertEquals(DevicePlatform.IOS, current.platform)
             assertEquals(original.registrationVersion + 1, current.registrationVersion)
-            assertTrue(repository.findAllForUser(1).isEmpty())
         }
     }
 
@@ -521,7 +572,7 @@ class DeviceInstallationServiceITest {
             val installationCount = PUSH_MAX_CONCURRENT_CALLS * 3
 
             repeat(installationCount) { index ->
-                service.registerInstallation(
+                repository.seed(
                     userId = 1,
                     installationId = "device-$index",
                     platform = DevicePlatform.ANDROID,

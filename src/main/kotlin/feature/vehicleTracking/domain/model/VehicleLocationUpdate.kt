@@ -33,4 +33,6 @@ data class VehicleLocationUpdate(
     val locationSequence: Long = 0,
     /** Server receipt time used for freshness; [recordedAt] remains device event time. */
     val receivedAt: Instant = recordedAt,
+    /** Optional client-assigned sequence number for monotonic ordering within a shift. */
+    val clientSequence: Long? = null,
 )

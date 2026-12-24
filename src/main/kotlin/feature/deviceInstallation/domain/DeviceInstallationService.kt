@@ -17,7 +17,7 @@ interface DeviceInstallationService {
         userId: Long,
         installationId: String,
         platform: DevicePlatform,
-    ): DeviceInstallation
+    ): AppResult<DeviceInstallation, DeviceInstallationError>
 
     /** Removes the specified installation when it belongs to the user. */
     suspend fun unregisterInstallation(

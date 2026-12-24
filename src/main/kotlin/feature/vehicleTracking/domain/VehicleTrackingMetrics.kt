@@ -26,6 +26,8 @@ object NoOpVehicleTrackingMetrics : VehicleTrackingMetrics {
 
     override fun recordProximityNotificationDispatch(elapsedNanos: Long) = Unit
 
+    override fun recordProximityAlertDropped() = Unit
+
     override fun recordHistoryPointsStaged(stagedPoints: Int) = Unit
 
     override fun recordHistoryPointsSkipped(skippedPoints: Int) = Unit

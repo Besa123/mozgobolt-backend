@@ -25,6 +25,8 @@ import javax.crypto.spec.SecretKeySpec
 private val logger = KotlinLogging.logger {}
 
 private const val SYNC_CHANNEL_PREFIX = "sync-"
+private const val SYNC_CLIENT_PREFIX = "client-"
+private const val SYNC_CLIENT_DOMAIN = "mozgobolt:pubnub-client-id:v1:"
 private const val SYNC_CHANNEL_HASH_BYTES = 16
 private const val HMAC_SHA_256 = "HmacSHA256"
 
@@ -62,17 +64,18 @@ class PubNubSyncServiceI(
 
         return runSuspendCatching {
             val channel = syncChannelName(userId, config.secretKey)
+            val opaqueClientUserId = syncClientUserId(clientUserId, config.secretKey)
             val token =
                 resilience.execute {
                     client.grantReadToken(
                         channel = channel,
-                        authorizedUserId = clientUserId,
+                        authorizedUserId = opaqueClientUserId,
                         ttlMinutes = ttlMinutes,
                     )
                 }
             PubNubSyncAccess(
                 subscribeKey = config.subscribeKey,
-                userId = clientUserId,
+                userId = opaqueClientUserId,
                 channel = channel,
                 token = token,
                 ttlMinutes = ttlMinutes,
@@ -89,16 +92,24 @@ class PubNubSyncServiceI(
     }
 }
 
+// Opaque channel names prevent easy user-id enumeration if PubNub Access Manager is misconfigured.
 private fun syncChannelName(
     userId: Long,
     secretKey: String,
+): String = "$SYNC_CHANNEL_PREFIX${hmacHex16(secretKey, userId.toString())}"
+
+private fun syncClientUserId(
+    familyId: String,
+    secretKey: String,
+): String = "$SYNC_CLIENT_PREFIX${hmacHex16(secretKey, "$SYNC_CLIENT_DOMAIN$familyId")}"
+
+private fun hmacHex16(
+    secretKey: String,
+    input: String,
 ): String {
-    // Opaque channel names prevent easy user-id enumeration if PubNub Access Manager is misconfigured.
     val mac = Mac.getInstance(HMAC_SHA_256)
     mac.init(SecretKeySpec(secretKey.toByteArray(StandardCharsets.UTF_8), HMAC_SHA_256))
-    val channelHash =
-        HexFormat
-            .of()
-            .formatHex(mac.doFinal(userId.toString().toByteArray(StandardCharsets.UTF_8)), 0, SYNC_CHANNEL_HASH_BYTES)
-    return "$SYNC_CHANNEL_PREFIX$channelHash"
+    return HexFormat
+        .of()
+        .formatHex(mac.doFinal(input.toByteArray(StandardCharsets.UTF_8)), 0, SYNC_CHANNEL_HASH_BYTES)
 }

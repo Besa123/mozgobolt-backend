@@ -81,6 +81,7 @@ data class AppConfig(
         val rateLimitHmacKey: String = "",
         val idempotencyHmacKey: String = "",
         val paginationCursorKey: String = "",
+        val liveVehicleAliasKey: String = "",
         val trustedProxies: String = "",
     )
 
@@ -248,6 +249,7 @@ private object ProductionConfigValidator {
         requireProductionSecret("AUDIT_IP_HMAC_KEY", security.auditIpHmacKey)
         requireProductionSecret("IDEMPOTENCY_HMAC_KEY", security.idempotencyHmacKey)
         requireProductionSecret("PAGINATION_CURSOR_KEY", security.paginationCursorKey)
+        requireProductionSecret("LIVE_VEHICLE_ALIAS_KEY", security.liveVehicleAliasKey)
         if (hasRedis) {
             requireProductionSecret("RATE_LIMIT_HMAC_KEY", security.rateLimitHmacKey)
         }
@@ -267,6 +269,7 @@ private object ProductionConfigValidator {
                 add("AUDIT_IP_HMAC_KEY" to security.auditIpHmacKey)
                 add("IDEMPOTENCY_HMAC_KEY" to security.idempotencyHmacKey)
                 add("PAGINATION_CURSOR_KEY" to security.paginationCursorKey)
+                add("LIVE_VEHICLE_ALIAS_KEY" to security.liveVehicleAliasKey)
                 if (hasRedis) add("RATE_LIMIT_HMAC_KEY" to security.rateLimitHmacKey)
                 if (metrics.enabled) add("METRICS_AUTH_TOKEN" to metrics.authToken)
             }

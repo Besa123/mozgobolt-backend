@@ -7,8 +7,8 @@ package com.mozgobolt.feature.vehicleTracking.service
 import com.mozgobolt.core.database.TransactionOutcome
 import com.mozgobolt.core.database.TransactionalRunner
 import com.mozgobolt.core.utility.ApplicationBackgroundScope
+import com.mozgobolt.feature.vehicleTracking.domain.ClaimedOutboxBatch
 import com.mozgobolt.feature.vehicleTracking.domain.PendingOutboxTimestamps
-import com.mozgobolt.feature.vehicleTracking.domain.VehicleLocationHistoryOutboxPoint
 import com.mozgobolt.feature.vehicleTracking.domain.VehicleLocationHistoryOutboxRepository
 import com.mozgobolt.feature.vehicleTracking.domain.VehicleLocationPartitionManager
 import com.mozgobolt.feature.vehicleTracking.domain.VehicleLocationRepository
@@ -125,7 +125,7 @@ class VehicleLocationRetentionPurgerTest {
         override suspend fun claimBatch(
             now: Instant,
             limit: Int,
-        ): List<VehicleLocationHistoryOutboxPoint> = error("not exercised by this test")
+        ): ClaimedOutboxBatch = error("not exercised by this test")
 
         override suspend fun deleteProcessed(ids: Collection<Long>): Int = error("not exercised by this test")
 

@@ -4,12 +4,17 @@
 
 package com.mozgobolt.feature.deviceInstallation.data.repository
 
+import com.mozgobolt.core.domain.AppResult
 import com.mozgobolt.core.skipIfNoDocker
 import com.mozgobolt.core.withRealDatabase
+import com.mozgobolt.feature.deviceInstallation.domain.model.DeviceInstallation
 import com.mozgobolt.feature.deviceInstallation.domain.model.DeviceInstallationConstraints
+import com.mozgobolt.feature.deviceInstallation.domain.model.DeviceInstallationError
 import com.mozgobolt.feature.deviceInstallation.domain.model.DevicePlatform
+import com.mozgobolt.feature.deviceInstallation.service.DeviceInstallationServiceI
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import java.sql.SQLException
 import java.time.Instant
@@ -21,6 +26,7 @@ import kotlin.test.assertEquals
 import kotlin.test.assertFails
 import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
+import kotlin.test.assertIs
 import kotlin.test.assertTrue
 
 /**
@@ -69,13 +75,17 @@ class DeviceInstallationRepositoryRealDatabaseTest {
             val updatedAt = createdAt.plusSeconds(60)
 
             val created =
-                tx.transactional {
-                    repository.register(1, "device-a", DevicePlatform.ANDROID, createdAt)
-                }
+                assertIs<AppResult.Success<DeviceInstallation>>(
+                    tx.transactional {
+                        repository.register(1, "device-a", DevicePlatform.ANDROID, createdAt)
+                    },
+                ).data
             val refreshed =
-                tx.transactional {
-                    repository.register(1, "device-a", DevicePlatform.IOS, updatedAt)
-                }
+                assertIs<AppResult.Success<DeviceInstallation>>(
+                    tx.transactional {
+                        repository.register(1, "device-a", DevicePlatform.IOS, updatedAt)
+                    },
+                ).data
 
             assertEquals(created.id, refreshed.id)
             assertEquals(createdAt, refreshed.createdAt)
@@ -94,10 +104,19 @@ class DeviceInstallationRepositoryRealDatabaseTest {
             val now = Instant.parse("2026-01-01T10:00:00Z")
             val expected =
                 tx.transactional {
-                    val first = repository.register(1, "first", DevicePlatform.ANDROID, now)
+                    val first =
+                        assertIs<AppResult.Success<DeviceInstallation>>(
+                            repository.register(1, "first", DevicePlatform.ANDROID, now),
+                        ).data
                     repository.register(2, "another-user", DevicePlatform.IOS, now)
-                    val second = repository.register(1, "second", DevicePlatform.ANDROID, now)
-                    val third = repository.register(1, "third", DevicePlatform.IOS, now)
+                    val second =
+                        assertIs<AppResult.Success<DeviceInstallation>>(
+                            repository.register(1, "second", DevicePlatform.ANDROID, now),
+                        ).data
+                    val third =
+                        assertIs<AppResult.Success<DeviceInstallation>>(
+                            repository.register(1, "third", DevicePlatform.IOS, now),
+                        ).data
                     listOf(first, second, third)
                 }
             val throughId = tx.transactional { repository.findLatestIdForUser(1) }
@@ -111,9 +130,11 @@ class DeviceInstallationRepositoryRealDatabaseTest {
                     )
                 }
             val lateRegistration =
-                tx.transactional {
-                    repository.register(1, "late", DevicePlatform.ANDROID, now.plusSeconds(1))
-                }
+                assertIs<AppResult.Success<DeviceInstallation>>(
+                    tx.transactional {
+                        repository.register(1, "late", DevicePlatform.ANDROID, now.plusSeconds(1))
+                    },
+                ).data
             val secondPage =
                 tx.transactional {
                     repository.findPageForUser(
@@ -132,35 +153,33 @@ class DeviceInstallationRepositoryRealDatabaseTest {
     }
 
     @Test
-    fun `registering the same installation id for another user transfers its ownership`() {
+    fun `registering the same installation id for another user is rejected without transferring ownership`() {
         skipIfNoDocker()
 
         withRealDatabase { _, tx ->
             val repository = newRepository()
             val createdAt = Instant.parse("2026-01-01T10:00:00Z")
-            val transferredAt = createdAt.plusSeconds(60)
+            val attemptAt = createdAt.plusSeconds(60)
 
             val original =
+                assertIs<AppResult.Success<DeviceInstallation>>(
+                    tx.transactional {
+                        repository.register(1, "shared-device", DevicePlatform.ANDROID, createdAt)
+                    },
+                ).data
+            val rejected =
                 tx.transactional {
-                    repository.register(1, "shared-device", DevicePlatform.ANDROID, createdAt)
-                }
-            val transferred =
-                tx.transactional {
-                    repository.register(2, "shared-device", DevicePlatform.IOS, transferredAt)
+                    repository.register(2, "shared-device", DevicePlatform.IOS, attemptAt)
                 }
 
-            assertEquals(original.id, transferred.id)
-            assertEquals(createdAt, transferred.createdAt)
-            assertEquals(transferredAt, transferred.updatedAt)
-            assertEquals(DevicePlatform.IOS, transferred.platform)
-            assertEquals(original.registrationVersion + 1, transferred.registrationVersion)
-            assertTrue(tx.transactional { repository.findAllForUser(1) }.isEmpty())
-            assertEquals(listOf(transferred), tx.transactional { repository.findAllForUser(2) })
+            assertEquals(AppResult.Error(DeviceInstallationError.INSTALLATION_OWNED_BY_ANOTHER_USER), rejected)
+            assertEquals(listOf(original), tx.transactional { repository.findAllForUser(1) })
+            assertTrue(tx.transactional { repository.findAllForUser(2) }.isEmpty())
         }
     }
 
     @Test
-    fun `concurrent registrations of one installation for different users still leave one current owner`() {
+    fun `concurrent registrations of one installation for different users yield one owner and one conflict`() {
         skipIfNoDocker()
 
         withRealDatabase { _, tx ->
@@ -183,14 +202,18 @@ class DeviceInstallationRepositoryRealDatabaseTest {
                     listOf(first.await(), second.await())
                 }
 
-            assertEquals(setOf(1L, 2L), results.map { it.userId }.toSet())
+            assertEquals(1, results.count { it is AppResult.Success })
+            assertEquals(
+                1,
+                results.count { it == AppResult.Error(DeviceInstallationError.INSTALLATION_OWNED_BY_ANOTHER_USER) },
+            )
             val persisted =
                 tx.transactional {
                     repository.findAllForUser(1) + repository.findAllForUser(2)
                 }
             assertEquals(1, persisted.size)
             assertTrue(persisted.single().userId in setOf(1L, 2L))
-            assertEquals(2L, persisted.single().registrationVersion)
+            assertEquals(1L, persisted.single().registrationVersion)
         }
     }
 
@@ -228,8 +251,15 @@ class DeviceInstallationRepositoryRealDatabaseTest {
             val keptInstallationId = UUID.randomUUID().toString()
             val (owned, kept) =
                 tx.transactional {
-                    repository.register(1, ownedInstallationId, DevicePlatform.ANDROID, now) to
-                        repository.register(1, keptInstallationId, DevicePlatform.IOS, now)
+                    val ownedResult =
+                        assertIs<AppResult.Success<DeviceInstallation>>(
+                            repository.register(1, ownedInstallationId, DevicePlatform.ANDROID, now),
+                        ).data
+                    val keptResult =
+                        assertIs<AppResult.Success<DeviceInstallation>>(
+                            repository.register(1, keptInstallationId, DevicePlatform.IOS, now),
+                        ).data
+                    ownedResult to keptResult
                 }
 
             assertFalse(tx.transactional { repository.deleteByIdForUser(userId = 1, id = Long.MAX_VALUE) })
@@ -245,32 +275,30 @@ class DeviceInstallationRepositoryRealDatabaseTest {
     }
 
     @Test
-    fun `stale cleanup cannot delete a transferred registration and current cleanup is conditional`() {
+    fun `stale cleanup cannot delete a re-registered installation and current cleanup is conditional`() {
         skipIfNoDocker()
 
         withRealDatabase { _, tx ->
             val repository = newRepository()
             val now = Instant.parse("2026-01-01T10:00:00Z")
             val original =
-                tx.transactional {
-                    repository.register(1, "shared-id", DevicePlatform.ANDROID, now)
-                }
-            val transferred =
-                tx.transactional {
-                    repository.register(2, "shared-id", DevicePlatform.IOS, now.plusSeconds(1))
-                }
+                assertIs<AppResult.Success<DeviceInstallation>>(
+                    tx.transactional {
+                        repository.register(1, "shared-id", DevicePlatform.ANDROID, now)
+                    },
+                ).data
+            val updated =
+                assertIs<AppResult.Success<DeviceInstallation>>(
+                    tx.transactional {
+                        repository.register(1, "shared-id", DevicePlatform.IOS, now.plusSeconds(1))
+                    },
+                ).data
 
             assertFalse(tx.transactional { repository.deleteIfCurrent(original) })
-            assertFalse(
-                tx.transactional {
-                    repository.deleteIfCurrent(original.copy(userId = 2))
-                },
-                "matching user and token are insufficient if the registration version is stale",
-            )
-            assertEquals(listOf(transferred), tx.transactional { repository.findAllForUser(2) })
-            assertTrue(tx.transactional { repository.deleteIfCurrent(transferred) })
-            assertFalse(tx.transactional { repository.deleteIfCurrent(transferred) })
-            assertTrue(tx.transactional { repository.findAllForUser(2) }.isEmpty())
+            assertEquals(listOf(updated), tx.transactional { repository.findAllForUser(1) })
+            assertTrue(tx.transactional { repository.deleteIfCurrent(updated) })
+            assertFalse(tx.transactional { repository.deleteIfCurrent(updated) })
+            assertTrue(tx.transactional { repository.findAllForUser(1) }.isEmpty())
         }
     }
 
@@ -283,9 +311,11 @@ class DeviceInstallationRepositoryRealDatabaseTest {
             val installationId = "a".repeat(DeviceInstallationConstraints.INSTALLATION_ID_MAX_LENGTH)
 
             val registered =
-                tx.transactional {
-                    repository.register(1, installationId, DevicePlatform.ANDROID, Instant.now())
-                }
+                assertIs<AppResult.Success<DeviceInstallation>>(
+                    tx.transactional {
+                        repository.register(1, installationId, DevicePlatform.ANDROID, Instant.now())
+                    },
+                ).data
 
             assertEquals(installationId, registered.installationId)
             assertEquals(listOf(registered), tx.transactional { repository.findAllForUser(1) })
@@ -317,6 +347,50 @@ class DeviceInstallationRepositoryRealDatabaseTest {
                 "expected PostgreSQL foreign-key violation for a missing user",
             )
             assertTrue(tx.transactional { repository.findAllForUser(1) }.isEmpty())
+        }
+    }
+
+    @Test
+    fun `concurrent registrations serialize per user and never exceed MAX_INSTALLATIONS_PER_USER`() {
+        skipIfNoDocker()
+
+        withRealDatabase { _, tx ->
+            val repository = newRepository()
+            val service =
+                DeviceInstallationServiceI(
+                    deviceInstallationRepository = repository,
+                    tx = tx,
+                    pushNotificationSender =
+                        object : com.mozgobolt.core.domain.push.PushNotificationSender {
+                            override suspend fun send(
+                                installationId: String,
+                                data: Map<String, String>,
+                            ) = Unit
+                        },
+                )
+            val totalAttempts = DeviceInstallationConstraints.MAX_INSTALLATIONS_PER_USER + 5
+            val barrier = CyclicBarrier(totalAttempts)
+
+            val results =
+                coroutineScope {
+                    (1..totalAttempts)
+                        .map { index ->
+                            async(Dispatchers.IO) {
+                                barrier.await(5, TimeUnit.SECONDS)
+                                service.registerInstallation(
+                                    userId = 1L,
+                                    installationId = "concurrent-device-$index-${UUID.randomUUID()}",
+                                    platform = DevicePlatform.ANDROID,
+                                )
+                            }
+                        }.awaitAll()
+                }
+
+            assertEquals(totalAttempts, results.count { it is AppResult.Success })
+            assertEquals(
+                DeviceInstallationConstraints.MAX_INSTALLATIONS_PER_USER,
+                tx.transactional { repository.findAllForUser(1L).size },
+            )
         }
     }
 }

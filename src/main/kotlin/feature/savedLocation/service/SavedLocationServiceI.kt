@@ -11,6 +11,7 @@ import com.mozgobolt.core.domain.pagination.MAX_ALLOWED_PAGE_SIZE
 import com.mozgobolt.core.domain.pagination.PageResult
 import com.mozgobolt.feature.savedLocation.domain.SavedLocationRepository
 import com.mozgobolt.feature.savedLocation.domain.SavedLocationService
+import com.mozgobolt.feature.savedLocation.domain.model.SavedLocationConstraints
 import com.mozgobolt.feature.savedLocation.domain.model.SavedLocationError
 import com.mozgobolt.feature.savedLocation.domain.model.UserSavedLocation
 import com.mozgobolt.feature.sync.domain.SyncService
@@ -28,10 +29,13 @@ class SavedLocationServiceI(
         latitude: Double,
         longitude: Double,
         radiusKm: Double,
-    ): UserSavedLocation {
+    ): AppResult<UserSavedLocation, SavedLocationError> {
         val trimmedLabel = label.trim()
 
         return tx.transactional {
+            if (savedLocationRepository.countForUser(userId) >= SavedLocationConstraints.MAX_SAVED_LOCATIONS_PER_USER) {
+                return@transactional AppResult.Error(SavedLocationError.LIMIT_REACHED)
+            }
             val savedLocation =
                 savedLocationRepository.create(
                     userId = userId,
@@ -47,7 +51,7 @@ class SavedLocationServiceI(
                 operation = SyncOperation.UPSERT,
             )
 
-            savedLocation
+            AppResult.Success(savedLocation)
         }
     }
 

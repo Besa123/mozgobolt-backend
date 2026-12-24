@@ -21,4 +21,8 @@ object DeviceInstallationConstraints {
     /** Longest [DevicePlatform] name is "ANDROID" (7 chars), rounded up with headroom the same
      * way [com.mozgobolt.feature.company.domain.model.CompanyConstraints.ROLE_COLUMN_LENGTH] is. */
     const val PLATFORM_COLUMN_LENGTH = 10
+
+    /** Maximum active device installations retained per user account; registering beyond this
+     * evicts the oldest installation by `updated_at`. */
+    const val MAX_INSTALLATIONS_PER_USER = 10
 }

@@ -4,23 +4,32 @@
 
 package com.mozgobolt.feature.deviceInstallation.domain
 
+import com.mozgobolt.core.domain.AppResult
 import com.mozgobolt.feature.deviceInstallation.domain.model.DeviceInstallation
+import com.mozgobolt.feature.deviceInstallation.domain.model.DeviceInstallationError
 import com.mozgobolt.feature.deviceInstallation.domain.model.DevicePlatform
 import java.time.Instant
 
 /** Persistence operations for user-owned device installations. */
 interface DeviceInstallationRepository {
     /**
+     * Acquires a transaction-scoped `FOR NO KEY UPDATE` lock on [userId] before registration and
+     * overflow eviction so concurrent registrations serialize in `users -> device_installations`
+     * order matching `logoutAllSessions`.
+     */
+    suspend fun lockUserScopeForUpdate(userId: Long) {}
+
+    /**
      * Registers an installation or refreshes its platform and [DeviceInstallation.updatedAt].
-     * The installation ID has one current owner; registering it for another user transfers
-     * ownership rather than allowing pushes to reach multiple accounts on the same app install.
+     * Rejects with [DeviceInstallationError.INSTALLATION_OWNED_BY_ANOTHER_USER] when the same
+     * installation ID already belongs to a different user so cross-account hijacking is blocked.
      */
     suspend fun register(
         userId: Long,
         installationId: String,
         platform: DevicePlatform,
         now: Instant,
-    ): DeviceInstallation
+    ): AppResult<DeviceInstallation, DeviceInstallationError>
 
     /** Lists the device installations currently owned by [userId]. */
     suspend fun findAllForUser(userId: Long): List<DeviceInstallation>

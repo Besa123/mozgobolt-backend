@@ -20,14 +20,18 @@ import com.mozgobolt.feature.proximityNotification.domain.model.ProximityNotific
 import com.mozgobolt.feature.vehicle.data.database.VehiclesTable
 import com.mozgobolt.feature.vehicleAssignment.data.database.VehicleAssignmentsTable
 import org.jetbrains.exposed.v1.core.ResultRow
+import org.jetbrains.exposed.v1.core.VarCharColumnType
 import org.jetbrains.exposed.v1.core.and
 import org.jetbrains.exposed.v1.core.eq
+import org.jetbrains.exposed.v1.core.greater
+import org.jetbrains.exposed.v1.core.greaterEq
 import org.jetbrains.exposed.v1.core.inList
 import org.jetbrains.exposed.v1.core.inSubQuery
 import org.jetbrains.exposed.v1.core.isNull
 import org.jetbrains.exposed.v1.core.less
 import org.jetbrains.exposed.v1.core.lessEq
 import org.jetbrains.exposed.v1.core.or
+import org.jetbrains.exposed.v1.core.statements.StatementType
 import org.jetbrains.exposed.v1.core.vendors.ForUpdateOption
 import org.jetbrains.exposed.v1.jdbc.batchInsert
 import org.jetbrains.exposed.v1.jdbc.deleteWhere
@@ -114,8 +118,13 @@ class ProximityNotificationRepositoryI : ProximityNotificationRepository {
         }
 
         val claimedLocationIds = HashSet<Long>()
-        // Candidate query order is unspecified; use a stable lock order for overlapping batches.
-        val orderedCandidates = candidates.sortedBy(ProximityNotificationCandidate::savedLocationId)
+        val orderedCandidates =
+            filterCandidatesByBuyerVehicleCooldown(
+                vehicleId = batch.vehicleId,
+                candidates = candidates,
+                cooldownCutoff = cooldownCutoff,
+            )
+        if (orderedCandidates.isEmpty()) return ProximityNotificationClaimResult.Processed(emptySet())
         orderedCandidates.chunked(MAX_LOCATION_IDS_PER_CLAIM_UPDATE).forEach { chunk ->
             val inserted =
                 ProximityNotificationsTable.batchInsert(
@@ -258,7 +267,7 @@ class ProximityNotificationRepositoryI : ProximityNotificationRepository {
                 (VehicleAssignmentsTable.id eq batch.assignmentId) and
                     (VehicleAssignmentsTable.vehicleId eq batch.vehicleId) and
                     VehicleAssignmentsTable.endedAt.isNull() and
-                    (VehicleAssignmentsTable.lastLocationSequence eq batch.latestReservedLocationSequence) and
+                    (VehicleAssignmentsTable.lastLocationSequence greaterEq batch.latestReservedLocationSequence) and
                     (VehicleAssignmentsTable.lastProximitySequence eq update.expectedSequence)
             },
         ) {
@@ -275,7 +284,7 @@ class ProximityNotificationRepositoryI : ProximityNotificationRepository {
                 (VehicleAssignmentsTable.id eq batch.assignmentId) and
                     (VehicleAssignmentsTable.vehicleId eq batch.vehicleId) and
                     VehicleAssignmentsTable.endedAt.isNull() and
-                    (VehicleAssignmentsTable.lastLocationSequence eq batch.latestReservedLocationSequence) and
+                    (VehicleAssignmentsTable.lastLocationSequence greaterEq batch.latestReservedLocationSequence) and
                     (VehicleAssignmentsTable.lastProximitySequence lessEq point.locationSequence)
             },
         ) {
@@ -303,6 +312,53 @@ class ProximityNotificationRepositoryI : ProximityNotificationRepository {
         deleteChunkedBatchByLongId(table = ProximityNotificationsTable, batchLimit = limit) {
             ProximityNotificationsTable.lastAttemptedAt less cutoff
         }
+
+    private fun filterCandidatesByBuyerVehicleCooldown(
+        vehicleId: Long,
+        candidates: List<ProximityNotificationCandidate>,
+        cooldownCutoff: Instant,
+    ): List<ProximityNotificationCandidate> {
+        val buyerIds = candidates.map(ProximityNotificationCandidate::buyerUserId).distinct()
+        acquireBuyerVehicleCooldownLocks(buyerIds = buyerIds, vehicleId = vehicleId)
+        val recentLocationsByBuyer = findRecentSavedLocationIdsByBuyer(buyerIds, vehicleId, cooldownCutoff)
+        return candidates
+            .sortedBy(ProximityNotificationCandidate::savedLocationId)
+            .filter { candidate ->
+                recentLocationsByBuyer[candidate.buyerUserId].orEmpty().all { it == candidate.savedLocationId }
+            }.distinctBy(ProximityNotificationCandidate::buyerUserId)
+    }
+
+    @Suppress("CommandInjection") // Exposed Transaction.exec runs parameterized SQL, not an OS shell command.
+    private fun acquireBuyerVehicleCooldownLocks(
+        buyerIds: List<Long>,
+        vehicleId: Long,
+    ) {
+        buyerIds.sorted().forEach { buyerUserId ->
+            TransactionManager.current().exec(
+                stmt = "SELECT pg_advisory_xact_lock(hashtext('proximity_cooldown'), hashtext(?))",
+                args = listOf(VarCharColumnType() to "$buyerUserId:$vehicleId"),
+                explicitStatementType = StatementType.SELECT,
+            ) { resultSet ->
+                resultSet.next()
+            }
+        }
+    }
+
+    private fun findRecentSavedLocationIdsByBuyer(
+        buyerIds: List<Long>,
+        vehicleId: Long,
+        cooldownCutoff: Instant,
+    ): Map<Long, Set<Long>> =
+        ProximityNotificationsTable
+            .select(ProximityNotificationsTable.buyerUserId, ProximityNotificationsTable.savedLocationId)
+            .where {
+                (ProximityNotificationsTable.vehicleId eq vehicleId) and
+                    (ProximityNotificationsTable.buyerUserId inList buyerIds) and
+                    (ProximityNotificationsTable.lastAttemptedAt greater cooldownCutoff)
+            }.groupBy(
+                keySelector = { row -> row[ProximityNotificationsTable.buyerUserId] },
+                valueTransform = { row -> row[ProximityNotificationsTable.savedLocationId] },
+            ).mapValues { (_, ids) -> ids.toSet() }
 
     private fun findRow(
         buyerUserId: Long,

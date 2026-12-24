@@ -31,6 +31,20 @@ object GpsPlausibility {
     /** Maximum tolerated movement in kilometers when timestamp ordering is ambiguous. */
     const val MAX_PLAUSIBLE_JITTER_DISTANCE_KM = 0.5
 
+    /** Maximum accepted age of an offline-recorded point relative to server receipt time. */
+    val MAX_OFFLINE_RECORDED_AGE: Duration = Duration.ofMinutes(15)
+
+    /** Maximum tolerated device-clock skew ahead of server receipt time. */
+    val MAX_FUTURE_SKEW: Duration = Duration.ofMinutes(2)
+
+    /** Reports whether [recordedAt] falls within the allowed offline-age and future-skew window. */
+    fun isTimestampWithinWindow(
+        recordedAt: Instant,
+        receivedAt: Instant,
+    ): Boolean =
+        !recordedAt.isBefore(receivedAt.minus(MAX_OFFLINE_RECORDED_AGE)) &&
+            !recordedAt.isAfter(receivedAt.plus(MAX_FUTURE_SKEW))
+
     /** Reports whether a candidate point is plausible relative to the preceding point. */
     fun isPlausibleMovement(
         previous: VehicleLocationUpdate?,
@@ -39,6 +53,7 @@ object GpsPlausibility {
         candidateRecordedAt: Instant,
         candidateReceivedAt: Instant = candidateRecordedAt,
     ): Boolean {
+        if (!isTimestampWithinWindow(candidateRecordedAt, candidateReceivedAt)) return false
         if (previous == null) return true // nothing to compare a vehicle's first-ever ping against
 
         val distanceKm =
@@ -48,13 +63,12 @@ object GpsPlausibility {
                 lat2 = candidateLatitude,
                 lon2 = candidateLongitude,
             )
-        val eventTimeElapsed = Duration.between(previous.recordedAt, candidateRecordedAt)
         val elapsed =
-            if (eventTimeElapsed > Duration.ZERO && !candidateRecordedAt.isAfter(candidateReceivedAt)) {
-                eventTimeElapsed
-            } else {
-                Duration.between(previous.receivedAt, candidateReceivedAt)
-            }
+            effectiveElapsedDuration(
+                previous = previous,
+                candidateRecordedAt = candidateRecordedAt,
+                candidateReceivedAt = candidateReceivedAt,
+            )
 
         // A non-positive elapsed time means there's no meaningful speed to compute, but a large
         // implied jump is still physically impossible regardless of ordering ambiguity — a vehicle
@@ -64,6 +78,24 @@ object GpsPlausibility {
             distanceKm <= MAX_PLAUSIBLE_JITTER_DISTANCE_KM
         } else {
             distanceKm / (elapsed.toMillis() / MILLIS_PER_HOUR) <= MAX_PLAUSIBLE_SPEED_KMH
+        }
+    }
+
+    private fun effectiveElapsedDuration(
+        previous: VehicleLocationUpdate,
+        candidateRecordedAt: Instant,
+        candidateReceivedAt: Instant,
+    ): Duration {
+        val eventTimeElapsed = Duration.between(previous.recordedAt, candidateRecordedAt)
+        val receivedTimeElapsed = Duration.between(previous.receivedAt, candidateReceivedAt)
+        return if (eventTimeElapsed > Duration.ZERO && !candidateRecordedAt.isAfter(candidateReceivedAt)) {
+            if (receivedTimeElapsed > Duration.ZERO && eventTimeElapsed > receivedTimeElapsed) {
+                receivedTimeElapsed
+            } else {
+                eventTimeElapsed
+            }
+        } else {
+            receivedTimeElapsed
         }
     }
 }

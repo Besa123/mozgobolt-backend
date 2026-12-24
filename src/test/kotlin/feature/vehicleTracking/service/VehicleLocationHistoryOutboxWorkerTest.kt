@@ -7,6 +7,7 @@ package com.mozgobolt.feature.vehicleTracking.service
 import com.mozgobolt.core.database.TransactionOutcome
 import com.mozgobolt.core.database.TransactionalRunner
 import com.mozgobolt.core.utility.ApplicationBackgroundScope
+import com.mozgobolt.feature.vehicleTracking.domain.ClaimedOutboxBatch
 import com.mozgobolt.feature.vehicleTracking.domain.PendingOutboxTimestamps
 import com.mozgobolt.feature.vehicleTracking.domain.VehicleLocationHistoryOutboxPoint
 import com.mozgobolt.feature.vehicleTracking.domain.VehicleLocationHistoryOutboxRepository
@@ -43,6 +44,7 @@ class VehicleLocationHistoryOutboxWorkerTest {
         private val lock = Any()
         private val pending = mutableListOf<PendingPoint>()
         private var nextId = 1L
+        var nextQuarantinedCount = 0
 
         override suspend fun currentDatabaseTime(): Instant = Instant.now()
 
@@ -64,14 +66,17 @@ class VehicleLocationHistoryOutboxWorkerTest {
         override suspend fun claimBatch(
             now: Instant,
             limit: Int,
-        ): List<VehicleLocationHistoryOutboxPoint> =
+        ): ClaimedOutboxBatch =
             synchronized(lock) {
-                pending
-                    .asSequence()
-                    .filter { !it.failed && it.nextAttemptAt <= now }
-                    .take(limit)
-                    .map { VehicleLocationHistoryOutboxPoint(it.id, it.update, it.attemptCount) }
-                    .toList()
+                val quarantined = nextQuarantinedCount.also { nextQuarantinedCount = 0 }
+                val points =
+                    pending
+                        .asSequence()
+                        .filter { !it.failed && it.nextAttemptAt <= now }
+                        .take(limit)
+                        .map { VehicleLocationHistoryOutboxPoint(it.id, it.update, it.attemptCount) }
+                        .toList()
+                ClaimedOutboxBatch(points = points, quarantinedCount = quarantined)
             }
 
         override suspend fun claimByIds(
@@ -323,28 +328,31 @@ class VehicleLocationHistoryOutboxWorkerTest {
                     override suspend fun claimBatch(
                         now: Instant,
                         limit: Int,
-                    ): List<VehicleLocationHistoryOutboxPoint> =
-                        if (hasPending) {
-                            listOf(
-                                VehicleLocationHistoryOutboxPoint(
-                                    id = 1L,
-                                    update =
-                                        VehicleLocationUpdate(
-                                            vehicleId = 1L,
-                                            vendorUserId = 1L,
-                                            latitude = 0.0,
-                                            longitude = 0.0,
-                                            recordedAt = recordedAt,
-                                            receivedAt = createdAt,
-                                            cellId = CellId("test-cell"),
-                                            locationSequence = 1,
+                    ): ClaimedOutboxBatch =
+                        ClaimedOutboxBatch(
+                            points =
+                                if (hasPending) {
+                                    listOf(
+                                        VehicleLocationHistoryOutboxPoint(
+                                            id = 1L,
+                                            update =
+                                                VehicleLocationUpdate(
+                                                    vehicleId = 1L,
+                                                    vendorUserId = 1L,
+                                                    latitude = 0.0,
+                                                    longitude = 0.0,
+                                                    recordedAt = recordedAt,
+                                                    receivedAt = createdAt,
+                                                    cellId = CellId("test-cell"),
+                                                    locationSequence = 1,
+                                                ),
+                                            attemptCount = 0,
                                         ),
-                                    attemptCount = 0,
-                                ),
-                            )
-                        } else {
-                            emptyList()
-                        }
+                                    )
+                                } else {
+                                    emptyList()
+                                },
+                        )
 
                     override suspend fun deleteProcessed(ids: Collection<Long>): Int = ids.size
 
@@ -478,6 +486,99 @@ class VehicleLocationHistoryOutboxWorkerTest {
                 )
             } finally {
                 backgroundScope.cancel()
+            }
+        }
+
+    @Test
+    fun `transient database errors dead-letter outbox points after MAX_HISTORY_OUTBOX_ATTEMPTS`() =
+        runBlocking {
+            val outbox = FakeHistoryOutbox()
+            val repository =
+                object : VehicleLocationRepository {
+                    override suspend fun findLiveStateSnapshot(staleAfter: Duration): VehicleLocationStateSnapshot =
+                        error("not exercised")
+
+                    override suspend fun insertAll(updates: List<VehicleLocationUpdate>) = error("not exercised")
+
+                    override suspend fun insertAllForCurrentReferences(updates: List<VehicleLocationUpdate>): Int =
+                        throw SQLException("transient connection drop", "08006")
+
+                    override suspend fun purgeOlderThan(cutoff: Instant): Int = 0
+                }
+            val backgroundScope = ApplicationBackgroundScope()
+            val worker =
+                VehicleLocationHistoryOutboxWorker(
+                    outbox = outbox,
+                    repository = repository,
+                    tx = ImmediateTransactionalRunner(),
+                    backgroundScope = backgroundScope,
+                    batchSize = 10,
+                )
+            outbox.enqueue(listOf(update(vehicleId = 7)))
+
+            try {
+                repeat(MAX_HISTORY_OUTBOX_ATTEMPTS - 1) { attemptIndex ->
+                    assertEquals(1, worker.processBatchOnce(), "attempt ${attemptIndex + 1} should claim")
+                    assertEquals(
+                        0,
+                        outbox.failedCount(),
+                        "must not dead-letter before attempt $MAX_HISTORY_OUTBOX_ATTEMPTS",
+                    )
+                    outbox.resetRetryScheduleForTest()
+                }
+                assertEquals(1, worker.processBatchOnce())
+                assertEquals(
+                    1,
+                    outbox.failedCount(),
+                    "point must be dead-lettered once it reaches MAX_HISTORY_OUTBOX_ATTEMPTS",
+                )
+                assertEquals(null, worker.processBatchOnce())
+            } finally {
+                backgroundScope.cancel()
+            }
+        }
+
+    @Test
+    fun `quarantined poison-pill rows increment failed metric and return non-null to skip idle sleep`() =
+        runBlocking {
+            val outbox = FakeHistoryOutbox()
+            outbox.nextQuarantinedCount = 2
+            val registry = SimpleMeterRegistry()
+            val repository =
+                object : VehicleLocationRepository {
+                    override suspend fun findLiveStateSnapshot(staleAfter: Duration): VehicleLocationStateSnapshot =
+                        error("not exercised")
+
+                    override suspend fun insertAll(updates: List<VehicleLocationUpdate>) = error("not exercised")
+
+                    override suspend fun insertAllForCurrentReferences(updates: List<VehicleLocationUpdate>): Int = 0
+
+                    override suspend fun purgeOlderThan(cutoff: Instant): Int = 0
+                }
+            val backgroundScope = ApplicationBackgroundScope()
+            val worker =
+                VehicleLocationHistoryOutboxWorker(
+                    outbox = outbox,
+                    repository = repository,
+                    tx = ImmediateTransactionalRunner(),
+                    backgroundScope = backgroundScope,
+                    metrics = MicrometerVehicleTrackingMetrics(registry),
+                )
+
+            try {
+                assertEquals(
+                    0,
+                    worker.processBatchOnce(),
+                    "quarantined batch must return non-null count so polling loop continues without 250ms idle sleep",
+                )
+                assertEquals(
+                    2.0,
+                    registry.get("mozgobolt.vehicle_tracking.telemetry.history.outbox.points.failed").counter().count(),
+                )
+                assertEquals(null, worker.processBatchOnce())
+            } finally {
+                backgroundScope.cancel()
+                registry.close()
             }
         }
 

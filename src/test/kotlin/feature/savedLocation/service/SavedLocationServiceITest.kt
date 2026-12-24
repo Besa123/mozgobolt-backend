@@ -4,10 +4,12 @@
 
 package com.mozgobolt.feature.savedLocation.service
 
+import com.mozgobolt.core.domain.AppResult
 import com.mozgobolt.core.domain.pagination.IdKeysetCursor
 import com.mozgobolt.core.domain.pagination.PageResult
 import com.mozgobolt.core.domain.pagination.pageResultFromOversized
 import com.mozgobolt.feature.savedLocation.domain.SavedLocationRepository
+import com.mozgobolt.feature.savedLocation.domain.model.SavedLocationConstraints
 import com.mozgobolt.feature.savedLocation.domain.model.SavedLocationError
 import com.mozgobolt.feature.savedLocation.domain.model.UserSavedLocation
 import com.mozgobolt.feature.sync.domain.model.SyncEntityType
@@ -52,6 +54,9 @@ class SavedLocationServiceITest {
         override suspend fun findAllForUser(userId: Long): List<UserSavedLocation> =
             locationsById.values.filter { it.userId == userId }
 
+        override suspend fun countForUser(userId: Long): Long =
+            locationsById.values.count { it.userId == userId }.toLong()
+
         override suspend fun findPageForUser(
             userId: Long,
             limit: Int,
@@ -87,7 +92,7 @@ class SavedLocationServiceITest {
         runBlocking {
             val fx = Fixture()
 
-            val created = fx.service.createSavedLocation(10, "Home", 47.4979, 19.0402, 2.5)
+            val created = fx.service.createSavedLocation(10, "Home", 47.4979, 19.0402, 2.5).requireSuccess()
 
             assertEquals("Home", created.label)
             assertEquals(
@@ -106,7 +111,7 @@ class SavedLocationServiceITest {
         runBlocking {
             val fx = Fixture()
 
-            val created = fx.service.createSavedLocation(10, "  Home  ", 47.4979, 19.0402, 2.5)
+            val created = fx.service.createSavedLocation(10, "  Home  ", 47.4979, 19.0402, 2.5).requireSuccess()
 
             assertEquals("Home", created.label)
         }
@@ -116,8 +121,8 @@ class SavedLocationServiceITest {
     fun `saved locations never leak across users`() {
         runBlocking {
             val fx = Fixture()
-            fx.service.createSavedLocation(10, "Home", 47.4979, 19.0402, 2.5)
-            fx.service.createSavedLocation(20, "Work", 47.5, 19.1, 1.0)
+            fx.service.createSavedLocation(10, "Home", 47.4979, 19.0402, 2.5).requireSuccess()
+            fx.service.createSavedLocation(20, "Work", 47.5, 19.1, 1.0).requireSuccess()
 
             assertEquals(
                 listOf("Home"),
@@ -140,7 +145,7 @@ class SavedLocationServiceITest {
     fun `deleting your own saved location succeeds and records a sync event`() {
         runBlocking {
             val fx = Fixture()
-            val created = fx.service.createSavedLocation(10, "Home", 47.4979, 19.0402, 2.5)
+            val created = fx.service.createSavedLocation(10, "Home", 47.4979, 19.0402, 2.5).requireSuccess()
 
             val result = fx.service.deleteSavedLocation(userId = 10, savedLocationId = created.id)
 
@@ -172,7 +177,7 @@ class SavedLocationServiceITest {
     fun `deleting another user's saved location is rejected as not found, not forbidden`() {
         runBlocking {
             val fx = Fixture()
-            val created = fx.service.createSavedLocation(10, "Home", 47.4979, 19.0402, 2.5)
+            val created = fx.service.createSavedLocation(10, "Home", 47.4979, 19.0402, 2.5).requireSuccess()
 
             val result = fx.service.deleteSavedLocation(userId = 20, savedLocationId = created.id)
 
@@ -188,4 +193,25 @@ class SavedLocationServiceITest {
             )
         }
     }
+
+    @Test
+    fun `creating more than the per-user saved-location cap returns LIMIT_REACHED`() {
+        runBlocking {
+            val fx = Fixture()
+            repeat(SavedLocationConstraints.MAX_SAVED_LOCATIONS_PER_USER) { index ->
+                fx.service.createSavedLocation(10, "Spot $index", 47.4979, 19.0402, 2.5).requireSuccess()
+            }
+
+            val overflow = fx.service.createSavedLocation(10, "Overflow", 47.4979, 19.0402, 2.5)
+            overflow.fold(
+                onSuccess = { fail("expected LIMIT_REACHED") },
+                onError = { assertEquals(SavedLocationError.LIMIT_REACHED, it) },
+            )
+            // Another user retains their own independent quota.
+            fx.service.createSavedLocation(20, "Other user spot", 47.4979, 19.0402, 2.5).requireSuccess()
+        }
+    }
+
+    private fun AppResult<UserSavedLocation, SavedLocationError>.requireSuccess(): UserSavedLocation =
+        fold(onSuccess = { it }, onError = { fail("expected success but got $it") })
 }

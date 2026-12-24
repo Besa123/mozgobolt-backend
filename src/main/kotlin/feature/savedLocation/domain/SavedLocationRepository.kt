@@ -25,6 +25,9 @@ interface SavedLocationRepository {
     /** Lists every saved location owned by [userId]. */
     suspend fun findAllForUser(userId: Long): List<UserSavedLocation>
 
+    /** Locks the user quota scope and returns the number of saved locations owned by [userId]. */
+    suspend fun countForUser(userId: Long): Long
+
     /** Lists a keyset-paginated slice of saved locations owned by [userId] ordered by `id` ascending. */
     suspend fun findPageForUser(
         userId: Long,

@@ -13,10 +13,12 @@ import com.mozgobolt.feature.proximityNotification.data.repository.ProximityNoti
 import com.mozgobolt.feature.proximityNotification.domain.ProximityAlertCandidateRepository
 import com.mozgobolt.feature.proximityNotification.domain.ProximityAlertService
 import com.mozgobolt.feature.proximityNotification.domain.ProximityNotificationRepository
+import com.mozgobolt.feature.proximityNotification.service.AsyncProximityAlertDispatcher
 import com.mozgobolt.feature.proximityNotification.service.ProximityAlertServiceI
 import com.mozgobolt.feature.proximityNotification.service.ProximityNotificationRetentionPurger
 import com.mozgobolt.feature.vehicleTracking.domain.VehicleTrackingMetrics
 import io.ktor.server.application.Application
+import io.ktor.server.application.ApplicationStopping
 import io.ktor.server.plugins.di.dependencies
 import io.ktor.server.plugins.di.provide
 import io.ktor.server.plugins.di.resolve
@@ -35,16 +37,30 @@ fun Application.configureProximityNotificationDependencyInjection() {
                     resolve<AppConfig>().retention.proximityNotificationsRetentionDays.days,
             )
         }
-        provide<ProximityAlertService> {
-            ProximityAlertServiceI(
-                candidateRepository = resolve<ProximityAlertCandidateRepository>(),
-                proximityNotificationRepository = resolve<ProximityNotificationRepository>(),
-                deviceInstallationService = resolve<DeviceInstallationService>(),
-                tx = resolve<TransactionalRunner>(),
-                metrics = resolve<VehicleTrackingMetrics>(),
+        provide<AsyncProximityAlertDispatcher> {
+            val metrics = resolve<VehicleTrackingMetrics>()
+            val delegate =
+                ProximityAlertServiceI(
+                    candidateRepository = resolve<ProximityAlertCandidateRepository>(),
+                    proximityNotificationRepository = resolve<ProximityNotificationRepository>(),
+                    deviceInstallationService = resolve<DeviceInstallationService>(),
+                    tx = resolve<TransactionalRunner>(),
+                    metrics = metrics,
+                )
+            AsyncProximityAlertDispatcher(
+                delegate = delegate,
+                backgroundScope = resolve<ApplicationBackgroundScope>(),
+                metrics = metrics,
             )
         }
+        provide<ProximityAlertService> { resolve<AsyncProximityAlertDispatcher>() }
     }
+}
+
+fun Application.configureAsyncProximityAlertDispatcher() {
+    val dispatcher: AsyncProximityAlertDispatcher by dependencies
+    dispatcher.start()
+    monitor.subscribe(ApplicationStopping) { dispatcher.stop() }
 }
 
 fun Application.configureProximityNotificationRetentionPurger() {

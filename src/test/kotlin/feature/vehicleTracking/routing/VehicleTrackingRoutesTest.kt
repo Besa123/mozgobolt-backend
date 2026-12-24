@@ -22,6 +22,7 @@ import com.mozgobolt.core.testAccessTokenFor
 import com.mozgobolt.core.testAccessTokenSessionValidator
 import com.mozgobolt.feature.user.routing.postJson
 import com.mozgobolt.feature.vehicleTracking.NoOpVehicleLocationHub
+import com.mozgobolt.feature.vehicleTracking.domain.LiveVehicleAliasCodec
 import com.mozgobolt.feature.vehicleTracking.domain.VehicleLocationHub
 import com.mozgobolt.feature.vehicleTracking.domain.VehicleTrackingService
 import com.mozgobolt.feature.vehicleTracking.domain.model.CellId
@@ -44,6 +45,7 @@ import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.serialization.json.Json
 import java.time.Instant
+import java.util.UUID
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
@@ -563,13 +565,15 @@ class VehicleTrackingRoutesTest {
     fun `live route emits one snapshot and update batches`() =
         testApplication {
             configureTestEnvironment()
+            val aliasCodec = LiveVehicleAliasCodec(UUID.randomUUID().toString())
+            val recordedAt = Instant.now().minusSeconds(10)
             val update =
                 VehicleLocationUpdate(
                     vehicleId = 12,
                     vendorUserId = 42,
                     latitude = 47.5,
                     longitude = 19.0,
-                    recordedAt = Instant.now().minusSeconds(10),
+                    recordedAt = recordedAt,
                     cellId = CellId("opaque-cell"),
                     assignmentId = 99,
                     sharesLocationWithCustomers = true,
@@ -584,6 +588,7 @@ class VehicleTrackingRoutesTest {
                             testAccessTokenSessionValidator(),
                             FakeIdempotencyStore(),
                             isUserEmailVerified = { true },
+                            liveVehicleAliasCodec = aliasCodec,
                         )
                     }
                 }
@@ -608,11 +613,13 @@ class VehicleTrackingRoutesTest {
 
             assertEquals(HttpStatusCode.OK, response.status)
             val events = response.bodyAsText()
+            val expectedAlias = aliasCodec.encode(vehicleId = 12, assignmentId = 99, asOf = Instant.now())
             assertEquals("event: snapshot", events.lineSequence().first { it.startsWith("event:") })
             assertEquals(1, events.lineSequence().count { it == "event: snapshot" })
             assertEquals(2, events.lineSequence().count { it == "event: updates" })
-            assertTrue(events.contains("\"vehicleId\":12"))
-            assertTrue(events.contains("\"offlineVehicleIds\":[12]"))
+            assertTrue(events.contains("\"vehicleAlias\":\"$expectedAlias\""))
+            assertTrue(events.contains("\"offlineVehicleAliases\":[\"$expectedAlias\"]"))
+            assertFalse(events.contains("vehicleId"))
             assertFalse(events.contains("assignmentId"))
         }
 
@@ -620,6 +627,7 @@ class VehicleTrackingRoutesTest {
     fun `a position that expires before SSE delivery is removed instead of arriving as a live pin`() =
         testApplication {
             configureTestEnvironment()
+            val aliasCodec = LiveVehicleAliasCodec(UUID.randomUUID().toString())
             val expired =
                 VehicleLocationUpdate(
                     vehicleId = 12,
@@ -642,6 +650,7 @@ class VehicleTrackingRoutesTest {
                             testAccessTokenSessionValidator(),
                             FakeIdempotencyStore(),
                             isUserEmailVerified = { true },
+                            liveVehicleAliasCodec = aliasCodec,
                         )
                     }
                 }
@@ -661,9 +670,13 @@ class VehicleTrackingRoutesTest {
                     .take(2)
                     .map { Json.decodeFromString<VehicleLocationBatchResponseDto>(it.removePrefix("data:").trim()) }
                     .toList()
+            val expectedExpiredAlias = aliasCodec.encode(vehicleId = 12, assignmentId = 99, asOf = Instant.now())
             assertEquals(emptyList(), snapshot.positions)
             assertEquals(
-                VehicleLocationBatchResponseDto(positions = emptyList(), offlineVehicleIds = listOf(12L)),
+                VehicleLocationBatchResponseDto(
+                    positions = emptyList(),
+                    offlineVehicleAliases = listOf(expectedExpiredAlias),
+                ),
                 firstUpdate,
             )
         }

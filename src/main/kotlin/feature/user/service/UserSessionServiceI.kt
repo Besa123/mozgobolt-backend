@@ -12,6 +12,7 @@ import com.mozgobolt.core.domain.audit.SecurityAuditEventType
 import com.mozgobolt.core.domain.audit.SecurityAuditLog
 import com.mozgobolt.core.domain.audit.SecurityAuditOutcome
 import com.mozgobolt.core.domain.security.PasswordService
+import com.mozgobolt.feature.deviceInstallation.domain.DeviceInstallationRepository
 import com.mozgobolt.feature.sync.domain.SyncService
 import com.mozgobolt.feature.user.domain.UserRepository
 import com.mozgobolt.feature.user.domain.UserSessionService
@@ -51,6 +52,7 @@ class UserSessionServiceI(
     private val revocationBus: SessionRevocationBus? = null,
     private val idempotencyEraser: (suspend (userId: Long) -> Unit)? = null,
     private val auditLog: SecurityAuditLog? = null,
+    private val deviceInstallationRepository: DeviceInstallationRepository? = null,
 ) : UserSessionService {
     override suspend fun logoutUser(
         userId: Long,
@@ -83,6 +85,7 @@ class UserSessionServiceI(
             tx.transactional {
                 val user = userRepository.findUserByIdForUpdate(userId) ?: return@transactional null
                 userRepository.revokeAllTokensForUser(userId)
+                deviceInstallationRepository?.deleteAllForUser(userId)
                 auditLog?.appendInCurrentTransaction(
                     SecurityAuditEntry(
                         occurredAt = userRepository.currentDatabaseTime(),

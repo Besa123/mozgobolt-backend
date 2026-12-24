@@ -134,6 +134,7 @@ class VehiclePingServiceITest {
         fun seedActive(
             vehicleId: Long,
             vendorUserId: Long,
+            sharesLocationWithCustomers: Boolean = true,
         ) {
             activeByVehicleId[vehicleId] =
                 VehicleAssignment(
@@ -141,6 +142,7 @@ class VehiclePingServiceITest {
                     vehicleId = vehicleId,
                     vendorUserId = vendorUserId,
                     startedAt = Instant.now(),
+                    locationSharingConsentedAt = Instant.EPOCH.takeIf { sharesLocationWithCustomers },
                 )
         }
 
@@ -196,6 +198,14 @@ class VehiclePingServiceITest {
             vehicleId: Long,
             buyerUserId: Long,
         ): Instant? = pingsByBuyerAndVehicle[vehicleId to buyerUserId]?.sentAt
+
+        override suspend fun countRecentPingsForVehicle(
+            vehicleId: Long,
+            since: Instant,
+        ): Long =
+            pingsByBuyerAndVehicle.values
+                .count { it.vehicleId == vehicleId && it.sentAt.isAfter(since) }
+                .toLong()
 
         override suspend fun recordLatest(
             vehicleId: Long,
@@ -694,6 +704,54 @@ class VehiclePingServiceITest {
             assertNotEquals(BUYER_LONGITUDE.toString(), push.data[PUSH_DATA_KEY_LONGITUDE])
             assertEquals(notification.latitude.toString(), push.data[PUSH_DATA_KEY_LATITUDE])
             assertEquals(notification.longitude.toString(), push.data[PUSH_DATA_KEY_LONGITUDE])
+        }
+    }
+
+    @Test
+    fun `pinging a vehicle whose active shift is private returns VEHICLE_NOT_ACTIVE`() {
+        runBlocking {
+            val fx = Fixture()
+            fx.vehicleRepository.seed(10)
+            fx.assignmentService.seedActive(
+                vehicleId = 10,
+                vendorUserId = 500,
+                sharesLocationWithCustomers = false,
+            )
+
+            val result =
+                fx.ping(buyerUserId = 1, vehicleId = 10, latitude = BUYER_LATITUDE, longitude = BUYER_LONGITUDE)
+
+            result.fold(
+                onSuccess = { fail("private shift must not reveal active status") },
+                onError = { assertEquals(PingError.VEHICLE_NOT_ACTIVE, it) },
+            )
+            assertTrue(fx.hub.publishedTo.isEmpty())
+            assertTrue(fx.pushSender.sent.isEmpty())
+        }
+    }
+
+    @Test
+    fun `more than 10 inbound pings per 5 minutes from distinct buyers hits COOLDOWN_ACTIVE`() {
+        runBlocking {
+            val fixedNow = Instant.parse("2026-06-01T12:00:00Z")
+            val fx = Fixture(clock = Clock.fixed(fixedNow, ZoneOffset.UTC))
+            fx.vehicleRepository.seed(10)
+            fx.assignmentService.seedActive(vehicleId = 10, vendorUserId = 500, sharesLocationWithCustomers = true)
+
+            (1L..MAX_INBOUND_PINGS_PER_VEHICLE_WINDOW).forEach { buyerId ->
+                fx
+                    .ping(buyerUserId = buyerId, vehicleId = 10, latitude = BUYER_LATITUDE, longitude = BUYER_LONGITUDE)
+                    .fold(onSuccess = {}, onError = { fail("buyer $buyerId expected success, got $it") })
+            }
+
+            val eleventh =
+                fx.ping(buyerUserId = 999L, vehicleId = 10, latitude = BUYER_LATITUDE, longitude = BUYER_LONGITUDE)
+
+            eleventh.fold(
+                onSuccess = { fail("11th distinct buyer within 5m should hit COOLDOWN_ACTIVE") },
+                onError = { assertEquals(PingError.COOLDOWN_ACTIVE, it) },
+            )
+            assertEquals(MAX_INBOUND_PINGS_PER_VEHICLE_WINDOW.toInt(), fx.hub.publishedTo.size)
         }
     }
 }

@@ -14,6 +14,7 @@ import com.mozgobolt.core.di.configureMessageRelay
 import com.mozgobolt.core.di.configureSecurityAuditLogRetentionPurger
 import com.mozgobolt.core.modules.AppConfig
 import com.mozgobolt.core.modules.configureModules
+import com.mozgobolt.feature.proximityNotification.di.configureAsyncProximityAlertDispatcher
 import com.mozgobolt.feature.proximityNotification.di.configureProximityNotificationRetentionPurger
 import com.mozgobolt.feature.sync.di.configureSyncEventListener
 import com.mozgobolt.feature.sync.di.configureSyncEventRetentionPurger
@@ -55,6 +56,7 @@ fun Application.rootModule() {
     configureSyncEventListener()
     configureSyncEventRetentionPurger()
     configureProximityNotificationRetentionPurger()
+    configureAsyncProximityAlertDispatcher()
     configureVehicleAssignmentStaleSessionReaper()
     configureVehicleLocationHistoryOutboxWorker()
     configureVehicleLocationRetentionPurger()

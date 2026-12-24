@@ -18,9 +18,9 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.runInterruptible
 import java.io.IOException
 
-// Only UNREGISTERED proves the FID is dead. SENDER_ID_MISMATCH can indicate a server/project
-// credential mismatch and must not trigger bulk registration deletion.
-private val INVALID_TARGET_CODES = setOf(MessagingErrorCode.UNREGISTERED)
+// UNREGISTERED and INVALID_ARGUMENT both prove the FID cannot accept pushes and should be
+// pruned immediately. SENDER_ID_MISMATCH can indicate a server/project credential mismatch.
+private val INVALID_TARGET_CODES = setOf(MessagingErrorCode.UNREGISTERED, MessagingErrorCode.INVALID_ARGUMENT)
 private val TRANSIENT_CODES =
     setOf(MessagingErrorCode.UNAVAILABLE, MessagingErrorCode.INTERNAL, MessagingErrorCode.QUOTA_EXCEEDED)
 

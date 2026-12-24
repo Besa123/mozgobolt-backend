@@ -16,6 +16,7 @@ import com.mozgobolt.feature.vehiclePing.domain.VehiclePingRepository
 import com.mozgobolt.feature.vehiclePing.domain.model.VehiclePing
 import org.jetbrains.exposed.v1.core.and
 import org.jetbrains.exposed.v1.core.eq
+import org.jetbrains.exposed.v1.core.greater
 import org.jetbrains.exposed.v1.jdbc.select
 import org.jetbrains.exposed.v1.jdbc.selectAll
 import org.jetbrains.exposed.v1.jdbc.upsert
@@ -36,6 +37,16 @@ class VehiclePingRepositoryI : VehiclePingRepository {
             }.singleOrNull()
             ?.get(sentAt)
     }
+
+    override suspend fun countRecentPingsForVehicle(
+        vehicleId: Long,
+        since: Instant,
+    ): Long =
+        VehiclePingsTable
+            .select(VehiclePingsTable.buyerUserId)
+            .where {
+                (VehiclePingsTable.vehicleId eq vehicleId) and (VehiclePingsTable.sentAt greater since)
+            }.count()
 
     override suspend fun recordLatest(
         vehicleId: Long,

@@ -139,9 +139,9 @@ class FcmPushNotificationSenderTest {
     }
 
     @Test
-    fun `INVALID_ARGUMENT classifies as permanent, not retried`() {
+    fun `INVALID_ARGUMENT classifies as an invalid token so malformed tokens are pruned immediately`() {
         val result = MessagingErrorCode.INVALID_ARGUMENT.toPushDeliveryException("bad request")
-        assertIs<PermanentPushDeliveryException>(result)
+        assertIs<InvalidPushTargetException>(result)
     }
 
     @Test

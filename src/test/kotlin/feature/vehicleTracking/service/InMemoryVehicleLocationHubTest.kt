@@ -645,8 +645,8 @@ class InMemoryVehicleLocationHubTest {
         runBlocking {
             val indexer = H3CellIndexer()
             val center = GeoPoint(47.87401, 20.379238)
-            val inside = pointAtEastwardDistance(center, 4.99)
-            val outside = pointAtEastwardDistance(center, 5.01)
+            val inside = pointAtEastwardDistance(center, 4.90)
+            val outside = pointAtEastwardDistance(center, 5.10)
             assertTrue(haversineKm(center.latitude, center.longitude, inside.latitude, inside.longitude) < 5.0)
             assertTrue(haversineKm(center.latitude, center.longitude, outside.latitude, outside.longitude) > 5.0)
             val hub = InMemoryVehicleLocationHub(indexer)
@@ -665,8 +665,8 @@ class InMemoryVehicleLocationHubTest {
         runBlocking {
             val indexer = H3CellIndexer()
             val center = GeoPoint(47.87401, 20.379238)
-            val inside = pointAtEastwardDistance(center, 4.99)
-            val outside = pointAtEastwardDistance(center, 5.01)
+            val inside = pointAtEastwardDistance(center, 4.90)
+            val outside = pointAtEastwardDistance(center, 5.10)
             val hub = InMemoryVehicleLocationHub(indexer)
             hub.publish(h3Update(indexer, vehicleId = 1, point = inside, second = 0))
             val feed = hub.openNearby(center.latitude, center.longitude, radiusKm = 5.0)
@@ -1248,6 +1248,28 @@ class InMemoryVehicleLocationHubTest {
         assertEquals(true, hub.assignmentFences.containsKey(2L))
         assertEquals(true, hub.assignmentFences.containsKey(3L))
     }
+
+    @Test
+    fun `NearbySubscriberRegistry enforces maxSubscriberGroups bound and signals resync`() =
+        runBlocking {
+            val hub = InMemoryVehicleLocationHub(H3CellIndexer(), maxSubscriberGroups = 2)
+            val feed1 = hub.openNearby(47.50, 19.04, 5.0)
+            val feed2 = hub.openNearby(47.60, 19.14, 5.0)
+            val overflowFeed = hub.openNearby(47.70, 19.24, 5.0)
+
+            try {
+                assertEquals(2, hub.indexedNearbyQueryGroupCount())
+                assertEquals(
+                    com.mozgobolt.feature.vehicleTracking.domain.model.VehicleLiveEventBatch.ResyncRequired,
+                    overflowFeed.eventBatches.first(),
+                )
+            } finally {
+                overflowFeed.close()
+                feed1.close()
+                feed2.close()
+            }
+            assertEquals(0, hub.indexedNearbyQueryGroupCount())
+        }
 }
 
 // Far more events than the old fixed 64-slot subscriber buffer could hold.

@@ -8,8 +8,8 @@ import com.mozgobolt.feature.vehicleTracking.domain.model.GeoBounds
 
 // The endpoint intentionally supports only nearby lookups; it has no nationwide feed.
 internal const val DEFAULT_RADIUS_KM = 5.0
-internal const val MAX_RADIUS_KM = 25.0
-private val HTTP_RADIUS_TIERS_KM = doubleArrayOf(5.0, 10.0, 15.0, 25.0)
+internal const val MAX_RADIUS_KM = 15.0
+private val HTTP_RADIUS_TIERS_KM = doubleArrayOf(5.0, 10.0, 15.0)
 
 private fun quantizeRadiusKm(radiusKm: Double): Double =
     HTTP_RADIUS_TIERS_KM.firstOrNull { radiusKm <= it } ?: HTTP_RADIUS_TIERS_KM.last()

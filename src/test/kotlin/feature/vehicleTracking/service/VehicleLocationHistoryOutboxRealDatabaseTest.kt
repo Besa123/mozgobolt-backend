@@ -8,8 +8,9 @@ import com.mozgobolt.core.skipIfNoDocker
 import com.mozgobolt.core.utility.ApplicationBackgroundScope
 import com.mozgobolt.feature.vehicleTracking.data.database.VehicleLocationHistoryOutboxTable
 import com.mozgobolt.feature.vehicleTracking.data.database.VehicleLocationsTable
+import com.mozgobolt.feature.vehicleTracking.data.repository.INVALID_IDEMPOTENCY_KEY_FAILURE
 import com.mozgobolt.feature.vehicleTracking.data.repository.PostgresVehicleLocationPartitionManager
-import com.mozgobolt.feature.vehicleTracking.domain.VehicleLocationHistoryOutboxPoint
+import com.mozgobolt.feature.vehicleTracking.domain.ClaimedOutboxBatch
 import com.mozgobolt.feature.vehicleTracking.domain.VehicleLocationHistoryOutboxRepository
 import com.mozgobolt.feature.vehicleTracking.domain.VehicleLocationRepository
 import com.mozgobolt.feature.vehicleTracking.domain.model.CellId
@@ -44,13 +45,15 @@ class VehicleLocationHistoryOutboxRealDatabaseTest {
         override suspend fun claimBatch(
             now: Instant,
             limit: Int,
-        ): List<VehicleLocationHistoryOutboxPoint> {
-            val points = delegate.claimBatch(now, limit)
-            if (points.isNotEmpty()) {
-                claimed.complete(Unit)
-                continueProcessing.await()
+        ): ClaimedOutboxBatch {
+            val claimed = delegate.claimBatch(now, limit)
+            if (claimed.points.isNotEmpty()) {
+                claimed.points.also {
+                    this.claimed.complete(Unit)
+                    continueProcessing.await()
+                }
             }
-            return points
+            return claimed
         }
     }
 
@@ -197,7 +200,9 @@ class VehicleLocationHistoryOutboxRealDatabaseTest {
             assertTrue(retainedFailure != null)
             assertTrue(retainedFailure[VehicleLocationHistoryOutboxTable.failedAt] != null)
             assertFalse(
-                harness.tx.transactional { outbox.claimBatch(outbox.currentDatabaseTime(), limit = 3).isNotEmpty() },
+                harness.tx.transactional {
+                    outbox.claimBatch(outbox.currentDatabaseTime(), limit = 3).points.isNotEmpty()
+                },
                 "permanently failed points stay inspectable but are not claimed again",
             )
         }
@@ -330,9 +335,59 @@ class VehicleLocationHistoryOutboxRealDatabaseTest {
             assertEquals(poisonedSequences, failedSequences)
 
             assertFalse(
-                harness.tx.transactional { outbox.claimBatch(outbox.currentDatabaseTime(), limit = 50).isNotEmpty() },
+                harness.tx.transactional {
+                    outbox.claimBatch(outbox.currentDatabaseTime(), limit = 50).points.isNotEmpty()
+                },
                 "all healthy rows must be deleted and poisoned rows dead-lettered",
             )
+        }
+    }
+
+    @Test
+    fun `malformed idempotency key rows are quarantined without blocking healthy batch siblings`() {
+        skipIfNoDocker()
+
+        withRealVehicleTrackingDatabase { harness ->
+            val vehicleId = harness.seedVehicle()
+            val startedAt = Instant.now().minusSeconds(10)
+            val assignmentId = harness.seedActiveAssignment(vehicleId, startedAt)
+            val outbox = harness.historyOutboxRepository
+            val batch = updates(vehicleId, assignmentId, startedAt, pointCount = 2)
+            harness.tx.transactional {
+                outbox.enqueue(batch)
+                VehicleLocationHistoryOutboxTable.update(
+                    where = {
+                        (VehicleLocationHistoryOutboxTable.assignmentId eq assignmentId) and
+                            (VehicleLocationHistoryOutboxTable.locationSequence eq 1L)
+                    },
+                ) {
+                    it[VehicleLocationHistoryOutboxTable.idempotencyKey] = "not-a-valid-uuid"
+                }
+            }
+            val worker =
+                VehicleLocationHistoryOutboxWorker(
+                    outbox = outbox,
+                    repository = harness.locationRepository,
+                    tx = harness.tx,
+                    backgroundScope = ApplicationBackgroundScope(),
+                    batchSize = 10,
+                )
+
+            assertEquals(1, worker.processBatchOnce())
+            assertEquals(1L, harness.countLocations())
+            val failedRows =
+                harness.tx.transactional {
+                    VehicleLocationHistoryOutboxTable
+                        .selectAll()
+                        .where {
+                            (VehicleLocationHistoryOutboxTable.assignmentId eq assignmentId) and
+                                VehicleLocationHistoryOutboxTable.failedAt.isNotNull()
+                        }.map { row ->
+                            row[VehicleLocationHistoryOutboxTable.locationSequence] to
+                                row[VehicleLocationHistoryOutboxTable.lastFailureType]
+                        }
+                }
+            assertEquals(listOf(1L to INVALID_IDEMPOTENCY_KEY_FAILURE), failedRows)
         }
     }
 

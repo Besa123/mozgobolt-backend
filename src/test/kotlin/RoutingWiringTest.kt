@@ -61,6 +61,7 @@ import com.mozgobolt.feature.vehiclePing.domain.VehiclePingService
 import com.mozgobolt.feature.vehiclePing.domain.model.PingError
 import com.mozgobolt.feature.vehiclePing.domain.model.VehiclePingOutcome
 import com.mozgobolt.feature.vehiclePing.service.InMemoryVehiclePingHub
+import com.mozgobolt.feature.vehicleTracking.domain.LiveVehicleAliasCodec
 import com.mozgobolt.feature.vehicleTracking.domain.VehicleLocationHub
 import com.mozgobolt.feature.vehicleTracking.domain.VehicleTrackingService
 import com.mozgobolt.feature.vehicleTracking.domain.model.TelemetryDispatchPlan
@@ -288,6 +289,7 @@ internal fun ApplicationTestBuilder.configureWiredTestApplication(
             provide<VehicleService> { FakeVehicleService() }
             provide<VehicleAssignmentService> { FakeVehicleAssignmentService() }
             provide<VehicleLocationHub> { InMemoryVehicleLocationHub(H3CellIndexer()) }
+            provide<LiveVehicleAliasCodec> { LiveVehicleAliasCodec.ephemeralFallback() }
             provide<VehicleTrackingService> { FakeVehicleTrackingService() }
             provide<VehiclePingService> { FakeVehiclePingService() }
             provide<VehiclePingHub> { InMemoryVehiclePingHub() }
@@ -477,15 +479,17 @@ private class FakeSavedLocationService : SavedLocationService {
         latitude: Double,
         longitude: Double,
         radiusKm: Double,
-    ): UserSavedLocation =
-        UserSavedLocation(
-            id = 1L,
-            userId = userId,
-            label = label,
-            latitude = latitude,
-            longitude = longitude,
-            radiusKm = radiusKm,
-            createdAt = Instant.now(),
+    ): AppResult<UserSavedLocation, SavedLocationError> =
+        AppResult.Success(
+            UserSavedLocation(
+                id = 1L,
+                userId = userId,
+                label = label,
+                latitude = latitude,
+                longitude = longitude,
+                radiusKm = radiusKm,
+                createdAt = Instant.now(),
+            ),
         )
 
     override suspend fun listSavedLocations(
@@ -610,7 +614,8 @@ private class FakeDeviceInstallationService : DeviceInstallationService {
         userId: Long,
         installationId: String,
         platform: DevicePlatform,
-    ): DeviceInstallation = DeviceInstallation(1L, userId, installationId, platform, Instant.now(), Instant.now())
+    ): AppResult<DeviceInstallation, DeviceInstallationError> =
+        AppResult.Success(DeviceInstallation(1L, userId, installationId, platform, Instant.now(), Instant.now()))
 
     override suspend fun unregisterInstallation(
         userId: Long,

@@ -35,6 +35,7 @@ class DeviceInstallationRoutesTest {
     private class FakeDeviceInstallationService : DeviceInstallationService {
         var registerCallCount = 0
             private set
+        var registerResult: AppResult<DeviceInstallation, DeviceInstallationError>? = null
         var unregisterCallCount = 0
             private set
         var lastUnregisterCall: Pair<Long, String>? = null
@@ -50,9 +51,12 @@ class DeviceInstallationRoutesTest {
             userId: Long,
             installationId: String,
             platform: DevicePlatform,
-        ): DeviceInstallation {
+        ): AppResult<DeviceInstallation, DeviceInstallationError> {
             registerCallCount++
-            return DeviceInstallation(1, userId, installationId, platform, Instant.now(), Instant.now())
+            return registerResult
+                ?: AppResult.Success(
+                    DeviceInstallation(1, userId, installationId, platform, Instant.now(), Instant.now()),
+                )
         }
 
         override suspend fun unregisterInstallation(
@@ -100,6 +104,32 @@ class DeviceInstallationRoutesTest {
             assertEquals(
                 DeviceInstallationResponseDto(id = 1, platform = "ANDROID"),
                 Json.decodeFromString<DeviceInstallationResponseDto>(response.bodyAsText()),
+            )
+        }
+
+    @Test
+    fun `registering an installation owned by another user returns 409 Conflict`() =
+        testApplication {
+            configureTestEnvironment()
+            val service =
+                FakeDeviceInstallationService().apply {
+                    registerResult = AppResult.Error(DeviceInstallationError.INSTALLATION_OWNED_BY_ANOTHER_USER)
+                }
+            application {
+                installTestModules()
+                routing { apiV1 { deviceInstallationRoutes(service, isUserEmailVerified = { true }) } }
+            }
+            val token = testAccessTokenFor(userId = 2)
+
+            val response =
+                postJson("/api/v1/device-installations", """{"installationId":"fcm-fid","platform":"ANDROID"}""") {
+                    bearerAuth(token)
+                }
+
+            assertEquals(HttpStatusCode.Conflict, response.status)
+            assertEquals(
+                "INSTALLATION_OWNED_BY_ANOTHER_USER",
+                Json.decodeFromString<ProblemDetails>(response.bodyAsText()).code,
             )
         }
 

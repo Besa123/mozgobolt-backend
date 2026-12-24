@@ -13,8 +13,11 @@ import com.mozgobolt.feature.vehicleTracking.domain.model.VehicleLiveChange
 import com.mozgobolt.feature.vehicleTracking.domain.model.VehicleLiveEvent
 import com.mozgobolt.feature.vehicleTracking.domain.model.VehicleLiveEventBatch
 import com.mozgobolt.feature.vehicleTracking.domain.model.VehicleLocationUpdate
+import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.onCompletion
+
+internal const val MAX_SUBSCRIBER_GROUPS = 4_096
 
 /**
  * Owns nearby query groups and their independent subscriptions. The hub's lock must be held for
@@ -23,6 +26,7 @@ import kotlinx.coroutines.flow.onCompletion
 internal class NearbySubscriberRegistry(
     private val stateLock: Any,
     private val metrics: VehicleTrackingMetrics,
+    private val maxSubscriberGroups: Int = MAX_SUBSCRIBER_GROUPS,
 ) {
     private data class NearbyQuery(
         val latitude: Double,
@@ -90,8 +94,17 @@ internal class NearbySubscriberRegistry(
         cells: Set<CellId>,
     ): NearbyLocationFeed {
         val query = NearbyQuery(latitude, longitude, radiusKm)
+        val existingGroup = groupsByQuery[query]
+        if (existingGroup == null && groupsByQuery.size >= maxSubscriberGroups) {
+            return NearbyLocationFeed(
+                snapshot = emptyList(),
+                eventBatches = flowOf(VehicleLiveEventBatch.ResyncRequired),
+                currentSnapshot = { emptyList() },
+                authorizeHandoff = { _, _ -> false },
+            )
+        }
         val group =
-            groupsByQuery[query]
+            existingGroup
                 ?: createGroup(query = query, cells = cells, snapshot = snapshotProvider())
         val snapshot = group.snapshot()
         val subscriber = Subscriber(group)

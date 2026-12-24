@@ -28,12 +28,16 @@ import io.ktor.server.sse.SSEServerContent
 import io.ktor.server.sse.ServerSSESession
 import io.ktor.sse.ServerSentEvent
 import io.ktor.utils.io.ByteWriteChannel
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
+import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.random.Random
@@ -43,44 +47,235 @@ import kotlin.time.Duration.Companion.seconds
 import io.ktor.server.response.respond as respondServerContent
 
 const val MAX_CONCURRENT_SSE_PER_USER = 6
+const val MAX_CONCURRENT_SSE_PER_IP = 24
 const val MAX_CONCURRENT_SSE_TOTAL = 10_000
+private const val DEFAULT_SOURCE_IP_KEY = "unknown"
+internal val DEFAULT_SSE_LEASE_TTL = 90.seconds
+internal val DEFAULT_SSE_LEASE_RENEWAL_INTERVAL = 30.seconds
+
+/** Request parameters for acquiring a cluster-wide SSE connection lease. */
+data class SseLeaseRequest(
+    val leaseId: String,
+    val userId: Long,
+    val sourceIpKey: String,
+    val maxPerUser: Int,
+    val maxPerIp: Int,
+    val ttl: Duration,
+)
+
+/** Cluster-wide atomic lease store for concurrent SSE streams across application replicas. */
+interface SseConnectionLeaseStore {
+    /** Attempts to acquire a bounded TTL lease for [request]. */
+    suspend fun tryAcquire(request: SseLeaseRequest): Boolean
+
+    /** Refreshes the TTL on an active [leaseId]; returns `false` if the lease no longer exists. */
+    suspend fun renew(
+        leaseId: String,
+        userId: Long,
+        sourceIpKey: String,
+        ttl: Duration,
+    ): Boolean
+
+    /** Releases an acquired [leaseId] when the SSE stream closes. */
+    suspend fun release(
+        leaseId: String,
+        userId: Long,
+        sourceIpKey: String,
+    )
+}
+
+/** Opaque handle representing one acquired local + optional cluster-wide SSE connection slot. */
+data class SseConnectionLeaseHandle(
+    val leaseId: String,
+    val userId: Long,
+    val sourceIpKey: String,
+)
 
 /**
- * Tracks active SSE streams per user and globally so a single client cannot exhaust heap/locks
- * by opening thousands of concurrent SSE connections.
+ * Tracks active SSE streams per user, per canonical source IP, and per node so neither a single
+ * account nor a multi-account single-IP Sybil swarm can exhaust heap/locks or worker capacity.
  */
 class SseConnectionLimiter(
     private val maxPerUser: Int = MAX_CONCURRENT_SSE_PER_USER,
+    private val maxPerIp: Int = MAX_CONCURRENT_SSE_PER_IP,
     private val maxTotal: Int = MAX_CONCURRENT_SSE_TOTAL,
+    private val leaseStore: SseConnectionLeaseStore? = null,
+    private val leaseTtl: Duration = DEFAULT_SSE_LEASE_TTL,
+    internal val leaseRenewalInterval: Duration = DEFAULT_SSE_LEASE_RENEWAL_INTERVAL,
 ) {
     private val totalActive = AtomicInteger(0)
     private val perUserActive = ConcurrentHashMap<Long, Int>()
+    private val perIpActive = ConcurrentHashMap<String, Int>()
 
-    fun tryAcquire(userId: Long): Boolean {
+    internal val hasLeaseStore: Boolean
+        get() = leaseStore != null
+
+    fun tryAcquire(
+        userId: Long,
+        sourceIpKey: String = DEFAULT_SOURCE_IP_KEY,
+    ): Boolean {
+        if (!tryIncrementTotal()) return false
+        if (!tryIncrementBucket(perUserActive, userId, maxPerUser)) {
+            decrementTotalSafely()
+            return false
+        }
+        if (!tryIncrementBucket(perIpActive, sourceIpKey, maxPerIp)) {
+            decrementBucket(perUserActive, userId)
+            decrementTotalSafely()
+            return false
+        }
+        return true
+    }
+
+    fun release(
+        userId: Long,
+        sourceIpKey: String = DEFAULT_SOURCE_IP_KEY,
+    ) {
+        val wasUserReleased = decrementBucket(perUserActive, userId)
+        val wasIpReleased = decrementBucket(perIpActive, sourceIpKey)
+        if (wasUserReleased || wasIpReleased) {
+            decrementTotalSafely()
+        }
+    }
+
+    suspend fun tryAcquireLease(
+        userId: Long,
+        sourceIpKey: String = DEFAULT_SOURCE_IP_KEY,
+    ): SseConnectionLeaseHandle? {
+        if (!tryAcquire(userId, sourceIpKey)) return null
+        val store = leaseStore
+        val leaseId = UUID.randomUUID().toString()
+        if (store != null) {
+            val request =
+                SseLeaseRequest(
+                    leaseId = leaseId,
+                    userId = userId,
+                    sourceIpKey = sourceIpKey,
+                    maxPerUser = maxPerUser,
+                    maxPerIp = maxPerIp,
+                    ttl = leaseTtl,
+                )
+            val wasClusterLeaseAcquired = tryAcquireClusterLease(store, request)
+            if (!wasClusterLeaseAcquired) {
+                release(userId, sourceIpKey)
+                return null
+            }
+        }
+        return SseConnectionLeaseHandle(leaseId = leaseId, userId = userId, sourceIpKey = sourceIpKey)
+    }
+
+    private suspend fun tryAcquireClusterLease(
+        store: SseConnectionLeaseStore,
+        request: SseLeaseRequest,
+    ): Boolean =
+        try {
+            runSuspendCatching { store.tryAcquire(request) }.getOrElse { false }
+        } catch (cancellation: CancellationException) {
+            release(request.userId, request.sourceIpKey)
+            releaseClusterLeaseBestEffort(store, request)
+            throw cancellation
+        }
+
+    private suspend fun releaseClusterLeaseBestEffort(
+        store: SseConnectionLeaseStore,
+        request: SseLeaseRequest,
+    ) {
+        withContext(NonCancellable) {
+            runSuspendCatching {
+                store.release(
+                    leaseId = request.leaseId,
+                    userId = request.userId,
+                    sourceIpKey = request.sourceIpKey,
+                )
+            }
+        }
+    }
+
+    /** Refreshes the cluster lease TTL if configured; returns `false` if the lease was lost. */
+    suspend fun renewLease(handle: SseConnectionLeaseHandle): Boolean {
+        val store = leaseStore ?: return true
+        return runSuspendCatching {
+            store.renew(
+                leaseId = handle.leaseId,
+                userId = handle.userId,
+                sourceIpKey = handle.sourceIpKey,
+                ttl = leaseTtl,
+            )
+        }.getOrElse { false }
+    }
+
+    suspend fun releaseLease(handle: SseConnectionLeaseHandle) {
+        try {
+            leaseStore?.let { store ->
+                runSuspendCatching {
+                    store.release(
+                        leaseId = handle.leaseId,
+                        userId = handle.userId,
+                        sourceIpKey = handle.sourceIpKey,
+                    )
+                }
+            }
+        } finally {
+            release(handle.userId, handle.sourceIpKey)
+        }
+    }
+
+    internal suspend fun withLease(
+        lease: SseConnectionLeaseHandle,
+        proceedBlock: suspend () -> Unit,
+    ) {
+        coroutineScope {
+            val renewalJob = if (hasLeaseStore) launch { renewLeaseLoop(lease) } else null
+            try {
+                proceedBlock()
+            } finally {
+                renewalJob?.cancel()
+                withContext(NonCancellable) {
+                    releaseLease(lease)
+                }
+            }
+        }
+    }
+
+    private suspend fun renewLeaseLoop(lease: SseConnectionLeaseHandle) {
+        while (true) {
+            delay(leaseRenewalInterval)
+            renewLease(lease)
+        }
+    }
+
+    private fun tryIncrementTotal(): Boolean {
         while (true) {
             val currentTotal = totalActive.get()
             if (currentTotal >= maxTotal) return false
-            if (totalActive.compareAndSet(currentTotal, currentTotal + 1)) break
+            if (totalActive.compareAndSet(currentTotal, currentTotal + 1)) return true
         }
+    }
+
+    private fun <K : Any> tryIncrementBucket(
+        map: ConcurrentHashMap<K, Int>,
+        key: K,
+        limit: Int,
+    ): Boolean {
         var wasAcquired = false
-        perUserActive.compute(userId) { _, current ->
+        map.compute(key) { _, current ->
             val count = current ?: 0
-            if (count >= maxPerUser) {
+            if (count >= limit) {
                 current
             } else {
                 wasAcquired = true
                 count + 1
             }
         }
-        if (!wasAcquired) {
-            decrementTotalSafely()
-        }
         return wasAcquired
     }
 
-    fun release(userId: Long) {
+    private fun <K : Any> decrementBucket(
+        map: ConcurrentHashMap<K, Int>,
+        key: K,
+    ): Boolean {
         var wasReleased = false
-        perUserActive.compute(userId) { _, current ->
+        map.compute(key) { _, current ->
             when {
                 current == null || current <= 0 -> {
                     null
@@ -97,9 +292,7 @@ class SseConnectionLimiter(
                 }
             }
         }
-        if (wasReleased) {
-            decrementTotalSafely()
-        }
+        return wasReleased
     }
 
     private fun decrementTotalSafely() {
@@ -247,30 +440,36 @@ fun Route.configureSseResponseHeaders() {
 fun Route.enforceSseConnectionLimit(limiter: SseConnectionLimiter) {
     configureSseResponseHeaders()
     intercept(ApplicationCallPipeline.Call) {
-        val userId = context.currentUserIdOrNull()
-        when {
-            context.response.isCommitted || context.isHandled -> {
+        if (context.response.isCommitted || context.isHandled) {
+            finish()
+        } else {
+            val lease = acquireLeaseOrRespondProblem(call = context, limiter = limiter)
+            if (lease == null) {
                 finish()
-            }
-
-            userId == null || !limiter.tryAcquire(userId) -> {
-                context.respondProblem(
-                    status = HttpStatusCode.TooManyRequests,
-                    code = "TOO_MANY_SSE_CONNECTIONS",
-                    detail = "Too many active live streams",
-                )
-                finish()
-            }
-
-            else -> {
-                try {
-                    proceed()
-                } finally {
-                    limiter.release(userId)
-                }
+            } else {
+                limiter.withLease(lease) { proceed() }
             }
         }
     }
+}
+
+private suspend fun acquireLeaseOrRespondProblem(
+    call: ApplicationCall,
+    limiter: SseConnectionLimiter,
+): SseConnectionLeaseHandle? {
+    val userId = call.currentUserIdOrNull()
+    val lease =
+        userId?.let { id ->
+            limiter.tryAcquireLease(userId = id, sourceIpKey = call.sourceIpRateLimitKey())
+        }
+    if (lease == null) {
+        call.respondProblem(
+            status = HttpStatusCode.TooManyRequests,
+            code = "TOO_MANY_SSE_CONNECTIONS",
+            detail = "Too many active live streams",
+        )
+    }
+    return lease
 }
 
 /**
@@ -317,15 +516,20 @@ suspend fun runSseCollectionWithReconnectWarning(
     val delayDuration =
         (remainingTokenValidity - RECONNECT_WARNING_LEAD_TIME - jitter).coerceAtLeast(Duration.ZERO)
     coroutineScope {
-        val reconnectWarning =
-            launch {
-                delay(delayDuration)
-                sendReconnectEvent()
-            }
-        try {
+        if (delayDuration == Duration.ZERO) {
+            sendReconnectEvent()
             collect()
-        } finally {
-            reconnectWarning.cancel()
+        } else {
+            val reconnectWarning =
+                launch {
+                    delay(delayDuration)
+                    sendReconnectEvent()
+                }
+            try {
+                collect()
+            } finally {
+                reconnectWarning.cancel()
+            }
         }
     }
 }

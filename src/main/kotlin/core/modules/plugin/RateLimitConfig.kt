@@ -8,6 +8,7 @@
 package com.mozgobolt.core.modules.plugin
 
 import com.mozgobolt.core.data.ratelimit.RedisRateLimitStore
+import com.mozgobolt.core.data.ratelimit.RedisSseConnectionLeaseStore
 import com.mozgobolt.core.utility.functions.currentUserIdOrNull
 import io.ktor.http.HttpHeaders
 import io.ktor.server.application.Application
@@ -37,6 +38,8 @@ private const val X_RATE_LIMIT_RESET_HEADER = "X-RateLimit-Reset"
 private const val MILLIS_PER_SECOND = 1000.0
 private const val MILLIS_PER_SECOND_LONG = 1000L
 internal val RATE_LIMIT_STORE_ATTRIBUTE = AttributeKey<RedisRateLimitStore>("shared-rate-limit-store")
+internal val SSE_CONNECTION_LEASE_STORE_ATTRIBUTE =
+    AttributeKey<SseConnectionLeaseStore>("shared-sse-connection-lease-store")
 private val RATE_LIMIT_SNAPSHOT_ATTRIBUTE = AttributeKey<RateLimitHeaderSnapshot>("ietf-rate-limit-snapshot")
 
 internal fun ApplicationCall.sourceIpRateLimitKey(): String {
@@ -82,42 +85,7 @@ internal fun appendIetfRateLimitHeaders(call: ApplicationCall) {
 }
 
 fun Application.configureRateLimit() {
-    val redisUrl =
-        environment.config
-            .propertyOrNull("app.redis.url")
-            ?.getString()
-            .orEmpty()
-    val issuer =
-        environment.config
-            .propertyOrNull("app.jwt.issuer")
-            ?.getString()
-            .orEmpty()
-    val audience =
-        environment.config
-            .propertyOrNull("app.jwt.audience")
-            ?.getString()
-            .orEmpty()
-    val env = environment.config.propertyOrNull("ktor.environment")?.getString() ?: "local"
-    val configuredRateLimitKey =
-        environment.config
-            .propertyOrNull("app.security.rateLimitHmacKey")
-            ?.run { getString().takeIf(String::isNotBlank) }
-    val rateLimitKeySecret =
-        when {
-            configuredRateLimitKey != null -> configuredRateLimitKey
-            redisUrl.isBlank() -> ""
-            env == "production" -> error("RATE_LIMIT_HMAC_KEY must be configured when Redis is enabled in production")
-            else -> "non-prod-rate-limit-v1:$issuer:$audience"
-        }
-    val rateLimitStore =
-        redisUrl
-            .takeIf(String::isNotBlank)
-            ?.let { RedisRateLimitStore(it, "$issuer:$audience", rateLimitKeySecret) }
-    rateLimitStore?.let { store ->
-        monitor.subscribe(ApplicationStopped) { store.stop() }
-        store.start()
-        attributes.put(RATE_LIMIT_STORE_ATTRIBUTE, store)
-    }
+    val rateLimitStore = configureRedisRateLimitAndSseStores()
 
     install(RateLimit) {
         global {
@@ -142,6 +110,47 @@ fun Application.configureRateLimit() {
     }
 
     install(IetfRateLimitHeadersPlugin)
+}
+
+private fun Application.configureRedisRateLimitAndSseStores(): RedisRateLimitStore? {
+    val redisUrl =
+        environment.config
+            .propertyOrNull("app.redis.url")
+            ?.getString()
+            .orEmpty()
+    if (redisUrl.isBlank()) return null
+
+    val issuer =
+        environment.config
+            .propertyOrNull("app.jwt.issuer")
+            ?.getString()
+            .orEmpty()
+    val audience =
+        environment.config
+            .propertyOrNull("app.jwt.audience")
+            ?.getString()
+            .orEmpty()
+    val env = environment.config.propertyOrNull("ktor.environment")?.getString() ?: "local"
+    val configuredRateLimitKey =
+        environment.config
+            .propertyOrNull("app.security.rateLimitHmacKey")
+            ?.run { getString().takeIf(String::isNotBlank) }
+    val rateLimitKeySecret =
+        when {
+            configuredRateLimitKey != null -> configuredRateLimitKey
+            env == "production" -> error("RATE_LIMIT_HMAC_KEY must be configured when Redis is enabled in production")
+            else -> "non-prod-rate-limit-v1:$issuer:$audience"
+        }
+    val namespace = "$issuer:$audience"
+    val rateLimitStore = RedisRateLimitStore(redisUrl, namespace, rateLimitKeySecret)
+    val sseLeaseStore = RedisSseConnectionLeaseStore(redisUrl, namespace, rateLimitKeySecret)
+    monitor.subscribe(ApplicationStopped) { rateLimitStore.stop() }
+    rateLimitStore.start()
+    attributes.put(RATE_LIMIT_STORE_ATTRIBUTE, rateLimitStore)
+    monitor.subscribe(ApplicationStopped) { sseLeaseStore.stop() }
+    sseLeaseStore.start()
+    attributes.put(SSE_CONNECTION_LEASE_STORE_ATTRIBUTE, sseLeaseStore)
+    return rateLimitStore
 }
 
 private fun RateLimitProviderConfig.configureRateLimiter(

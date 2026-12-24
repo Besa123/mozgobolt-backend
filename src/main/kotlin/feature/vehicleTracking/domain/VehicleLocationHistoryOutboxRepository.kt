@@ -8,6 +8,17 @@ import com.mozgobolt.feature.vehicleTracking.domain.model.VehicleLocationUpdate
 import java.time.Instant
 import java.util.UUID
 
+/**
+ * Claimed outbox batch together with the number of malformed rows quarantined during claim.
+ *
+ * @property points Valid claimed outbox points ready for persistence.
+ * @property quarantinedCount Number of malformed rows marked failed during claim.
+ */
+data class ClaimedOutboxBatch(
+    val points: List<VehicleLocationHistoryOutboxPoint>,
+    val quarantinedCount: Int = 0,
+)
+
 /** Durable staging for validated telemetry points before they are copied to vehicle history. */
 interface VehicleLocationHistoryOutboxRepository {
     /** Returns PostgreSQL's authoritative time; call within the active transaction. */
@@ -26,7 +37,7 @@ interface VehicleLocationHistoryOutboxRepository {
     suspend fun claimBatch(
         now: Instant,
         limit: Int,
-    ): List<VehicleLocationHistoryOutboxPoint>
+    ): ClaimedOutboxBatch
 
     /**
      * Re-claims a bounded subset of due points by [ids] using `SKIP LOCKED` for micro-transaction

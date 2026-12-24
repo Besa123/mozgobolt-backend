@@ -82,7 +82,11 @@ data class VehiclePingTestHarness(
             membershipRepository.addIfAbsent(company.id, 2, CompanyRole.MEMBER)
             val vehicle =
                 vehicleRepository.create(companyId = company.id, label = "Ping Truck", licensePlate = "PING-1")!!
-            assignmentService.link(vendorUserId = 2, vehicleId = vehicle.id)
+            assignmentService.link(
+                vendorUserId = 2,
+                vehicleId = vehicle.id,
+                shareLocationWithCustomers = true,
+            )
 
             vehicle.id
         }

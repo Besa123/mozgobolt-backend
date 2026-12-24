@@ -11,6 +11,7 @@ import com.mozgobolt.feature.vehicleTracking.domain.NoOpVehicleTrackingMetrics
 import com.mozgobolt.feature.vehicleTracking.domain.VehicleLocationHub
 import com.mozgobolt.feature.vehicleTracking.domain.VehicleTrackingMetrics
 import com.mozgobolt.feature.vehicleTracking.domain.model.CellId
+import com.mozgobolt.feature.vehicleTracking.domain.model.GeoBounds
 import com.mozgobolt.feature.vehicleTracking.domain.model.VehicleLocationUpdate
 import io.github.oshai.kotlinlogging.KotlinLogging
 import kotlinx.coroutines.CoroutineName
@@ -82,6 +83,7 @@ private data class VehicleLocationRelayPosition(
     val idempotencyKey: String,
     val locationSequence: Long = 0,
     val receivedAt: String? = null,
+    val clientSequence: Long? = null,
 )
 
 /**
@@ -118,23 +120,17 @@ private fun VehicleLocationUpdate.toRelayPosition() =
         idempotencyKey = idempotencyKey.toString(),
         locationSequence = locationSequence,
         receivedAt = receivedAt.toString(),
+        clientSequence = clientSequence,
     )
 
-private fun VehicleLocationRelayPosition.toV1() =
-    VehicleLocationRelayPositionV1(
-        vehicleId = vehicleId,
-        vendorUserId = vendorUserId,
+private fun VehicleLocationRelayPosition.toDomain(): VehicleLocationUpdate {
+    validateRelayCoordinates(
         latitude = latitude,
         longitude = longitude,
-        recordedAt = recordedAt,
         cellId = cellId,
-        assignmentId = assignmentId,
-        sharesLocationWithCustomers = sharesLocationWithCustomers,
-        idempotencyKey = idempotencyKey,
+        locationSequence = locationSequence,
     )
-
-private fun VehicleLocationRelayPosition.toDomain() =
-    VehicleLocationUpdate(
+    return VehicleLocationUpdate(
         vehicleId = vehicleId,
         vendorUserId = vendorUserId,
         latitude = latitude,
@@ -146,21 +142,18 @@ private fun VehicleLocationRelayPosition.toDomain() =
         idempotencyKey = UUID.fromString(idempotencyKey),
         locationSequence = locationSequence,
         receivedAt = receivedAt?.let(Instant::parse) ?: Instant.parse(recordedAt),
+        clientSequence = clientSequence,
     )
+}
 
-private fun VehicleLocationRelayMessage.toV1(): VehicleLocationRelayMessageV1 =
-    when (this) {
-        is VehicleLocationRelayMessage.Batch -> {
-            VehicleLocationRelayMessageV1.Batch(positions.map(VehicleLocationRelayPosition::toV1))
-        }
-
-        is VehicleLocationRelayMessage.Offline -> {
-            VehicleLocationRelayMessageV1.Offline(vehicleId, assignmentId)
-        }
-    }
-
-private fun VehicleLocationRelayPositionV1.toDomain() =
-    VehicleLocationUpdate(
+private fun VehicleLocationRelayPositionV1.toDomain(): VehicleLocationUpdate {
+    validateRelayCoordinates(
+        latitude = latitude,
+        longitude = longitude,
+        cellId = cellId,
+        locationSequence = 0L,
+    )
+    return VehicleLocationUpdate(
         vehicleId = vehicleId,
         vendorUserId = vendorUserId,
         latitude = latitude,
@@ -172,6 +165,27 @@ private fun VehicleLocationRelayPositionV1.toDomain() =
         idempotencyKey = UUID.fromString(idempotencyKey),
         receivedAt = Instant.parse(recordedAt),
     )
+}
+
+private fun validateRelayCoordinates(
+    latitude: Double,
+    longitude: Double,
+    cellId: String,
+    locationSequence: Long,
+) {
+    require(latitude.isFinite() && latitude in GeoBounds.MIN_LATITUDE..GeoBounds.MAX_LATITUDE) {
+        "Malformed relay latitude"
+    }
+    require(longitude.isFinite() && longitude in GeoBounds.MIN_LONGITUDE..GeoBounds.MAX_LONGITUDE) {
+        "Malformed relay longitude"
+    }
+    require(cellId.isNotBlank() && cellId.length <= H3CellIndexer.CELL_ADDRESS_MAX_LENGTH) {
+        "Malformed relay cellId"
+    }
+    require(locationSequence >= 0L) {
+        "Negative relay locationSequence"
+    }
+}
 
 private fun List<VehicleLocationUpdate>.latestPerVehicle(): List<VehicleLocationUpdate> {
     val latestByVehicle = LinkedHashMap<Long, VehicleLocationUpdate>()
@@ -187,52 +201,132 @@ private data class RelayedLocationMessage(
     val isVersion2: Boolean,
 )
 
-private data class RelayPublication(
-    val message: VehicleLocationRelayMessage,
-    val failureContext: String,
-)
+private sealed interface PendingVehicleRelayEvent {
+    val vehicleId: Long
 
-/** Serializes outbound relay hints through a bounded queue. */
+    data class Position(
+        val position: VehicleLocationRelayPosition,
+    ) : PendingVehicleRelayEvent {
+        override val vehicleId: Long get() = position.vehicleId
+    }
+
+    data class Offline(
+        override val vehicleId: Long,
+        val assignmentId: Long?,
+    ) : PendingVehicleRelayEvent
+}
+
+/**
+ * Serializes outbound relay hints through a per-vehicle conflated state map so terminal
+ * [PendingVehicleRelayEvent.Offline] transitions overwrite pending positions and are never
+ * dropped by other vehicles' traffic.
+ */
 private class VehicleLocationRelayPublisher(
     private val relay: MessageRelay,
     backgroundScope: ApplicationBackgroundScope,
     private val metrics: VehicleTrackingMetrics,
+    private val maxPendingPositions: Int = RELAY_PUBLISH_QUEUE_CAPACITY,
 ) {
-    private val publications = Channel<RelayPublication>(RELAY_PUBLISH_QUEUE_CAPACITY)
+    private val lock = Any()
+    private val pendingByVehicle = LinkedHashMap<Long, PendingVehicleRelayEvent>()
+    private val wakeUp = Channel<Unit>(Channel.CONFLATED)
     private val worker =
         backgroundScope.launch(
             context = CoroutineName("vehicle-location-relay-publisher"),
             start = CoroutineStart.LAZY,
         ) {
-            for (publication in publications) {
-                publish(publication)
+            while (true) {
+                val drained = drainPending()
+                if (drained.isEmpty()) {
+                    if (wakeUp.receiveCatching().isClosed) return@launch
+                    continue
+                }
+                publishDrained(drained)
             }
         }
 
     init {
-        worker.invokeOnCompletion { publications.cancel() }
+        worker.invokeOnCompletion { wakeUp.close() }
     }
 
-    fun enqueue(
+    fun enqueuePositions(positions: List<VehicleLocationRelayPosition>) {
+        if (positions.isEmpty()) return
+        worker.start()
+        var dropped = 0
+        synchronized(lock) {
+            for (position in positions) {
+                val wasAccepted = offerPositionLocked(position)
+                if (!wasAccepted) dropped++
+            }
+        }
+        repeat(dropped) { metrics.recordRelayPublishDropped() }
+        wakeUp.trySend(Unit)
+    }
+
+    fun enqueueOffline(
+        vehicleId: Long,
+        assignmentId: Long?,
+    ) {
+        worker.start()
+        synchronized(lock) {
+            pendingByVehicle.remove(vehicleId)
+            pendingByVehicle[vehicleId] = PendingVehicleRelayEvent.Offline(vehicleId, assignmentId)
+        }
+        wakeUp.trySend(Unit)
+    }
+
+    private fun offerPositionLocked(position: VehicleLocationRelayPosition): Boolean {
+        val existing = pendingByVehicle[position.vehicleId]
+        if (existing is PendingVehicleRelayEvent.Offline) {
+            val offlineAssignmentId = existing.assignmentId
+            val isNewerShift =
+                offlineAssignmentId != null &&
+                    position.assignmentId != null &&
+                    position.assignmentId > offlineAssignmentId
+            if (!isNewerShift) return true
+        }
+        if (existing == null && pendingPositionCountLocked() >= maxPendingPositions) {
+            return false
+        }
+        pendingByVehicle.remove(position.vehicleId)
+        pendingByVehicle[position.vehicleId] = PendingVehicleRelayEvent.Position(position)
+        return true
+    }
+
+    private fun pendingPositionCountLocked(): Int =
+        pendingByVehicle.values.count { it is PendingVehicleRelayEvent.Position }
+
+    private fun drainPending(): List<PendingVehicleRelayEvent> =
+        synchronized(lock) {
+            if (pendingByVehicle.isEmpty()) return@synchronized emptyList()
+            pendingByVehicle.values.toList().also { pendingByVehicle.clear() }
+        }
+
+    private suspend fun publishDrained(events: List<PendingVehicleRelayEvent>) {
+        val positions = events.filterIsInstance<PendingVehicleRelayEvent.Position>().map { it.position }
+        if (positions.isNotEmpty()) {
+            publishMessage(
+                message = VehicleLocationRelayMessage.Batch(positions),
+                failureContext = "a vehicle location batch",
+            )
+        }
+        events.filterIsInstance<PendingVehicleRelayEvent.Offline>().forEach { offline ->
+            publishMessage(
+                message = VehicleLocationRelayMessage.Offline(offline.vehicleId, offline.assignmentId),
+                failureContext = "a vehicle offline signal",
+            )
+        }
+    }
+
+    private suspend fun publishMessage(
         message: VehicleLocationRelayMessage,
         failureContext: String,
     ) {
-        worker.start()
-        val publication = RelayPublication(message, failureContext)
-        if (publications.trySend(publication).isFailure) metrics.recordRelayPublishDropped()
-    }
-
-    private suspend fun publish(publication: RelayPublication) {
         runSuspendCatching {
-            relay.publish(VEHICLE_LOCATION_CHANNEL, Json.encodeToString(publication.message.toV1()))
-        }.onError { failure ->
-            logger.warn(failure) { "Failed to relay ${publication.failureContext}; other instances may miss it" }
-        }
-        runSuspendCatching {
-            relay.publish(VEHICLE_LOCATION_CHANNEL_V2, Json.encodeToString(publication.message))
+            relay.publish(VEHICLE_LOCATION_CHANNEL_V2, Json.encodeToString(message))
         }.onError { failure ->
             logger.warn(failure) {
-                "Failed to relay versioned ${publication.failureContext}; other instances may miss it"
+                "Failed to relay versioned $failureContext; other instances may miss it"
             }
         }
     }
@@ -261,10 +355,7 @@ class RedisRelayVehicleLocationHub(
     override fun publishIfCurrent(update: VehicleLocationUpdate): Boolean {
         if (!delegate.publishIfCurrent(update)) return false
         if (relay.isCrossInstanceRelaySupported) {
-            publisher.enqueue(
-                VehicleLocationRelayMessage.Batch(listOf(update.toRelayPosition())),
-                failureContext = "a vehicle location update",
-            )
+            publisher.enqueuePositions(listOf(update.toRelayPosition()))
         }
         return true
     }
@@ -273,10 +364,7 @@ class RedisRelayVehicleLocationHub(
         val acceptedUpdates = delegate.publishBatchIfCurrent(updates)
         if (relay.isCrossInstanceRelaySupported && acceptedUpdates.isNotEmpty()) {
             val positions = acceptedUpdates.latestPerVehicle().map(VehicleLocationUpdate::toRelayPosition)
-            publisher.enqueue(
-                VehicleLocationRelayMessage.Batch(positions),
-                failureContext = "a vehicle location batch",
-            )
+            publisher.enqueuePositions(positions)
         }
         return acceptedUpdates
     }
@@ -284,10 +372,7 @@ class RedisRelayVehicleLocationHub(
     override fun markOffline(vehicleId: Long) {
         delegate.markOffline(vehicleId)
         if (relay.isCrossInstanceRelaySupported) {
-            publisher.enqueue(
-                VehicleLocationRelayMessage.Offline(vehicleId),
-                failureContext = "a vehicle offline signal",
-            )
+            publisher.enqueueOffline(vehicleId = vehicleId, assignmentId = null)
         }
     }
 
@@ -297,10 +382,7 @@ class RedisRelayVehicleLocationHub(
     ): Boolean {
         if (!delegate.markOffline(vehicleId, assignmentId)) return false
         if (relay.isCrossInstanceRelaySupported) {
-            publisher.enqueue(
-                VehicleLocationRelayMessage.Offline(vehicleId, assignmentId),
-                failureContext = "a vehicle offline signal",
-            )
+            publisher.enqueueOffline(vehicleId = vehicleId, assignmentId = assignmentId)
         }
         return true
     }
@@ -327,41 +409,41 @@ class RedisRelayVehicleLocationHub(
     }
 
     private suspend fun processVersion1Message(raw: String) {
-        val decodeResult = runSuspendCatching { Json.decodeFromString<VehicleLocationRelayMessageV1>(raw) }
-        decodeResult.onSuccess { message ->
-            when (message) {
-                is VehicleLocationRelayMessageV1.Batch -> {
-                    delegate.publishBatchIfCurrent(message.positions.map(VehicleLocationRelayPositionV1::toDomain))
-                }
+        val processResult =
+            runSuspendCatching {
+                when (val message = Json.decodeFromString<VehicleLocationRelayMessageV1>(raw)) {
+                    is VehicleLocationRelayMessageV1.Batch -> {
+                        delegate.publishBatchIfCurrent(message.positions.map(VehicleLocationRelayPositionV1::toDomain))
+                    }
 
-                is VehicleLocationRelayMessageV1.Offline -> {
-                    message.assignmentId?.let { assignmentId ->
-                        delegate.markOffline(message.vehicleId, assignmentId)
-                    } ?: delegate.markOffline(message.vehicleId)
+                    is VehicleLocationRelayMessageV1.Offline -> {
+                        message.assignmentId?.let { assignmentId ->
+                            delegate.markOffline(message.vehicleId, assignmentId)
+                        } ?: delegate.markOffline(message.vehicleId)
+                    }
                 }
             }
-        }
-        decodeResult.onError { failure ->
+        processResult.onError { failure ->
             logger.warn(failure) { "Failed to process a legacy relayed vehicle location update; skipping" }
         }
     }
 
     private suspend fun processVersion2Message(raw: String) {
-        val decodeResult = runSuspendCatching { Json.decodeFromString<VehicleLocationRelayMessage>(raw) }
-        decodeResult.onSuccess { message ->
-            when (message) {
-                is VehicleLocationRelayMessage.Batch -> {
-                    delegate.publishBatchIfCurrent(message.positions.map(VehicleLocationRelayPosition::toDomain))
-                }
+        val processResult =
+            runSuspendCatching {
+                when (val message = Json.decodeFromString<VehicleLocationRelayMessage>(raw)) {
+                    is VehicleLocationRelayMessage.Batch -> {
+                        delegate.publishBatchIfCurrent(message.positions.map(VehicleLocationRelayPosition::toDomain))
+                    }
 
-                is VehicleLocationRelayMessage.Offline -> {
-                    message.assignmentId?.let { assignmentId ->
-                        delegate.markOffline(message.vehicleId, assignmentId)
-                    } ?: delegate.markOffline(message.vehicleId)
+                    is VehicleLocationRelayMessage.Offline -> {
+                        message.assignmentId?.let { assignmentId ->
+                            delegate.markOffline(message.vehicleId, assignmentId)
+                        } ?: delegate.markOffline(message.vehicleId)
+                    }
                 }
             }
-        }
-        decodeResult.onError { failure ->
+        processResult.onError { failure ->
             logger.warn(failure) { "Failed to process a versioned relayed vehicle location update; skipping" }
         }
     }

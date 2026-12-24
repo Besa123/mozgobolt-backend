@@ -437,6 +437,7 @@ CREATE TABLE IF NOT EXISTS vehicle_pings (
 );
 CREATE INDEX vehicle_pings_buyer_user_id ON vehicle_pings (buyer_user_id);
 CREATE INDEX vehicle_pings_sent_at ON vehicle_pings (sent_at);
+CREATE INDEX vehicle_pings_vehicle_id_sent_at ON vehicle_pings (vehicle_id, sent_at);
 
 CREATE TABLE IF NOT EXISTS device_installations (
     id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
@@ -479,6 +480,8 @@ CREATE TABLE IF NOT EXISTS proximity_notifications (
 CREATE INDEX proximity_notifications_saved_location_id ON proximity_notifications (saved_location_id);
 CREATE INDEX proximity_notifications_vehicle_id ON proximity_notifications (vehicle_id);
 CREATE INDEX proximity_notifications_last_attempted_at_idx ON proximity_notifications (last_attempted_at);
+CREATE INDEX proximity_notifications_buyer_vehicle_attempted_idx
+    ON proximity_notifications (buyer_user_id, vehicle_id, last_attempted_at);
 ALTER TABLE proximity_notifications SET (
     fillfactor = 80,
     autovacuum_vacuum_scale_factor = 0.05,
