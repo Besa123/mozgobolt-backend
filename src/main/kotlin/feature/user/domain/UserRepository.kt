@@ -192,6 +192,9 @@ interface UserRepository {
         return null
     }
 
+    /** Returns the creation timestamp of the most recent password-reset token issued for [userId], if any. */
+    suspend fun latestPasswordResetTokenCreatedAt(userId: Long): Instant? = null
+
     /** Marks a password-reset token as used at [usedAt]. */
     suspend fun markPasswordResetTokenUsed(
         tokenId: Long,

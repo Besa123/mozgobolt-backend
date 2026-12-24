@@ -93,6 +93,7 @@ fun newHarness(): Harness {
             deviceInstallationRepository = deviceInstallationRepository,
             syncService = syncService,
             auditLog = auditLog,
+            vehicleAssignmentSessionTerminator = assignmentTerminator,
         )
     val service =
         UserServiceI(
@@ -106,6 +107,7 @@ fun newHarness(): Harness {
             syncService = syncService,
             tx = tx,
             auditLog = auditLog,
+            vehicleAssignmentSessionTerminator = assignmentTerminator,
             preparedAccountOperations = preparedAccountOperations,
         )
     val sessionService =
@@ -700,6 +702,11 @@ class FakeUserRepository : UserRepository {
         }
         return entry.value
     }
+
+    override suspend fun latestPasswordResetTokenCreatedAt(userId: Long): Instant? =
+        passwordResetTokens.values
+            .filter { it.userId == userId }
+            .maxOfOrNull { it.createdAt }
 
     override suspend fun markPasswordResetTokenUsed(
         tokenId: Long,

@@ -6,6 +6,7 @@ package com.mozgobolt.feature.vehicleTracking.service
 
 import com.mozgobolt.feature.vehicleTracking.domain.CellIndexer
 import com.mozgobolt.feature.vehicleTracking.domain.EARTH_RADIUS_KM
+import com.mozgobolt.feature.vehicleTracking.domain.buyerVisiblePoint
 import com.mozgobolt.feature.vehicleTracking.domain.haversineKm
 import com.mozgobolt.feature.vehicleTracking.domain.model.CellId
 import com.mozgobolt.feature.vehicleTracking.domain.model.GeoPoint
@@ -165,8 +166,9 @@ class NearbySpatialCoverageTest {
         val hub = InMemoryVehicleLocationHub(h3Indexer)
         val longitude = 19.045
         val latitude = 47.50
-        val publicPin = GeoPoint(47.50, 19.1116)
-        hub.publish(updateAt(vehicleId = 1L, point = GeoPoint(47.50, 19.11162)))
+        val publishedPoint = GeoPoint(47.50, 19.11162)
+        val publicPin = buyerVisiblePoint(publishedPoint.latitude, publishedPoint.longitude)
+        hub.publish(updateAt(vehicleId = 1L, point = publishedPoint))
 
         val viewports =
             (0 until 100).map { buyer ->

@@ -12,6 +12,7 @@ import com.mozgobolt.core.domain.audit.SecurityAuditEntry
 import com.mozgobolt.core.domain.audit.SecurityAuditEventType
 import com.mozgobolt.core.domain.audit.SecurityAuditLog
 import com.mozgobolt.core.domain.audit.SecurityAuditOutcome
+import com.mozgobolt.core.domain.media.ImageStorage
 import com.mozgobolt.core.domain.pagination.JoinedAtIdKeysetCursor
 import com.mozgobolt.core.domain.pagination.PageResult
 import com.mozgobolt.core.domain.security.SecureTokenGenerator
@@ -38,6 +39,7 @@ import io.github.oshai.kotlinlogging.KotlinLogging
 
 private val logger = KotlinLogging.logger {}
 
+@Suppress("LongParameterList") // Explicit ports for one transactional company-management boundary.
 class CompanyServiceI(
     private val companyRepository: CompanyRepository,
     private val membershipRepository: CompanyMembershipRepository,
@@ -47,6 +49,8 @@ class CompanyServiceI(
     private val syncService: SyncService,
     private val tx: TransactionalRunner,
     private val auditLog: SecurityAuditLog? = null,
+    private val imageStorage: ImageStorage? = null,
+    private val idempotencyEraser: (suspend (userId: Long) -> Unit)? = null,
 ) : CompanyService {
     private val membershipOperations =
         CompanyMembershipOperations(
@@ -56,6 +60,7 @@ class CompanyServiceI(
             syncService = syncService,
             tx = tx,
             auditLog = auditLog,
+            idempotencyEraser = idempotencyEraser,
         )
 
     override suspend fun createCompany(
@@ -217,23 +222,25 @@ class CompanyServiceI(
         adminUserId: Long,
         companyId: Long,
     ): AppResult<Unit, CompanyError> {
-        val (result, endedAssignments) =
+        val outcome =
             tx.transactional {
                 setTenantCompanyIdInCurrentTransaction(companyId)
                 requireAdmin(adminUserId, companyId)?.let {
-                    return@transactional it to emptyList<VehicleAssignment>()
+                    return@transactional CompanyDeleteOutcome(result = it)
                 }
                 if (companyRepository.findByIdForDelete(companyId) == null) {
-                    return@transactional AppResult.Error(CompanyError.COMPANY_NOT_FOUND) to
-                        emptyList<VehicleAssignment>()
+                    return@transactional CompanyDeleteOutcome(
+                        result = AppResult.Error(CompanyError.COMPANY_NOT_FOUND),
+                    )
                 }
                 requireAdmin(adminUserId, companyId)?.let {
-                    return@transactional it to emptyList<VehicleAssignment>()
+                    return@transactional CompanyDeleteOutcome(result = it)
                 }
 
                 val favoriteUserIds = companyFavoriteRepository.findUserIdsFavoritingCompany(companyId).toSet()
                 val memberUserIds = membershipRepository.findUserIdsForCompany(companyId).toSet()
                 val vehicleIds = vehicleRepository.findAllIdsByCompany(companyId)
+                val pictureStorageKeys = vehicleRepository.findAllPictureStorageKeysByCompany(companyId)
                 val companyAssignments = vehicleAssignmentService.findAllForCompany(companyId)
 
                 // End active sessions before the vehicle/assignment cascade removes the rows needed
@@ -246,6 +253,7 @@ class CompanyServiceI(
                 check(companyRepository.delete(companyId)) {
                     "Company disappeared after its row was locked"
                 }
+                memberUserIds.forEach { memberId -> idempotencyEraser?.invoke(memberId) }
                 val assignmentsByVendor = companyAssignments.groupBy { it.vendorUserId }
                 val affectedUserIds =
                     (assignmentsByVendor.keys + favoriteUserIds + memberUserIds).sorted()
@@ -268,11 +276,20 @@ class CompanyServiceI(
                     reasonCode = "COMPANY_DELETED",
                 )
 
-                AppResult.Success(Unit) to endedAssignments
+                CompanyDeleteOutcome(
+                    result = AppResult.Success(Unit),
+                    endedAssignments = endedAssignments,
+                    pictureStorageKeys = pictureStorageKeys,
+                )
             }
 
-        if (result is AppResult.Success) vehicleAssignmentService.notifyEndedAssignments(endedAssignments)
-        return result
+        if (outcome.result is AppResult.Success) {
+            vehicleAssignmentService.notifyEndedAssignments(outcome.endedAssignments)
+            if (outcome.pictureStorageKeys.isNotEmpty()) {
+                imageStorage?.deleteBestEffort(outcome.pictureStorageKeys)
+            }
+        }
+        return outcome.result
     }
 
     @Suppress("ReturnCount")
@@ -335,6 +352,15 @@ class CompanyServiceI(
                     }
                 }
             }
+        }
+
+    override suspend fun verifyAdminAccess(
+        adminUserId: Long,
+        companyId: Long,
+    ): AppResult<Unit, CompanyError> =
+        tx.transactional {
+            setTenantCompanyIdInCurrentTransaction(companyId)
+            requireAdmin(adminUserId, companyId) ?: AppResult.Success(Unit)
         }
 
     override suspend fun listMembers(
@@ -429,6 +455,12 @@ class CompanyServiceI(
         companyId: Long,
     ): AppResult.Error<CompanyError>? = membershipRepository.requireAdminError(userId, companyId)
 }
+
+private data class CompanyDeleteOutcome(
+    val result: AppResult<Unit, CompanyError>,
+    val endedAssignments: List<VehicleAssignment> = emptyList(),
+    val pictureStorageKeys: List<String> = emptyList(),
+)
 
 private data class CompanyDeletionSnapshot(
     val companyId: Long,

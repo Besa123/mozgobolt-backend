@@ -4,6 +4,7 @@
 
 package com.mozgobolt.feature.user.data.repository
 
+import com.mozgobolt.core.database.setSystemRlsScopeInCurrentTransaction
 import com.mozgobolt.core.domain.security.SecureTokenGenerator
 import com.mozgobolt.core.skipIfNoDocker
 import com.mozgobolt.core.withRealDatabase
@@ -60,9 +61,23 @@ class UserRelationshipRealDatabaseTest {
 
         withRealDatabase { _, tx ->
             val fixture = seedRelationships(tx)
+            val missingScopeFailure =
+                assertFails {
+                    tx.transactional {
+                        UsersTable.deleteWhere { UsersTable.id eq 1 }
+                    }
+                }
+            assertTrue(
+                generateSequence<Throwable>(missingScopeFailure) { it.cause }
+                    .filterIsInstance<SQLException>()
+                    .any { it.sqlState == "42501" },
+                "deleting a user without app.rls_scope = 'system' must fail closed with SQLSTATE 42501",
+            )
+
             val failure =
                 assertFails {
                     tx.transactional {
+                        setSystemRlsScopeInCurrentTransaction()
                         UsersTable.deleteWhere { UsersTable.id eq 1 }
                     }
                 }
@@ -99,7 +114,13 @@ class UserRelationshipRealDatabaseTest {
             tx.transactional {
                 CompanyMembershipRepositoryI().updateRole(fixture.companyId, 2, CompanyRole.ADMIN)
             }
-            assertEquals(1, tx.transactional { UsersTable.deleteWhere { UsersTable.id eq 1 } })
+            assertEquals(
+                1,
+                tx.transactional {
+                    setSystemRlsScopeInCurrentTransaction()
+                    UsersTable.deleteWhere { UsersTable.id eq 1 }
+                },
+            )
 
             assertUserCascadeEffects(tx, fixture)
         }

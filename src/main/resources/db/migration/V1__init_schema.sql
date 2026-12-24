@@ -650,6 +650,12 @@ RETURNS TRIGGER
 LANGUAGE plpgsql
 AS $$
 BEGIN
+    IF current_setting('app.rls_scope', true) IS DISTINCT FROM 'system' THEN
+        RAISE EXCEPTION
+            USING ERRCODE = '42501',
+                  MESSAGE = 'DELETE FROM users requires app.rls_scope = ''system'' so last-company-admin checks cannot be bypassed by RLS';
+    END IF;
+
     PERFORM company.id
     FROM companies AS company
     INNER JOIN company_memberships AS membership ON membership.company_id = company.id

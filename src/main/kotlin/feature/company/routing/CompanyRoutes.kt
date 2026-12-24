@@ -7,6 +7,7 @@ package com.mozgobolt.feature.company.routing
 import com.mozgobolt.core.data.idempotency.IdempotencyStore
 import com.mozgobolt.core.data.idempotency.idempotent
 import com.mozgobolt.core.data.idempotency.idempotentResult
+import com.mozgobolt.core.domain.AppResult
 import com.mozgobolt.core.domain.pagination.JoinedAtIdKeysetCursor
 import com.mozgobolt.core.domain.pagination.PaginationCursorCodec
 import com.mozgobolt.core.domain.pagination.PaginationCursorContext
@@ -249,6 +250,13 @@ private fun Route.registerInviteCodeRegenerationRoute(
     ) {
         val userId = call.currentUserIdOrNull() ?: return@limitedPost call.respondUnauthorized()
         val companyId = call.requirePositiveLongParam("id", INVALID_COMPANY_ID) ?: return@limitedPost
+        val accessCheck = companyService.verifyAdminAccess(adminUserId = userId, companyId = companyId)
+        if (accessCheck is AppResult.Error) {
+            return@limitedPost call.respondProblem(
+                status = accessCheck.errorType.toHttpStatusCode(),
+                code = accessCheck.errorType.name,
+            )
+        }
 
         // A network retry re-sending the same "regenerate my invite code" request must replay the
         // one new code already generated, not silently mint a second one the caller never saw.

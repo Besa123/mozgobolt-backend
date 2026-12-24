@@ -160,8 +160,8 @@ class VehiclePingServiceRealDatabaseTest {
             val result =
                 harness.ping(buyerUserId = 1, vehicleId = vehicleId, latitude = 47.4979, longitude = 19.0402)
 
-            result.fold(onSuccess = { error("expected VEHICLE_NOT_ACTIVE but got success") }, onError = {
-                assertEquals(PingError.VEHICLE_NOT_ACTIVE, it)
+            result.fold(onSuccess = { error("expected VEHICLE_NOT_FOUND but got success") }, onError = {
+                assertEquals(PingError.VEHICLE_NOT_FOUND, it)
             })
         }
     }

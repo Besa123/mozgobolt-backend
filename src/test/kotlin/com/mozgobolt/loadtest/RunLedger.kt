@@ -377,19 +377,17 @@ internal class RunLedger {
         val shownPins = observation.map.vehicles.values
         val requiredRadiusKm = session.radiusKm - margin
         val allowedRadiusKm = session.radiusKm + margin
-        val missingVehicleIds = ArrayList<Long>()
-        val mayShow = HashSet<Long>()
-        lastAcceptedByVehicle.values.forEach { expected ->
-            val distance = session.center.distanceKmTo(expected.position)
-            val isMissing =
-                distance <= requiredRadiusKm &&
-                    shownPins.none { it.position.distanceKmTo(expected.position) <= PIN_ROUNDING_MARGIN_KM }
-            if (isMissing) {
-                missingVehicleIds += expected.vehicleId
-            }
-            if (distance <= allowedRadiusKm) mayShow += expected.vehicleId
-        }
-        val missing = missingVehicleIds.sorted()
+        val missing =
+            lastAcceptedByVehicle.values
+                .filter { expected ->
+                    session.center.distanceKmTo(expected.position) <= requiredRadiusKm &&
+                        shownPins.none { it.position.distanceKmTo(expected.position) <= PIN_ROUNDING_MARGIN_KM }
+                }.map(AcceptedVehiclePosition::vehicleId)
+                .sorted()
+        val mayShow =
+            lastAcceptedByVehicle.values
+                .filter { session.center.distanceKmTo(it.position) <= allowedRadiusKm }
+                .mapTo(HashSet(), AcceptedVehiclePosition::vehicleId)
         val unexpected =
             shownPins
                 .filter { pin ->
@@ -398,6 +396,18 @@ internal class RunLedger {
                 }.map(VehicleFix::vehicleAlias)
                 .sorted()
 
+        reportMapCheckViolations(observation, session, missing, unexpected)
+        if (observation.phase == CheckPhase.FINAL) {
+            checkFinalPinPositions(observation.map, mayShow, unexpected.toSet())
+        }
+    }
+
+    private fun reportMapCheckViolations(
+        observation: Observation.MapChecked,
+        session: SessionLog,
+        missing: List<Long>,
+        unexpected: List<String>,
+    ) {
         val context =
             "session=${observation.sessionId}, center=${session.center}, radiusKm=${session.radiusKm}"
 
@@ -413,12 +423,12 @@ internal class RunLedger {
                     "vehicleDistances=${unexpectedDetails(unexpected, observation, session).take(10)})",
             )
         }
-        if (observation.phase == CheckPhase.FINAL) checkFinalPinPositions(observation.map, mayShow)
     }
 
     private fun checkFinalPinPositions(
         map: LiveMapState,
         expectedVisible: Set<Long>,
+        unexpectedAliases: Set<String>,
     ) {
         val expectedPositions =
             lastAcceptedByVehicle.values
@@ -426,11 +436,13 @@ internal class RunLedger {
                 .map(AcceptedVehiclePosition::position)
         val hasStalePin =
             expectedPositions.isNotEmpty() &&
-                map.vehicles.values.any { pin ->
-                    expectedPositions.none { expected ->
-                        expected.distanceKmTo(pin.position) <= PIN_ROUNDING_MARGIN_KM
+                map.vehicles.values
+                    .filterNot { it.vehicleAlias in unexpectedAliases }
+                    .any { pin ->
+                        expectedPositions.none { expected ->
+                            expected.distanceKmTo(pin.position) <= PIN_ROUNDING_MARGIN_KM
+                        }
                     }
-                }
         if (hasStalePin) fail("final map check: a visible van is not at its latest accepted position")
     }
 

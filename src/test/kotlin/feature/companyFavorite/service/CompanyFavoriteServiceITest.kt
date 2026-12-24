@@ -78,6 +78,14 @@ class CompanyFavoriteServiceITest {
 
         override suspend fun findUserIdsFavoritingCompany(companyId: Long): List<Long> =
             favorites.filter { it.companyId == companyId }.map { it.userId }
+
+        override suspend fun exists(
+            userId: Long,
+            companyId: Long,
+        ): Boolean = favorites.any { it.userId == userId && it.companyId == companyId }
+
+        override suspend fun countForUserForUpdate(userId: Long): Long =
+            favorites.count { it.userId == userId }.toLong()
     }
 
     private class FakeProximityNotificationRepository : ProximityNotificationRepository {
@@ -227,6 +235,32 @@ class CompanyFavoriteServiceITest {
             result.fold(onSuccess = { fail("expected COMPANY_NOT_FOUND but got success") }, onError = {
                 assertEquals(CompanyFavoriteError.COMPANY_NOT_FOUND, it)
             })
+        }
+    }
+
+    @Test
+    fun `favoriting beyond the per-user cap returns LIMIT_REACHED while re-favoriting existing stays idempotent`() {
+        runBlocking {
+            val fx = Fixture()
+            (1L..MAX_FAVORITES_PER_USER + 1L).forEach(fx.companyRepository::seed)
+            (1L..MAX_FAVORITES_PER_USER).forEach { companyId ->
+                fx.service.favoriteCompany(userId = 10, companyId = companyId).fold(
+                    onSuccess = {},
+                    onError = { fail("expected success for favorite #$companyId but got $it") },
+                )
+            }
+
+            // Re-favoriting an already-favorited company remains idempotent at cap.
+            fx.service.favoriteCompany(userId = 10, companyId = 1L).fold(
+                onSuccess = {},
+                onError = { fail("expected idempotent success at cap but got $it") },
+            )
+
+            // Adding a new favorite beyond cap is rejected.
+            fx.service.favoriteCompany(userId = 10, companyId = MAX_FAVORITES_PER_USER + 1L).fold(
+                onSuccess = { fail("expected LIMIT_REACHED") },
+                onError = { assertEquals(CompanyFavoriteError.LIMIT_REACHED, it) },
+            )
         }
     }
 

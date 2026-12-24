@@ -7,6 +7,7 @@ package com.mozgobolt.feature.vehicle.routing
 import com.mozgobolt.core.data.idempotency.IdempotencyStore
 import com.mozgobolt.core.data.idempotency.idempotent
 import com.mozgobolt.core.data.idempotency.idempotentResult
+import com.mozgobolt.core.domain.AppResult
 import com.mozgobolt.core.domain.pagination.IdKeysetCursor
 import com.mozgobolt.core.domain.pagination.PaginationCursorCodec
 import com.mozgobolt.core.domain.pagination.PaginationCursorContext
@@ -35,6 +36,7 @@ import com.mozgobolt.core.routing.setVersionEtag
 import com.mozgobolt.core.routing.strongVersionEtag
 import com.mozgobolt.core.utility.functions.currentUserIdOrNull
 import com.mozgobolt.core.utility.functions.protectedApi
+import com.mozgobolt.core.utility.functions.requirePositiveLongParam
 import com.mozgobolt.core.utility.functions.respondUnauthorized
 import com.mozgobolt.feature.user.domain.UserService
 import com.mozgobolt.feature.user.routing.anyAuthenticatedRole
@@ -145,12 +147,11 @@ private fun Route.registerCreateVehicleRoute(
         RequestTimeout.STANDARD,
     ) { request ->
         val userId = call.currentUserIdOrNull() ?: return@validatedPost call.respondUnauthorized()
-        val companyId =
-            call.parameters["id"]?.toLongOrNull()
-                ?: return@validatedPost call.respondProblem(
-                    status = HttpStatusCode.BadRequest,
-                    code = INVALID_COMPANY_ID,
-                )
+        val companyId = call.requirePositiveLongParam("id", INVALID_COMPANY_ID) ?: return@validatedPost
+        val accessCheck = vehicleService.verifyAdminAccess(adminUserId = userId, companyId = companyId)
+        if (accessCheck is AppResult.Error) {
+            return@validatedPost call.respondVehicleError(accessCheck.errorType)
+        }
 
         // A network retry re-sending the same "add this vehicle" request must not create a
         // second vehicle with the same label.
@@ -192,18 +193,8 @@ private fun Route.registerUpdateVehicleRoute(vehicleService: VehicleService) {
         RequestTimeout.STANDARD,
     ) { request ->
         val userId = call.currentUserIdOrNull() ?: return@validatedPatch call.respondUnauthorized()
-        val companyId =
-            call.parameters[PARAM_COMPANY_ID]?.toLongOrNull()
-                ?: return@validatedPatch call.respondProblem(
-                    status = HttpStatusCode.BadRequest,
-                    code = INVALID_COMPANY_ID,
-                )
-        val vehicleId =
-            call.parameters["id"]?.toLongOrNull()
-                ?: return@validatedPatch call.respondProblem(
-                    status = HttpStatusCode.BadRequest,
-                    code = INVALID_VEHICLE_ID,
-                )
+        val companyId = call.requirePositiveLongParam(PARAM_COMPANY_ID, INVALID_COMPANY_ID) ?: return@validatedPatch
+        val vehicleId = call.requirePositiveLongParam("id", INVALID_VEHICLE_ID) ?: return@validatedPatch
         val expectedVersion = call.requireIfMatchVersionOrRespond() ?: return@validatedPatch
 
         val updateResult =
@@ -245,9 +236,7 @@ private fun Route.registerCompanyVehicleListRoute(
 ) {
     get("/companies/{id}/vehicles") {
         val userId = call.currentUserIdOrNull() ?: return@get call.respondUnauthorized()
-        val companyId =
-            call.parameters["id"]?.toLongOrNull()
-                ?: return@get call.respondProblem(status = HttpStatusCode.BadRequest, code = INVALID_COMPANY_ID)
+        val companyId = call.requirePositiveLongParam("id", INVALID_COMPANY_ID) ?: return@get
         val context =
             PaginationCursorContext(
                 endpoint = COMPANY_VEHICLES_ENDPOINT,
@@ -290,12 +279,8 @@ private suspend fun RoutingContext.handleUploadVehiclePicture(
     file: Path,
 ) {
     val userId = call.currentUserIdOrNull() ?: return call.respondUnauthorized()
-    val companyId =
-        call.parameters[PARAM_COMPANY_ID]?.toLongOrNull()
-            ?: return call.respondProblem(status = HttpStatusCode.BadRequest, code = INVALID_COMPANY_ID)
-    val vehicleId =
-        call.parameters["id"]?.toLongOrNull()
-            ?: return call.respondProblem(status = HttpStatusCode.BadRequest, code = INVALID_VEHICLE_ID)
+    val companyId = call.requirePositiveLongParam(PARAM_COMPANY_ID, INVALID_COMPANY_ID) ?: return
+    val vehicleId = call.requirePositiveLongParam("id", INVALID_VEHICLE_ID) ?: return
     val uploadBudget =
         WeightedRateLimitPolicy(
             bucket = UPLOAD_BYTES_LIMIT,
@@ -329,9 +314,7 @@ private suspend fun RoutingContext.handleGetVehicle(
     userService: UserService,
 ) {
     val userId = call.currentUserIdOrNull() ?: return call.respondUnauthorized()
-    val vehicleId =
-        call.parameters["id"]?.toLongOrNull()
-            ?: return call.respondProblem(status = HttpStatusCode.BadRequest, code = INVALID_VEHICLE_ID)
+    val vehicleId = call.requirePositiveLongParam("id", INVALID_VEHICLE_ID) ?: return
 
     vehicleService.findVehicleForViewer(userId, vehicleId).fold(
         onSuccess = { vehicle ->
@@ -347,9 +330,7 @@ private suspend fun RoutingContext.handleGetVehicle(
 
 private suspend fun RoutingContext.handleGetVehiclePicture(vehicleService: VehicleService) {
     val userId = call.currentUserIdOrNull() ?: return call.respondUnauthorized()
-    val vehicleId =
-        call.parameters["id"]?.toLongOrNull()
-            ?: return call.respondProblem(status = HttpStatusCode.BadRequest, code = INVALID_VEHICLE_ID)
+    val vehicleId = call.requirePositiveLongParam("id", INVALID_VEHICLE_ID) ?: return
 
     vehicleService.getVehiclePictureForViewer(userId, vehicleId).fold(
         onSuccess = { picture ->
@@ -373,12 +354,8 @@ private suspend fun RoutingContext.handleGetVehiclePicture(vehicleService: Vehic
 
 private suspend fun RoutingContext.handleArchiveVehicle(vehicleService: VehicleService) {
     val userId = call.currentUserIdOrNull() ?: return call.respondUnauthorized()
-    val companyId =
-        call.parameters[PARAM_COMPANY_ID]?.toLongOrNull()
-            ?: return call.respondProblem(status = HttpStatusCode.BadRequest, code = INVALID_COMPANY_ID)
-    val vehicleId =
-        call.parameters["id"]?.toLongOrNull()
-            ?: return call.respondProblem(status = HttpStatusCode.BadRequest, code = INVALID_VEHICLE_ID)
+    val companyId = call.requirePositiveLongParam(PARAM_COMPANY_ID, INVALID_COMPANY_ID) ?: return
+    val vehicleId = call.requirePositiveLongParam("id", INVALID_VEHICLE_ID) ?: return
 
     vehicleService.archiveVehicle(adminUserId = userId, companyId = companyId, vehicleId = vehicleId).fold(
         onSuccess = { call.respond(HttpStatusCode.NoContent) },

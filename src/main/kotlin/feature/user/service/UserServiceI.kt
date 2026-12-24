@@ -46,12 +46,15 @@ import com.mozgobolt.feature.user.domain.model.UserRole
 import com.mozgobolt.feature.user.domain.model.VerificationTokenRecord
 import com.mozgobolt.feature.user.domain.model.VerifyEmailError
 import com.mozgobolt.feature.user.domain.model.applyTo
+import com.mozgobolt.feature.vehicleAssignment.domain.VehicleAssignmentSessionTerminator
+import com.mozgobolt.feature.vehicleAssignment.domain.model.VehicleAssignment
 import io.github.oshai.kotlinlogging.KotlinLogging
 import java.time.Instant
 import java.time.temporal.ChronoUnit
 
 private val logger = KotlinLogging.logger {}
 internal const val VERIFICATION_RESEND_COOLDOWN_SECONDS = 60L
+internal const val PASSWORD_RESET_REQUEST_COOLDOWN_SECONDS = 60L
 
 private fun User.toUserContactInfo(): UserContactInfo =
     UserContactInfo(
@@ -115,6 +118,7 @@ class UserServiceI(
     private val tx: TransactionalRunner,
     private val revocationBus: SessionRevocationBus? = null,
     private val auditLog: SecurityAuditLog? = null,
+    private val vehicleAssignmentSessionTerminator: VehicleAssignmentSessionTerminator? = null,
     private val preparedAccountOperations: PreparedAccountOperations =
         PreparedAccountOperationsI(
             userRepository = userRepository,
@@ -128,6 +132,7 @@ class UserServiceI(
             revocationBus = revocationBus,
             syncService = syncService,
             auditLog = auditLog,
+            vehicleAssignmentSessionTerminator = vehicleAssignmentSessionTerminator,
         ),
 ) : UserService {
     private val contactInfoUpdater = UserContactInfoUpdater(userRepository, syncService, tx)
@@ -225,15 +230,15 @@ class UserServiceI(
 
         val candidateHashes = tokenManager.candidateTokenHashesForLookup(oldRefreshToken)
 
-        val (outcome, reusedFamilyId) =
+        val refreshOutcome =
             tx.transactional {
                 val user =
                     userRepository.findUserByIdForUpdate(userId)
-                        ?: return@transactional AppResult.Error(RefreshError.INVALID_CREDENTIALS) to null
+                        ?: return@transactional RefreshOutcome(AppResult.Error(RefreshError.INVALID_CREDENTIALS))
 
                 when (val result = userRepository.validateRefreshTokenCandidates(userId, candidateHashes)) {
                     is TokenValidationResult.Valid -> {
-                        issueRotatedTokens(user, result)
+                        RefreshOutcome(issueRotatedTokens(user, result))
                     }
 
                     is TokenValidationResult.AlreadyRevoked -> {
@@ -241,22 +246,23 @@ class UserServiceI(
                     }
 
                     is TokenValidationResult.NotFound -> {
-                        AppResult.Error(RefreshError.INVALID_CREDENTIALS) to null
+                        RefreshOutcome(AppResult.Error(RefreshError.INVALID_CREDENTIALS))
                     }
                 }
             }
-        reusedFamilyId?.let { familyId -> revocationBus?.notifyFamilyRevoked(userId, familyId) }
-        return outcome
+        refreshOutcome.reusedFamilyId?.let { familyId -> revocationBus?.notifyFamilyRevoked(userId, familyId) }
+        refreshOutcome.endedAssignment?.let { vehicleAssignmentSessionTerminator?.notifyEndedAssignments(listOf(it)) }
+        return refreshOutcome.result
     }
 
     private suspend fun issueRotatedTokens(
         user: User,
         valid: TokenValidationResult.Valid,
-    ): Pair<AppResult<AuthResponse, RefreshError>, String?> {
+    ): AppResult<AuthResponse, RefreshError> {
         val issuedAt = userRepository.currentDatabaseTime()
         val familyExpiresAt = valid.familyExpiresAt
         if (familyExpiresAt <= issuedAt) {
-            return AppResult.Error(RefreshError.INVALID_CREDENTIALS) to null
+            return AppResult.Error(RefreshError.INVALID_CREDENTIALS)
         }
         val refreshToken =
             tokenManager.generateRefreshToken(
@@ -282,18 +288,19 @@ class UserServiceI(
 
         return AppResult.Success(
             AuthResponse(accessToken = accessToken, refreshToken = refreshToken.token),
-        ) to null
+        )
     }
 
     private suspend fun handleAlreadyRevokedRefreshToken(
         user: User,
         familyId: String,
-    ): Pair<AppResult<AuthResponse, RefreshError>, String> {
+    ): RefreshOutcome {
         logger.warn {
             "Refresh token reuse detected for user ${user.id}. " +
                 "Revoking the token family — possible token theft."
         }
         userRepository.revokeTokenFamily(familyId)
+        val endedAssignment = vehicleAssignmentSessionTerminator?.endActiveAssignmentForSession(user.id, familyId)
         auditLog?.appendInCurrentTransaction(
             SecurityAuditEntry(
                 occurredAt = userRepository.currentDatabaseTime(),
@@ -307,7 +314,11 @@ class UserServiceI(
                 reasonCode = "TOKEN_REUSE_DETECTED",
             ),
         )
-        return AppResult.Error(RefreshError.TOKEN_REUSE_DETECTED) to familyId
+        return RefreshOutcome(
+            result = AppResult.Error(RefreshError.TOKEN_REUSE_DETECTED),
+            reusedFamilyId = familyId,
+            endedAssignment = endedAssignment,
+        )
     }
 
     override suspend fun verifyEmail(token: String): AppResult<Unit, VerifyEmailError> {
@@ -417,6 +428,12 @@ class UserServiceI(
             val foundUser = userRepository.findUser(normalizedEmail) ?: return@transactional
             val user = userRepository.findUserByIdForUpdate(foundUser.id) ?: return@transactional
             val databaseNow = userRepository.currentDatabaseTime()
+            val latestCreatedAt = userRepository.latestPasswordResetTokenCreatedAt(user.id)
+            val isCooldownActive =
+                latestCreatedAt != null &&
+                    latestCreatedAt.plusSeconds(PASSWORD_RESET_REQUEST_COOLDOWN_SECONDS).isAfter(databaseNow)
+            if (isCooldownActive) return@transactional
+
             val expiresAt =
                 databaseNow.plus(appConfig.email.resetTokenExpirationMinutes, ChronoUnit.MINUTES)
             userRepository.invalidatePasswordResetTokens(user.id)
@@ -477,6 +494,12 @@ class UserServiceI(
             onError = { AppResult.Error(it) },
         )
 }
+
+private data class RefreshOutcome(
+    val result: AppResult<AuthResponse, RefreshError>,
+    val reusedFamilyId: String? = null,
+    val endedAssignment: VehicleAssignment? = null,
+)
 
 private class UserContactInfoUpdater(
     private val userRepository: UserRepository,

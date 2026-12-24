@@ -17,19 +17,23 @@ import com.mozgobolt.core.utility.functions.runSuspendCatching
 import com.mozgobolt.feature.deviceInstallation.domain.DeviceInstallationService
 import com.mozgobolt.feature.proximityNotification.domain.ProximityAlertCandidateRepository
 import com.mozgobolt.feature.proximityNotification.domain.ProximityAlertService
+import com.mozgobolt.feature.proximityNotification.domain.ProximityBoundingBox
 import com.mozgobolt.feature.proximityNotification.domain.ProximityChunkSequenceFence
 import com.mozgobolt.feature.proximityNotification.domain.ProximityNotificationClaimResult
 import com.mozgobolt.feature.proximityNotification.domain.ProximityNotificationRepository
 import com.mozgobolt.feature.proximityNotification.domain.model.ProximityAlertBatch
 import com.mozgobolt.feature.proximityNotification.domain.model.ProximityAlertPoint
 import com.mozgobolt.feature.proximityNotification.domain.model.ProximityNotificationCandidate
+import com.mozgobolt.feature.savedLocation.domain.model.SavedLocationConstraints
 import com.mozgobolt.feature.savedLocation.domain.model.UserSavedLocation
 import com.mozgobolt.feature.vehicleTracking.domain.NoOpVehicleTrackingMetrics
 import com.mozgobolt.feature.vehicleTracking.domain.VehicleTrackingMetrics
 import com.mozgobolt.feature.vehicleTracking.domain.haversineKm
+import com.mozgobolt.feature.vehicleTracking.domain.model.GeoBounds
 import com.mozgobolt.feature.vehicleTracking.domain.model.GeoPoint
 import io.github.oshai.kotlinlogging.KotlinLogging
 import kotlin.math.abs
+import kotlin.math.cos
 import kotlin.time.Duration.Companion.minutes
 import kotlin.time.TimeSource
 import kotlin.time.toJavaDuration
@@ -37,6 +41,8 @@ import kotlin.time.toJavaDuration
 private val logger = KotlinLogging.logger {}
 
 private const val CONSERVATIVE_KM_PER_LATITUDE_DEGREE = 110.0
+private const val POLAR_LATITUDE_THRESHOLD = 89.0
+private const val FULL_LONGITUDE_SPAN_DEGREES = 360.0
 internal const val PROXIMITY_POINTS_PER_TRANSACTION = 10
 
 // Deliberately longer than VehiclePingServiceI's PING_COOLDOWN (5 minutes): a ping is a direct,
@@ -98,15 +104,16 @@ class ProximityAlertServiceI(
 
     override suspend fun evaluateBatch(batch: ProximityAlertBatch) {
         runSuspendCatching {
+            if (batch.points.isEmpty()) return@runSuspendCatching
+            val boundingBox = computeBatchBoundingBox(batch.points)
             val candidates =
                 measureProximityPhase(metrics::recordProximityCandidateLookup) {
                     tx.transactional {
                         setTenantCompanyIdInCurrentTransaction(batch.companyId)
-                        candidateRepository.findSavedLocationsForCompany(batch.companyId)
+                        candidateRepository.findSavedLocationsForCompany(batch.companyId, boundingBox)
                     }
                 }
             if (candidates.isEmpty()) return@runSuspendCatching
-            if (batch.points.isEmpty()) return@runSuspendCatching
 
             batch.points.chunked(PROXIMITY_POINTS_PER_TRANSACTION).forEach { points ->
                 val pointCandidates =
@@ -377,6 +384,52 @@ class ProximityAlertServiceI(
             ),
         )
     }
+}
+
+private fun computeBatchBoundingBox(points: List<ProximityAlertPoint>): ProximityBoundingBox {
+    val minPointLat = points.minOf { it.geoPoint.latitude }
+    val maxPointLat = points.maxOf { it.geoPoint.latitude }
+    val minPointLon = points.minOf { it.geoPoint.longitude }
+    val maxPointLon = points.maxOf { it.geoPoint.longitude }
+
+    val latDelta = SavedLocationConstraints.MAX_RADIUS_KM / CONSERVATIVE_KM_PER_LATITUDE_DEGREE
+    val minLat = (minPointLat - latDelta).coerceAtLeast(GeoBounds.MIN_LATITUDE)
+    val maxLat = (maxPointLat + latDelta).coerceAtMost(GeoBounds.MAX_LATITUDE)
+    val maxAbsLat = maxOf(abs(minLat), abs(maxLat))
+
+    val (minLon, maxLon) =
+        if (maxAbsLat >= POLAR_LATITUDE_THRESHOLD) {
+            GeoBounds.MIN_LONGITUDE to GeoBounds.MAX_LONGITUDE
+        } else {
+            val lonDelta =
+                SavedLocationConstraints.MAX_RADIUS_KM /
+                    (CONSERVATIVE_KM_PER_LATITUDE_DEGREE * cos(Math.toRadians(maxAbsLat)))
+            val rawMinLon = minPointLon - lonDelta
+            val rawMaxLon = maxPointLon + lonDelta
+            when {
+                rawMaxLon - rawMinLon >= FULL_LONGITUDE_SPAN_DEGREES -> {
+                    GeoBounds.MIN_LONGITUDE to GeoBounds.MAX_LONGITUDE
+                }
+
+                rawMinLon < GeoBounds.MIN_LONGITUDE -> {
+                    rawMinLon + FULL_LONGITUDE_SPAN_DEGREES to rawMaxLon
+                }
+
+                rawMaxLon > GeoBounds.MAX_LONGITUDE -> {
+                    rawMinLon to rawMaxLon - FULL_LONGITUDE_SPAN_DEGREES
+                }
+
+                else -> {
+                    rawMinLon to rawMaxLon
+                }
+            }
+        }
+    return ProximityBoundingBox(
+        minLatitude = minLat,
+        maxLatitude = maxLat,
+        minLongitude = minLon,
+        maxLongitude = maxLon,
+    )
 }
 
 private fun UserSavedLocation.covers(point: GeoPoint): Boolean =

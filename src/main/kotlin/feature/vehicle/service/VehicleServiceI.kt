@@ -69,6 +69,19 @@ class VehicleServiceI(
             requireAdminAccess = ::requireAdminAccess,
         )
 
+    override suspend fun verifyAdminAccess(
+        adminUserId: Long,
+        companyId: Long,
+    ): AppResult<Unit, VehicleError> =
+        tx.transactional {
+            setTenantCompanyIdInCurrentTransaction(companyId)
+            when (membershipRepository.requireAdminMembership(companyId, adminUserId)) {
+                MembershipCheck.NotAMember -> AppResult.Error(VehicleError.NOT_A_MEMBER)
+                MembershipCheck.NotAdmin -> AppResult.Error(VehicleError.NOT_ADMIN)
+                is MembershipCheck.Admin -> AppResult.Success(Unit)
+            }
+        }
+
     @Suppress("ReturnCount")
     override suspend fun createVehicle(
         adminUserId: Long,
@@ -160,8 +173,11 @@ class VehicleServiceI(
             }
             val isCompanyMember = membershipRepository.find(vehicle.companyId, viewerUserId) != null
             val isPubliclyLive =
-                vehicleLocationHub?.lastKnownLocation(vehicleId)?.sharesLocationWithCustomers == true ||
+                if (vehicleLocationHub != null) {
+                    vehicleLocationHub.lastKnownLocation(vehicleId)?.sharesLocationWithCustomers == true
+                } else {
                     vehicleAssignmentService.findActiveForVehicle(vehicleId)?.sharesLocationWithCustomers == true
+                }
             if (isCompanyMember || isPubliclyLive) {
                 AppResult.Success(vehicle)
             } else {

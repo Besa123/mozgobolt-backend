@@ -9,6 +9,7 @@ import com.mozgobolt.core.skipIfNoDocker
 import com.mozgobolt.core.utility.ApplicationBackgroundScope
 import com.mozgobolt.feature.vehicleTracking.domain.model.VehicleLiveEvent
 import com.mozgobolt.feature.vehicleTracking.domain.model.VehicleLocationUpdate
+import com.mozgobolt.feature.vehicleTracking.domain.roundBuyerCoordinate
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
@@ -167,15 +168,22 @@ class RedisRelayVehicleLocationHubRealValkeyTest {
         expected: VehicleLocationUpdate,
         actual: VehicleLocationUpdate,
     ) {
+        val buyerVisibleExpected = expected.toBuyerPrecision()
         if (actual.locationSequence == 0L) {
             assertEquals(
-                expected.copy(locationSequence = 0, receivedAt = actual.receivedAt),
+                buyerVisibleExpected.copy(locationSequence = 0, receivedAt = actual.receivedAt),
                 actual,
             )
         } else {
-            assertEquals(expected, actual)
+            assertEquals(buyerVisibleExpected, actual)
         }
     }
+
+    private fun VehicleLocationUpdate.toBuyerPrecision(): VehicleLocationUpdate =
+        copy(
+            latitude = roundBuyerCoordinate(latitude),
+            longitude = roundBuyerCoordinate(longitude),
+        )
 
     private fun locationUpdate(cellIndexer: H3CellIndexer) =
         VehicleLocationUpdate(

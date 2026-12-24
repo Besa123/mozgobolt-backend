@@ -150,12 +150,15 @@ class UserServicePasswordResetTest {
     }
 
     @Test
-    fun `requesting a reset twice invalidates the first token`() {
+    fun `requesting a reset twice after the cooldown invalidates the first token`() {
         runBlocking {
             val harness = newHarness()
             harness.repository.seedVerifiedUser(email = "user@example.com", password = "Str0ngPassphrase1")
+            val t0 = java.time.Instant.parse("2026-01-01T12:00:00Z")
+            harness.repository.databaseNow = t0
 
             val firstToken = harness.requestPasswordResetToken("user@example.com")
+            harness.repository.databaseNow = t0.plusSeconds(PASSWORD_RESET_REQUEST_COOLDOWN_SECONDS)
             val secondToken = harness.requestPasswordResetToken("user@example.com")
 
             assertNotEquals(firstToken, secondToken)
@@ -163,6 +166,25 @@ class UserServicePasswordResetTest {
             harness.service
                 .validatePasswordResetToken(secondToken)
                 .fold(onSuccess = {}, onError = { fail("newest token should still be valid but got $it") })
+        }
+    }
+
+    @Test
+    fun `requesting a reset again within the cooldown suppresses duplicate issuance`() {
+        runBlocking {
+            val harness = newHarness()
+            harness.repository.seedVerifiedUser(email = "user@example.com", password = "Str0ngPassphrase1")
+            val t0 = java.time.Instant.parse("2026-01-01T12:00:00Z")
+            harness.repository.databaseNow = t0
+
+            val firstToken = harness.requestPasswordResetToken("user@example.com")
+            harness.repository.databaseNow = t0.plusSeconds(PASSWORD_RESET_REQUEST_COOLDOWN_SECONDS - 1)
+            harness.service.requestPasswordReset("user@example.com")
+
+            assertEquals(1, harness.emailOutbox.passwordResetEmails.size)
+            harness.service
+                .validatePasswordResetToken(firstToken)
+                .fold(onSuccess = {}, onError = { fail("original token should remain valid during cooldown: $it") })
         }
     }
 
@@ -547,6 +569,34 @@ class UserServicePasswordResetTest {
                 updatedUser.passwordHash,
                 "the second, rejected attempt must not overwrite the password set by the first",
             )
+        }
+    }
+
+    @Test
+    fun `confirming password reset ends the vendor's active vehicle assignment`() {
+        runBlocking {
+            val harness = newHarness()
+            val user = harness.repository.seedVerifiedUser(email = "vendor@example.com", password = "OldPassphrase1x")
+            val assignment =
+                com.mozgobolt.feature.vehicleAssignment.domain.model.VehicleAssignment(
+                    id = 44,
+                    vehicleId = 12,
+                    vendorUserId = user.id,
+                    startedAt = Instant.parse("2026-01-01T00:00:00Z"),
+                )
+            harness.assignmentTerminator.activeAssignment = assignment
+            harness.repository.createPasswordResetToken(
+                user.id,
+                harness.tokenManager.hashTokenForStorage("reset-ends-shift"),
+                Instant.now().plusSeconds(3600),
+            )
+
+            harness.service
+                .confirmPasswordReset("reset-ends-shift", "NewPassphrase1x")
+                .fold(onSuccess = {}, onError = { fail("expected success but got $it") })
+
+            assertEquals(null, harness.assignmentTerminator.activeAssignment)
+            assertEquals(listOf(assignment), harness.assignmentTerminator.notifiedAssignments)
         }
     }
 

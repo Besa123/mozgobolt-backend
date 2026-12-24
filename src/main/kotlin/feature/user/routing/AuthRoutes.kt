@@ -114,28 +114,36 @@ private fun Route.authPublicRoutes(
                         )
                     registrationResult.fold(
                         onError = { registerError ->
-                            val status =
-                                when (registerError) {
-                                    RegisterError.ALREADY_EXISTS -> HttpStatusCode.Conflict
-                                    RegisterError.WEAK_PASSWORD -> HttpStatusCode.BadRequest
-                                    RegisterError.PASSWORD_CHECK_UNAVAILABLE -> HttpStatusCode.ServiceUnavailable
-                                    RegisterError.INVALID_EMAIL -> HttpStatusCode.BadRequest
-                                    RegisterError.INVALID_NAME -> HttpStatusCode.BadRequest
-                                    RegisterError.INVALID_PHONE_NUMBER -> HttpStatusCode.BadRequest
-                                    RegisterError.INVALID_MESSENGER_USERNAME -> HttpStatusCode.BadRequest
+                            when (registerError) {
+                                // Indistinguishable from new registration to prevent unauthenticated email enumeration.
+                                RegisterError.ALREADY_EXISTS -> {
+                                    IdempotentResult(statusCode = HttpStatusCode.Accepted, body = "")
                                 }
-                            idempotentProblem(
-                                statusCode = status,
-                                code = registerError.name,
-                                shouldCacheResponse = registerError != RegisterError.PASSWORD_CHECK_UNAVAILABLE,
-                            )
+
+                                RegisterError.PASSWORD_CHECK_UNAVAILABLE -> {
+                                    idempotentProblem(
+                                        statusCode = HttpStatusCode.ServiceUnavailable,
+                                        code = registerError.name,
+                                        shouldCacheResponse = false,
+                                    )
+                                }
+
+                                RegisterError.WEAK_PASSWORD,
+                                RegisterError.INVALID_EMAIL,
+                                RegisterError.INVALID_NAME,
+                                RegisterError.INVALID_PHONE_NUMBER,
+                                RegisterError.INVALID_MESSENGER_USERNAME,
+                                -> {
+                                    idempotentProblem(
+                                        statusCode = HttpStatusCode.BadRequest,
+                                        code = registerError.name,
+                                        shouldCacheResponse = true,
+                                    )
+                                }
+                            }
                         },
                         onSuccess = {
-                            IdempotentResult(
-                                statusCode = HttpStatusCode.Created,
-                                body = "",
-                                responseHeaders = mapOf(HttpHeaders.Location to "/api/v1/auth/me"),
-                            )
+                            IdempotentResult(statusCode = HttpStatusCode.Accepted, body = "")
                         },
                     )
                 }

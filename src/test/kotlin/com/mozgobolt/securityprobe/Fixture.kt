@@ -61,7 +61,7 @@ internal class ProbeAccountFactory(
                 json = registrationBody(email, password, role),
                 headers = headers,
             )
-        check(registerResponse.status == HttpStatusCode.Created.value) {
+        check(registerResponse.status == HttpStatusCode.Accepted.value) {
             "Could not register a probe fixture account: HTTP ${registerResponse.status} ${registerResponse.body}"
         }
 

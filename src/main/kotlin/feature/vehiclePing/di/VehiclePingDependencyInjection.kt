@@ -23,6 +23,7 @@ import com.mozgobolt.feature.vehiclePing.service.PING_LOCATION_RESOLUTION
 import com.mozgobolt.feature.vehiclePing.service.RedisRelayVehiclePingHub
 import com.mozgobolt.feature.vehiclePing.service.VehiclePingRetentionPurger
 import com.mozgobolt.feature.vehiclePing.service.VehiclePingServiceI
+import com.mozgobolt.feature.vehicleTracking.domain.VehicleLocationHub
 import com.mozgobolt.feature.vehicleTracking.service.H3CellIndexer
 import io.ktor.server.application.Application
 import io.ktor.server.plugins.di.dependencies
@@ -70,6 +71,7 @@ fun Application.configureVehiclePingDependencyInjection() {
                 // concern) — ping-location privacy coarsening needs its own, finer resolution.
                 cellIndexer = H3CellIndexer(resolution = PING_LOCATION_RESOLUTION),
                 tx = resolve<TransactionalRunner>(),
+                vehicleLocationHub = resolve<VehicleLocationHub>(),
             )
         }
     }

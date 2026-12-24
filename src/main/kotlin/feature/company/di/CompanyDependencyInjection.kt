@@ -4,7 +4,10 @@
 
 package com.mozgobolt.feature.company.di
 
+import com.mozgobolt.core.data.idempotency.deleteIdempotencyKeysForPrincipalInCurrentTransaction
+import com.mozgobolt.core.data.idempotency.userPrincipalScope
 import com.mozgobolt.core.domain.audit.SecurityAuditLog
+import com.mozgobolt.core.domain.media.ImageStorage
 import com.mozgobolt.feature.company.data.repository.CompanyMembershipRepositoryI
 import com.mozgobolt.feature.company.data.repository.CompanyRepositoryI
 import com.mozgobolt.feature.company.domain.CompanyMembershipRepository
@@ -30,6 +33,10 @@ fun Application.configureCompanyDependencyInjection() {
                 syncService = resolve(),
                 tx = resolve(),
                 auditLog = resolve<SecurityAuditLog>(),
+                imageStorage = resolve<ImageStorage>(),
+                idempotencyEraser = { userId ->
+                    deleteIdempotencyKeysForPrincipalInCurrentTransaction(userPrincipalScope(userId))
+                },
             )
         }
     }

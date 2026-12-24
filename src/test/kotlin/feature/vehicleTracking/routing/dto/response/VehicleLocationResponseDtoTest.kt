@@ -83,7 +83,12 @@ class VehicleLocationResponseDtoTest {
         val position = requireNotNull(update.toLiveResponseDto(update.receivedAt, aliasCodec))
         val wire = Json.parseToJsonElement(Json.encodeToString(position))
 
-        assertEquals("2026-10-31T12:05:00Z", wire.jsonObject.getValue("expiresAt").jsonPrimitive.content)
+        val expiresAt =
+            wire.jsonObject
+                .getValue("expiresAt")
+                .jsonPrimitive
+                .content
+        assertEquals("2026-10-31T12:05:00Z", expiresAt)
         assertNull(update.toLiveResponseDto(Instant.parse("2026-10-31T12:05:00Z"), aliasCodec))
     }
 

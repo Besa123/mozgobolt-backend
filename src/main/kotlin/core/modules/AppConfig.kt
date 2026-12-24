@@ -281,6 +281,14 @@ private object ProductionConfigValidator {
         require(security.shouldCheckPasswordBreach) {
             "PASSWORD_BREACH_CHECK_ENABLED must be true in production"
         }
+        val configuredProxies =
+            security.trustedProxies
+                .split(',')
+                .map(String::trim)
+                .filter(String::isNotBlank)
+        require(configuredProxies.isNotEmpty()) {
+            "TRUSTED_PROXIES must be configured in production so reverse-proxy client IPs do not collapse rate limits"
+        }
     }
 
     fun validateEmailOutboxKeys(security: AppConfig.Security) {

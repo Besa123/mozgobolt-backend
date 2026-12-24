@@ -113,4 +113,5 @@ private fun Route.registerListFavoritesRoute(
 private fun CompanyFavoriteError.toHttpStatusCode() =
     when (this) {
         CompanyFavoriteError.COMPANY_NOT_FOUND -> HttpStatusCode.NotFound
+        CompanyFavoriteError.LIMIT_REACHED -> HttpStatusCode.Conflict
     }

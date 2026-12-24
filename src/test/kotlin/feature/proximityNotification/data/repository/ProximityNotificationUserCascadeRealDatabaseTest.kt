@@ -4,6 +4,7 @@
 
 package com.mozgobolt.feature.proximityNotification.data.repository
 
+import com.mozgobolt.core.database.setSystemRlsScopeInCurrentTransaction
 import com.mozgobolt.core.domain.security.SecureTokenGenerator
 import com.mozgobolt.core.skipIfNoDocker
 import com.mozgobolt.core.withRealDatabase
@@ -63,7 +64,13 @@ class ProximityNotificationUserCascadeRealDatabaseTest {
                     Triple(firstLocation, secondLocation, vehicle.id)
                 }
 
-            assertEquals(1, tx.transactional { UsersTable.deleteWhere { UsersTable.id eq 1L } })
+            assertEquals(
+                1,
+                tx.transactional {
+                    setSystemRlsScopeInCurrentTransaction()
+                    UsersTable.deleteWhere { UsersTable.id eq 1L }
+                },
+            )
 
             assertNull(tx.transactional { savedLocationRepository.findById(deletedLocation.id) })
             assertNotNull(tx.transactional { savedLocationRepository.findById(retainedLocation.id) })

@@ -40,4 +40,13 @@ interface CompanyFavoriteRepository {
 
     /** Every user id that has favorited [companyId], backed by the index on `company_favorites(company_id)`. */
     suspend fun findUserIdsFavoritingCompany(companyId: Long): List<Long>
+
+    /** Reports whether [userId] already favorites [companyId]. */
+    suspend fun exists(
+        userId: Long,
+        companyId: Long,
+    ): Boolean = false
+
+    /** Locks [userId]'s user row (`FOR NO KEY UPDATE`) and returns their current favorite count. */
+    suspend fun countForUserForUpdate(userId: Long): Long = 0L
 }

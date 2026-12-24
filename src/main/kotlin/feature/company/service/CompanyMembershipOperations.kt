@@ -49,6 +49,7 @@ internal class CompanyMembershipOperations(
     private val syncService: SyncService,
     private val tx: TransactionalRunner,
     private val auditLog: SecurityAuditLog? = null,
+    private val idempotencyEraser: (suspend (userId: Long) -> Unit)? = null,
 ) {
     @Suppress("ReturnCount")
     suspend fun listMembers(
@@ -124,24 +125,44 @@ internal class CompanyMembershipOperations(
                     ?: return@transactional AppResult.Error(CompanyError.TARGET_NOT_A_MEMBER)
             if (target.role == newRole) return@transactional AppResult.Success(Unit)
 
-            if (target.role == CompanyRole.ADMIN && newRole == CompanyRole.MEMBER) {
-                requireNotLastAdmin(companyId)?.let { return@transactional it }
-            }
-
-            membershipRepository.updateRole(companyId, targetUserId, newRole)
-            companyRepository.incrementVersion(companyId)
-            syncService.recordChanges(
-                SyncChange.forUsers(
-                    userIds = membershipRepository.findUserIdsForCompany(companyId),
-                    entityType = SyncEntityType.COMPANY_MEMBERSHIP,
-                    entityId = companyId,
-                    operation = SyncOperation.UPSERT,
-                ),
+            applyRoleChange(
+                adminUserId = adminUserId,
+                companyId = companyId,
+                targetUserId = targetUserId,
+                previousRole = target.role,
+                newRole = newRole,
             )
-            appendRoleChangedAudit(adminUserId, companyId, targetUserId, newRole)
-
-            AppResult.Success(Unit)
         }
+
+    private suspend fun applyRoleChange(
+        adminUserId: Long,
+        companyId: Long,
+        targetUserId: Long,
+        previousRole: CompanyRole,
+        newRole: CompanyRole,
+    ): AppResult<Unit, CompanyError> {
+        val isDemotion = previousRole == CompanyRole.ADMIN && newRole == CompanyRole.MEMBER
+        if (isDemotion) {
+            requireNotLastAdmin(companyId)?.let { return it }
+        }
+
+        membershipRepository.updateRole(companyId, targetUserId, newRole)
+        if (isDemotion) {
+            idempotencyEraser?.invoke(targetUserId)
+        }
+        companyRepository.incrementVersion(companyId)
+        syncService.recordChanges(
+            SyncChange.forUsers(
+                userIds = membershipRepository.findUserIdsForCompany(companyId),
+                entityType = SyncEntityType.COMPANY_MEMBERSHIP,
+                entityId = companyId,
+                operation = SyncOperation.UPSERT,
+            ),
+        )
+        appendRoleChangedAudit(adminUserId, companyId, targetUserId, newRole)
+
+        return AppResult.Success(Unit)
+    }
 
     @Suppress("ReturnCount")
     suspend fun removeMembership(
@@ -196,6 +217,7 @@ internal class CompanyMembershipOperations(
             vehicleAssignmentService.endActiveAssignmentForVendorInCompany(targetUserId, companyId)
 
         membershipRepository.remove(companyId, targetUserId)
+        idempotencyEraser?.invoke(targetUserId)
         syncService.recordChanges(
             buildMembershipRemovalSyncChanges(
                 companyId = companyId,

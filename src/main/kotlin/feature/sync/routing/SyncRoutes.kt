@@ -7,12 +7,11 @@ package com.mozgobolt.feature.sync.routing
 import com.mozgobolt.core.domain.AppResult
 import com.mozgobolt.core.domain.security.AccessTokenSessionValidator
 import com.mozgobolt.core.modules.plugin.SSE_EVENT_RECONNECT
-import com.mozgobolt.core.modules.plugin.SSE_HEARTBEAT_PERIOD
 import com.mozgobolt.core.modules.plugin.SseConnectionLimiter
 import com.mozgobolt.core.modules.plugin.defaultSseRetryMillis
 import com.mozgobolt.core.modules.plugin.enforceSseConnectionLimit
+import com.mozgobolt.core.modules.plugin.guardedSseWithConventions
 import com.mozgobolt.core.modules.plugin.runSseCollectionWithReconnectWarning
-import com.mozgobolt.core.modules.plugin.sseWithConventions
 import com.mozgobolt.core.routing.dto.response.ProblemFieldError
 import com.mozgobolt.core.routing.dto.response.respondProblem
 import com.mozgobolt.core.utility.functions.DeviceIdHeaderResult
@@ -41,7 +40,6 @@ import io.ktor.server.routing.Route
 import io.ktor.server.routing.get
 import io.ktor.server.routing.route
 import io.ktor.server.sse.ServerSSESession
-import io.ktor.server.sse.heartbeat
 import io.ktor.sse.ServerSentEvent
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.channels.Channel
@@ -121,10 +119,10 @@ private fun Route.registerSyncLiveRoute(
     route(SYNC_LIVE_PATH) {
         installDeviceIdHeaderValidation()
         enforceSseConnectionLimit(sseLimiter)
-        sseWithConventions {
-            val userId = call.currentUserIdOrNull() ?: return@sseWithConventions
-            val familyId = call.currentTokenFamilyIdOrNull() ?: return@sseWithConventions
-            val accessTokenExpiresAt = call.currentJwtExpiresAtOrNull() ?: return@sseWithConventions
+        guardedSseWithConventions {
+            val userId = call.currentUserIdOrNull() ?: return@guardedSseWithConventions
+            val familyId = call.currentTokenFamilyIdOrNull() ?: return@guardedSseWithConventions
+            val accessTokenExpiresAt = call.currentJwtExpiresAtOrNull() ?: return@guardedSseWithConventions
             val myDeviceId = (call.parseDeviceIdHeader() as? DeviceIdHeaderResult.Valid)?.value
             val rawLastEventId = call.request.headers[LAST_EVENT_ID_HEADER]?.trim().orEmpty()
             val lastEventId = rawLastEventId.toLongOrNull()?.takeIf { it >= 0L }
@@ -133,9 +131,8 @@ private fun Route.registerSyncLiveRoute(
                     userId = userId,
                     familyId = familyId,
                     expiresAt = accessTokenExpiresAt,
-                ) ?: return@sseWithConventions
+                ) ?: return@guardedSseWithConventions
 
-            heartbeat { period = SSE_HEARTBEAT_PERIOD }
             send(ServerSentEvent(retry = defaultSseRetryMillis()))
             val sessionContext =
                 SyncLiveContext(
@@ -174,7 +171,9 @@ private suspend fun streamSyncLiveEvents(
     context: SyncLiveContext,
 ) {
     coroutineScope {
-        val incomingHints = Channel<SyncHint>(Channel.UNLIMITED)
+        // Conflated O(1) buffer prevents slow readers from accumulating unbounded heap while
+        // preserving the newest event ID so clients still pull all missed changes via GET /sync.
+        val incomingHints = Channel<SyncHint>(Channel.CONFLATED)
         // Start collecting before catch-up so concurrent commits are buffered instead of dropped.
         val collectorJob =
             launch(start = CoroutineStart.UNDISPATCHED) {
@@ -184,7 +183,9 @@ private suspend fun streamSyncLiveEvents(
                     accessTokenExpiresAt = context.accessTokenExpiresAt,
                     validator = accessTokenSessionValidator,
                 ) { hint ->
-                    incomingHints.trySend(hint)
+                    if (!hint.isOwnAction(context.myDeviceId)) {
+                        incomingHints.trySend(hint)
+                    }
                 }
                 incomingHints.close()
             }
@@ -196,7 +197,6 @@ private suspend fun streamSyncLiveEvents(
             collectBufferedHints(
                 session = session,
                 incomingHints = incomingHints,
-                myDeviceId = context.myDeviceId,
                 remainingTokenValidity = context.remainingTokenValidity,
             )
         } finally {
@@ -209,7 +209,6 @@ private suspend fun streamSyncLiveEvents(
 private suspend fun collectBufferedHints(
     session: ServerSSESession,
     incomingHints: Channel<SyncHint>,
-    myDeviceId: String?,
     remainingTokenValidity: Duration,
 ) {
     withTimeoutOrNull(remainingTokenValidity) {
@@ -218,10 +217,8 @@ private suspend fun collectBufferedHints(
             sendReconnectEvent = { session.send(ServerSentEvent(event = SSE_EVENT_RECONNECT)) },
         ) {
             for (hint in incomingHints) {
-                if (!hint.isOwnAction(myDeviceId)) {
-                    val encodedId = hint.eventId.toString()
-                    session.send(ServerSentEvent(id = encodedId, data = encodedId, event = SSE_EVENT_CHANGED))
-                }
+                val encodedId = hint.eventId.toString()
+                session.send(ServerSentEvent(id = encodedId, data = encodedId, event = SSE_EVENT_CHANGED))
             }
         }
     }

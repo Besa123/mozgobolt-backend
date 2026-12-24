@@ -24,6 +24,8 @@ import com.mozgobolt.feature.vehiclePing.domain.model.PingError
 import com.mozgobolt.feature.vehiclePing.domain.model.VehiclePingNotification
 import com.mozgobolt.feature.vehiclePing.domain.model.VehiclePingOutcome
 import com.mozgobolt.feature.vehicleTracking.domain.CellIndexer
+import com.mozgobolt.feature.vehicleTracking.domain.VehicleLocationHub
+import com.mozgobolt.feature.vehicleTracking.domain.haversineKm
 import com.mozgobolt.feature.vehicleTracking.domain.model.GeoPoint
 import io.github.oshai.kotlinlogging.KotlinLogging
 import kotlin.time.Duration.Companion.minutes
@@ -38,6 +40,7 @@ private val logger = KotlinLogging.logger {}
 // than approximating it.
 internal val PING_COOLDOWN = 5.minutes
 internal const val MAX_INBOUND_PINGS_PER_VEHICLE_WINDOW = 10L
+internal const val MAX_PING_DISTANCE_KM = 15.0
 
 // Privacy coarsening for the buyer's location on a ping — a different concern from
 // H3CellIndexer.DEFAULT_RESOLUTION (tuned for the live-map's search-radius query), so it gets its
@@ -48,6 +51,7 @@ internal const val MAX_INBOUND_PINGS_PER_VEHICLE_WINDOW = 10L
 // actually uses.
 internal const val PING_LOCATION_RESOLUTION = 9
 
+@Suppress("LongParameterList") // Explicit ports for one transactional vehicle-ping boundary.
 class VehiclePingServiceI(
     private val pingRepository: VehiclePingRepository,
     private val vehicleRepository: VehicleRepository,
@@ -56,6 +60,7 @@ class VehiclePingServiceI(
     private val deviceInstallationService: DeviceInstallationService,
     private val cellIndexer: CellIndexer,
     private val tx: TransactionalRunner,
+    private val vehicleLocationHub: VehicleLocationHub? = null,
 ) : VehiclePingService {
     override suspend fun ping(
         buyerUserId: Long,
@@ -74,7 +79,7 @@ class VehiclePingServiceI(
                 setSystemRlsScopeInCurrentTransaction()
                 // This stable parent-row lock serializes cooldown checks even before a ping row
                 // exists, and shares the vehicle lock used by assignment/archive mutations.
-                when (val vendorResult = findEligibleVendorUserId(vehicleId)) {
+                when (val vendorResult = findEligibleVendorUserId(vehicleId, approxLocation)) {
                     is AppResult.Error -> {
                         vendorResult
                     }
@@ -93,16 +98,49 @@ class VehiclePingServiceI(
         return result
     }
 
-    private suspend fun findEligibleVendorUserId(vehicleId: Long): AppResult<Long, PingError> {
-        val vehicle =
-            vehicleRepository.findByIdForUpdate(vehicleId)
-                ?: return AppResult.Error(PingError.VEHICLE_NOT_FOUND)
-        if (vehicle.archivedAt != null) return AppResult.Error(PingError.VEHICLE_NOT_ACTIVE)
+    private suspend fun findEligibleVendorUserId(
+        vehicleId: Long,
+        approxLocation: GeoPoint,
+    ): AppResult<Long, PingError> {
+        val vehicle = vehicleRepository.findByIdForUpdate(vehicleId)
         val activeAssignment =
-            vehicleAssignmentService.findActiveForVehicle(vehicleId)
-                ?: return AppResult.Error(PingError.VEHICLE_NOT_ACTIVE)
-        if (!activeAssignment.sharesLocationWithCustomers) return AppResult.Error(PingError.VEHICLE_NOT_ACTIVE)
-        return AppResult.Success(activeAssignment.vendorUserId)
+            if (vehicle != null && vehicle.archivedAt == null) {
+                vehicleAssignmentService
+                    .findActiveForVehicle(vehicleId)
+                    ?.takeIf { it.sharesLocationWithCustomers }
+            } else {
+                null
+            }
+        // Collapse missing, archived, unlinked, non-sharing, stale, and out-of-range vehicles into
+        // VEHICLE_NOT_FOUND so non-members cannot probe vehicle existence or spam distant drivers.
+        val isEligible =
+            activeAssignment != null && isWithinPingRange(vehicleId, activeAssignment.id, approxLocation)
+        return if (isEligible) {
+            AppResult.Success(activeAssignment.vendorUserId)
+        } else {
+            AppResult.Error(PingError.VEHICLE_NOT_FOUND)
+        }
+    }
+
+    private fun isWithinPingRange(
+        vehicleId: Long,
+        assignmentId: Long,
+        approxLocation: GeoPoint,
+    ): Boolean {
+        val hub = vehicleLocationHub ?: return true
+        val liveLocation =
+            hub
+                .lastKnownLocation(vehicleId)
+                ?.takeIf { it.sharesLocationWithCustomers && it.assignmentId == assignmentId }
+                ?: return false
+        val distanceKm =
+            haversineKm(
+                lat1 = approxLocation.latitude,
+                lon1 = approxLocation.longitude,
+                lat2 = liveLocation.latitude,
+                lon2 = liveLocation.longitude,
+            )
+        return distanceKm <= MAX_PING_DISTANCE_KM
     }
 
     private suspend fun buildPingOutcome(

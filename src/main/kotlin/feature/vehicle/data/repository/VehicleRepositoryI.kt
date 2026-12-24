@@ -16,6 +16,7 @@ import org.jetbrains.exposed.v1.core.and
 import org.jetbrains.exposed.v1.core.eq
 import org.jetbrains.exposed.v1.core.greater
 import org.jetbrains.exposed.v1.core.inList
+import org.jetbrains.exposed.v1.core.isNotNull
 import org.jetbrains.exposed.v1.core.isNull
 import org.jetbrains.exposed.v1.core.plus
 import org.jetbrains.exposed.v1.core.vendors.ForUpdateOption
@@ -118,6 +119,12 @@ class VehicleRepositoryI : VehicleRepository {
             .where { VehiclesTable.companyId eq companyId }
             .orderBy(VehiclesTable.id to SortOrder.ASC)
             .map { it[VehiclesTable.id].value }
+
+    override suspend fun findAllPictureStorageKeysByCompany(companyId: Long): List<String> =
+        VehiclesTable
+            .select(VehiclesTable.pictureStorageKey)
+            .where { (VehiclesTable.companyId eq companyId) and VehiclesTable.pictureStorageKey.isNotNull() }
+            .mapNotNull { it[VehiclesTable.pictureStorageKey] }
 
     override suspend fun findByCompanyAndPlate(
         companyId: Long,

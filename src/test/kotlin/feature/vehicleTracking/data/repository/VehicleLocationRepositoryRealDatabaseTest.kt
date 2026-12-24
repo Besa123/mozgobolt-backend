@@ -136,6 +136,16 @@ class VehicleLocationRepositoryRealDatabaseTest {
 
         withRealVehicleTrackingDatabase { harness ->
             val vehicleId = harness.seedVehicle()
+            val assignmentId =
+                requireNotNull(
+                    harness.tx.transactional {
+                        harness.assignmentRepository.startAssignment(
+                            vehicleId = vehicleId,
+                            vendorUserId = 1,
+                            startedAt = Instant.parse("2026-01-01T00:00:00Z"),
+                        )
+                    },
+                ).id
             val valid = locationUpdate(vehicleId, recordedAt = Instant.parse("2026-01-01T00:00:00Z"))
             val orphans =
                 listOf(
@@ -150,6 +160,7 @@ class VehicleLocationRepositoryRealDatabaseTest {
                     ),
                     locationUpdate(
                         vehicleId = vehicleId,
+                        assignmentId = assignmentId,
                         vendorUserId = Long.MAX_VALUE,
                         recordedAt = Instant.parse("2026-01-01T00:00:03Z"),
                     ),

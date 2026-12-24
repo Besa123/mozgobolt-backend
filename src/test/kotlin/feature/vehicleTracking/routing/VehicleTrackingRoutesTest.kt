@@ -231,7 +231,7 @@ class VehicleTrackingRoutesTest {
             assertInvalidLiveQuery(nationwide.bodyAsText())
             assertEquals(HttpStatusCode.OK, nearby.status)
             assertTrue(
-                nearby.bodyAsText().contains("\"area\":{\"latitude\":47.4979,\"longitude\":19.0402,\"radiusKm\":5.0}"),
+                nearby.bodyAsText().contains(""""area":{"latitude":47.4979,"longitude":19.0402,"radiusKm":5.0}"""),
             )
         }
 
@@ -617,8 +617,8 @@ class VehicleTrackingRoutesTest {
             assertEquals("event: snapshot", events.lineSequence().first { it.startsWith("event:") })
             assertEquals(1, events.lineSequence().count { it == "event: snapshot" })
             assertEquals(2, events.lineSequence().count { it == "event: updates" })
-            assertTrue(events.contains("\"vehicleAlias\":\"$expectedAlias\""))
-            assertTrue(events.contains("\"offlineVehicleAliases\":[\"$expectedAlias\"]"))
+            assertTrue(events.contains(""""vehicleAlias":"$expectedAlias""""))
+            assertTrue(events.contains(""""offlineVehicleAliases":["$expectedAlias"]"""))
             assertFalse(events.contains("vehicleId"))
             assertFalse(events.contains("assignmentId"))
         }

@@ -87,10 +87,10 @@ class UserServiceLogoutTest {
             val familyId = checkNotNull(harness.tokenManager.lastGeneratedAccessFamilyId)
 
             harness.sessionService.logoutUser(userId = user.id, familyId = familyId)
+            assertEquals(listOf(user.id), harness.assignmentTerminator.endedForUsers)
 
             val result = harness.service.refreshToken(signIn.refreshToken)
             assertError(RefreshError.TOKEN_REUSE_DETECTED, result)
-            assertEquals(listOf(user.id), harness.assignmentTerminator.endedForUsers)
         }
     }
 
@@ -123,10 +123,10 @@ class UserServiceLogoutTest {
                     .fold(onSuccess = { it }, onError = { fail("expected success but got $it") })
 
             harness.sessionService.logoutAllSessions(user.id)
+            assertEquals(listOf(user.id), harness.assignmentTerminator.endedForUsers)
 
             assertError(RefreshError.TOKEN_REUSE_DETECTED, harness.service.refreshToken(sessionA.refreshToken))
             assertError(RefreshError.TOKEN_REUSE_DETECTED, harness.service.refreshToken(sessionB.refreshToken))
-            assertEquals(listOf(user.id), harness.assignmentTerminator.endedForUsers)
         }
     }
 
@@ -254,6 +254,36 @@ class UserServiceLogoutTest {
 
             assertEquals(emptyList(), deviceInstallationRepository.findAllForUser(user.id))
             assertEquals(1, deviceInstallationRepository.findAllForUser(user.id + 1).size)
+        }
+    }
+
+    @Test
+    fun `refresh token reuse terminates the active vendor assignment for that session family`() {
+        runBlocking {
+            val harness = newHarness()
+            val password = UUID.randomUUID().toString()
+            val user = harness.repository.seedVerifiedUser(email = "vendor@example.com", password = password)
+            val signIn =
+                harness.service
+                    .signInUser(password = password, email = "vendor@example.com")
+                    .fold(onSuccess = { it }, onError = { fail("expected success but got $it") })
+            val familyId = checkNotNull(harness.tokenManager.lastGeneratedAccessFamilyId)
+            val assignment =
+                VehicleAssignment(
+                    id = 33,
+                    vehicleId = 9,
+                    vendorUserId = user.id,
+                    startedAt = java.time.Instant.parse("2026-01-01T00:00:00Z"),
+                    sessionFamilyId = familyId,
+                )
+            harness.assignmentTerminator.activeAssignment = assignment
+            harness.service.refreshToken(signIn.refreshToken).fold(onSuccess = {}, onError = { fail("$it") })
+
+            val reuseResult = harness.service.refreshToken(signIn.refreshToken)
+
+            assertError(RefreshError.TOKEN_REUSE_DETECTED, reuseResult)
+            assertNull(harness.assignmentTerminator.activeAssignment)
+            assertEquals(listOf(assignment), harness.assignmentTerminator.notifiedAssignments)
         }
     }
 }

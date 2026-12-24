@@ -48,6 +48,7 @@ class AppConfigValidationTest {
         idempotencyHmacKey: String = newSecret(),
         paginationCursorKey: String = newSecret(),
         liveVehicleAliasKey: String = newSecret(),
+        trustedProxies: String = "10.0.0.0/8",
         rateLimitHmacKey: String = "",
         redisUrl: String = "",
         metrics: AppConfig.Metrics = AppConfig.Metrics(),
@@ -104,6 +105,7 @@ class AppConfigValidationTest {
                     idempotencyHmacKey = idempotencyHmacKey,
                     paginationCursorKey = paginationCursorKey,
                     liveVehicleAliasKey = liveVehicleAliasKey,
+                    trustedProxies = trustedProxies,
                 ),
             cors = AppConfig.Cors(allowedHosts = corsAllowedHosts),
             email = AppConfig.Email(fromAddress = emailFromAddress),
@@ -117,6 +119,16 @@ class AppConfigValidationTest {
     @Test
     fun `production accepts distinct secrets and matching Ed25519 JWT keys`() {
         validProdConfig().validateForEnvironment("production")
+    }
+
+    @Test
+    fun `production rejects blank trustedProxies to prevent proxy IP rate-limit collapse`() {
+        assertFailsWith<IllegalArgumentException> {
+            validProdConfig(trustedProxies = "").validateForEnvironment("production")
+        }
+        assertFailsWith<IllegalArgumentException> {
+            validProdConfig(trustedProxies = " , ").validateForEnvironment("production")
+        }
     }
 
     @Test

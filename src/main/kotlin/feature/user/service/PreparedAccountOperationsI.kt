@@ -39,6 +39,8 @@ import com.mozgobolt.feature.user.domain.model.RegisterError
 import com.mozgobolt.feature.user.domain.model.User
 import com.mozgobolt.feature.user.domain.model.UserEmailType
 import com.mozgobolt.feature.user.domain.model.UserRegistrationInput
+import com.mozgobolt.feature.vehicleAssignment.domain.VehicleAssignmentSessionTerminator
+import com.mozgobolt.feature.vehicleAssignment.domain.model.VehicleAssignment
 import io.github.oshai.kotlinlogging.KotlinLogging
 import java.time.Instant
 import java.time.temporal.ChronoUnit
@@ -78,6 +80,7 @@ internal class PreparedAccountOperationsI(
     private val deviceInstallationRepository: DeviceInstallationRepository? = null,
     private val syncService: SyncService? = null,
     private val auditLog: SecurityAuditLog? = null,
+    private val vehicleAssignmentSessionTerminator: VehicleAssignmentSessionTerminator? = null,
 ) : PreparedAccountOperations {
     @Suppress("ReturnCount")
     override suspend fun prepareUserRegistration(
@@ -220,47 +223,51 @@ internal class PreparedAccountOperationsI(
     }
 
     override suspend fun completePasswordReset(prepared: PreparedPasswordReset): AppResult<Unit, PasswordResetError> {
-        val result =
+        val outcome =
             tx.transactional {
                 val user =
                     userRepository.findUserByIdForUpdate(prepared.userId)
-                        ?: return@transactional AppResult.Error(PasswordResetError.USER_NOT_FOUND)
+                        ?: return@transactional PasswordResetOutcome(AppResult.Error(PasswordResetError.USER_NOT_FOUND))
 
                 val currentRecord =
                     userRepository.findPasswordResetToken(prepared.hashedToken)
-                        ?: return@transactional AppResult.Error(PasswordResetError.INVALID_TOKEN)
+                        ?: return@transactional PasswordResetOutcome(AppResult.Error(PasswordResetError.INVALID_TOKEN))
                 val databaseNow = userRepository.currentDatabaseTime()
                 currentRecord.validationErrorAt(databaseNow)?.let {
-                    return@transactional AppResult.Error(it)
+                    return@transactional PasswordResetOutcome(AppResult.Error(it))
                 }
 
                 if (user.passwordHash != prepared.expectedPasswordHash) {
-                    return@transactional AppResult.Error(PasswordResetError.INVALID_TOKEN)
+                    return@transactional PasswordResetOutcome(AppResult.Error(PasswordResetError.INVALID_TOKEN))
                 }
                 if (prepared.isSameAsOld) {
-                    return@transactional AppResult.Error(PasswordResetError.SAME_AS_OLD)
+                    return@transactional PasswordResetOutcome(AppResult.Error(PasswordResetError.SAME_AS_OLD))
                 }
 
                 val usedAt = userRepository.currentDatabaseTime()
-                currentRecord.validationErrorAt(usedAt)?.let { return@transactional AppResult.Error(it) }
+                currentRecord.validationErrorAt(usedAt)?.let {
+                    return@transactional PasswordResetOutcome(AppResult.Error(it))
+                }
                 if (!userRepository.markPasswordResetTokenUsed(currentRecord.id, usedAt)) {
-                    return@transactional AppResult.Error(PasswordResetError.INVALID_TOKEN)
+                    return@transactional PasswordResetOutcome(AppResult.Error(PasswordResetError.INVALID_TOKEN))
                 }
 
-                applyCompletedPasswordReset(user, checkNotNull(prepared.newPasswordHash), usedAt)
-                AppResult.Success(Unit)
+                val terminatedAssignment =
+                    applyCompletedPasswordReset(user, checkNotNull(prepared.newPasswordHash), usedAt)
+                PasswordResetOutcome(AppResult.Success(Unit), endedAssignment = terminatedAssignment)
             }
-        if (result is AppResult.Success) {
+        if (outcome.result is AppResult.Success) {
             revocationBus?.notifyUserRevoked(prepared.userId)
+            outcome.endedAssignment?.let { vehicleAssignmentSessionTerminator?.notifyEndedAssignments(listOf(it)) }
         }
-        return result
+        return outcome.result
     }
 
     private suspend fun applyCompletedPasswordReset(
         user: User,
         newPasswordHash: String,
         completedAt: Instant,
-    ) {
+    ): VehicleAssignment? {
         userRepository.updatePassword(user.id, newPasswordHash)
         if (!user.isEmailVerified) {
             userRepository.markEmailVerified(user.id)
@@ -291,6 +298,7 @@ internal class PreparedAccountOperationsI(
         emailOutboxRepository.cancelPending(user.id, UserEmailType.PASSWORD_RESET)
         userRepository.revokeAllTokensForUser(user.id)
         deviceInstallationRepository?.deleteAllForUser(user.id)
+        val endedAssignment = vehicleAssignmentSessionTerminator?.endActiveAssignmentForVendor(user.id)
         auditLog?.appendInCurrentTransaction(
             SecurityAuditEntry(
                 occurredAt = completedAt,
@@ -304,6 +312,7 @@ internal class PreparedAccountOperationsI(
             ),
         )
         logger.info { "Password reset completed for user ${user.id}" }
+        return endedAssignment
     }
 
     private suspend fun findPasswordResetTokenCandidates(candidateHashes: List<String>): PasswordResetToken? =
@@ -334,3 +343,8 @@ internal class PreparedAccountOperationsI(
             AppResult.Success(user)
         }
 }
+
+private data class PasswordResetOutcome(
+    val result: AppResult<Unit, PasswordResetError>,
+    val endedAssignment: VehicleAssignment? = null,
+)

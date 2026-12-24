@@ -97,10 +97,11 @@ class UserEmailOutboxWorker(
         }
     }
 
-    private suspend fun deliver(delivery: UserEmailOutboxDelivery): Unit =
+    private suspend fun deliver(delivery: UserEmailOutboxDelivery) {
         withCorrelationIdMdc(parseCorrelationIdOrWarn(delivery.id, delivery.correlationId)) {
             deliverAttempt(delivery)
         }
+    }
 
     private fun parseCorrelationIdOrWarn(
         deliveryId: Long,

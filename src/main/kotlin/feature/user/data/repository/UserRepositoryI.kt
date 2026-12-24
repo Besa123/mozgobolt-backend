@@ -385,6 +385,17 @@ class UserRepositoryI : UserRepository {
         }
     }
 
+    override suspend fun latestPasswordResetTokenCreatedAt(userId: Long): Instant? =
+        PasswordResetTokensTable
+            .select(PasswordResetTokensTable.createdAt)
+            .where { PasswordResetTokensTable.userId eq userId }
+            .orderBy(
+                PasswordResetTokensTable.createdAt to SortOrder.DESC,
+                PasswordResetTokensTable.id to SortOrder.DESC,
+            ).limit(1)
+            .singleOrNull()
+            ?.get(PasswordResetTokensTable.createdAt)
+
     override suspend fun markPasswordResetTokenUsed(
         tokenId: Long,
         usedAt: Instant,

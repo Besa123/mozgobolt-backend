@@ -73,7 +73,7 @@ flowchart LR
 **Explicit `"Sometimes"` / Fallback Branches Audited:**
 - **Valkey unavailable (`F10`):** `NoOpMessageRelay` / local rate-limit fallback in single-instance dev; `/ready` reports `503 RATE_LIMIT_STORE_UNAVAILABLE` or `MESSAGE_RELAY_UNAVAILABLE` when configured Redis fails.
 - **ClamAV unavailable (`F7`):** Fails closed (`503`) in production (`CLAMAV_ENABLED=true` enforced at boot); never bypasses scan to store untrusted bytes.
-- **HIBP unavailable (`F11`):** Resilience4j circuit breaker / bounded timeout; failure mode documented as fail-open for availability on external k-anonymity lookup while Argon2id + password policy remain enforced.
+- **HIBP unavailable (`F11`):** Resilience4j circuit breaker / bounded timeout; fails closed (`503 PASSWORD_CHECK_UNAVAILABLE`) during external k-anonymity outages so potentially breached passwords are never accepted silently while allowing clean retry.
 
 ---
 
@@ -92,7 +92,7 @@ flowchart LR
 | **T9** | `P2` / `P3` | **T, D** | API8:2023 | BiDi/zero-width spoofing, NUL-byte DB 500s, Turkish locale case-folding bypass, oversized email ReDoS | 5-stage size-before-regex email check + `Locale.ROOT`; `validateDisplayName` rejects `\p{Cc}` and `\p{Cf}` on raw and NFC forms (`StandardEmailValidatorTest`, `DisplayNameValidationTest`, `InputValidationProbes`) | Addressed (S3.9a, S3.9b) |
 | **T10** | `P5` / `F13` | **S, I** | API2:2023 | Phishing/scamicry via opaque click links or leaked verification/reset tokens in logs/URLs | First-party `APP_BASE_URL` domain enforcement, `#token=` fragment links, visible full URLs in HTML+plain-text emails, anti-phishing wording, encrypted outbox tokens (`ResendEmailServiceTest`, `UserEmailTokenCipherTest`) | Addressed (S3.2, S3.9a) |
 | **T11** | `D1 -> P5` | **T, D** | API4, API10 | **Second-Order Inbound Data Store:** Poisoned/corrupt outbox rows or missing partition crashing workers | Bounded retry + dead-letter quarantine (`failed_at`), non-dead-letter `23514` partition recovery, `7d` one-time token retention purge (`VehicleLocationHistoryOutboxWorkerTest`, `UserSecurityDataRetentionPurgerTest`) | Addressed (S1, S2, S3.7) |
-| **T12** | `P3` / `D1` | **T, E** | API4, API6 | Cross-principal / cross-route `Idempotency-Key` collision (global PK on `idempotency_keys`) | **Tracked for Segment 4:** Scope `idempotency_keys` by `(principal_scope, http_method, route_template, idempotency_key)` + payload fingerprint mismatch (`422`) | **Open — Segment 4** |
+| **T12** | `P3` / `D1` | **T, E** | API4, API6 | Cross-principal / cross-route `Idempotency-Key` collision or post-revocation replay | Scoped PK `(principal_scope, http_method, route_template, idempotency_key)`, payload fingerprint mismatch (`422`), pre-replay admin checks on tenant routes, and principal idempotency purge on demotion/removal/company deletion | Addressed |
 
 ---
 
@@ -124,5 +124,4 @@ flowchart LR
 |---|---|---|
 | **Sequential 64-bit `Long` entity IDs** (Q3) | Low enumeration impact because all private endpoints enforce tenant/owner AuthZ and non-sharing vehicles return `404`. | Public unauthenticated endpoints expose sequential entity IDs or business-volume leakage becomes sensitive. |
 | **Allowing email re-registration after account deletion** (Q5) | Product choice for pre-launch UX; all prior sessions, tokens, and owned data are deleted atomically. | Third-party integrations bind long-lived external identity/reputation to email addresses rather than internal user IDs. |
-| **HIBP k-anonymity fail-open on external outage** | Prevents third-party HIBP downtime from blocking all registrations/password resets; Argon2id + password rules still apply. | Credential-stuffing incidents occur during HIBP outages -> add local offline breach bloom filter. |
-| **Global `idempotency_keys` PK (`T12`)** | Deferred to Segment 4 (dedicated API/Idempotency overhaul) while system is pre-launch. | **Hard blocker before production launch** — must close in Segment 4. |
+| **HIBP k-anonymity fail-closed on external outage** | Prevents accepting known-compromised passwords during upstream HIBP outages by returning retryable `503 PASSWORD_CHECK_UNAVAILABLE`. | Upstream HIBP outages cause unacceptable registration/reset downtime -> add local offline breach bloom filter fallback. |

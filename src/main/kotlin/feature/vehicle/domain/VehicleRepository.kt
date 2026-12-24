@@ -59,6 +59,12 @@ interface VehicleRepository {
      */
     suspend fun findAllIdsByCompany(companyId: Long): List<Long>
 
+    /**
+     * Lists all non-null picture storage keys for vehicles owned by [companyId], including archived
+     * vehicles, so company deletion can clean up stored image objects post-commit.
+     */
+    suspend fun findAllPictureStorageKeysByCompany(companyId: Long): List<String> = emptyList()
+
     /** Finds a vehicle by its company and license plate. */
     suspend fun findByCompanyAndPlate(
         companyId: Long,

@@ -25,6 +25,12 @@ interface VehicleService {
         pictureUrl: String? = null,
     ): AppResult<Vehicle, VehicleError>
 
+    /** Verifies that [adminUserId] currently holds administrative access to [companyId]. */
+    suspend fun verifyAdminAccess(
+        adminUserId: Long,
+        companyId: Long,
+    ): AppResult<Unit, VehicleError> = AppResult.Success(Unit)
+
     /** Updates a vehicle's details and picture URL when its version matches [expectedVersion]. */
     suspend fun updateVehicle(
         adminUserId: Long,

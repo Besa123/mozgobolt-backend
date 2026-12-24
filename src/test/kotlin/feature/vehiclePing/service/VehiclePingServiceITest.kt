@@ -29,7 +29,11 @@ import com.mozgobolt.feature.vehiclePing.domain.VehiclePingRepository
 import com.mozgobolt.feature.vehiclePing.domain.model.PingError
 import com.mozgobolt.feature.vehiclePing.domain.model.VehiclePing
 import com.mozgobolt.feature.vehiclePing.domain.model.VehiclePingNotification
+import com.mozgobolt.feature.vehicleTracking.domain.VehicleLocationHub
+import com.mozgobolt.feature.vehicleTracking.domain.model.CellId
+import com.mozgobolt.feature.vehicleTracking.domain.model.VehicleLocationUpdate
 import com.mozgobolt.feature.vehicleTracking.service.H3CellIndexer
+import com.mozgobolt.feature.vehicleTracking.service.InMemoryVehicleLocationHub
 import kotlinx.coroutines.runBlocking
 import java.io.IOException
 import java.time.Clock
@@ -247,6 +251,7 @@ class VehiclePingServiceITest {
         tx: TransactionalRunner = NoopTransactionalRunner(),
         clock: Clock = Clock.systemUTC(),
         installationServiceOverride: DeviceInstallationService? = null,
+        vehicleLocationHub: VehicleLocationHub? = null,
     ) {
         val vehicleRepository = FakeVehicleRepository()
         val assignmentService = FakeVehicleAssignmentService()
@@ -267,6 +272,7 @@ class VehiclePingServiceITest {
                 deviceInstallationService = deviceInstallationService,
                 cellIndexer = cellIndexer,
                 tx = tx,
+                vehicleLocationHub = vehicleLocationHub,
             )
 
         /** Every test that doesn't care about the coarsening itself pings from this fixed,
@@ -322,15 +328,15 @@ class VehiclePingServiceITest {
     }
 
     @Test
-    fun `pinging a vehicle with no active assignment is rejected and nothing is published`() {
+    fun `pinging a vehicle with no active assignment is rejected with VEHICLE_NOT_FOUND and nothing is published`() {
         runBlocking {
             val fx = Fixture()
             fx.vehicleRepository.seed(10)
 
             val result = fx.ping(buyerUserId = 1, vehicleId = 10)
 
-            result.fold(onSuccess = { fail("expected VEHICLE_NOT_ACTIVE but got success") }, onError = {
-                assertEquals(PingError.VEHICLE_NOT_ACTIVE, it)
+            result.fold(onSuccess = { fail("expected VEHICLE_NOT_FOUND but got success") }, onError = {
+                assertEquals(PingError.VEHICLE_NOT_FOUND, it)
             })
             assertTrue(fx.hub.publishedTo.isEmpty())
         }
@@ -487,7 +493,7 @@ class VehiclePingServiceITest {
 
             result.fold(
                 onSuccess = { fail("an archived vehicle must not accept pings") },
-                onError = { assertEquals(PingError.VEHICLE_NOT_ACTIVE, it) },
+                onError = { assertEquals(PingError.VEHICLE_NOT_FOUND, it) },
             )
             assertTrue(fx.hub.publishedTo.isEmpty())
         }
@@ -708,7 +714,7 @@ class VehiclePingServiceITest {
     }
 
     @Test
-    fun `pinging a vehicle whose active shift is private returns VEHICLE_NOT_ACTIVE`() {
+    fun `pinging a vehicle whose active shift is private returns VEHICLE_NOT_FOUND`() {
         runBlocking {
             val fx = Fixture()
             fx.vehicleRepository.seed(10)
@@ -723,7 +729,7 @@ class VehiclePingServiceITest {
 
             result.fold(
                 onSuccess = { fail("private shift must not reveal active status") },
-                onError = { assertEquals(PingError.VEHICLE_NOT_ACTIVE, it) },
+                onError = { assertEquals(PingError.VEHICLE_NOT_FOUND, it) },
             )
             assertTrue(fx.hub.publishedTo.isEmpty())
             assertTrue(fx.pushSender.sent.isEmpty())
@@ -752,6 +758,68 @@ class VehiclePingServiceITest {
                 onError = { assertEquals(PingError.COOLDOWN_ACTIVE, it) },
             )
             assertEquals(MAX_INBOUND_PINGS_PER_VEHICLE_WINDOW.toInt(), fx.hub.publishedTo.size)
+        }
+    }
+
+    @Test
+    fun `pinging with a live location hub rejects missing or distant vehicles and allows nearby ones`() {
+        runBlocking {
+            val locationHub = InMemoryVehicleLocationHub(H3CellIndexer())
+            val fx = Fixture(vehicleLocationHub = locationHub)
+            fx.vehicleRepository.seed(10)
+            fx.assignmentService.seedActive(
+                vehicleId = 10,
+                vendorUserId = 500,
+                sharesLocationWithCustomers = true,
+            )
+            val assignmentId = 10L
+
+            // Missing live fix in hub -> VEHICLE_NOT_FOUND
+            fx.ping(buyerUserId = 1, vehicleId = 10, latitude = BUYER_LATITUDE, longitude = BUYER_LONGITUDE).fold(
+                onSuccess = { fail("expected VEHICLE_NOT_FOUND when hub has no live fix") },
+                onError = { assertEquals(PingError.VEHICLE_NOT_FOUND, it) },
+            )
+
+            // Distant live fix (~200 km away) -> VEHICLE_NOT_FOUND
+            val now = Instant.now()
+            locationHub.publish(
+                VehicleLocationUpdate(
+                    vehicleId = 10,
+                    vendorUserId = 500,
+                    latitude = 46.2530,
+                    longitude = 20.1414,
+                    recordedAt = now,
+                    receivedAt = now,
+                    cellId = CellId(H3CellIndexer().cellFor(46.2530, 20.1414).value),
+                    sharesLocationWithCustomers = true,
+                    assignmentId = assignmentId,
+                    locationSequence = 1,
+                ),
+            )
+            fx.ping(buyerUserId = 1, vehicleId = 10, latitude = BUYER_LATITUDE, longitude = BUYER_LONGITUDE).fold(
+                onSuccess = { fail("expected VEHICLE_NOT_FOUND when vehicle is beyond MAX_PING_DISTANCE_KM") },
+                onError = { assertEquals(PingError.VEHICLE_NOT_FOUND, it) },
+            )
+
+            // Nearby live fix -> succeeds
+            locationHub.publish(
+                VehicleLocationUpdate(
+                    vehicleId = 10,
+                    vendorUserId = 500,
+                    latitude = BUYER_LATITUDE,
+                    longitude = BUYER_LONGITUDE,
+                    recordedAt = now.plusSeconds(1),
+                    receivedAt = now.plusSeconds(1),
+                    cellId = CellId(H3CellIndexer().cellFor(BUYER_LATITUDE, BUYER_LONGITUDE).value),
+                    sharesLocationWithCustomers = true,
+                    assignmentId = assignmentId,
+                    locationSequence = 2,
+                ),
+            )
+            fx.ping(buyerUserId = 1, vehicleId = 10, latitude = BUYER_LATITUDE, longitude = BUYER_LONGITUDE).fold(
+                onSuccess = {},
+                onError = { fail("expected nearby live vehicle ping to succeed but got $it") },
+            )
         }
     }
 }

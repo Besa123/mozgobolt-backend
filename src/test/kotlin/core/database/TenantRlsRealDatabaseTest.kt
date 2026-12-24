@@ -45,8 +45,10 @@ import com.mozgobolt.feature.vehiclePing.data.repository.VehiclePingRepositoryI
 import com.mozgobolt.feature.vehiclePing.domain.VehiclePingHub
 import com.mozgobolt.feature.vehiclePing.domain.model.VehiclePingNotification
 import com.mozgobolt.feature.vehiclePing.service.VehiclePingServiceI
-import com.mozgobolt.feature.vehicleTracking.NoOpVehicleLocationHub
+import com.mozgobolt.feature.vehicleTracking.domain.model.CellId
+import com.mozgobolt.feature.vehicleTracking.domain.model.VehicleLocationUpdate
 import com.mozgobolt.feature.vehicleTracking.service.H3CellIndexer
+import com.mozgobolt.feature.vehicleTracking.service.InMemoryVehicleLocationHub
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.emptyFlow
 import kotlinx.coroutines.runBlocking
@@ -218,6 +220,16 @@ class TenantRlsRealDatabaseTest {
             }
         }
 
+        assertRlsDenied {
+            suspendTransaction(db = runtimeDb) {
+                clearTenantCompanyIdInCurrentTransaction()
+                execSql(
+                    "DELETE FROM users WHERE id = ${seeded.companyAUserId}",
+                    StatementType.DELETE,
+                )
+            }
+        }
+
         // (c) System scope permits cross-company reads and Company B remains intact.
         val (systemVehicles, systemMemberships) =
             suspendTransaction(db = runtimeDb) {
@@ -250,7 +262,8 @@ class TenantRlsRealDatabaseTest {
         val vehicleRepo = VehicleRepositoryI()
         val assignmentRepo = VehicleAssignmentRepositoryI()
         val syncService = SyncServiceI(SyncRepositoryI(), tx)
-        val hub = NoOpVehicleLocationHub()
+        val cellIndexer = H3CellIndexer()
+        val hub = InMemoryVehicleLocationHub(cellIndexer)
         val assignmentService =
             VehicleAssignmentServiceI(
                 vehicleAssignmentRepository = assignmentRepo,
@@ -330,7 +343,24 @@ class TenantRlsRealDatabaseTest {
                 shareLocationWithCustomers = true,
                 expectedCurrentAssignmentId = null,
             )
-        assertIs<AppResult.Success<*>>(linkResult)
+        val link =
+            assertIs<AppResult.Success<com.mozgobolt.feature.vehicleAssignment.domain.model.VehicleAssignment>>(
+                linkResult,
+            ).data
+        val now = java.time.Instant.now()
+        hub.publish(
+            VehicleLocationUpdate(
+                vehicleId = createdVehicle.id,
+                vendorUserId = seeded.outsiderUserId,
+                latitude = 47.4979,
+                longitude = 19.0402,
+                recordedAt = now,
+                receivedAt = now,
+                cellId = CellId(cellIndexer.cellFor(47.4979, 19.0402).value),
+                sharesLocationWithCustomers = true,
+                assignmentId = link.id,
+            ),
+        )
 
         // Buyer cross-company lookup via System scope succeeds under NOBYPASSRLS.
         val viewerLookup = vehicleService.findVehicleForViewer(seeded.companyAUserId, createdVehicle.id)

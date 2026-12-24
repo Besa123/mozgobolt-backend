@@ -37,7 +37,9 @@ import io.ktor.client.statement.bodyAsText
 import io.ktor.http.HttpStatusCode
 import io.ktor.server.routing.routing
 import io.ktor.server.testing.testApplication
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.json.Json
@@ -404,11 +406,13 @@ class SyncRoutesTest {
                     ) = Unit
 
                     override fun subscribe(userId: Long): Flow<SyncHint> =
-                        flowOf(
-                            SyncHint(eventId = 56, originDeviceId = "device-A"),
-                            SyncHint(eventId = 57, originDeviceId = "another-device"),
-                            SyncHint(eventId = 58, originDeviceId = null),
-                        )
+                        flow {
+                            emit(SyncHint(eventId = 56, originDeviceId = "device-A"))
+                            emit(SyncHint(eventId = 57, originDeviceId = "another-device"))
+                            // Pace distinct non-self origins so Channel.CONFLATED flushes 57 before 58 arrives.
+                            delay(50)
+                            emit(SyncHint(eventId = 58, originDeviceId = null))
+                        }
                 }
             application { installSyncRoutesTestApp(FakeSyncService(), eventHub) }
             val token =

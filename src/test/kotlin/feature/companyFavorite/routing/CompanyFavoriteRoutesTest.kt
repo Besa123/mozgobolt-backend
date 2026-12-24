@@ -135,6 +135,24 @@ class CompanyFavoriteRoutesTest {
         }
 
     @Test
+    fun `favoriting beyond the per-user limit returns conflict`() =
+        testApplication {
+            configureTestEnvironment()
+            val service = FakeCompanyFavoriteService()
+            service.favoriteResult = AppResult.Error(CompanyFavoriteError.LIMIT_REACHED)
+            application {
+                installTestModules()
+                routing { apiV1 { companyFavoriteRoutes(service, testCodec(), isUserEmailVerified = { true }) } }
+            }
+            val token = testAccessTokenFor(userId = 1, role = "BUYER")
+
+            val response = client.post("/api/v1/companies/1/favorite") { bearerAuth(token) }
+
+            assertEquals(HttpStatusCode.Conflict, response.status)
+            assertEquals("LIMIT_REACHED", Json.decodeFromString<ProblemDetails>(response.bodyAsText()).code)
+        }
+
+    @Test
     fun `favoriting without a token is unauthorized`() =
         testApplication {
             configureTestEnvironment()

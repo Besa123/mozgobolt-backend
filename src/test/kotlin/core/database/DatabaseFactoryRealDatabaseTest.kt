@@ -103,42 +103,29 @@ class DatabaseFactoryRealDatabaseTest {
             assertEquals("70", maintenancePool.dataSourceProperties.getProperty("socketTimeout"))
             assertEquals(null, maintenancePool.connectionInitSql)
 
-            val (activeSettings, postResetSettings) =
-                PartitionMaintenanceSupport.withAutoCommitConnection(maintenancePool) { connection ->
-                    connection.createStatement().use { statement ->
-                        val lockTimeout =
-                            statement.executeQuery("SHOW lock_timeout").use { rs ->
-                                check(rs.next())
-                                rs.getString(1)
-                            }
-                        val statementTimeout =
-                            statement.executeQuery("SHOW statement_timeout").use { rs ->
-                                check(rs.next())
-                                rs.getString(1)
-                            }
-                        lockTimeout to statementTimeout
-                    }
-                } to
-                    maintenancePool.connection.use { connection ->
-                        connection.createStatement().use { statement ->
-                            val lockTimeout =
-                                statement.executeQuery("SHOW lock_timeout").use { rs ->
-                                    check(rs.next())
-                                    rs.getString(1)
-                                }
-                            val statementTimeout =
-                                statement.executeQuery("SHOW statement_timeout").use { rs ->
-                                    check(rs.next())
-                                    rs.getString(1)
-                                }
-                            lockTimeout to statementTimeout
-                        }
-                    }
+            val activeSettings =
+                PartitionMaintenanceSupport.withAutoCommitConnection(maintenancePool, ::readTimeoutSettings)
+            val postResetSettings = maintenancePool.connection.use(::readTimeoutSettings)
 
             assertEquals("5s" to "1min", activeSettings)
             assertEquals("0" to "0", postResetSettings)
         }
     }
+
+    private fun readTimeoutSettings(connection: java.sql.Connection): Pair<String, String> =
+        connection.createStatement().use { statement ->
+            val lockTimeout =
+                statement.executeQuery("SHOW lock_timeout").use { rs ->
+                    check(rs.next())
+                    rs.getString(1)
+                }
+            val statementTimeout =
+                statement.executeQuery("SHOW statement_timeout").use { rs ->
+                    check(rs.next())
+                    rs.getString(1)
+                }
+            lockTimeout to statementTimeout
+        }
 
     private fun assertCustomPoolLeakDetection(dbConfig: AppConfig.Database) {
         DatabaseFactory

@@ -57,7 +57,12 @@ class GuardedSseSessionTest {
 
             assertEquals(HttpStatusCode.OK, response.status)
             assertEquals(SSE_VALUE_CACHE_CONTROL, response.headers["Cache-Control"])
-            val dataLines = response.bodyAsText().lineSequence().filter { it.startsWith("data:") }.toList()
+            val dataLines =
+                response
+                    .bodyAsText()
+                    .lineSequence()
+                    .filter { it.startsWith("data:") }
+                    .toList()
             assertEquals(listOf("data: visible"), dataLines)
         }
 

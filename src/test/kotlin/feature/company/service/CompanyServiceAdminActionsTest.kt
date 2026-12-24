@@ -151,6 +151,28 @@ class CompanyServiceAdminActionsTest {
     }
 
     @Test
+    fun `demoting an admin or deleting a company erases principal idempotency keys and cleans up vehicle pictures`() {
+        runBlocking {
+            val fx = CompanyServiceFixture()
+            val company =
+                fx.service.createCompany(1, "FamilyFrost").fold(onSuccess = { it }, onError = { fail("$it") })
+            fx.service.joinCompany(2, company.inviteCode).fold(onSuccess = {}, onError = { fail("$it") })
+            fx.service.promoteMember(1, company.id, 2).fold(onSuccess = {}, onError = { fail("$it") })
+            fx.service.demoteMember(1, company.id, 2).fold(onSuccess = {}, onError = { fail("$it") })
+            assertEquals(listOf(2L), fx.erasedIdempotencyUserIds)
+
+            fx.erasedIdempotencyUserIds.clear()
+            val vehicle = fx.vehicleRepository.seed(company.id)
+            fx.vehicleRepository.seedWithKey(vehicle.copy(pictureStorageKey = "vehicles/${vehicle.id}/pic.jpg"))
+
+            fx.service.deleteCompany(1, company.id).fold(onSuccess = {}, onError = { fail("$it") })
+
+            assertEquals(setOf(1L, 2L), fx.erasedIdempotencyUserIds.toSet())
+            assertEquals(listOf("vehicles/${vehicle.id}/pic.jpg"), fx.deletedPictureKeys)
+        }
+    }
+
+    @Test
     fun `an admin can delete their company`() {
         runBlocking {
             val fx = CompanyServiceFixture()

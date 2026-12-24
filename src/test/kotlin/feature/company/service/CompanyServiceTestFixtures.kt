@@ -6,6 +6,7 @@ package com.mozgobolt.feature.company.service
 
 import com.mozgobolt.core.domain.audit.SecurityAuditEntry
 import com.mozgobolt.core.domain.audit.SecurityAuditLog
+import com.mozgobolt.core.domain.media.ImageStorage
 import com.mozgobolt.core.domain.pagination.IdKeysetCursor
 import com.mozgobolt.core.domain.pagination.JoinedAtIdKeysetCursor
 import com.mozgobolt.core.domain.pagination.PageResult
@@ -296,6 +297,10 @@ internal class FakeVehicleRepository : VehicleRepository {
         return vehicle
     }
 
+    fun seedWithKey(vehicle: Vehicle) {
+        vehiclesById[vehicle.id] = vehicle
+    }
+
     override suspend fun create(
         companyId: Long,
         label: String,
@@ -328,6 +333,11 @@ internal class FakeVehicleRepository : VehicleRepository {
             .filter { it.companyId == companyId }
             .map(Vehicle::id)
             .sorted()
+
+    override suspend fun findAllPictureStorageKeysByCompany(companyId: Long): List<String> =
+        vehiclesById.values
+            .filter { it.companyId == companyId }
+            .mapNotNull(Vehicle::pictureStorageKey)
 
     override suspend fun findByCompanyAndPlate(
         companyId: Long,
@@ -471,6 +481,21 @@ internal class CompanyServiceFixture {
     val locationHub = SpyVehicleLocationHub()
     val syncService = FakeSyncService()
     val auditEntries = mutableListOf<SecurityAuditEntry>()
+    val erasedIdempotencyUserIds = mutableListOf<Long>()
+    val deletedPictureKeys = mutableListOf<String>()
+    private val imageStorage =
+        object : ImageStorage {
+            override suspend fun store(
+                key: String,
+                bytes: ByteArray,
+            ) = Unit
+
+            override suspend fun read(key: String): ByteArray? = null
+
+            override suspend fun deleteBestEffort(keys: List<String>) {
+                deletedPictureKeys += keys
+            }
+        }
 
     // The real VehicleAssignmentServiceI, not a hand-rolled fake — so
     // endActiveAssignmentForVendorInCompany's actual behavior (including the markOffline call
@@ -501,5 +526,7 @@ internal class CompanyServiceFixture {
                         auditEntries.add(entry)
                     }
                 },
+            imageStorage = imageStorage,
+            idempotencyEraser = { userId -> erasedIdempotencyUserIds += userId },
         )
 }

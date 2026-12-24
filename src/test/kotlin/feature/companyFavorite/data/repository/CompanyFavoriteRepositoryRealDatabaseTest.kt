@@ -4,6 +4,7 @@
 
 package com.mozgobolt.feature.companyFavorite.data.repository
 
+import com.mozgobolt.core.database.setSystemRlsScopeInCurrentTransaction
 import com.mozgobolt.core.domain.AppResult
 import com.mozgobolt.core.domain.pagination.IdKeysetCursor
 import com.mozgobolt.core.domain.security.SecureTokenGenerator
@@ -219,7 +220,13 @@ class CompanyFavoriteRepositoryRealDatabaseTest {
             assertNotNull(tx.transactional { favoriteRepository.addIfAbsent(1, companyId) })
             assertNotNull(tx.transactional { favoriteRepository.addIfAbsent(2, companyId) })
 
-            assertEquals(1, tx.transactional { UsersTable.deleteWhere { UsersTable.id eq 1L } })
+            assertEquals(
+                1,
+                tx.transactional {
+                    setSystemRlsScopeInCurrentTransaction()
+                    UsersTable.deleteWhere { UsersTable.id eq 1L }
+                },
+            )
 
             assertTrue(tx.transactional { favoriteRepository.findAllForUser(1) }.isEmpty())
             assertEquals(listOf(2L), tx.transactional { favoriteRepository.findUserIdsFavoritingCompany(companyId) })

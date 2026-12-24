@@ -982,6 +982,57 @@
         }
       }
     },
+    "/startup": {
+      "get": {
+        "summary": "Startup check",
+        "description": "Returns whether the application has finished initial startup wiring and is ready to receive readiness probes",
+        "tags": [
+          "Infrastructure"
+        ],
+        "operationId": "getStartup",
+        "responses": {
+          "200": {
+            "description": "The application has finished startup",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "status": {
+                      "type": "string",
+                      "const": "started"
+                    }
+                  },
+                  "required": [
+                    "status"
+                  ],
+                  "additionalProperties": false
+                }
+              }
+            }
+          },
+          "406": {
+            "$ref": "#/components/responses/NotAcceptable"
+          },
+          "429": {
+            "$ref": "#/components/responses/TooManyRequests"
+          },
+          "500": {
+            "$ref": "#/components/responses/InternalServerError"
+          },
+          "503": {
+            "description": "Application is still starting up (code STARTING).",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/ready": {
       "get": {
         "summary": "Readiness check",
@@ -1215,16 +1266,9 @@
           }
         },
         "responses": {
-          "201": {
-            "description": "Account created. The Location header points to the authenticated profile endpoint; the body is empty.",
+          "202": {
+            "description": "Registration request accepted. Returns an indistinguishable empty 202 response for both new and already-registered emails to prevent account enumeration.",
             "headers": {
-              "Location": {
-                "description": "Canonical URI of the newly created resource (for register: the authenticated profile). Preserved on idempotent replays.",
-                "schema": {
-                  "type": "string",
-                  "format": "uri-reference"
-                }
-              },
               "X-Idempotency-Replayed": {
                 "description": "Present with value true only when this response was replayed from a previously completed request with the same Idempotency-Key. Absent on first execution and when no key was supplied.",
                 "schema": {
@@ -1251,23 +1295,23 @@
             }
           },
           "409": {
-            "description": "Email already registered. Also `409 REQUEST_IN_PROGRESS` while another request with the same Idempotency-Key is in flight.",
+            "description": "`409 REQUEST_IN_PROGRESS` while another request with the same Idempotency-Key is in flight.",
             "content": {
               "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ProblemDetails"
                 },
                 "example": {
-                  "type": "urn:mozgobolt:problem:already-exists",
+                  "type": "urn:mozgobolt:problem:request-in-progress",
                   "title": "Conflict",
                   "status": 409,
-                  "code": "ALREADY_EXISTS"
+                  "code": "REQUEST_IN_PROGRESS"
                 }
               }
             },
             "headers": {
               "Retry-After": {
-                "description": "Present as 1 when code is REQUEST_IN_PROGRESS; absent for domain conflicts.",
+                "description": "Present as 1 when code is REQUEST_IN_PROGRESS.",
                 "schema": {
                   "type": "integer",
                   "minimum": 1
@@ -4410,6 +4454,22 @@
                   "title": "Not Found",
                   "status": 404,
                   "code": "COMPANY_NOT_FOUND"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Per-user favorite company limit reached (`LIMIT_REACHED`).",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                },
+                "example": {
+                  "type": "urn:mozgobolt:problem:limit-reached",
+                  "title": "Conflict",
+                  "status": 409,
+                  "code": "LIMIT_REACHED"
                 }
               }
             }

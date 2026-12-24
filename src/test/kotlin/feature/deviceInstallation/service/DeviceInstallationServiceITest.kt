@@ -181,7 +181,11 @@ class DeviceInstallationServiceITest {
                     ),
                 ).data
 
-            val remaining = fx.repository.findAllForUser(1).map { it.installationId }.toSet()
+            val remaining =
+                fx.repository
+                    .findAllForUser(1)
+                    .map { it.installationId }
+                    .toSet()
             assertEquals(DeviceInstallationConstraints.MAX_INSTALLATIONS_PER_USER, remaining.size)
             assertTrue(seeded.first().installationId !in remaining)
             assertTrue(registered.installationId in remaining)

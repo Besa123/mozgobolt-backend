@@ -303,7 +303,7 @@ class ProximityAlertServiceITest {
                     .filter { candidate ->
                         recentLocationsByBuyer[candidate.buyerUserId]
                             .orEmpty()
-                            .none { it != candidate.savedLocationId }
+                            .all { it == candidate.savedLocationId }
                     }.distinctBy(ProximityNotificationCandidate::buyerUserId)
             val claimedLocationIds =
                 eligibleCandidates.mapNotNull { candidate ->

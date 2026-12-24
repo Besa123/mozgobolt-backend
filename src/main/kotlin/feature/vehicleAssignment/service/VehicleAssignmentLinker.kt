@@ -310,7 +310,7 @@ internal class VehicleAssignmentLinker(
                 ?: return AppResult.Error(VehicleAssignmentError.VEHICLE_NOT_FOUND)
         setTenantCompanyIdInCurrentTransaction(initialVehicle.companyId)
         if (membershipRepository.find(initialVehicle.companyId, vendorUserId) == null) {
-            return AppResult.Error(VehicleAssignmentError.FORBIDDEN)
+            return AppResult.Error(VehicleAssignmentError.VEHICLE_NOT_FOUND)
         }
         val companyIdsToLock = listOfNotNull(initialVehicle.companyId, previousCompanyId).distinct().sorted()
         for (companyId in companyIdsToLock) {
@@ -333,7 +333,7 @@ internal class VehicleAssignmentLinker(
         }
         if (vehicle.archivedAt != null) return AppResult.Error(VehicleAssignmentError.VEHICLE_ARCHIVED)
         if (membershipRepository.find(vehicle.companyId, vendorUserId) == null) {
-            return AppResult.Error(VehicleAssignmentError.FORBIDDEN)
+            return AppResult.Error(VehicleAssignmentError.VEHICLE_NOT_FOUND)
         }
 
         return AppResult.Success(vehicle)

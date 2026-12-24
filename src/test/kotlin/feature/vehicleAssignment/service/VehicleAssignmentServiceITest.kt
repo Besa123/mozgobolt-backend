@@ -484,7 +484,7 @@ class VehicleAssignmentServiceITest {
     }
 
     @Test
-    fun `linking to another company's vehicle is forbidden`() {
+    fun `linking to another company's vehicle returns VEHICLE_NOT_FOUND to avoid cross-tenant ID oracle`() {
         runBlocking {
             val fx = Fixture()
             val vendorId = fx.seedVendor(companyId = 1)
@@ -492,8 +492,8 @@ class VehicleAssignmentServiceITest {
 
             val result = fx.service.link(vendorUserId = vendorId, vehicleId = 10)
 
-            result.fold(onSuccess = { fail("expected FORBIDDEN but got success") }, onError = {
-                assertEquals(VehicleAssignmentError.FORBIDDEN, it)
+            result.fold(onSuccess = { fail("expected VEHICLE_NOT_FOUND but got success") }, onError = {
+                assertEquals(VehicleAssignmentError.VEHICLE_NOT_FOUND, it)
             })
         }
     }
@@ -544,15 +544,15 @@ class VehicleAssignmentServiceITest {
 
             val result = fx.service.link(vendorId, 10)
 
-            result.fold(onSuccess = { fail("expected FORBIDDEN but got success") }, onError = {
-                assertEquals(VehicleAssignmentError.FORBIDDEN, it)
+            result.fold(onSuccess = { fail("expected VEHICLE_NOT_FOUND but got success") }, onError = {
+                assertEquals(VehicleAssignmentError.VEHICLE_NOT_FOUND, it)
             })
             assertNull(fx.assignmentRepository.findActiveForVendor(vendorId))
         }
     }
 
     @Test
-    fun `a vendor with no company membership at all is forbidden from linking to any vehicle`() {
+    fun `a vendor with no company membership at all cannot link to any vehicle`() {
         runBlocking {
             val fx = Fixture()
             val vendorId = fx.seedVendor(companyId = null)
@@ -560,8 +560,8 @@ class VehicleAssignmentServiceITest {
 
             val result = fx.service.link(vendorUserId = vendorId, vehicleId = 10)
 
-            result.fold(onSuccess = { fail("expected FORBIDDEN but got success") }, onError = {
-                assertEquals(VehicleAssignmentError.FORBIDDEN, it)
+            result.fold(onSuccess = { fail("expected VEHICLE_NOT_FOUND but got success") }, onError = {
+                assertEquals(VehicleAssignmentError.VEHICLE_NOT_FOUND, it)
             })
         }
     }
@@ -1046,8 +1046,8 @@ class VehicleAssignmentServiceITest {
 
             val result = fx.service.endActiveAssignment(adminUserId = otherCompanyAdminId, vehicleId = 10)
 
-            result.fold(onSuccess = { fail("expected NOT_ADMIN but got success") }, onError = {
-                assertEquals(VehicleAssignmentError.NOT_ADMIN, it)
+            result.fold(onSuccess = { fail("expected VEHICLE_NOT_FOUND but got success") }, onError = {
+                assertEquals(VehicleAssignmentError.VEHICLE_NOT_FOUND, it)
             })
             assertTrue(fx.hub.markedOffline.isEmpty(), "nothing to signal — no assignment was actually ended")
         }

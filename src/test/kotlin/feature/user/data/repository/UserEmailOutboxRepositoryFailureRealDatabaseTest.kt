@@ -4,6 +4,7 @@
 
 package com.mozgobolt.feature.user.data.repository
 
+import com.mozgobolt.core.database.setSystemRlsScopeInCurrentTransaction
 import com.mozgobolt.core.skipIfNoDocker
 import com.mozgobolt.core.withRealDatabase
 import com.mozgobolt.feature.user.data.database.UserEmailOutboxTable
@@ -194,7 +195,13 @@ class UserEmailOutboxRepositoryFailureRealDatabaseTest {
             }
             assertEquals(1, tx.transactional { UserEmailOutboxTable.selectAll().count() })
 
-            assertEquals(1, tx.transactional { UsersTable.deleteWhere { UsersTable.id eq 1 } })
+            assertEquals(
+                1,
+                tx.transactional {
+                    setSystemRlsScopeInCurrentTransaction()
+                    UsersTable.deleteWhere { UsersTable.id eq 1 }
+                },
+            )
             assertEquals(0, tx.transactional { UserEmailOutboxTable.selectAll().count() })
         }
     }

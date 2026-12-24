@@ -141,6 +141,7 @@ class CompanyRoutesTest {
                 ),
             )
         var currentInviteCodeResult: AppResult<String, CompanyError> = AppResult.Success("current1")
+        var verifyAdminAccessResult: AppResult<Unit, CompanyError> = AppResult.Success(Unit)
         var lastCurrentInviteCodeCall: Pair<Long, Long>? = null
 
         override suspend fun createCompany(
@@ -201,6 +202,11 @@ class CompanyRoutesTest {
             lastCurrentInviteCodeCall = adminUserId to companyId
             return currentInviteCodeResult
         }
+
+        override suspend fun verifyAdminAccess(
+            adminUserId: Long,
+            companyId: Long,
+        ): AppResult<Unit, CompanyError> = verifyAdminAccessResult
 
         override suspend fun listMembers(
             userId: Long,
@@ -778,6 +784,45 @@ class CompanyRoutesTest {
                 service.regenerateInviteCodeCallCount,
                 "a replayed retry must not mint a second, different code the caller never saw",
             )
+        }
+
+    @Test
+    fun `demoted admin cannot replay a cached invite code regeneration via Idempotency-Key`() =
+        testApplication {
+            configureTestEnvironment()
+            val service = FakeCompanyService()
+            application {
+                installTestModules()
+                routing {
+                    apiV1 {
+                        companyRoutes(
+                            service,
+                            FakeIdempotencyStore(),
+                            testPaginationCursorCodec(),
+                            isUserEmailVerified = { true },
+                        )
+                    }
+                }
+            }
+            val token = testAccessTokenFor(userId = 1, role = "VENDOR")
+
+            val first =
+                client.post("/api/v1/companies/1/invite-code/regenerate") {
+                    bearerAuth(token)
+                    header("Idempotency-Key", "regen-key-demoted")
+                }
+            assertEquals(HttpStatusCode.OK, first.status)
+
+            service.verifyAdminAccessResult = AppResult.Error(CompanyError.NOT_ADMIN)
+            val replayedAfterDemotion =
+                client.post("/api/v1/companies/1/invite-code/regenerate") {
+                    bearerAuth(token)
+                    header("Idempotency-Key", "regen-key-demoted")
+                }
+
+            assertEquals(HttpStatusCode.Forbidden, replayedAfterDemotion.status)
+            assertEquals("NOT_ADMIN", Json.decodeFromString<ProblemDetails>(replayedAfterDemotion.bodyAsText()).code)
+            assertNull(replayedAfterDemotion.headers["X-Idempotency-Replayed"])
         }
 
     @Test

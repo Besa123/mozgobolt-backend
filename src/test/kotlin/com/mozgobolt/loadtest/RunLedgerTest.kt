@@ -120,7 +120,9 @@ class RunLedgerTest {
         second: Long,
         atMillis: Long,
         sessionId: Int = 1,
-    ) = received("alias-$vehicleId", position, second, atMillis, sessionId)
+    ) {
+        received("alias-$vehicleId", position, second, atMillis, sessionId)
+    }
 
     private fun report() = ledger.report(description)
 

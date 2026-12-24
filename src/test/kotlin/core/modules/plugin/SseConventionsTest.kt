@@ -47,6 +47,7 @@ import kotlin.test.assertFalse
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
 import kotlin.time.Duration
+import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.Duration.Companion.minutes
 import kotlin.time.Duration.Companion.seconds
 
@@ -415,6 +416,10 @@ class SseConventionsTest {
                 }
             }
 
+            withTimeout(5.seconds) {
+                while (limiter.activeConnections > 0) delay(5.milliseconds)
+            }
+
             val allowedAfterRelease =
                 client.get("/live") {
                     header(HttpHeaders.Authorization, "Bearer $token102")
@@ -490,6 +495,53 @@ class SseConventionsTest {
             val handle = checkNotNull(limiter.tryAcquireLease(userId = 88, sourceIpKey = "ip:198.51.100.88"))
             assertFalse(limiter.renewLease(handle))
             limiter.releaseLease(handle)
+        }
+
+    @Test
+    fun `withLease cancels stream and releases slots after consecutive renewal failures`() =
+        runBlocking {
+            val renewals = AtomicInteger(0)
+            val released = AtomicInteger(0)
+            val failingStore =
+                object : SseConnectionLeaseStore {
+                    override suspend fun tryAcquire(request: SseLeaseRequest): Boolean = true
+
+                    override suspend fun renew(
+                        leaseId: String,
+                        userId: Long,
+                        sourceIpKey: String,
+                        ttl: Duration,
+                    ): Boolean {
+                        renewals.incrementAndGet()
+                        return false
+                    }
+
+                    override suspend fun release(
+                        leaseId: String,
+                        userId: Long,
+                        sourceIpKey: String,
+                    ) {
+                        released.incrementAndGet()
+                    }
+                }
+            val limiter =
+                SseConnectionLimiter(
+                    maxPerUser = 1,
+                    maxPerIp = 1,
+                    leaseStore = failingStore,
+                    leaseRenewalInterval = 5.milliseconds,
+                )
+            val handle = checkNotNull(limiter.tryAcquireLease(userId = 89, sourceIpKey = "ip:198.51.100.89"))
+
+            withTimeout(5.seconds) {
+                limiter.withLease(handle) {
+                    CompletableDeferred<Unit>().await()
+                }
+            }
+
+            assertEquals(MAX_CONSECUTIVE_SSE_LEASE_RENEWAL_FAILURES, renewals.get())
+            assertEquals(1, released.get())
+            assertEquals(0, limiter.activeConnections)
         }
 
     @Test

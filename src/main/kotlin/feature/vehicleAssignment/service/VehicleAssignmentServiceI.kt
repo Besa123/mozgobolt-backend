@@ -141,11 +141,14 @@ class VehicleAssignmentServiceI(
                     return@transactional AppResult.Error(VehicleAssignmentError.VEHICLE_NOT_FOUND) to null
                 }
 
-                // Both "not a member at all" and "a member but not an admin" collapse to the same
-                // NOT_ADMIN error here — this feature has never distinguished the two, unlike company/
-                // vehicle management, which do.
+                // Non-members receive VEHICLE_NOT_FOUND so cross-tenant vehicle IDs cannot be enumerated;
+                // members without admin privileges still receive NOT_ADMIN.
                 when (membershipRepository.requireAdminMembership(vehicle.companyId, adminUserId)) {
-                    MembershipCheck.NotAMember, MembershipCheck.NotAdmin -> {
+                    MembershipCheck.NotAMember -> {
+                        return@transactional AppResult.Error(VehicleAssignmentError.VEHICLE_NOT_FOUND) to null
+                    }
+
+                    MembershipCheck.NotAdmin -> {
                         return@transactional AppResult.Error(VehicleAssignmentError.NOT_ADMIN) to null
                     }
 

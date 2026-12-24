@@ -31,6 +31,7 @@ import io.ktor.utils.io.ByteWriteChannel
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
@@ -52,6 +53,7 @@ const val MAX_CONCURRENT_SSE_TOTAL = 10_000
 private const val DEFAULT_SOURCE_IP_KEY = "unknown"
 internal val DEFAULT_SSE_LEASE_TTL = 90.seconds
 internal val DEFAULT_SSE_LEASE_RENEWAL_INTERVAL = 30.seconds
+internal const val MAX_CONSECUTIVE_SSE_LEASE_RENEWAL_FAILURES = 3
 
 /** Request parameters for acquiring a cluster-wide SSE connection lease. */
 data class SseLeaseRequest(
@@ -109,6 +111,9 @@ class SseConnectionLimiter(
 
     internal val hasLeaseStore: Boolean
         get() = leaseStore != null
+
+    internal val activeConnections: Int
+        get() = totalActive.get()
 
     fun tryAcquire(
         userId: Long,
@@ -224,24 +229,45 @@ class SseConnectionLimiter(
         lease: SseConnectionLeaseHandle,
         proceedBlock: suspend () -> Unit,
     ) {
-        coroutineScope {
-            val renewalJob = if (hasLeaseStore) launch { renewLeaseLoop(lease) } else null
-            try {
-                proceedBlock()
-            } finally {
-                renewalJob?.cancel()
-                withContext(NonCancellable) {
-                    releaseLease(lease)
+        try {
+            coroutineScope {
+                val scope = this
+                val renewalJob =
+                    if (hasLeaseStore) {
+                        launch {
+                            renewLeaseLoop(lease) {
+                                scope.cancel(SseClusterLeaseLostException())
+                            }
+                        }
+                    } else {
+                        null
+                    }
+                try {
+                    proceedBlock()
+                } finally {
+                    renewalJob?.cancel()
+                    withContext(NonCancellable) {
+                        releaseLease(lease)
+                    }
                 }
             }
+        } catch (_: SseClusterLeaseLostException) {
+            // Cluster lease expired or was evicted; stream closed cleanly and slots released above.
         }
     }
 
-    private suspend fun renewLeaseLoop(lease: SseConnectionLeaseHandle) {
-        while (true) {
+    private class SseClusterLeaseLostException : CancellationException("SSE cluster connection lease lost")
+
+    private suspend fun renewLeaseLoop(
+        lease: SseConnectionLeaseHandle,
+        onLeaseLost: () -> Unit,
+    ) {
+        var consecutiveFailures = 0
+        while (consecutiveFailures < MAX_CONSECUTIVE_SSE_LEASE_RENEWAL_FAILURES) {
             delay(leaseRenewalInterval)
-            renewLease(lease)
+            consecutiveFailures = if (renewLease(lease)) 0 else consecutiveFailures + 1
         }
+        onLeaseLost()
     }
 
     private fun tryIncrementTotal(): Boolean {

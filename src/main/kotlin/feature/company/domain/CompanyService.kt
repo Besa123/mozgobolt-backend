@@ -14,8 +14,17 @@ import com.mozgobolt.feature.company.domain.model.CompanyError
 import com.mozgobolt.feature.company.domain.model.CompanyMemberSummary
 import com.mozgobolt.feature.company.domain.model.CompanyMembershipSummary
 
+/** Verifies administrative membership in a company before replayable or mutating routes execute. */
+interface CompanyAdminAccessChecker {
+    /** Verifies that [adminUserId] currently holds administrative membership in [companyId]. */
+    suspend fun verifyAdminAccess(
+        adminUserId: Long,
+        companyId: Long,
+    ): AppResult<Unit, CompanyError> = AppResult.Success(Unit)
+}
+
 /** Company and membership use cases with authorization enforced by the service layer. */
-interface CompanyService {
+interface CompanyService : CompanyAdminAccessChecker {
     /** Creates a company and grants its creator administrative membership. */
     suspend fun createCompany(
         creatorUserId: Long,

@@ -23,7 +23,7 @@ import kotlin.test.assertEquals
 
 class RegisterRouteTest {
     @Test
-    fun `a well-formed registration returns 201 with an empty body`() =
+    fun `a well-formed registration returns 202 with an empty body`() =
         testApplication {
             configureTestEnvironment()
             val userService = FakeUserService()
@@ -31,14 +31,14 @@ class RegisterRouteTest {
 
             val response = postJson(AuthPaths.REGISTER, VALID_BODY)
 
-            assertEquals(HttpStatusCode.Created, response.status)
-            assertEquals("/api/v1/auth/me", response.headers[HttpHeaders.Location])
+            assertEquals(HttpStatusCode.Accepted, response.status)
+            assertEquals(null, response.headers[HttpHeaders.Location])
             assertEquals("", response.bodyAsText())
             assertEquals("user@example.com", userService.lastCreateUserCall?.email)
         }
 
     @Test
-    fun `a duplicate email returns 409`() =
+    fun `a duplicate email returns an indistinguishable 202 to prevent account enumeration`() =
         testApplication {
             configureTestEnvironment()
             val userService =
@@ -52,8 +52,9 @@ class RegisterRouteTest {
 
             val response = postJson(AuthPaths.REGISTER, VALID_BODY)
 
-            assertEquals(HttpStatusCode.Conflict, response.status)
-            assertEquals("ALREADY_EXISTS", response.errorBody().code)
+            assertEquals(HttpStatusCode.Accepted, response.status)
+            assertEquals(null, response.headers[HttpHeaders.Location])
+            assertEquals("", response.bodyAsText())
         }
 
     @Test
@@ -115,7 +116,7 @@ class RegisterRouteTest {
                     header("Idempotency-Key", "password-check-retry")
                 }
 
-            assertEquals(HttpStatusCode.Created, retry.status)
+            assertEquals(HttpStatusCode.Accepted, retry.status)
             assertEquals(2, userService.createUserCallCount)
         }
 
@@ -261,10 +262,8 @@ class RegisterRouteTest {
             val first = postJson(AuthPaths.REGISTER, VALID_BODY) { header("Idempotency-Key", "reg-key-1") }
             val second = postJson(AuthPaths.REGISTER, VALID_BODY) { header("Idempotency-Key", "reg-key-1") }
 
-            assertEquals(HttpStatusCode.Created, first.status)
-            assertEquals("/api/v1/auth/me", first.headers[HttpHeaders.Location])
-            assertEquals(HttpStatusCode.Created, second.status)
-            assertEquals("/api/v1/auth/me", second.headers[HttpHeaders.Location])
+            assertEquals(HttpStatusCode.Accepted, first.status)
+            assertEquals(HttpStatusCode.Accepted, second.status)
             assertEquals("true", second.headers["X-Idempotency-Replayed"])
             assertEquals(1, userService.createUserCallCount, "the handler must not run a second time on replay")
         }

@@ -4,6 +4,7 @@
 
 package com.mozgobolt.feature.user.data.repository
 
+import com.mozgobolt.core.database.setSystemRlsScopeInCurrentTransaction
 import com.mozgobolt.core.domain.security.SecureTokenGenerator
 import com.mozgobolt.core.skipIfNoDocker
 import com.mozgobolt.core.withRealDatabase
@@ -136,6 +137,7 @@ class UserCompanyAdminDeleteRealDatabaseTest {
     ): Boolean =
         try {
             tx.transactional {
+                setSystemRlsScopeInCurrentTransaction()
                 UsersTable.deleteWhere { UsersTable.id eq userId } == 1
             }
         } catch (failure: Exception) {

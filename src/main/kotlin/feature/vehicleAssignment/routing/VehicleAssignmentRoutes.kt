@@ -12,6 +12,7 @@ import com.mozgobolt.core.routing.dto.response.respondProblem
 import com.mozgobolt.core.utility.functions.currentTokenFamilyIdOrNull
 import com.mozgobolt.core.utility.functions.currentUserIdOrNull
 import com.mozgobolt.core.utility.functions.protectedApi
+import com.mozgobolt.core.utility.functions.requirePositiveLongParam
 import com.mozgobolt.core.utility.functions.respondUnauthorized
 import com.mozgobolt.feature.user.routing.requireVerifiedEmail
 import com.mozgobolt.feature.user.routing.vendorOnly
@@ -67,12 +68,7 @@ private fun Route.registerLinkVehicleRoute(service: VehicleAssignmentService) {
     ) { request ->
         val userId = call.currentUserIdOrNull() ?: return@validatedPost call.respondUnauthorized()
         val sessionFamilyId = call.currentTokenFamilyIdOrNull() ?: return@validatedPost call.respondUnauthorized()
-        val vehicleId =
-            call.parameters["id"]?.toLongOrNull()
-                ?: return@validatedPost call.respondProblem(
-                    status = HttpStatusCode.BadRequest,
-                    code = INVALID_VEHICLE_ID,
-                )
+        val vehicleId = call.requirePositiveLongParam("id", INVALID_VEHICLE_ID) ?: return@validatedPost
 
         val linkResult =
             service.link(
@@ -92,12 +88,7 @@ private fun Route.registerLinkVehicleRoute(service: VehicleAssignmentService) {
 private fun Route.registerUnlinkVehicleRoute(service: VehicleAssignmentService) {
     limitedPost("/vehicles/{id}/unlink", limit = BodyLimit.TINY, timeout = RequestTimeout.STANDARD) {
         val userId = call.currentUserIdOrNull() ?: return@limitedPost call.respondUnauthorized()
-        val vehicleId =
-            call.parameters["id"]?.toLongOrNull()
-                ?: return@limitedPost call.respondProblem(
-                    status = HttpStatusCode.BadRequest,
-                    code = INVALID_VEHICLE_ID,
-                )
+        val vehicleId = call.requirePositiveLongParam("id", INVALID_VEHICLE_ID) ?: return@limitedPost
 
         service.unlink(vendorUserId = userId, vehicleId = vehicleId).fold(
             onSuccess = { call.respond(HttpStatusCode.NoContent) },
@@ -109,12 +100,7 @@ private fun Route.registerUnlinkVehicleRoute(service: VehicleAssignmentService) 
 private fun Route.registerEndActiveAssignmentRoute(service: VehicleAssignmentService) {
     limitedPost("/vehicles/{id}/assignments/end-active", limit = BodyLimit.TINY, timeout = RequestTimeout.STANDARD) {
         val adminUserId = call.currentUserIdOrNull() ?: return@limitedPost call.respondUnauthorized()
-        val vehicleId =
-            call.parameters["id"]?.toLongOrNull()
-                ?: return@limitedPost call.respondProblem(
-                    status = HttpStatusCode.BadRequest,
-                    code = INVALID_VEHICLE_ID,
-                )
+        val vehicleId = call.requirePositiveLongParam("id", INVALID_VEHICLE_ID) ?: return@limitedPost
 
         service.endActiveAssignment(adminUserId = adminUserId, vehicleId = vehicleId).fold(
             onSuccess = { call.respond(HttpStatusCode.NoContent) },

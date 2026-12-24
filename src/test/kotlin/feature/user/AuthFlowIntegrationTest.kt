@@ -12,6 +12,7 @@ import com.mozgobolt.core.domain.security.PasswordService
 import com.mozgobolt.feature.deviceInstallation.domain.model.DevicePlatform
 import com.mozgobolt.feature.sync.domain.model.SyncEntityType
 import com.mozgobolt.feature.sync.domain.model.SyncOperation
+import com.mozgobolt.feature.user.data.database.EmailVerificationTokensTable
 import com.mozgobolt.feature.user.data.repository.UserRepositoryI
 import com.mozgobolt.feature.user.domain.UserRepository
 import com.mozgobolt.feature.user.domain.model.LoginError
@@ -23,6 +24,7 @@ import com.mozgobolt.feature.user.domain.model.User
 import com.mozgobolt.feature.user.domain.model.UserRole
 import com.mozgobolt.feature.user.domain.model.VerifyEmailError
 import com.mozgobolt.feature.user.service.AccessTokenSessionValidatorI
+import com.mozgobolt.feature.user.service.VERIFICATION_RESEND_COOLDOWN_SECONDS
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
@@ -30,6 +32,8 @@ import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
+import org.jetbrains.exposed.v1.core.eq
+import org.jetbrains.exposed.v1.jdbc.update
 import java.time.Instant
 import java.util.UUID
 import java.util.concurrent.CountDownLatch
@@ -795,14 +799,12 @@ class UserPasswordResetRealDatabaseTest : RealUserServiceDatabaseTestSupport() {
 
             assertEquals(2, jobs.size)
             val tokens = harness.emailOutbox.passwordResetEmails.map { it.rawToken }
-            assertEquals(2, tokens.size)
-            val validations = tokens.map { harness.service.validatePasswordResetToken(it) }
-            assertEquals(1, validations.count { it is AppResult.Success })
             assertEquals(
                 1,
-                validations.count { it is AppResult.Error && it.errorType == PasswordResetError.INVALID_TOKEN },
-                "the newer reset request must invalidate the previous token even under concurrency",
+                tokens.size,
+                "row-locked cooldown suppresses duplicate password-reset issuance under concurrency",
             )
+            assertIs<AppResult.Success<*>>(harness.service.validatePasswordResetToken(tokens.single()))
         }
     }
 }
@@ -866,6 +868,16 @@ class UserEmailVerificationRealDatabaseTest : RealUserServiceDatabaseTestSupport
                 assertNotNull(
                     harness.tx.transactional { harness.userRepository.findUser("resend-race@example.com") },
                 ).id
+            // Age registration's initial token past the resend cooldown so the concurrent race enters issuance.
+            harness.tx.transactional {
+                val expiredCooldown =
+                    harness.userRepository
+                        .currentDatabaseTime()
+                        .minusSeconds(VERIFICATION_RESEND_COOLDOWN_SECONDS + 5)
+                EmailVerificationTokensTable.update({ EmailVerificationTokensTable.userId eq userId }) {
+                    it[EmailVerificationTokensTable.createdAt] = expiredCooldown
+                }
+            }
             repository.arm()
 
             val requests =
@@ -884,8 +896,15 @@ class UserEmailVerificationRealDatabaseTest : RealUserServiceDatabaseTestSupport
                     resends.awaitAll()
                 }
 
-            assertEquals(2, requests.count { it is AppResult.Success })
+            assertEquals(1, requests.count { it is AppResult.Success })
+            assertEquals(
+                1,
+                requests.count {
+                    it is AppResult.Error && it.errorType == VerifyEmailError.COOLDOWN_ACTIVE
+                },
+            )
             val tokens = harness.emailOutbox.verificationEmails.map { it.rawToken }
+            assertEquals(2, tokens.size)
             val states =
                 tokens.map { rawToken ->
                     harness.tx.transactional {

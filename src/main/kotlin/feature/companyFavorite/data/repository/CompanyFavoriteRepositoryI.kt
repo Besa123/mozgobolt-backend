@@ -11,10 +11,12 @@ import com.mozgobolt.feature.companyFavorite.data.database.CompanyFavoritesTable
 import com.mozgobolt.feature.companyFavorite.data.mapper.toCompanyFavorite
 import com.mozgobolt.feature.companyFavorite.domain.CompanyFavoriteRepository
 import com.mozgobolt.feature.companyFavorite.domain.model.CompanyFavorite
+import com.mozgobolt.feature.user.data.database.UsersTable
 import org.jetbrains.exposed.v1.core.SortOrder
 import org.jetbrains.exposed.v1.core.and
 import org.jetbrains.exposed.v1.core.eq
 import org.jetbrains.exposed.v1.core.greater
+import org.jetbrains.exposed.v1.core.vendors.ForUpdateOption
 import org.jetbrains.exposed.v1.jdbc.andWhere
 import org.jetbrains.exposed.v1.jdbc.deleteWhere
 import org.jetbrains.exposed.v1.jdbc.insertIgnore
@@ -81,6 +83,25 @@ class CompanyFavoriteRepositoryI : CompanyFavoriteRepository {
             .select(CompanyFavoritesTable.userId)
             .where { CompanyFavoritesTable.companyId eq companyId }
             .map { it[CompanyFavoritesTable.userId] }
+
+    override suspend fun exists(
+        userId: Long,
+        companyId: Long,
+    ): Boolean = find(userId, companyId) != null
+
+    override suspend fun countForUserForUpdate(userId: Long): Long {
+        val lockedUser =
+            UsersTable
+                .select(UsersTable.id)
+                .where { UsersTable.id eq userId }
+                .forUpdate(ForUpdateOption.PostgreSQL.ForNoKeyUpdate())
+                .singleOrNull()
+        if (lockedUser == null) return 0L
+        return CompanyFavoritesTable
+            .select(CompanyFavoritesTable.companyId)
+            .where { CompanyFavoritesTable.userId eq userId }
+            .count()
+    }
 
     private fun find(
         userId: Long,

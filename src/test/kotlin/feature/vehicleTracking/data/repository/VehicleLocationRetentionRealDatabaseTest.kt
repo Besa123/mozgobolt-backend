@@ -4,6 +4,7 @@
 
 package com.mozgobolt.feature.vehicleTracking.data.repository
 
+import com.mozgobolt.core.database.setSystemRlsScopeInCurrentTransaction
 import com.mozgobolt.core.skipIfNoDocker
 import com.mozgobolt.core.utility.ApplicationBackgroundScope
 import com.mozgobolt.feature.user.data.database.UsersTable
@@ -268,7 +269,13 @@ class VehicleLocationRetentionRealDatabaseTest {
             }
 
             // Delete the user; O(1) trigger queues deletedVendorId without failing on unassigned FK.
-            assertEquals(1, harness.tx.transactional { UsersTable.deleteWhere { UsersTable.id eq deletedVendorId } })
+            assertEquals(
+                1,
+                harness.tx.transactional {
+                    setSystemRlsScopeInCurrentTransaction()
+                    UsersTable.deleteWhere { UsersTable.id eq deletedVendorId }
+                },
+            )
             assertEquals(
                 listOf(deletedVendorId),
                 harness.tx.transactional {

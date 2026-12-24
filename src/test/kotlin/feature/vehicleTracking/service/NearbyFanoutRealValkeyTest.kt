@@ -68,6 +68,8 @@ private val SCENARIO_DEADLINE = 25.seconds
 
 /** Two independent hubs and SSE route instances share a real broker; Ktor clients run in the same JVM. */
 class NearbyFanoutRealValkeyTest {
+    private val sharedAliasCodec = LiveVehicleAliasCodec.fromParentKey("nearby-fanout-real-valkey-test")
+
     @Test
     fun `100 nearby viewers converge across reconnects and a later sharing withdrawal`() =
         testApplication {
@@ -98,8 +100,6 @@ class NearbyFanoutRealValkeyTest {
             }
         }
 
-    private val sharedAliasCodec = LiveVehicleAliasCodec.fromParentKey("nearby-fanout-real-valkey-test")
-
     private fun Route.mountNode(
         name: String,
         node: NearbyTestNode,
@@ -126,8 +126,9 @@ class NearbyFanoutRealValkeyTest {
             points: List<TelemetryPoint>,
         ) = error("This scenario injects post-ingest fixes")
 
-        override suspend fun publishTelemetry(plan: TelemetryDispatchPlan): Unit =
+        override suspend fun publishTelemetry(plan: TelemetryDispatchPlan) {
             error("This scenario injects post-ingest fixes")
+        }
     }
 }
 
@@ -195,7 +196,7 @@ private class NearbyFanoutScenario(
     private val localDelivery = LatencyHistogram()
     private val relayDelivery = LatencyHistogram()
 
-    suspend fun run(): Unit =
+    suspend fun run() {
         coroutineScope {
             val initial = Instant.now()
             assertEquals(WIDE_TIER_VAN.toInt(), nodeA.hub.publishBatchIfCurrent(batch(INITIAL_SEQUENCE, initial)).size)
@@ -217,6 +218,7 @@ private class NearbyFanoutScenario(
                 connections.values.forEach { it.job.cancelAndJoin() }
             }
         }
+    }
 
     private fun aliasFor(
         vehicleId: Long,
@@ -250,51 +252,43 @@ private class NearbyFanoutScenario(
                     },
                 ) {
                     incoming.collect { event ->
-                        when (event.event) {
-                            "snapshot", "updates" -> {
-                                val receivedAt = TimeSource.Monotonic.markNow()
-                                val batch =
-                                    Json.decodeFromString<VehicleLocationBatchResponseDto>(
-                                        requireNotNull(event.data),
-                                    )
-                                val previous =
-                                    if (event.event ==
-                                        "snapshot"
-                                    ) {
-                                        emptyMap()
-                                    } else {
-                                        currentView.value.positions
-                                    }
-                                currentView.value =
-                                    NearbyView(
-                                        (previous - batch.offlineVehicleAliases.toSet()) +
-                                            batch.positions.associate {
-                                                it.vehicleAlias to
-                                                    NearbyPin(Instant.parse(it.recordedAt), it.longitude)
-                                            },
-                                        receivedAt,
-                                    )
-                                if (event.event == "snapshot") {
-                                    val area = requireNotNull(batch.area)
-                                    assertEquals(viewer.center, GeoPoint(area.latitude, area.longitude))
-                                    assertEquals(viewer.radiusKm, area.radiusKm)
-                                    snapshot.complete(
-                                        NearbySnapshot(
-                                            currentView.value.positions.keys,
-                                            receivedAt - start,
-                                        ),
-                                    )
-                                }
-                            }
-
-                            "reconnect" -> {
-                                error("The controlled live-map workload did not converge")
-                            }
-                        }
+                        applySseEvent(event, viewer, start, currentView, snapshot)
                     }
                 }
             }
         return NearbyConnection(job, snapshot, currentView)
+    }
+
+    private fun applySseEvent(
+        event: io.ktor.sse.ServerSentEvent,
+        viewer: NearbyViewer,
+        start: TimeSource.Monotonic.ValueTimeMark,
+        currentView: MutableStateFlow<NearbyView>,
+        snapshot: CompletableDeferred<NearbySnapshot>,
+    ) {
+        when (event.event) {
+            "snapshot", "updates" -> {
+                val receivedAt = TimeSource.Monotonic.markNow()
+                val batch = Json.decodeFromString<VehicleLocationBatchResponseDto>(requireNotNull(event.data))
+                val previous = if (event.event == "snapshot") emptyMap() else currentView.value.positions
+                val retained = previous - batch.offlineVehicleAliases.toSet()
+                val updated =
+                    batch.positions.associate {
+                        it.vehicleAlias to NearbyPin(Instant.parse(it.recordedAt), it.longitude)
+                    }
+                currentView.value = NearbyView(retained + updated, receivedAt)
+                if (event.event == "snapshot") {
+                    val area = requireNotNull(batch.area)
+                    assertEquals(viewer.center, GeoPoint(area.latitude, area.longitude))
+                    assertEquals(viewer.radiusKm, area.radiusKm)
+                    snapshot.complete(NearbySnapshot(currentView.value.positions.keys, receivedAt - start))
+                }
+            }
+
+            "reconnect" -> {
+                error("The controlled live-map workload did not converge")
+            }
+        }
     }
 
     private suspend fun awaitSnapshots(
@@ -319,15 +313,21 @@ private class NearbyFanoutScenario(
             publish.record(publication.duration)
             val trackedAlias = aliasFor(TRACKED_VAN, recordedAt)
             val expectedLon = roundBuyerCoordinate(trackedLongitude(sequence))
-            connections.forEach { (viewer, connection) ->
-                val view =
-                    connection.currentView.first {
-                        it.positions[trackedAlias]?.longitude == expectedLon
-                    }
-                assertEquals(expectedLon, view.positions.getValue(trackedAlias).longitude, 0.0005)
-                val histogram = if (viewer.node == "node-a") localDelivery else relayDelivery
-                histogram.record(view.receivedAt - sent)
-            }
+            awaitTrackedUpdate(connections, trackedAlias, expectedLon, sent)
+        }
+    }
+
+    private suspend fun awaitTrackedUpdate(
+        connections: Map<NearbyViewer, NearbyConnection>,
+        trackedAlias: String,
+        expectedLon: Double,
+        sent: TimeSource.Monotonic.ValueTimeMark,
+    ) {
+        connections.forEach { (viewer, connection) ->
+            val view = connection.currentView.first { it.positions[trackedAlias]?.longitude == expectedLon }
+            assertEquals(expectedLon, view.positions.getValue(trackedAlias).longitude, 0.0005)
+            val histogram = if (viewer.node == "node-a") localDelivery else relayDelivery
+            histogram.record(view.receivedAt - sent)
         }
     }
 

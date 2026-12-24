@@ -65,6 +65,12 @@ class SyncServiceTest {
         withRealSyncDatabase { harness ->
             val eventId =
                 harness.tx.transactional {
+                    // Simulate a rolling-upgrade schema that accepts newer entity/operation names.
+                    TransactionManager.current().exec(
+                        "ALTER TABLE sync_events " +
+                            "DROP CONSTRAINT sync_events_entity_type_check, " +
+                            "DROP CONSTRAINT sync_events_operation_check",
+                    )
                     SyncEventsTable.insert {
                         it[SyncEventsTable.userId] = 1
                         it[SyncEventsTable.entityType] = "FUTURE_ENTITY"

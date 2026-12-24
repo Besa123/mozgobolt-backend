@@ -11,20 +11,19 @@ import com.mozgobolt.core.domain.security.AccessTokenSessionValidator
 import com.mozgobolt.core.modules.plugin.BodyLimit
 import com.mozgobolt.core.modules.plugin.RequestTimeout
 import com.mozgobolt.core.modules.plugin.SSE_EVENT_RECONNECT
-import com.mozgobolt.core.modules.plugin.SSE_HEARTBEAT_PERIOD
 import com.mozgobolt.core.modules.plugin.SseConnectionLimiter
 import com.mozgobolt.core.modules.plugin.defaultSseRetryMillis
 import com.mozgobolt.core.modules.plugin.enforceSseConnectionLimit
+import com.mozgobolt.core.modules.plugin.guardedSseWithConventions
 import com.mozgobolt.core.modules.plugin.runSseCollectionWithReconnectWarning
-import com.mozgobolt.core.modules.plugin.sseWithConventions
 import com.mozgobolt.core.modules.plugin.validatedPost
 import com.mozgobolt.core.routing.dto.response.idempotentProblem
-import com.mozgobolt.core.routing.dto.response.respondProblem
 import com.mozgobolt.core.utility.functions.collectWhileAccessSessionActive
 import com.mozgobolt.core.utility.functions.currentJwtExpiresAtOrNull
 import com.mozgobolt.core.utility.functions.currentTokenFamilyIdOrNull
 import com.mozgobolt.core.utility.functions.currentUserIdOrNull
 import com.mozgobolt.core.utility.functions.protectedApi
+import com.mozgobolt.core.utility.functions.requirePositiveLongParam
 import com.mozgobolt.core.utility.functions.respondUnauthorized
 import com.mozgobolt.feature.user.routing.buyerOnly
 import com.mozgobolt.feature.user.routing.requireVerifiedEmail
@@ -37,10 +36,8 @@ import com.mozgobolt.feature.vehiclePing.routing.dto.response.toResponseDto
 import io.ktor.http.HttpStatusCode
 import io.ktor.server.routing.Route
 import io.ktor.server.routing.route
-import io.ktor.server.sse.heartbeat
 import io.ktor.sse.ServerSentEvent
 import kotlinx.coroutines.withTimeoutOrNull
-import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 
 const val VEHICLE_PING_LIVE_PATH = "/vehicle-tracking/pings/live"
@@ -91,12 +88,7 @@ private fun Route.registerVehiclePingRoute(
     ) { request ->
         val buyerUserId =
             call.currentUserIdOrNull() ?: return@validatedPost call.respondUnauthorized()
-        val vehicleId =
-            call.parameters["id"]?.toLongOrNull()
-                ?: return@validatedPost call.respondProblem(
-                    status = HttpStatusCode.BadRequest,
-                    code = INVALID_VEHICLE_ID,
-                )
+        val vehicleId = call.requirePositiveLongParam("id", INVALID_VEHICLE_ID) ?: return@validatedPost
 
         idempotent(
             idempotencyStore,
@@ -138,18 +130,17 @@ private fun Route.vehiclePingLiveRoute(
     route(VEHICLE_PING_LIVE_PATH) {
         enforceSseConnectionLimit(sseLimiter)
 
-        sseWithConventions {
-            val vendorUserId = call.currentUserIdOrNull() ?: return@sseWithConventions
-            val familyId = call.currentTokenFamilyIdOrNull() ?: return@sseWithConventions
-            val accessTokenExpiresAt = call.currentJwtExpiresAtOrNull() ?: return@sseWithConventions
+        guardedSseWithConventions {
+            val vendorUserId = call.currentUserIdOrNull() ?: return@guardedSseWithConventions
+            val familyId = call.currentTokenFamilyIdOrNull() ?: return@guardedSseWithConventions
+            val accessTokenExpiresAt = call.currentJwtExpiresAtOrNull() ?: return@guardedSseWithConventions
             val remainingTokenValidity =
                 accessTokenSessionValidator.remainingValidity(
                     userId = vendorUserId,
                     familyId = familyId,
                     expiresAt = accessTokenExpiresAt,
-                ) ?: return@sseWithConventions
+                ) ?: return@guardedSseWithConventions
 
-            heartbeat { period = SSE_HEARTBEAT_PERIOD }
             send(ServerSentEvent(retry = defaultSseRetryMillis()))
 
             withTimeoutOrNull(remainingTokenValidity) {

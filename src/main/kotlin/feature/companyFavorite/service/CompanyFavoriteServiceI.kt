@@ -24,6 +24,7 @@ import java.sql.SQLException
 
 private const val FOREIGN_KEY_VIOLATION_SQL_STATE = "23503"
 private const val COMPANY_FAVORITES_COMPANY_FK_CONSTRAINT = "fk_company_favorites_company_id__id"
+internal const val MAX_FAVORITES_PER_USER = 100L
 
 class CompanyFavoriteServiceI(
     private val favoriteRepository: CompanyFavoriteRepository,
@@ -42,8 +43,16 @@ class CompanyFavoriteServiceI(
                 companyRepository.findById(companyId)
                     ?: return@transactional AppResult.Error(CompanyFavoriteError.COMPANY_NOT_FOUND)
 
-                // Idempotent: favoriting an already-favorited company is a no-op success, not an
-                // error — addIfAbsent returning null just means it was already there.
+                val currentCount = favoriteRepository.countForUserForUpdate(userId)
+                // Re-favoriting an existing favorite stays idempotent even when the user is at cap,
+                // checked after acquiring the per-user lock so concurrent duplicate requests serialize cleanly.
+                if (favoriteRepository.exists(userId, companyId)) {
+                    return@transactional AppResult.Success(Unit)
+                }
+                if (currentCount >= MAX_FAVORITES_PER_USER) {
+                    return@transactional AppResult.Error(CompanyFavoriteError.LIMIT_REACHED)
+                }
+
                 if (favoriteRepository.addIfAbsent(userId, companyId) != null) {
                     // The company ID is the stable favorite key exposed to clients; the row ID is internal.
                     syncService.recordChange(
