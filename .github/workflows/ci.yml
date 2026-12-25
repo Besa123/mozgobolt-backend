@@ -155,7 +155,7 @@ jobs:
         run: |
           docker run --detach --name mozgobolt-ci \
             --read-only \
-            --tmpfs /tmp:rw,nosuid,nodev,size=256m \
+            --tmpfs /tmp:rw,exec,nosuid,nodev,size=256m \
             --tmpfs /app/data/vehicle-images:rw,nosuid,nodev,noexec,uid=10001,gid=10001,size=64m \
             --cap-drop=ALL \
             --security-opt=no-new-privileges:true \

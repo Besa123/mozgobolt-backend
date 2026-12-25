@@ -32,9 +32,9 @@ services:
     stop_grace_period: 40s
     read_only: true
     tmpfs:
-      # Omit noexec: com.uber:h3 extracts libh3-java.so into java.io.tmpdir (/tmp) at boot;
-      # size 256m accommodates concurrent BodyLimit.LARGE (5 MiB) upload temp files.
-      - /tmp:rw,nosuid,nodev,size=256m
+      # Explicit exec: Docker defaults tmpfs to noexec, and com.uber:h3 extracts libh3-java.so into
+      # java.io.tmpdir (/tmp) at boot; size 256m accommodates concurrent BodyLimit.LARGE (5 MiB) uploads.
+      - /tmp:rw,exec,nosuid,nodev,size=256m
     cap_drop:
       - ALL
     security_opt:

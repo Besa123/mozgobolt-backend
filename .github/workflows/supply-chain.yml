@@ -80,12 +80,12 @@ jobs:
           path: ./mozgobolt-sbom.cdx.json
           retention-days: 30
 
-      - name: Scan dependencies with OSV-Scanner (fail-closed on any finding)
-        # OSV-Scanner v2 exits 1 when any vulnerability is found and 0 when clean, so this step
-        # blocks merge on any dependency finding (stricter than the critical/high requirement).
+      - name: Scan shipped dependencies with OSV-Scanner (fail-closed on any finding)
+        # Scan the CycloneDX SBOM of the built runtime image (not stale verification-metadata.xml or
+        # build-only tool classpaths). Exits 1 when any vulnerability is found and 0 when clean.
         run: |
           docker run --rm --volume "$GITHUB_WORKSPACE:/src" ghcr.io/google/osv-scanner:v2.0.1 \
-            --format sarif --output /src/osv-results.sarif -r /src
+            --format sarif --output /src/osv-results.sarif --sbom=/src/mozgobolt-sbom.cdx.json
 
       - name: Upload OSV-Scanner results to code scanning
         uses: github/codeql-action/upload-sarif@v4
