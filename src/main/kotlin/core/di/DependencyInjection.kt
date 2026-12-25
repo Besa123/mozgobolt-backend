@@ -84,7 +84,7 @@ import javax.sql.DataSource
 import kotlin.time.Duration.Companion.seconds
 
 private const val MILLIS_PER_SECOND = 1_000
-private val BACKGROUND_SHUTDOWN_TIMEOUT = 4.seconds
+private val BACKGROUND_SHUTDOWN_TIMEOUT = 15.seconds
 private val logger = KotlinLogging.logger {}
 internal val MESSAGE_RELAY_ATTRIBUTE = AttributeKey<MessageRelay>("message-relay")
 

@@ -13,6 +13,7 @@ import io.ktor.server.application.call
 import io.ktor.server.request.path
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.withTimeout
+import java.util.concurrent.ConcurrentHashMap
 import kotlin.time.Duration
 import kotlin.time.Duration.Companion.seconds
 
@@ -29,7 +30,7 @@ enum class RequestTimeout(
 
 private val GLOBAL_SAFETY_NET = 180.seconds
 
-private val longLivedConnectionPaths = mutableSetOf<String>()
+private val longLivedConnectionPaths: MutableSet<String> = ConcurrentHashMap.newKeySet()
 
 fun exemptFromRequestTimeout(path: String) {
     longLivedConnectionPaths += path

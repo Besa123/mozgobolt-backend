@@ -39,11 +39,7 @@ interface VehicleTrackingService {
         sessionFamilyId: String,
         points: List<TelemetryPoint>,
     ): AppResult<Unit, TelemetryError> =
-        prepareTelemetry(vendorUserId, sessionFamilyId, points).foldSuspend(
-            onSuccess = { plan ->
-                publishTelemetry(plan)
-                AppResult.Success(Unit)
-            },
-            onError = { error -> AppResult.Error(error) },
-        )
+        prepareTelemetry(vendorUserId, sessionFamilyId, points).mapSuspend { plan ->
+            publishTelemetry(plan)
+        }
 }

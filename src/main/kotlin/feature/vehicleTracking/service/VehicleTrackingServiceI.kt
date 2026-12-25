@@ -103,26 +103,21 @@ class VehicleTrackingServiceI(
             vendorUserId = vendorUserId,
             sessionFamilyId = sessionFamilyId,
             updates = plausible.allUpdates,
-        ).foldSuspend(
-            onError = { AppResult.Error(it) },
-            onSuccess = { dispatchUpdates ->
-                val dispatchLiveUpdates =
-                    dispatchUpdates
-                        .takeLast(plausible.liveUpdates.size)
-                        .filter(VehicleLocationUpdate::isFreshAtReceipt)
-                outbox.enqueue(dispatchUpdates)
-                AppResult.Success(
-                    TelemetryDispatchPlan(
-                        vehicleId = context.assignment.vehicleId,
-                        assignmentId = context.assignment.id,
-                        companyId = context.companyId,
-                        sharesLocationWithCustomers = context.assignment.sharesLocationWithCustomers,
-                        updates = dispatchUpdates,
-                        liveUpdates = dispatchLiveUpdates,
-                    ),
-                )
-            },
-        )
+        ).mapSuspend { dispatchUpdates ->
+            val dispatchLiveUpdates =
+                dispatchUpdates
+                    .takeLast(plausible.liveUpdates.size)
+                    .filter(VehicleLocationUpdate::isFreshAtReceipt)
+            outbox.enqueue(dispatchUpdates)
+            TelemetryDispatchPlan(
+                vehicleId = context.assignment.vehicleId,
+                assignmentId = context.assignment.id,
+                companyId = context.companyId,
+                sharesLocationWithCustomers = context.assignment.sharesLocationWithCustomers,
+                updates = dispatchUpdates,
+                liveUpdates = dispatchLiveUpdates,
+            )
+        }
     }
 
     private suspend fun filterExistingClientEventIds(points: List<TelemetryPoint>): List<TelemetryPoint> {

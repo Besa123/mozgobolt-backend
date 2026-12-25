@@ -9,6 +9,7 @@ import com.mozgobolt.core.data.audit.SecurityAuditLogRetentionPurger
 import com.mozgobolt.core.database.TransactionalRunner
 import com.mozgobolt.core.domain.audit.SecurityAuditLogPartitionManager
 import com.mozgobolt.core.modules.AppConfig
+import com.mozgobolt.core.modules.RuntimeExecutionDispatchers
 import com.mozgobolt.core.utility.ApplicationBackgroundScope
 import io.ktor.server.application.Application
 import io.ktor.server.plugins.di.dependencies
@@ -19,7 +20,10 @@ import kotlin.time.Duration.Companion.days
 internal fun Application.configureSecurityAuditDependencyInjection(appConfig: AppConfig) {
     dependencies {
         provide<SecurityAuditLogPartitionManager> {
-            PostgresSecurityAuditLogPartitionManager(dataSource = resolve<MaintenanceDataSource>().dataSource)
+            PostgresSecurityAuditLogPartitionManager(
+                dataSource = resolve<MaintenanceDataSource>().dataSource,
+                ioDispatcher = resolve<RuntimeExecutionDispatchers>().databaseMaintenance,
+            )
         }
         provide<SecurityAuditLogRetentionPurger> {
             SecurityAuditLogRetentionPurger(

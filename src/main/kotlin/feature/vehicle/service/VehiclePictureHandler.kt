@@ -156,15 +156,12 @@ internal class VehiclePictureHandler(
             vehicleId = vehicleId,
             findVehicleForViewer = findVehicleForViewer,
             isNotModified = { false },
-        ).fold(
-            onSuccess = { pictureResult ->
-                when (pictureResult) {
-                    is VehiclePictureResult.Content -> AppResult.Success(pictureResult.picture)
-                    is VehiclePictureResult.NotModified -> AppResult.Error(VehicleError.VEHICLE_NOT_FOUND)
-                }
-            },
-            onError = { error -> AppResult.Error(error) },
-        )
+        ).flatMap { pictureResult ->
+            when (pictureResult) {
+                is VehiclePictureResult.Content -> AppResult.Success(pictureResult.picture)
+                is VehiclePictureResult.NotModified -> AppResult.Error(VehicleError.VEHICLE_NOT_FOUND)
+            }
+        }
 
     suspend fun getVehiclePictureForViewer(
         viewerUserId: Long,
@@ -172,10 +169,9 @@ internal class VehiclePictureHandler(
         findVehicleForViewer: suspend (Long, Long) -> AppResult<Vehicle, VehicleError>,
         isNotModified: (Long) -> Boolean,
     ): AppResult<VehiclePictureResult, VehicleError> =
-        findVehicleForViewer(viewerUserId, vehicleId).foldSuspend(
-            onSuccess = { vehicle -> readVehiclePicture(vehicle, vehicleId, isNotModified) },
-            onError = { error -> AppResult.Error(error) },
-        )
+        findVehicleForViewer(viewerUserId, vehicleId).flatMapSuspend { vehicle ->
+            readVehiclePicture(vehicle, vehicleId, isNotModified)
+        }
 
     @Suppress("ReturnCount")
     private suspend fun readVehiclePicture(

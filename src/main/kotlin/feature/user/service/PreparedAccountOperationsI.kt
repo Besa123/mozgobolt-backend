@@ -180,7 +180,7 @@ internal class PreparedAccountOperationsI(
         val recordAndNow =
             tx.transactional {
                 val record =
-                    findPasswordResetTokenCandidates(candidateHashes)
+                    userRepository.findPasswordResetToken(candidateHashes)
                         ?: return@transactional null
                 record to userRepository.currentDatabaseTime()
             } ?: return AppResult.Error(PasswordResetError.INVALID_TOKEN)
@@ -314,13 +314,6 @@ internal class PreparedAccountOperationsI(
         logger.info { "Password reset completed for user ${user.id}" }
         return endedAssignment
     }
-
-    private suspend fun findPasswordResetTokenCandidates(candidateHashes: List<String>): PasswordResetToken? =
-        if (candidateHashes.size == 1) {
-            userRepository.findPasswordResetToken(candidateHashes.single())
-        } else {
-            userRepository.findPasswordResetToken(candidateHashes)
-        }
 
     private suspend fun findCurrentPasswordResetUser(
         hashedToken: String,

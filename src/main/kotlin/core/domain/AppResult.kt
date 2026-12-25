@@ -29,7 +29,7 @@ sealed class AppResult<out T, out E> {
         }
 
     /** Invokes the matching suspend handler and returns its result. */
-    suspend fun <R> foldSuspend(
+    suspend inline fun <R> foldSuspend(
         onSuccess: suspend (value: T) -> R,
         onError: suspend (error: E) -> R,
     ): R =
@@ -40,6 +40,13 @@ sealed class AppResult<out T, out E> {
 
     /** Transforms a success value while leaving errors unchanged. */
     inline fun <NewT> map(transform: (value: T) -> NewT): AppResult<NewT, E> =
+        when (this) {
+            is Success -> Success(transform(data))
+            is Error -> Error(errorType)
+        }
+
+    /** Transforms a success value with a suspending transform while leaving errors unchanged. */
+    suspend inline fun <NewT> mapSuspend(transform: suspend (value: T) -> NewT): AppResult<NewT, E> =
         when (this) {
             is Success -> Success(transform(data))
             is Error -> Error(errorType)
@@ -58,6 +65,18 @@ sealed class AppResult<out T, out E> {
      * The callback runs only for [Success], so it cannot replace an existing [Error].
      */
     inline fun <NewT> flatMap(transform: (value: T) -> AppResult<NewT, @UnsafeVariance E>): AppResult<NewT, E> =
+        when (this) {
+            is Success -> transform(data)
+            is Error -> Error(errorType)
+        }
+
+    /**
+     * Chains a success value to a suspending result-producing operation while returning errors
+     * unchanged.
+     */
+    suspend inline fun <NewT> flatMapSuspend(
+        transform: suspend (value: T) -> AppResult<NewT, @UnsafeVariance E>,
+    ): AppResult<NewT, E> =
         when (this) {
             is Success -> transform(data)
             is Error -> Error(errorType)

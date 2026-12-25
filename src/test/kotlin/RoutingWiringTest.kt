@@ -347,10 +347,7 @@ private fun stubReadyDataSource(): DataSource {
         DataSource::class.java.classLoader,
         arrayOf(DataSource::class.java),
     ) { _, method, _ ->
-        when (method.name) {
-            "getConnection" -> connection
-            else -> null
-        }
+        if (method.name == "getConnection") connection else null
     } as DataSource
 }
 

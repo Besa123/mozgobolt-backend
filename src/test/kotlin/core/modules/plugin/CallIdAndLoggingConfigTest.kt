@@ -77,7 +77,7 @@ class CallIdAndLoggingConfigTest {
             configureTestEnvironment()
             application {
                 installTestModules()
-                logger = (log as Logger).also { it.addAppender(appender) }
+                logger = (log as Logger).apply { addAppender(appender) }
                 routing {
                     get("/items/{id}") {
                         call.respondText("item")

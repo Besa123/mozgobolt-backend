@@ -174,10 +174,7 @@ class UserServiceI(
                             ),
                     ),
             )
-        return preparation.foldSuspend(
-            onSuccess = preparedAccountOperations::completeUserRegistration,
-            onError = { AppResult.Error(it) },
-        )
+        return preparation.flatMapSuspend(preparedAccountOperations::completeUserRegistration)
     }
 
     override suspend fun findContactInfo(userId: Long): DriverContactInfo? =
@@ -465,7 +462,7 @@ class UserServiceI(
         val recordAndNow =
             tx.transactional {
                 val record =
-                    userRepository.findPasswordResetTokenCandidates(candidateHashes)
+                    userRepository.findPasswordResetToken(candidateHashes)
                         ?: return@transactional null
                 record to userRepository.currentDatabaseTime()
             }
@@ -484,15 +481,13 @@ class UserServiceI(
         }
     }
 
-    @Suppress("ReturnCount")
     override suspend fun confirmPasswordReset(
         token: String,
         newPassword: String,
     ): AppResult<Unit, PasswordResetError> =
-        preparedAccountOperations.preparePasswordReset(token, newPassword).foldSuspend(
-            onSuccess = preparedAccountOperations::completePasswordReset,
-            onError = { AppResult.Error(it) },
-        )
+        preparedAccountOperations
+            .preparePasswordReset(token, newPassword)
+            .flatMapSuspend(preparedAccountOperations::completePasswordReset)
 }
 
 private data class RefreshOutcome(
@@ -511,10 +506,9 @@ private class UserContactInfoUpdater(
         patch: UserContactInfoPatch,
         expectedVersion: Long,
     ): AppResult<UserContactInfo, ContactInfoError> =
-        validateAndNormalizePatch(patch).foldSuspend(
-            onError = { error -> AppResult.Error(error) },
-            onSuccess = { normalizedPatch -> applyNormalizedPatch(userId, normalizedPatch, expectedVersion) },
-        )
+        validateAndNormalizePatch(patch).flatMapSuspend { normalizedPatch ->
+            applyNormalizedPatch(userId, normalizedPatch, expectedVersion)
+        }
 
     private suspend fun applyNormalizedPatch(
         userId: Long,
@@ -578,11 +572,4 @@ private suspend fun UserRepository.findVerificationTokenCandidates(
         findVerificationToken(candidateHashes.single())
     } else {
         findVerificationToken(candidateHashes)
-    }
-
-private suspend fun UserRepository.findPasswordResetTokenCandidates(candidateHashes: List<String>) =
-    if (candidateHashes.size == 1) {
-        findPasswordResetToken(candidateHashes.single())
-    } else {
-        findPasswordResetToken(candidateHashes)
     }

@@ -36,6 +36,44 @@ class ArchitectureRulesTest {
     }
 
     @Test
+    fun `feature routing code does not import data, database, or TransactionalRunner directly`() {
+        Konsist
+            .scopeFromProduction()
+            .files
+            .withPackage("..feature..routing..")
+            .assertFalse { file ->
+                file.imports.any { imported ->
+                    val name = imported.name
+                    name.startsWith("org.jetbrains.exposed.") ||
+                        name == "com.mozgobolt.core.database.TransactionalRunner" ||
+                        (name.startsWith("com.mozgobolt.feature.") && (".data." in name || ".database." in name))
+                }
+            }
+    }
+
+    @Test
+    fun `feature service code does not import another feature's data or database layer`() {
+        Konsist
+            .scopeFromProduction()
+            .files
+            .withPackage("..feature..service..")
+            .assertFalse { file ->
+                val ownFeature =
+                    file.packagee
+                        ?.name
+                        ?.substringAfter("com.mozgobolt.feature.", "")
+                        ?.substringBefore('.')
+                        .orEmpty()
+                file.imports.any { imported ->
+                    val name = imported.name
+                    if (!name.startsWith("com.mozgobolt.feature.")) return@any false
+                    val importedFeature = name.substringAfter("com.mozgobolt.feature.").substringBefore('.')
+                    importedFeature != ownFeature && (".data." in name || ".database." in name)
+                }
+            }
+    }
+
+    @Test
     fun `feature service implementations use the I suffix`() {
         Konsist
             .scopeFromProduction()

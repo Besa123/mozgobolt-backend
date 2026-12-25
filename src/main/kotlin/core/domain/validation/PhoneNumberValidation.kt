@@ -6,6 +6,7 @@ package com.mozgobolt.core.domain.validation
 
 import com.google.i18n.phonenumbers.PhoneNumberUtil
 import com.google.i18n.phonenumbers.Phonenumber
+import com.mozgobolt.core.utility.functions.runSyncCatching
 
 // Hungary only — a buyer calling a vendor's number is calling a real phone, and a vendor
 // registering a foreign number risks a buyer mistakenly placing an international call they never
@@ -79,11 +80,8 @@ private fun isValidHungarianNumber(phoneNumber: String): Boolean {
     return phoneNumberUtil.isValidNumberForRegion(parsed, PHONE_NUMBER_REGION)
 }
 
-// libphonenumber's parse() has exactly one documented failure mode (NumberParseException), so a
-// blanket runCatching loses no meaningful distinction here — unlike a narrow catch guarding a real
-// I/O or security boundary, there's no second exception type this should let through separately.
 private fun parseHungarianNumber(phoneNumber: String): Phonenumber.PhoneNumber? =
-    runCatching { phoneNumberUtil.parse(phoneNumber, PHONE_NUMBER_REGION) }.getOrNull()
+    runSyncCatching { phoneNumberUtil.parse(phoneNumber, PHONE_NUMBER_REGION) }.getOrNull()
 
 /**
  * Unlike [validatePhoneNumber] (Hungary-only — that one is for a buyer to *call*, where a foreign

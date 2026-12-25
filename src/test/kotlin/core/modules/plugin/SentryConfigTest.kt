@@ -152,6 +152,7 @@ class SentryConfigTest {
                     assertNull(filtered.user?.email)
                     assertNull(filtered.user?.ipAddress)
                     assertNull(filtered.user?.username)
+                    @Suppress("DEPRECATION")
                     assertNull(filtered.user?.name)
                     assertNull(filtered.user?.geo)
                     assertNull(filtered.user?.data)

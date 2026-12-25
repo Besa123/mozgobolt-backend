@@ -432,7 +432,7 @@ class HealthRoutesTest {
                 arrayOf(Connection::class.java),
             ) { _, method, args ->
                 when (method.name) {
-                    "isValid" -> onIsValid(args?.firstOrNull() as Int)
+                    "isValid" -> onIsValid((args?.firstOrNull() ?: error("Expected timeout arg")) as Int)
                     "close" -> Unit
                     else -> null
                 }
@@ -441,15 +441,11 @@ class HealthRoutesTest {
             DataSource::class.java.classLoader,
             arrayOf(DataSource::class.java),
         ) { _, method, _ ->
-            when (method.name) {
-                "getConnection" -> {
-                    onGetConnection()
-                    connection
-                }
-
-                else -> {
-                    null
-                }
+            if (method.name == "getConnection") {
+                onGetConnection()
+                connection
+            } else {
+                null
             }
         } as DataSource
     }

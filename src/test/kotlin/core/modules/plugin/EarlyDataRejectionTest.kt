@@ -28,7 +28,6 @@ import io.ktor.server.routing.options
 import io.ktor.server.routing.patch
 import io.ktor.server.routing.post
 import io.ktor.server.routing.put
-import io.ktor.server.routing.routing
 import io.ktor.server.testing.ApplicationTestBuilder
 import io.ktor.server.testing.testApplication
 import kotlinx.serialization.json.Json
@@ -93,15 +92,15 @@ class EarlyDataRejectionTest {
         configureTestEnvironment()
         application {
             installTestModules()
-            routing {
-                apiV1 {
-                    get("/early-data-items") { call.respond(HttpStatusCode.OK, mapOf("ok" to true)) }
-                    options("/early-data-items") { call.respond(HttpStatusCode.OK, mapOf("ok" to true)) }
-                    post("/early-data-items") { call.respond(HttpStatusCode.OK, mapOf("ok" to true)) }
-                    put("/early-data-items") { call.respond(HttpStatusCode.OK, mapOf("ok" to true)) }
-                    patch("/early-data-items") { call.respond(HttpStatusCode.OK, mapOf("ok" to true)) }
-                    delete("/early-data-items") { call.respond(HttpStatusCode.OK, mapOf("ok" to true)) }
-                }
+        }
+        routing {
+            apiV1 {
+                get("/early-data-items") { call.respond(HttpStatusCode.OK, mapOf("ok" to true)) }
+                options("/early-data-items") { call.respond(HttpStatusCode.OK, mapOf("ok" to true)) }
+                post("/early-data-items") { call.respond(HttpStatusCode.OK, mapOf("ok" to true)) }
+                put("/early-data-items") { call.respond(HttpStatusCode.OK, mapOf("ok" to true)) }
+                patch("/early-data-items") { call.respond(HttpStatusCode.OK, mapOf("ok" to true)) }
+                delete("/early-data-items") { call.respond(HttpStatusCode.OK, mapOf("ok" to true)) }
             }
         }
     }

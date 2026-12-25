@@ -4,9 +4,11 @@
 
 package com.mozgobolt.feature.vehicleTracking.routing.dto.request
 
+import com.mozgobolt.core.domain.AppResult
 import com.mozgobolt.core.domain.validation.ValidatedRequest
 import com.mozgobolt.core.domain.validation.ValidationCodes
 import com.mozgobolt.core.domain.validation.ValidationIssue
+import com.mozgobolt.core.utility.functions.runSyncCatching
 import com.mozgobolt.feature.vehicleTracking.domain.model.GeoBounds
 import com.mozgobolt.feature.vehicleTracking.domain.model.TelemetryPoint
 import kotlinx.serialization.Serializable
@@ -90,7 +92,7 @@ private fun MutableList<ValidationIssue>.validatePointIssues(
             ),
         )
     }
-    if (runCatching { Instant.parse(point.recordedAt) }.isFailure) {
+    if (runSyncCatching { Instant.parse(point.recordedAt) } is AppResult.Error) {
         add(
             ValidationIssue(
                 pointer = "/points/$index/recordedAt",
@@ -99,7 +101,7 @@ private fun MutableList<ValidationIssue>.validatePointIssues(
             ),
         )
     }
-    if (point.clientEventId != null && runCatching { UUID.fromString(point.clientEventId) }.isFailure) {
+    if (point.clientEventId != null && runSyncCatching { UUID.fromString(point.clientEventId) } is AppResult.Error) {
         add(
             ValidationIssue(
                 pointer = "/points/$index/clientEventId",

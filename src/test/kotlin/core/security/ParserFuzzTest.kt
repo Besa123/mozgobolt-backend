@@ -115,7 +115,7 @@ class ParserFuzzTest {
         try {
             block()
         } catch (ex: Exception) {
-            fail("$label threw unhandled ${ex::class.qualifiedName}: ${ex.message}")
+            fail("$label threw unhandled ${ex::class.qualifiedName ?: "unknown"}: ${ex.message ?: "<no message>"}")
         }
 
     private fun assertOnlyJwtVerificationException(
@@ -128,7 +128,7 @@ class ParserFuzzTest {
         } catch (_: JWTVerificationException) {
             // Expected verification rejection.
         } catch (ex: Exception) {
-            fail("$label threw unexpected ${ex::class.qualifiedName}: ${ex.message}")
+            fail("$label threw unexpected ${ex::class.qualifiedName ?: "unknown"}: ${ex.message ?: "<no message>"}")
         }
     }
 

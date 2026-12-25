@@ -11,6 +11,8 @@ import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
 import kotlinx.serialization.Serializable
 
+internal const val DATABASE_MAINTENANCE_DISPATCHER_PARALLELISM = 2
+internal const val NOTIFY_LISTENER_DISPATCHER_PARALLELISM = 1
 internal const val CLAMAV_DISPATCHER_PARALLELISM = 8
 internal const val S3_DISPATCHER_PARALLELISM = 16
 internal const val PUSH_DISPATCHER_PARALLELISM = 16
@@ -95,6 +97,10 @@ fun RuntimeCapacityConfig.createDispatchers(): RuntimeExecutionDispatchers =
         pubNub = Dispatchers.IO.limitedParallelism(PUBNUB_DISPATCHER_PARALLELISM, "pubnub"),
         email = Dispatchers.IO.limitedParallelism(EMAIL_DISPATCHER_PARALLELISM, "email"),
         passwordBreach = Dispatchers.IO.limitedParallelism(PASSWORD_BREACH_DISPATCHER_PARALLELISM, "hibp"),
+        databaseMaintenance =
+            Dispatchers.IO.limitedParallelism(DATABASE_MAINTENANCE_DISPATCHER_PARALLELISM, "db-maintenance"),
+        notifyListener =
+            Dispatchers.IO.limitedParallelism(NOTIFY_LISTENER_DISPATCHER_PARALLELISM, "pg-notify"),
     )
 
 /** Dispatcher views created from [RuntimeCapacityConfig] for one application instance. */
@@ -124,4 +130,10 @@ data class RuntimeExecutionDispatchers(
     /** Dispatcher view for blocking Have I Been Pwned HTTP calls. */
     val passwordBreach: CoroutineDispatcher =
         Dispatchers.IO.limitedParallelism(PASSWORD_BREACH_DISPATCHER_PARALLELISM, "hibp"),
+    /** Dispatcher view for background partition maintenance DDL on the separate maintenance pool. */
+    val databaseMaintenance: CoroutineDispatcher =
+        Dispatchers.IO.limitedParallelism(DATABASE_MAINTENANCE_DISPATCHER_PARALLELISM, "db-maintenance"),
+    /** Dedicated single-slot dispatcher for the long-lived PostgreSQL LISTEN/NOTIFY connection. */
+    val notifyListener: CoroutineDispatcher =
+        Dispatchers.IO.limitedParallelism(NOTIFY_LISTENER_DISPATCHER_PARALLELISM, "pg-notify"),
 )

@@ -5,6 +5,7 @@
 package com.mozgobolt.core.modules.plugin
 
 import com.mozgobolt.core.modules.appEnvironment
+import com.mozgobolt.core.utility.functions.runSyncCatching
 import io.ktor.http.HttpHeaders
 import io.ktor.server.application.Application
 import io.ktor.server.application.ApplicationCallPipeline
@@ -48,7 +49,7 @@ private fun parseIpOrNull(raw: String): ByteArray? {
             '.' in cleaned && cleaned.all { ch -> ch.isDigit() || ch == '.' }
         }
     if (!isValidLiteral) return null
-    return runCatching { InetAddress.getByName(cleaned).address }.getOrNull()
+    return runSyncCatching { InetAddress.getByName(cleaned).address }.getOrNull()
 }
 
 private fun ByteArray.isIpv4Mapped(): Boolean {

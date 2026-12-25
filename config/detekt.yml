@@ -805,6 +805,7 @@ style:
       - '**/feature/user/routing/RoleGuard.kt'
       - '**/feature/vehicle/routing/VehicleRoutes.kt'
       - '**/feature/user/routing/AuthRoutes.kt'
+      - '**/feature/user/routing/AuthPublicRoutes.kt'
       - '**/feature/vehicleTracking/routing/VehicleTrackingRoutes.kt'
       - '**/feature/vehiclePing/routing/VehiclePingRoutes.kt'
       - '**/feature/savedLocation/routing/SavedLocationRoutes.kt'

@@ -186,6 +186,9 @@ interface UserRepository {
 
     /** Finds the record associated with any candidate password-reset token hash. */
     suspend fun findPasswordResetToken(candidateTokenHashes: List<String>): PasswordResetToken? {
+        if (candidateTokenHashes.size == 1) {
+            return findPasswordResetToken(candidateTokenHashes.single())
+        }
         for (tokenHash in candidateTokenHashes.distinct()) {
             findPasswordResetToken(tokenHash)?.let { return it }
         }

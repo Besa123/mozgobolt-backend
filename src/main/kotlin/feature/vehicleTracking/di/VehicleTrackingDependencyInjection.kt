@@ -9,6 +9,7 @@ import com.mozgobolt.core.di.MaintenanceDataSource
 import com.mozgobolt.core.domain.messaging.MessageRelay
 import com.mozgobolt.core.modules.AppConfig
 import com.mozgobolt.core.modules.AppEnvironment
+import com.mozgobolt.core.modules.RuntimeExecutionDispatchers
 import com.mozgobolt.core.modules.appEnvironment
 import com.mozgobolt.core.modules.metrics.PrometheusMetrics
 import com.mozgobolt.core.modules.plugin.exemptFromRequestTimeout
@@ -126,7 +127,10 @@ private fun DependencyRegistry.registerTrackingCoreDependencies(appEnv: AppEnvir
 
 private fun DependencyRegistry.registerTrackingWorkerDependencies() {
     provide<VehicleLocationPartitionManager> {
-        PostgresVehicleLocationPartitionManager(dataSource = resolve<MaintenanceDataSource>().dataSource)
+        PostgresVehicleLocationPartitionManager(
+            dataSource = resolve<MaintenanceDataSource>().dataSource,
+            ioDispatcher = resolve<RuntimeExecutionDispatchers>().databaseMaintenance,
+        )
     }
 
     provide<VehicleLocationHistoryOutboxWorker> {

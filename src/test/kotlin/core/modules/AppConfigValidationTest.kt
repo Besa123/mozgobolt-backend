@@ -779,4 +779,16 @@ class AppConfigValidationTest {
             validProdConfig(tokenHmacKey = shared, liveVehicleAliasKey = shared).validateForEnvironment("production")
         }
     }
+
+    @Test
+    fun `application conf exposes retention env var overrides`() {
+        val hoconText =
+            requireNotNull(this::class.java.classLoader.getResource("application.conf")) {
+                "application.conf resource missing"
+            }.readText()
+
+        assertEquals(true, "RETENTION_SYNC_EVENTS_DAYS" in hoconText)
+        assertEquals(true, "RETENTION_PROXIMITY_NOTIFICATIONS_DAYS" in hoconText)
+        assertEquals(true, "RETENTION_SECURITY_AUDIT_LOG_DAYS" in hoconText)
+    }
 }

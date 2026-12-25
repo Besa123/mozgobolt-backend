@@ -253,8 +253,12 @@ class ResiliencePolicyTest {
 
     @Test
     fun `password breach and pubnub circuit breakers ignore 4xx client errors except 408 and 429`() {
-        val breachIgnored = policies.passwordBreach.circuitBreaker.circuitBreakerConfig.ignoreExceptionPredicate
-        val pubNubIgnored = policies.pubNub.circuitBreaker.circuitBreakerConfig.ignoreExceptionPredicate
+        val breachIgnored =
+            policies.passwordBreach.circuitBreaker
+                .circuitBreakerConfig.ignoreExceptionPredicate
+        val pubNubIgnored =
+            policies.pubNub.circuitBreaker
+                .circuitBreakerConfig.ignoreExceptionPredicate
 
         listOf(400, 401, 403, 404, 422).forEach { clientStatus ->
             assertTrue(

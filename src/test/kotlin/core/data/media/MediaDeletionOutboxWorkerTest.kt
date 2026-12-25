@@ -62,10 +62,10 @@ class MediaDeletionOutboxWorkerTest {
                 assertEquals(listOf("vehicles/1/ok"), storage.deleted)
                 assertEquals(1, repository.entries.size)
 
-                val stuckEntry = repository.entries.values.single()
-                assertEquals(1, stuckEntry.attemptCount)
-                assertNull(stuckEntry.failedAt)
-                assertNull(stuckEntry.leaseToken)
+                fun stuckEntry() = repository.entries.values.single()
+                assertEquals(1, stuckEntry().attemptCount)
+                assertNull(stuckEntry().failedAt)
+                assertNull(stuckEntry().leaseToken)
 
                 // Before retryDelay (1_000ms), nothing is claimed.
                 repository.advanceByMillis(500)
@@ -74,14 +74,14 @@ class MediaDeletionOutboxWorkerTest {
                 // Attempt 2 fails -> attemptCount becomes 2, still not quarantined.
                 repository.advanceByMillis(500)
                 assertEquals(1, worker.processAvailableOnce())
-                assertEquals(2, stuckEntry.attemptCount)
-                assertNull(stuckEntry.failedAt)
+                assertEquals(2, stuckEntry().attemptCount)
+                assertNull(stuckEntry().failedAt)
 
                 // Attempt 3 fails -> attemptCount reaches maxAttempts=3 -> dead-lettered (failedAt != null).
                 repository.advanceByMillis(2_000)
                 assertEquals(1, worker.processAvailableOnce())
-                assertEquals(3, stuckEntry.attemptCount)
-                assertNotNull(stuckEntry.failedAt)
+                assertEquals(3, stuckEntry().attemptCount)
+                assertNotNull(stuckEntry().failedAt)
 
                 // Quarantined row is never claimed again.
                 repository.advanceByMillis(60_000)

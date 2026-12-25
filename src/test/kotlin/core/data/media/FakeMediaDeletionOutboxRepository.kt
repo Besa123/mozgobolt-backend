@@ -18,12 +18,12 @@ internal class FakeMediaDeletionOutboxRepository(
     data class Entry(
         val id: Long,
         val storageKey: String,
-        var attemptCount: Int = 0,
-        var nextAttemptAt: Instant,
-        var leaseUntil: Instant? = null,
-        var leaseToken: String? = null,
-        var failedAt: Instant? = null,
-        var lastFailureType: String? = null,
+        val attemptCount: Int = 0,
+        val nextAttemptAt: Instant,
+        val leaseUntil: Instant? = null,
+        val leaseToken: String? = null,
+        val failedAt: Instant? = null,
+        val lastFailureType: String? = null,
     )
 
     val entries = mutableMapOf<Long, Entry>()
@@ -59,7 +59,7 @@ internal class FakeMediaDeletionOutboxRepository(
                 .filter { entry ->
                     entry.failedAt == null &&
                         !entry.nextAttemptAt.isAfter(now) &&
-                        (entry.leaseUntil == null || !entry.leaseUntil!!.isAfter(now))
+                        (entry.leaseUntil == null || !entry.leaseUntil.isAfter(now))
                 }.sortedWith(compareBy<Entry> { it.nextAttemptAt }.thenBy { it.id })
                 .take(limit)
                 .toList()
@@ -68,8 +68,7 @@ internal class FakeMediaDeletionOutboxRepository(
         val token = UUID.randomUUID().toString()
         val leaseUntil = now.plus(leaseDuration)
         candidates.forEach { entry ->
-            entry.leaseToken = token
-            entry.leaseUntil = leaseUntil
+            entries[entry.id] = entry.copy(leaseToken = token, leaseUntil = leaseUntil)
         }
         return ClaimedMediaDeletionBatch(
             leaseToken = token,
@@ -109,14 +108,16 @@ internal class FakeMediaDeletionOutboxRepository(
         failures.forEach { failure ->
             val entry = entries[failure.id] ?: return@forEach
             if (entry.failedAt != null || entry.leaseToken != leaseToken) return@forEach
-            entry.attemptCount += 1
-            entry.nextAttemptAt = failure.nextAttemptAt
-            entry.leaseUntil = null
-            entry.leaseToken = null
-            entry.lastFailureType = failure.failureType.take(100)
-            if (entry.attemptCount >= maxAttempts) {
-                entry.failedAt = now
-            }
+            val nextAttempts = entry.attemptCount + 1
+            entries[failure.id] =
+                entry.copy(
+                    attemptCount = nextAttempts,
+                    nextAttemptAt = failure.nextAttemptAt,
+                    leaseUntil = null,
+                    leaseToken = null,
+                    lastFailureType = failure.failureType.take(100),
+                    failedAt = if (nextAttempts >= maxAttempts) now else null,
+                )
         }
     }
 }

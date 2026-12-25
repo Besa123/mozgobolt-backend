@@ -16,11 +16,13 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.withContext
+import java.io.IOException
 import java.nio.file.Files
 import java.nio.file.LinkOption
 import java.nio.file.NoSuchFileException
 import java.nio.file.Path
 import java.nio.file.StandardCopyOption
+import java.nio.file.attribute.PosixFilePermission
 import java.nio.file.attribute.PosixFilePermissions
 
 private val logger = KotlinLogging.logger {}
@@ -35,7 +37,7 @@ class LocalDiskImageStorage(
 
     init {
         val created = Files.createDirectories(Path.of(rootDirectory).toAbsolutePath().normalize())
-        runCatching { Files.setPosixFilePermissions(created, OWNER_ONLY_DIR_PERMISSIONS) }
+        applyPosixPermissionsBestEffort(created, OWNER_ONLY_DIR_PERMISSIONS)
         root = created.toRealPath()
     }
 
@@ -46,17 +48,30 @@ class LocalDiskImageStorage(
         val target = resolveWithinRoot(key)
         withContext(ioDispatcher) {
             val createdParent = Files.createDirectories(target.parent)
-            runCatching { Files.setPosixFilePermissions(createdParent, OWNER_ONLY_DIR_PERMISSIONS) }
+            applyPosixPermissionsBestEffort(createdParent, OWNER_ONLY_DIR_PERMISSIONS)
             check(createdParent.toRealPath().startsWith(root)) { "Resolved storage parent escaped the storage root" }
             check(!Files.isSymbolicLink(target)) { "Refusing to overwrite symbolic link in image storage" }
             val tempFile = Files.createTempFile(root, "upload-", ".tmp")
             try {
-                runCatching { Files.setPosixFilePermissions(tempFile, OWNER_ONLY_FILE_PERMISSIONS) }
+                applyPosixPermissionsBestEffort(tempFile, OWNER_ONLY_FILE_PERMISSIONS)
                 Files.write(tempFile, bytes)
                 Files.move(tempFile, target, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
             } finally {
                 Files.deleteIfExists(tempFile)
             }
+        }
+    }
+
+    private fun applyPosixPermissionsBestEffort(
+        path: Path,
+        permissions: Set<PosixFilePermission>,
+    ) {
+        try {
+            Files.setPosixFilePermissions(path, permissions)
+        } catch (_: UnsupportedOperationException) {
+            // Non-POSIX filesystems (e.g., Windows) do not support POSIX permission bits.
+        } catch (ex: IOException) {
+            logger.debug(ex) { "Could not set POSIX permissions on $path" }
         }
     }
 

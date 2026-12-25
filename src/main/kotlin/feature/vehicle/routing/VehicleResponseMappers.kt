@@ -47,7 +47,5 @@ private suspend fun Vehicle.findCurrentDriverInfo(
     userService: UserService,
 ): DriverContactInfo? {
     val activeAssignment = vehicleAssignmentService.findActiveForVehicle(id) ?: return null
-    return checkNotNull(userService.findContactInfo(activeAssignment.vendorUserId)) {
-        "An active assignment must reference an existing user"
-    }
+    return userService.findContactInfo(activeAssignment.vendorUserId)
 }

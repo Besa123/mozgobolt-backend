@@ -367,7 +367,7 @@ private suspend fun propertyLevelProbes(
 
             val profile = api.get("/api/v1/auth/me", accessToken = fixture.buyerA.accessToken)
             val role = profile.stringField("role")
-            if (role == "BUYER") pass() else fail("buyer role unexpectedly became '$role'")
+            if (role == "BUYER") pass() else fail("buyer role unexpectedly became '${role ?: "<null>"}'")
         },
     )
 

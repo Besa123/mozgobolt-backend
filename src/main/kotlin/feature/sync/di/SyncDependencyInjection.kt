@@ -70,6 +70,7 @@ fun Application.configureSyncDependencyInjection() {
                 syncEventHub = resolve<SyncEventHub>(),
                 backgroundScope = resolve<ApplicationBackgroundScope>(),
                 wakeOutbox = resolve<SyncHintOutboxWorker>()::wake,
+                ioDispatcher = resolve<RuntimeExecutionDispatchers>().notifyListener,
             )
         }
     }

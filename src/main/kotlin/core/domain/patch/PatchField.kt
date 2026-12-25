@@ -50,7 +50,7 @@ fun <T : Any> PatchField<T>.applyNonNullTo(current: T): T =
     }
 
 /** Transforms the inner value when [PatchField.Value], preserving [PatchField.Omitted] and [PatchField.Null]. */
-fun <T : Any, R : Any> PatchField<T>.map(transform: (T) -> R): PatchField<R> =
+inline fun <T : Any, R : Any> PatchField<T>.map(transform: (T) -> R): PatchField<R> =
     when (this) {
         PatchField.Omitted -> PatchField.Omitted
         PatchField.Null -> PatchField.Null

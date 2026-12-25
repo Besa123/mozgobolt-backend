@@ -86,4 +86,38 @@ class AppResultTest {
 
         assertSame(failure, propagated)
     }
+
+    @Test
+    fun `mapSuspend and flatMapSuspend transform successes and short-circuit errors`() =
+        runBlocking {
+            val success: AppResult<Int, String> = AppResult.Success(20)
+            val error: AppResult<Int, String> = AppResult.Error("failed")
+            var invokedOnError = false
+
+            assertEquals(
+                AppResult.Success(42),
+                success
+                    .mapSuspend { it * 2 }
+                    .flatMapSuspend { AppResult.Success(it + 2) },
+            )
+            assertEquals(
+                AppResult.Error("downstream"),
+                success.flatMapSuspend<Int> { AppResult.Error("downstream") },
+            )
+            assertEquals(
+                AppResult.Error("failed"),
+                error.mapSuspend { value ->
+                    invokedOnError = true
+                    value * 2
+                },
+            )
+            assertEquals(
+                AppResult.Error("failed"),
+                error.flatMapSuspend { value ->
+                    invokedOnError = true
+                    AppResult.Success(value * 2)
+                },
+            )
+            assertEquals(false, invokedOnError)
+        }
 }
