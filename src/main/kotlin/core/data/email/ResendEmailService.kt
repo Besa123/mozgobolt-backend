@@ -39,7 +39,10 @@ class ResendEmailService internal constructor(
     private val config: AppConfig,
     private val emailSender: EmailSender,
 ) : EmailService {
-    constructor(config: AppConfig) : this(config, ResendEmailSender(config.email.resendApiKey))
+    constructor(
+        config: AppConfig,
+        ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
+    ) : this(config, ResendEmailSender(config.email.resendApiKey, ioDispatcher))
 
     override suspend fun sendVerificationEmail(
         to: String,

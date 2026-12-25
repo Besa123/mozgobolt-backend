@@ -108,7 +108,7 @@ fun Application.configureDependencyInjection() {
     // Register before Ktor DI so workers stop and history flushes before DI closes owned resources.
     configureApplicationShutdown(backgroundScope, createdDatabase, createdMaintenanceDataSource)
 
-    configureExternalServiceDependencyInjection(appConfig, appEnv, resiliencePolicies)
+    configureExternalServiceDependencyInjection(appConfig, appEnv, resiliencePolicies, runtimeDispatchers)
     configureDatabaseDependencies(
         appConfig = appConfig,
         databaseDispatcher = runtimeDispatchers.database,
@@ -300,10 +300,11 @@ private fun Application.configureExternalServiceDependencyInjection(
     appConfig: AppConfig,
     appEnv: AppEnvironment,
     resiliencePolicies: ExternalServiceResiliencePolicies,
+    runtimeDispatchers: RuntimeExecutionDispatchers,
 ) {
     dependencies {
-        registerEmailAndBreachDependencies(appConfig, appEnv, resiliencePolicies)
-        registerMediaAndPushDependencies(appConfig, appEnv, resiliencePolicies)
+        registerEmailAndBreachDependencies(appConfig, appEnv, resiliencePolicies, runtimeDispatchers)
+        registerMediaAndPushDependencies(appConfig, appEnv, resiliencePolicies, runtimeDispatchers)
     }
 }
 
@@ -311,10 +312,14 @@ private fun DependencyRegistry.registerEmailAndBreachDependencies(
     appConfig: AppConfig,
     appEnv: AppEnvironment,
     resiliencePolicies: ExternalServiceResiliencePolicies,
+    runtimeDispatchers: RuntimeExecutionDispatchers,
 ) {
     provide<PasswordBreachChecker> {
         if (appConfig.security.shouldCheckPasswordBreach) {
-            HibpPasswordBreachCheckerI(resilience = resiliencePolicies.passwordBreach)
+            HibpPasswordBreachCheckerI(
+                resilience = resiliencePolicies.passwordBreach,
+                ioDispatcher = runtimeDispatchers.passwordBreach,
+            )
         } else {
             logger.warn { "Password breach checking is disabled by configuration" }
             PasswordBreachChecker { AppResult.Success(false) }
@@ -325,7 +330,7 @@ private fun DependencyRegistry.registerEmailAndBreachDependencies(
         val baseService =
             when {
                 appConfig.email.resendApiKey.isNotBlank() -> {
-                    ResendEmailService(appConfig) as EmailService
+                    ResendEmailService(appConfig, runtimeDispatchers.email) as EmailService
                 }
 
                 appEnv.isProductionHardened -> {

@@ -9,18 +9,26 @@ import com.mozgobolt.core.installTestModules
 import com.mozgobolt.core.modules.AppConfig
 import io.ktor.server.plugins.di.dependencies
 import io.ktor.server.testing.testApplication
+import io.sentry.Breadcrumb
 import io.sentry.Hint
 import io.sentry.Sentry
 import io.sentry.SentryEvent
+import io.sentry.protocol.Geo
+import io.sentry.protocol.Message
 import io.sentry.protocol.Request
+import io.sentry.protocol.SentryException
 import io.sentry.protocol.User
+import java.util.Base64
 import java.util.UUID
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
+import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertSame
 import kotlin.test.assertTrue
+import kotlin.time.Duration.Companion.milliseconds
+import kotlin.time.TimeSource
 
 class SentryConfigTest {
     @Test
@@ -61,7 +69,7 @@ class SentryConfigTest {
                     assertEquals("production", options.environment)
                     assertFalse(options.isDebug)
                     assertTrue(options.isAttachStacktrace)
-                    assertEquals(listOf("requestId", "method", "path"), options.contextTags)
+                    assertEquals(listOf("requestId", "method"), options.contextTags)
 
                     val event = SentryEvent()
                     val mdc =
@@ -84,7 +92,7 @@ class SentryConfigTest {
                             "method" to "GET",
                             "path" to "/api/v1/users/me",
                         ),
-                        mdc,
+                        filtered?.contexts?.get("MDC"),
                     )
                 }
             }
@@ -114,14 +122,20 @@ class SentryConfigTest {
                                     headers = mutableMapOf("Authorization" to sentinel)
                                     cookies = "session=$sentinel"
                                     queryString = "token=$sentinel"
+                                    fragment = "token=$sentinel"
                                     data = sentinel
                                     envs = mutableMapOf("REMOTE_ADDR" to sentinel)
+                                    others = mutableMapOf("X-Forwarded-For" to "203.0.113.10")
+                                    url = "https://api.example.com/v1/auth?token=$sentinel#frag=$sentinel"
                                 }
                             user =
                                 User().apply {
                                     email = "$sentinel@example.com"
                                     ipAddress = "203.0.113.10"
                                     username = sentinel
+                                    name = "Test Person"
+                                    geo = Geo().apply { city = "Budapest" }
+                                    data = mutableMapOf("phone" to "+361234567")
                                 }
                             contexts["MDC"] = mutableMapOf("userId" to sentinel, "requestId" to "req-1")
                         }
@@ -130,17 +144,218 @@ class SentryConfigTest {
                     assertNull(filtered.request?.headers)
                     assertNull(filtered.request?.cookies)
                     assertNull(filtered.request?.queryString)
+                    assertNull(filtered.request?.fragment)
                     assertNull(filtered.request?.data)
                     assertNull(filtered.request?.envs)
+                    assertNull(filtered.request?.others)
+                    assertEquals("https://api.example.com/v1/auth", filtered.request?.url)
                     assertNull(filtered.user?.email)
                     assertNull(filtered.user?.ipAddress)
                     assertNull(filtered.user?.username)
+                    assertNull(filtered.user?.name)
+                    assertNull(filtered.user?.geo)
+                    assertNull(filtered.user?.data)
                     assertEquals(mapOf("requestId" to "req-1"), filtered.contexts["MDC"])
                 }
             }
         } finally {
             Sentry.close()
         }
+    }
+
+    @Test
+    fun `scrubSentryEvent handles immutable MDC maps and strips all sensitive MDC keys`() {
+        val sentinel = UUID.randomUUID().toString()
+        val immutableMdc =
+            java.util.Map.ofEntries(
+                java.util.Map.entry("userId", sentinel),
+                java.util.Map.entry("deviceId", sentinel),
+                java.util.Map.entry("userAgent", "agent-$sentinel"),
+                java.util.Map.entry("remoteHost", "198.51.100.1"),
+                java.util.Map.entry("authorization", "Bearer $sentinel"),
+                java.util.Map.entry("cookie", "sid=$sentinel"),
+                java.util.Map.entry("token", sentinel),
+                java.util.Map.entry("password", sentinel),
+                java.util.Map.entry("secret", sentinel),
+                java.util.Map.entry("email", "user-$sentinel@example.com"),
+                java.util.Map.entry("ip", "198.51.100.2"),
+                java.util.Map.entry("requestId", "req-$sentinel"),
+                java.util.Map.entry("method", "POST"),
+            )
+        val event = SentryEvent().apply { contexts["MDC"] = immutableMdc }
+
+        val scrubbed = scrubSentryEvent(event)
+
+        assertEquals(
+            mapOf("requestId" to "req-$sentinel", "method" to "POST"),
+            scrubbed.contexts["MDC"],
+        )
+    }
+
+    @Test
+    fun `scrubSentryEvent redacts messages, exception values, extras, and tags including raw path`() {
+        val bearerValue = UUID.randomUUID().toString()
+        val jwt = syntheticJwt()
+        val email = "person-${UUID.randomUUID()}@example.com"
+        val event =
+            SentryEvent().apply {
+                message =
+                    Message().apply {
+                        formatted = "Auth failed for $email with Bearer $bearerValue"
+                        message = "JWT=$jwt"
+                        params = listOf("Bearer $bearerValue", email)
+                    }
+                exceptions =
+                    listOf(
+                        SentryException().apply {
+                            type = "IllegalStateException"
+                            value = "Denied $email token=$jwt header=Bearer $bearerValue"
+                        },
+                    )
+                setExtra("password", bearerValue)
+                setExtra("token", jwt)
+                setExtra("detail", "User $email sent Bearer $bearerValue")
+                setExtra("nested", mapOf("email" to email, "note" to "jwt=$jwt"))
+                setTag("path", "/api/v1/users/me")
+                setTag("userId", "42")
+                setTag("token", jwt)
+                setTag("operation", "login for $email")
+            }
+
+        val scrubbed = scrubSentryEvent(event)
+
+        val msg = assertNotNull(scrubbed.message)
+        assertFalse(msg.formatted.orEmpty().contains(bearerValue))
+        assertFalse(msg.formatted.orEmpty().contains(email))
+        assertTrue(msg.formatted.orEmpty().contains("[REDACTED]"))
+        assertEquals("JWT=[REDACTED]", msg.message)
+        assertEquals(listOf("[REDACTED]", "[REDACTED]"), msg.params)
+
+        val exValue = assertNotNull(scrubbed.exceptions?.single()?.value)
+        assertFalse(exValue.contains(email))
+        assertFalse(exValue.contains(jwt))
+        assertFalse(exValue.contains(bearerValue))
+        assertTrue(exValue.contains("[REDACTED]"))
+
+        val extras = assertNotNull(scrubbed.extras)
+        assertFalse(extras.containsKey("password"))
+        assertFalse(extras.containsKey("token"))
+        assertEquals("User [REDACTED] sent [REDACTED]", extras["detail"])
+        assertEquals(mapOf("note" to "jwt=[REDACTED]"), extras["nested"])
+
+        val tags = assertNotNull(scrubbed.tags)
+        assertFalse(tags.containsKey("path"))
+        assertFalse(tags.containsKey("userId"))
+        assertFalse(tags.containsKey("token"))
+        assertEquals("login for [REDACTED]", tags["operation"])
+    }
+
+    @Test
+    fun `configureSentry registers beforeBreadcrumb and scrubSentryBreadcrumb redacts data and message`() {
+        Sentry.close()
+        try {
+            testApplication {
+                configureTestEnvironment(environmentName = "production")
+                application {
+                    installTestModules()
+                    dependencies { provide<AppConfig> { testConfig("https://public@o0.ingest.sentry.io/123") } }
+                    configureSentry()
+
+                    val options = Sentry.getCurrentScopes().options
+                    val callback = assertNotNull(options.beforeBreadcrumb)
+                    val bearer = UUID.randomUUID().toString()
+                    val jwt = syntheticJwt()
+                    val email = "crumb-${UUID.randomUUID()}@example.com"
+                    val breadcrumb =
+                        Breadcrumb().apply {
+                            message = "Called with Bearer $bearer by $email using $jwt"
+                            setData("authorization", "Bearer $bearer")
+                            setData("email", email)
+                            setData("url", "https://api.example.com?user=$email&t=$jwt")
+                            setData("method", "GET")
+                        }
+
+                    val scrubbed = assertNotNull(callback.execute(breadcrumb, Hint()))
+                    assertEquals("Called with [REDACTED] by [REDACTED] using [REDACTED]", scrubbed.message)
+                    assertFalse(scrubbed.data.containsKey("authorization"))
+                    assertFalse(scrubbed.data.containsKey("email"))
+                    assertEquals("https://api.example.com", scrubbed.data["url"])
+                    assertEquals("GET", scrubbed.data["method"])
+                }
+            }
+        } finally {
+            Sentry.close()
+        }
+    }
+
+    @Test
+    fun `scrubSentryEvent redacts Basic auth, Array values, normalized sensitive keys, and long @-less strings`() {
+        val secret = UUID.randomUUID().toString()
+        val basicCredentials = Base64.getEncoder().encodeToString("user:$secret".toByteArray())
+        val email = "array-${UUID.randomUUID()}@example.com"
+        val largeAtLessPayload = "a.b_c+d%".repeat(12_500)
+        val start = TimeSource.Monotonic.markNow()
+
+        val event =
+            SentryEvent().apply {
+                message =
+                    Message().apply {
+                        formatted = "Header Basic $basicCredentials"
+                        message = largeAtLessPayload
+                    }
+                setExtra("x-api-key", secret)
+                setExtra("refresh_token", secret)
+                setExtra("set-cookie", "sid=$secret")
+                setExtra("items", arrayOf("Basic $basicCredentials", email, "safe"))
+                setTag("x-csrf-token", secret)
+                setTag("remote_addr", "198.51.100.3")
+                setTag("status", "ok")
+            }
+
+        val scrubbed = scrubSentryEvent(event)
+        val elapsed = start.elapsedNow()
+
+        assertTrue(elapsed < 500.milliseconds, "Expected fast scrubbing of 100KB @-less string, took $elapsed")
+        assertEquals("Header [REDACTED]", scrubbed.message?.formatted)
+        assertEquals(largeAtLessPayload, scrubbed.message?.message)
+
+        val extras = assertNotNull(scrubbed.extras)
+        assertFalse(extras.containsKey("x-api-key"))
+        assertFalse(extras.containsKey("refresh_token"))
+        assertFalse(extras.containsKey("set-cookie"))
+        assertEquals(listOf("[REDACTED]", "[REDACTED]", "safe"), extras["items"])
+
+        val tags = assertNotNull(scrubbed.tags)
+        assertFalse(tags.containsKey("x-csrf-token"))
+        assertFalse(tags.containsKey("remote_addr"))
+        assertEquals("ok", tags["status"])
+    }
+
+    @Test
+    fun `scrubSentryBreadcrumb strips query and fragment from url data and normalized sensitive keys`() {
+        val secret = UUID.randomUUID().toString()
+        val breadcrumb =
+            Breadcrumb().apply {
+                message = "Proxy Basic $secret"
+                setData("x-api-key", secret)
+                setData("refresh_token", secret)
+                setData("url", "https://api.example.com/reset#token=$secret")
+            }
+
+        val scrubbed = scrubSentryBreadcrumb(breadcrumb)
+
+        assertEquals("Proxy [REDACTED]", scrubbed.message)
+        assertFalse(scrubbed.data.containsKey("x-api-key"))
+        assertFalse(scrubbed.data.containsKey("refresh_token"))
+        assertEquals("https://api.example.com/reset", scrubbed.data["url"])
+    }
+
+    private fun syntheticJwt(): String {
+        val encoder = Base64.getUrlEncoder().withoutPadding()
+        val header = encoder.encodeToString("""{"alg":"EdDSA"}""".toByteArray())
+        val payload = encoder.encodeToString("""{"sub":"${UUID.randomUUID()}"}""".toByteArray())
+        val signature = encoder.encodeToString(UUID.randomUUID().toString().toByteArray())
+        return "$header.$payload.$signature"
     }
 
     private fun testConfig(dsn: String) =

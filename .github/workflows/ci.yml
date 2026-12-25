@@ -154,6 +154,11 @@ jobs:
       - name: Start container against PostgreSQL
         run: |
           docker run --detach --name mozgobolt-ci \
+            --read-only \
+            --tmpfs /tmp:rw,nosuid,nodev,size=256m \
+            --tmpfs /app/data/vehicle-images:rw,nosuid,nodev,noexec,uid=10001,gid=10001,size=64m \
+            --cap-drop=ALL \
+            --security-opt=no-new-privileges:true \
             --add-host host.docker.internal:host-gateway \
             --publish 127.0.0.1:18080:8080 \
             --env ENVIRONMENT=test \
@@ -202,23 +207,20 @@ jobs:
           status=$(curl --silent --output /dev/null --write-out '%{http_code}' http://127.0.0.1:18080/metrics)
           test "$status" = "404"
 
-      - name: Set up JDK 21 for scheduled security probes
-        if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+      - name: Set up JDK 21 for security probes
         uses: actions/setup-java@v6
         with:
           distribution: temurin
           java-version: "21"
 
-      - name: Set up Gradle for scheduled security probes
-        if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+      - name: Set up Gradle for security probes
         uses: gradle/actions/setup-gradle@v6
 
       - name: Run black-box security probes
-        if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
         run: ./gradlew runSecurityProbes --args="http://127.0.0.1:18080 build/security-probe/security-probe-report.json" --console=plain
 
       - name: Upload security probe report
-        if: always() && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
+        if: always()
         uses: actions/upload-artifact@v7
         with:
           name: security-probe-report

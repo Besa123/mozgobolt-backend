@@ -11,6 +11,13 @@ import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
 import kotlinx.serialization.Serializable
 
+internal const val CLAMAV_DISPATCHER_PARALLELISM = 8
+internal const val S3_DISPATCHER_PARALLELISM = 16
+internal const val PUSH_DISPATCHER_PARALLELISM = 16
+internal const val PUBNUB_DISPATCHER_PARALLELISM = 32
+internal const val EMAIL_DISPATCHER_PARALLELISM = 20
+internal const val PASSWORD_BREACH_DISPATCHER_PARALLELISM = 16
+
 /**
  * Per-instance resource limits. These are starting points, not throughput guarantees.
  *
@@ -37,22 +44,38 @@ data class RuntimeCapacityConfig(
     val imageProcessingConcurrency: Int = DEFAULT_CPU_BOUND_CONCURRENCY,
 ) {
     init {
-        require(databasePoolSize > 0) { "databasePoolSize must be greater than zero" }
-        require(passwordHashConcurrency > 0) { "passwordHashConcurrency must be greater than zero" }
-        require(imageProcessingConcurrency > 0) { "imageProcessingConcurrency must be greater than zero" }
+        require(databasePoolSize in 1..MAX_DATABASE_POOL_SIZE) {
+            "databasePoolSize must be in 1..$MAX_DATABASE_POOL_SIZE"
+        }
+        require(passwordHashConcurrency in 1..MAX_PASSWORD_HASH_CONCURRENCY) {
+            "passwordHashConcurrency must be in 1..$MAX_PASSWORD_HASH_CONCURRENCY"
+        }
+        require(imageProcessingConcurrency in 1..MAX_IMAGE_PROCESSING_CONCURRENCY) {
+            "imageProcessingConcurrency must be in 1..$MAX_IMAGE_PROCESSING_CONCURRENCY"
+        }
     }
 
-    /** Shared defaults for runtime-capacity configuration. */
+    /** Shared defaults and upper bounds for runtime-capacity configuration. */
     companion object {
         /** HikariCP's default maximum pool size. */
         const val DEFAULT_DATABASE_POOL_SIZE = 10
+
+        /** Upper bound preventing accidental pool exhaustion per process. */
+        const val MAX_DATABASE_POOL_SIZE = 200
+
+        /** Upper bound for simultaneous Argon2 password hashes per process. */
+        const val MAX_PASSWORD_HASH_CONCURRENCY = 32
+
+        /** Upper bound for simultaneous image-processing operations per process. */
+        const val MAX_IMAGE_PROCESSING_CONCURRENCY = 32
 
         /** Hashing default capped at two to bound Argon2 memory use and leave CPU for live requests. */
         val DEFAULT_PASSWORD_HASH_CONCURRENCY: Int
             get() = (Runtime.getRuntime().availableProcessors() / 2).coerceIn(1, 2)
 
         /** Half the cores, leaving the other half of [Dispatchers.Default] for latency-sensitive work. */
-        val DEFAULT_CPU_BOUND_CONCURRENCY: Int get() = (Runtime.getRuntime().availableProcessors() / 2).coerceAtLeast(1)
+        val DEFAULT_CPU_BOUND_CONCURRENCY: Int
+            get() = (Runtime.getRuntime().availableProcessors() / 2).coerceIn(1, MAX_IMAGE_PROCESSING_CONCURRENCY)
     }
 }
 
@@ -66,9 +89,16 @@ fun RuntimeCapacityConfig.createDispatchers(): RuntimeExecutionDispatchers =
         database = Dispatchers.IO.limitedParallelism(databasePoolSize, "db"),
         passwordHashing = Dispatchers.IO.limitedParallelism(passwordHashConcurrency, "argon2"),
         imageProcessing = Dispatchers.IO.limitedParallelism(imageProcessingConcurrency, "image-io"),
+        clamAv = Dispatchers.IO.limitedParallelism(CLAMAV_DISPATCHER_PARALLELISM, "clamav"),
+        s3 = Dispatchers.IO.limitedParallelism(S3_DISPATCHER_PARALLELISM, "s3"),
+        push = Dispatchers.IO.limitedParallelism(PUSH_DISPATCHER_PARALLELISM, "fcm-push"),
+        pubNub = Dispatchers.IO.limitedParallelism(PUBNUB_DISPATCHER_PARALLELISM, "pubnub"),
+        email = Dispatchers.IO.limitedParallelism(EMAIL_DISPATCHER_PARALLELISM, "email"),
+        passwordBreach = Dispatchers.IO.limitedParallelism(PASSWORD_BREACH_DISPATCHER_PARALLELISM, "hibp"),
     )
 
 /** Dispatcher views created from [RuntimeCapacityConfig] for one application instance. */
+@Suppress("InjectDispatcher") // Default views keep test construction concise without leaking shared pools.
 data class RuntimeExecutionDispatchers(
     /** Dispatcher for blocking JDBC work. */
     val database: CoroutineDispatcher,
@@ -76,4 +106,22 @@ data class RuntimeExecutionDispatchers(
     val passwordHashing: CoroutineDispatcher,
     /** Dispatcher view for CPU- and memory-intensive image processing. */
     val imageProcessing: CoroutineDispatcher,
+    /** Dispatcher view for blocking ClamAV socket I/O. */
+    val clamAv: CoroutineDispatcher =
+        Dispatchers.IO.limitedParallelism(CLAMAV_DISPATCHER_PARALLELISM, "clamav"),
+    /** Dispatcher view for blocking S3 object-storage SDK calls. */
+    val s3: CoroutineDispatcher =
+        Dispatchers.IO.limitedParallelism(S3_DISPATCHER_PARALLELISM, "s3"),
+    /** Dispatcher view for blocking FCM push notification SDK calls. */
+    val push: CoroutineDispatcher =
+        Dispatchers.IO.limitedParallelism(PUSH_DISPATCHER_PARALLELISM, "fcm-push"),
+    /** Dispatcher view for blocking PubNub SDK calls. */
+    val pubNub: CoroutineDispatcher =
+        Dispatchers.IO.limitedParallelism(PUBNUB_DISPATCHER_PARALLELISM, "pubnub"),
+    /** Dispatcher view for blocking Resend email SDK calls. */
+    val email: CoroutineDispatcher =
+        Dispatchers.IO.limitedParallelism(EMAIL_DISPATCHER_PARALLELISM, "email"),
+    /** Dispatcher view for blocking Have I Been Pwned HTTP calls. */
+    val passwordBreach: CoroutineDispatcher =
+        Dispatchers.IO.limitedParallelism(PASSWORD_BREACH_DISPATCHER_PARALLELISM, "hibp"),
 )

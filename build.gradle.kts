@@ -245,16 +245,4 @@ dependencies {
     testImplementation(libs.konsist)
 }
 
-private fun readLocalSecret(key: String): String? =
-    System.getenv(key) ?: run {
-        val envFile = rootProject.file(".env")
-        if (!envFile.exists()) return@run null
-        envFile
-            .readLines()
-            .map { it.trim() }
-            .filterNot { it.isEmpty() || it.startsWith("#") }
-            .firstOrNull { it.startsWith("$key=") }
-            ?.substringAfter("=")
-            ?.trim()
-            ?.takeIf { it.isNotEmpty() }
-    }
+private fun readLocalSecret(key: String): String? = System.getenv(key)

@@ -35,6 +35,7 @@ private val UNMEASURED_PATHS =
     setOf(
         "/health",
         "/ready",
+        "/startup",
         "/metrics",
         "/openapi.json",
         "/swagger-ui",

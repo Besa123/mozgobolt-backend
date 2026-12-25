@@ -15,6 +15,9 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.runInterruptible
 import java.util.UUID
 
+private const val PUBNUB_CONNECT_TIMEOUT_SECONDS = 1
+private const val PUBNUB_NON_SUBSCRIBE_READ_TIMEOUT_SECONDS = 2
+
 class PubNubSdkSyncClient(
     private val pubNub: PubNub,
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
@@ -48,7 +51,10 @@ class PubNubSdkSyncClient(
     }
 
     companion object {
-        fun create(config: AppConfig.PubNub): PubNubSdkSyncClient {
+        fun create(
+            config: AppConfig.PubNub,
+            ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
+        ): PubNubSdkSyncClient {
             val sdkConfig =
                 PNConfiguration
                     .builder(UserId("mozgobolt-backend-${UUID.randomUUID()}"), config.subscribeKey)
@@ -56,9 +62,11 @@ class PubNubSdkSyncClient(
                         publishKey = config.publishKey
                         secretKey = config.secretKey
                         secure = true
+                        connectTimeout = PUBNUB_CONNECT_TIMEOUT_SECONDS
+                        nonSubscribeReadTimeout = PUBNUB_NON_SUBSCRIBE_READ_TIMEOUT_SECONDS
                     }.build()
 
-            return PubNubSdkSyncClient(PubNub.create(sdkConfig))
+            return PubNubSdkSyncClient(PubNub.create(sdkConfig), ioDispatcher)
         }
     }
 }

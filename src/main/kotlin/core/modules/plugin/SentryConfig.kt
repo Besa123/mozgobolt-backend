@@ -8,13 +8,46 @@ import com.mozgobolt.core.modules.AppConfig
 import com.mozgobolt.core.modules.AppEnvironment
 import io.ktor.server.application.Application
 import io.ktor.server.plugins.di.dependencies
+import io.sentry.Breadcrumb
 import io.sentry.Sentry
 import io.sentry.SentryEvent
 import io.sentry.SentryOptions
 import java.util.Locale
 
-private val SENTRY_CONTEXT_TAGS = listOf("requestId", "method", "path")
-private val SENSITIVE_MDC_FIELDS = listOf("userId", "deviceId", "userAgent", "remoteHost")
+private const val REDACTED = "[REDACTED]"
+private val SENTRY_CONTEXT_TAGS = listOf("requestId", "method")
+private val SENSITIVE_KEYS =
+    setOf(
+        "userid",
+        "deviceid",
+        "useragent",
+        "remotehost",
+        "remoteaddr",
+        "xforwardedfor",
+        "authorization",
+        "cookie",
+        "setcookie",
+        "token",
+        "refreshtoken",
+        "accesstoken",
+        "idtoken",
+        "password",
+        "secret",
+        "clientsecret",
+        "apikey",
+        "xapikey",
+        "email",
+        "ip",
+        "phone",
+        "sessionid",
+        "csrf",
+        "xcsrftoken",
+        "latitude",
+        "longitude",
+    )
+private val AUTH_HEADER_TOKEN_REGEX = Regex("""(?i)\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]+""")
+private val JWT_REGEX = Regex("""\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]*)?""")
+private val EMAIL_REGEX = Regex("""(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]++@[A-Za-z0-9.-]{1,253}\.[A-Za-z]{2,24}""")
 
 fun Application.configureSentry() {
     val appConfig: AppConfig by dependencies
@@ -34,25 +67,135 @@ fun Application.configureSentry() {
         options.isAttachStacktrace = true
         options.isDebug = appEnv.isLocalOrTest
         options.beforeSend = SentryOptions.BeforeSendCallback { event, _ -> scrubSentryEvent(event) }
+        options.beforeBreadcrumb =
+            SentryOptions.BeforeBreadcrumbCallback { breadcrumb, _ ->
+                scrubSentryBreadcrumb(breadcrumb)
+            }
     }
 }
 
-private fun scrubSentryEvent(event: SentryEvent): SentryEvent {
-    @Suppress("UNCHECKED_CAST")
-    (event.contexts["MDC"] as? MutableMap<String, String>)?.let { mdc ->
-        SENSITIVE_MDC_FIELDS.forEach(mdc::remove)
+internal fun scrubSentryEvent(event: SentryEvent): SentryEvent {
+    scrubMdcContext(event)
+    scrubRequestAndUser(event)
+    scrubMessageAndExceptions(event)
+    scrubExtrasAndTags(event)
+    return event
+}
+
+internal fun scrubSentryBreadcrumb(breadcrumb: Breadcrumb): Breadcrumb {
+    breadcrumb.message = breadcrumb.message?.let(::scrubSensitiveText)
+    val entries = breadcrumb.data.entries.toList()
+    entries.forEach { (key, value) ->
+        when {
+            key.isSensitiveKey() -> {
+                breadcrumb.removeData(key)
+            }
+
+            key.equals("url", ignoreCase = true) && value is String -> {
+                breadcrumb.setData(key, scrubSensitiveText(value.substringBefore('?').substringBefore('#')))
+            }
+
+            else -> {
+                breadcrumb.setData(key, scrubValue(value))
+            }
+        }
     }
+    return breadcrumb
+}
+
+private fun scrubMdcContext(event: SentryEvent) {
+    val mdc = event.contexts["MDC"] as? Map<*, *> ?: return
+    val cleaned = HashMap<String, Any?>(mdc.size)
+    mdc.forEach { (rawKey, rawValue) ->
+        val key = rawKey?.toString()
+        if (key != null && !key.isSensitiveKey()) {
+            cleaned[key] = scrubValue(rawValue)
+        }
+    }
+    event.contexts["MDC"] = cleaned
+}
+
+private fun scrubRequestAndUser(event: SentryEvent) {
     event.request?.let { request ->
         request.headers = null
         request.cookies = null
         request.queryString = null
+        request.fragment = null
         request.data = null
         request.envs = null
+        request.others = null
+        request.url =
+            request.url?.run {
+                scrubSensitiveText(substringBefore('?').substringBefore('#'))
+            }
     }
     event.user?.let { user ->
         user.email = null
         user.ipAddress = null
         user.username = null
+        user.name = null
+        user.geo = null
+        user.data = null
     }
-    return event
 }
+
+private fun scrubMessageAndExceptions(event: SentryEvent) {
+    event.message?.let { msg ->
+        msg.formatted = msg.formatted?.let(::scrubSensitiveText)
+        msg.message = msg.message?.let(::scrubSensitiveText)
+        msg.params = msg.params?.map(::scrubSensitiveText)
+    }
+    event.exceptions?.forEach { exception ->
+        exception.value = exception.value?.let(::scrubSensitiveText)
+    }
+    event.breadcrumbs?.forEach(::scrubSentryBreadcrumb)
+}
+
+private fun scrubExtrasAndTags(event: SentryEvent) {
+    event.extras?.let { existingExtras ->
+        event.extras =
+            existingExtras
+                .filterKeys { !it.isSensitiveKey() }
+                .mapValuesTo(HashMap(existingExtras.size)) { (_, value) -> scrubValue(value) }
+    }
+    event.tags?.let { existingTags ->
+        event.tags =
+            existingTags
+                .filterKeys { !it.equals("path", ignoreCase = true) && !it.isSensitiveKey() }
+                .mapValuesTo(HashMap(existingTags.size)) { (_, value) -> scrubSensitiveText(value) }
+    }
+}
+
+private fun scrubValue(value: Any?): Any? =
+    when (value) {
+        is String -> scrubSensitiveText(value)
+        is Map<*, *> -> scrubMap(value)
+        is Iterable<*> -> value.map(::scrubValue)
+        is Array<*> -> value.map(::scrubValue)
+        else -> value
+    }
+
+private fun scrubMap(source: Map<*, *>): Map<String, Any?> =
+    buildMap(source.size) {
+        source.forEach { (rawKey, rawValue) ->
+            val key = rawKey?.toString()
+            if (key != null && !key.isSensitiveKey()) {
+                put(key, scrubValue(rawValue))
+            }
+        }
+    }
+
+private fun scrubSensitiveText(text: String): String {
+    val withoutTokens =
+        text
+            .replace(AUTH_HEADER_TOKEN_REGEX, REDACTED)
+            .replace(JWT_REGEX, REDACTED)
+    return if ('@' in withoutTokens) {
+        withoutTokens.replace(EMAIL_REGEX, REDACTED)
+    } else {
+        withoutTokens
+    }
+}
+
+private fun String.isSensitiveKey(): Boolean =
+    lowercase(Locale.ROOT).filter { ch -> ch != '-' && ch != '_' } in SENSITIVE_KEYS

@@ -124,7 +124,7 @@ class HibpPasswordBreachCheckerI internal constructor(
             }
 
             else -> {
-                throw PasswordBreachServiceException()
+                throw PasswordBreachServiceException(statusCode())
             }
         }
 }
@@ -165,7 +165,9 @@ private fun String.sha1Hex(): String {
     }
 }
 
-private class PasswordBreachServiceException : RuntimeException()
+internal class PasswordBreachServiceException(
+    val statusCode: Int? = null,
+) : RuntimeException()
 
 private const val HTTP_OK = 200
 private const val HTTP_TOO_MANY_REQUESTS = 429

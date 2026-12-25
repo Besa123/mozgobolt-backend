@@ -29,8 +29,7 @@ services:
   app:
     build:
       context: .
-    init: true
-    stop_grace_period: 30s
+    stop_grace_period: 40s
     read_only: true
     tmpfs:
       # Omit noexec: com.uber:h3 extracts libh3-java.so into java.io.tmpdir (/tmp) at boot;
@@ -65,7 +64,6 @@ services:
       METRICS_ENABLED: ${METRICS_ENABLED:-false}
       REDIS_URL: redis://redis:6379
       VEHICLE_IMAGE_STORAGE_DIR: /app/data/vehicle-images
-      LOG_DIR: /app/logs
     ports:
       - "127.0.0.1:8080:8080"
     depends_on:
@@ -75,7 +73,6 @@ services:
         condition: service_healthy
     volumes:
       - vehicle-images:/app/data/vehicle-images
-      - application-logs:/app/logs
 
   prometheus:
     image: prom/prometheus:v3.16.0
@@ -94,5 +91,4 @@ services:
 volumes:
   postgres-data:
   vehicle-images:
-  application-logs:
   prometheus-data:

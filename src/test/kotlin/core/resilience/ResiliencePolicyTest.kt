@@ -9,8 +9,16 @@ import com.mozgobolt.core.data.email.TransientEmailDeliveryException
 import com.mozgobolt.core.data.push.InvalidPushTargetException
 import com.mozgobolt.core.data.push.PermanentPushDeliveryException
 import com.mozgobolt.core.data.push.TransientPushDeliveryException
+import com.mozgobolt.core.data.security.PasswordBreachServiceException
 import com.mozgobolt.core.data.security.TransientClamAvException
 import com.mozgobolt.core.data.security.TransientPasswordBreachException
+import com.mozgobolt.core.modules.CLAMAV_DISPATCHER_PARALLELISM
+import com.mozgobolt.core.modules.EMAIL_DISPATCHER_PARALLELISM
+import com.mozgobolt.core.modules.PASSWORD_BREACH_DISPATCHER_PARALLELISM
+import com.mozgobolt.core.modules.PUBNUB_DISPATCHER_PARALLELISM
+import com.mozgobolt.core.modules.PUSH_DISPATCHER_PARALLELISM
+import com.mozgobolt.core.modules.S3_DISPATCHER_PARALLELISM
+import com.pubnub.api.PubNubException
 import io.github.resilience4j.bulkhead.Bulkhead
 import io.github.resilience4j.bulkhead.BulkheadConfig
 import io.github.resilience4j.bulkhead.BulkheadFullException
@@ -244,6 +252,68 @@ class ResiliencePolicyTest {
     }
 
     @Test
+    fun `password breach and pubnub circuit breakers ignore 4xx client errors except 408 and 429`() {
+        val breachIgnored = policies.passwordBreach.circuitBreaker.circuitBreakerConfig.ignoreExceptionPredicate
+        val pubNubIgnored = policies.pubNub.circuitBreaker.circuitBreakerConfig.ignoreExceptionPredicate
+
+        listOf(400, 401, 403, 404, 422).forEach { clientStatus ->
+            assertTrue(
+                breachIgnored.test(PasswordBreachServiceException(clientStatus)),
+                "HIBP HTTP $clientStatus should be ignored by circuit breaker",
+            )
+            assertTrue(
+                pubNubIgnored.test(PubNubException(errorMessage = "client error", statusCode = clientStatus)),
+                "PubNub HTTP $clientStatus should be ignored by circuit breaker",
+            )
+        }
+
+        listOf(408, 429, 500, 503).forEach { transientStatus ->
+            assertFalse(
+                breachIgnored.test(PasswordBreachServiceException(transientStatus)),
+                "HIBP HTTP $transientStatus must count against circuit breaker",
+            )
+            assertFalse(
+                pubNubIgnored.test(PubNubException(errorMessage = "transient", statusCode = transientStatus)),
+                "PubNub HTTP $transientStatus must count against circuit breaker",
+            )
+        }
+
+        assertFalse(breachIgnored.test(PasswordBreachServiceException(null)))
+        assertFalse(breachIgnored.test(TransientPasswordBreachException()))
+        assertFalse(pubNubIgnored.test(PubNubException(errorMessage = "network", statusCode = 0)))
+    }
+
+    @Test
+    fun `10 consecutive 400 client errors do not trip password breach or pubnub circuit breakers`() {
+        runBlocking {
+            val breachPolicy =
+                isolatedPolicy(
+                    "hibp-4xx",
+                    policies.passwordBreach.circuitBreaker.circuitBreakerConfig,
+                )
+            val pubNubPolicy =
+                isolatedPolicy(
+                    "pubnub-4xx",
+                    policies.pubNub.circuitBreaker.circuitBreakerConfig,
+                )
+
+            repeat(10) {
+                assertFailsWith<PasswordBreachServiceException> {
+                    breachPolicy.execute<Unit> { throw PasswordBreachServiceException(400) }
+                }
+                assertFailsWith<PubNubException> {
+                    pubNubPolicy.execute<Unit> {
+                        throw PubNubException(errorMessage = "bad request", statusCode = 400)
+                    }
+                }
+            }
+
+            assertEquals(State.CLOSED, breachPolicy.circuitBreaker.state)
+            assertEquals(State.CLOSED, pubNubPolicy.circuitBreaker.state)
+        }
+    }
+
+    @Test
     fun `profiles have bounded zero-wait concurrency and explicit deadlines`() {
         val emailBulkheadConfig = requireNotNull(policies.email.bulkhead).bulkheadConfig
         val emailTimeLimiterConfig = requireNotNull(policies.email.timeLimiter).timeLimiterConfig
@@ -264,6 +334,23 @@ class ResiliencePolicyTest {
         assertEquals(16, s3BulkheadConfig.maxConcurrentCalls)
         assertEquals(16, pushBulkheadConfig.maxConcurrentCalls)
         assertEquals(Duration.ofSeconds(10), pushTimeLimiterConfig.timeoutDuration)
+    }
+
+    @Test
+    fun `dedicated outbound SDK dispatcher parallelism is at least each dependency bulkhead limit`() {
+        val clamAvBulkhead = requireNotNull(policies.clamAv.bulkhead).bulkheadConfig.maxConcurrentCalls
+        val s3Bulkhead = requireNotNull(policies.s3.bulkhead).bulkheadConfig.maxConcurrentCalls
+        val pushBulkhead = requireNotNull(policies.push.bulkhead).bulkheadConfig.maxConcurrentCalls
+        val pubNubBulkhead = requireNotNull(policies.pubNub.bulkhead).bulkheadConfig.maxConcurrentCalls
+        val emailBulkhead = requireNotNull(policies.email.bulkhead).bulkheadConfig.maxConcurrentCalls
+        val breachBulkhead = requireNotNull(policies.passwordBreach.bulkhead).bulkheadConfig.maxConcurrentCalls
+
+        assertTrue(CLAMAV_DISPATCHER_PARALLELISM >= clamAvBulkhead)
+        assertTrue(S3_DISPATCHER_PARALLELISM >= s3Bulkhead)
+        assertTrue(PUSH_DISPATCHER_PARALLELISM >= pushBulkhead)
+        assertTrue(PUBNUB_DISPATCHER_PARALLELISM >= pubNubBulkhead)
+        assertTrue(EMAIL_DISPATCHER_PARALLELISM >= emailBulkhead)
+        assertTrue(PASSWORD_BREACH_DISPATCHER_PARALLELISM >= breachBulkhead)
     }
 
     @Test

@@ -20,14 +20,18 @@ on:
 
 permissions:
   contents: read
-  packages: write
 
 env:
   REGISTRY: ghcr.io
-  IMAGE_NAME: ${{ github.repository }}
 
 jobs:
   build-and-preflight:
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
+      security-events: write
     outputs:
       release_digest: ${{ steps.push.outputs.digest }}
     runs-on: ubuntu-latest
@@ -50,6 +54,9 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v7
 
+      - name: Normalize lowercase image name
+        run: echo "IMAGE_NAME=${GITHUB_REPOSITORY,,}" >> "$GITHUB_ENV"
+
       - name: Log in to the container registry
         uses: docker/login-action@v3
         with:
@@ -57,12 +64,20 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Build image (no floating tag; digest is the release identity)
-        run: docker build --pull --tag "$REGISTRY/$IMAGE_NAME:ci" .
+      - name: Build image (immutable commit SHA tag; digest is the release identity)
+        run: |
+          docker build --pull --tag "$REGISTRY/$IMAGE_NAME:${{ github.sha }}" .
+          if [ "${{ github.ref_type }}" = "tag" ]; then
+            docker tag "$REGISTRY/$IMAGE_NAME:${{ github.sha }}" "$REGISTRY/$IMAGE_NAME:$GITHUB_REF_NAME"
+          fi
 
       - name: Flyway preflight — run app, gate on migrations-complete readiness
         run: |
           docker run --detach --name preflight \
+            --read-only \
+            --tmpfs /tmp:rw,nosuid,nodev,size=256m \
+            --cap-drop=ALL \
+            --security-opt=no-new-privileges:true \
             --add-host host.docker.internal:host-gateway \
             --publish 127.0.0.1:18080:8080 \
             --env ENVIRONMENT=test \
@@ -74,7 +89,7 @@ jobs:
             --env JWT_AUDIENCE=mozgobolt-ci --env PASSWORD_PEPPER=preflight-only \
             --env PASSWORD_BREACH_CHECK_ENABLED=false --env CLAMAV_ENABLED=false \
             --env METRICS_ENABLED=false --env REDIS_URL= \
-            "$REGISTRY/$IMAGE_NAME:ci"
+            "$REGISTRY/$IMAGE_NAME:${{ github.sha }}"
           for attempt in $(seq 1 90); do
             if curl --fail --silent http://127.0.0.1:18080/ready >/dev/null; then
               echo "migrations complete + app ready"; exit 0
@@ -94,16 +109,44 @@ jobs:
             docker rm preflight || true
           fi
 
-      - name: Push image pinned by digest
+      - name: Scan release image with Trivy (fail-closed before push)
+        uses: aquasecurity/trivy-action@0.28.0
+        with:
+          image-ref: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:${{ github.sha }}
+          format: sarif
+          output: trivy-release-results.sarif
+          exit-code: "1"
+          severity: CRITICAL,HIGH
+
+      - name: Upload Trivy release scan results to code scanning
+        uses: github/codeql-action/upload-sarif@v4
+        if: always()
+        with:
+          sarif_file: trivy-release-results.sarif
+          category: trivy-release
+
+      - name: Push immutable image tags and capture digest
         id: push
         run: |
-          docker push "$REGISTRY/$IMAGE_NAME:ci"
-          DIGEST=$(docker inspect --format='{{index .RepoDigests 0}}' "$REGISTRY/$IMAGE_NAME:ci")
+          docker push "$REGISTRY/$IMAGE_NAME:${{ github.sha }}"
+          if [ "${{ github.ref_type }}" = "tag" ]; then
+            docker push "$REGISTRY/$IMAGE_NAME:$GITHUB_REF_NAME"
+          fi
+          DIGEST=$(docker inspect --format='{{index .RepoDigests 0}}' "$REGISTRY/$IMAGE_NAME:${{ github.sha }}")
           echo "digest=$DIGEST" >> "$GITHUB_OUTPUT"
+          echo "subject_name=${DIGEST%@*}" >> "$GITHUB_OUTPUT"
+          echo "digest_sha=${DIGEST##*@}" >> "$GITHUB_OUTPUT"
           echo "RELEASE_DIGEST=$DIGEST" >> "$GITHUB_ENV"
 
+      - name: Attest build provenance (SLSA v1.2)
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-name: ${{ steps.push.outputs.subject_name }}
+          subject-digest: ${{ steps.push.outputs.digest_sha }}
+          push-to-registry: true
+
       - name: Record release digest
-        run: echo "Release digest: ${{ steps.push.outputs.digest }}"
+        run: echo "Release digest: $RELEASE_DIGEST"
 
   deploy:
     needs: build-and-preflight
@@ -112,11 +155,18 @@ jobs:
     environment: ${{ inputs.environment }}
     steps:
       - name: Deploy by digest
-        # The rollout command is deployment-target-specific (K8s/GitOps, ECS, VM). Deploy the digest
-        # below — never a floating tag — after the preflight above gated on migrations-complete.
-        run: echo "Deploy ${{ needs.build-and-preflight.outputs.release_digest }} to ${{ inputs.environment }} (wire: kubectl/ecs deploy --image ${{ needs.build-and-preflight.outputs.release_digest }})"
+        # The rollout command is deployment-target-specific (K8s/GitOps, ECS, VM). Wire the
+        # target cluster rollout here before enabling production deploys.
+        env:
+          RELEASE_DIGEST: ${{ needs.build-and-preflight.outputs.release_digest }}
+          TARGET_ENV: ${{ inputs.environment }}
+        run: |
+          echo "ERROR: deploy step is a stub and must be wired to the target K8s/GitOps cluster before production use (digest=${RELEASE_DIGEST}, env=${TARGET_ENV})" >&2
+          exit 1
       - name: Record deployed digest (rollback reference)
-        run: echo "${{ needs.build-and-preflight.outputs.release_digest }}" > deployed-digest.txt
+        env:
+          RELEASE_DIGEST: ${{ needs.build-and-preflight.outputs.release_digest }}
+        run: printf '%s\n' "$RELEASE_DIGEST" > deployed-digest.txt
       - name: Store deployed digest artifact
         uses: actions/upload-artifact@v7
         with:
@@ -133,4 +183,8 @@ jobs:
       # Rollback = redeploy the previous known-good digest (the deployed-digest artifact from the
       # prior successful deploy), never an incremental patch.
       - name: Rollback to previous known-good digest
-        run: echo "Rollback ${{ inputs.environment }}: redeploy previous known-good digest (from the prior deployed-digest artifact / registry history)"
+        env:
+          TARGET_ENV: ${{ inputs.environment }}
+        run: |
+          echo "ERROR: rollback step is a stub and must be wired to the target K8s/GitOps cluster before production use (env=${TARGET_ENV})" >&2
+          exit 1

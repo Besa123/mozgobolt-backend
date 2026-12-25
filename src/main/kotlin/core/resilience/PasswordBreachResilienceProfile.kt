@@ -4,6 +4,7 @@
 
 package com.mozgobolt.core.resilience
 
+import com.mozgobolt.core.data.security.PasswordBreachServiceException
 import com.mozgobolt.core.data.security.TransientPasswordBreachException
 import java.time.Duration
 
@@ -23,6 +24,9 @@ internal fun createPasswordBreachResiliencePolicy(): ResiliencePolicy =
                 minimumNumberOfCalls = PASSWORD_BREACH_MINIMUM_NUMBER_OF_CALLS,
                 slidingWindowSize = PASSWORD_BREACH_CIRCUIT_BREAKER_WINDOW_SIZE,
                 slowCallThreshold = Duration.ofSeconds(PASSWORD_BREACH_SLOW_CALL_THRESHOLD_SECONDS),
+                shouldIgnoreException = { failure ->
+                    failure is PasswordBreachServiceException && isIgnoredClientHttpStatus(failure.statusCode)
+                },
             ),
         retry =
             createRetry(

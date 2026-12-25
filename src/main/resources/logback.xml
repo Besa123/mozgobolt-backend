@@ -1,28 +1,9 @@
-<configuration scan="true" scanPeriod="30 seconds">
+<configuration>
 
-    <shutdownHook class="ch.qos.logback.core.hook.DelayingShutdownHook">
-        <delay>3000</delay>
-    </shutdownHook>
-
-    <property name="LOG_DIR" value="${LOG_DIR:-logs}" />
     <property name="APP_NAME" value="mozgobolt"/>
-    <property name="ENVIRONMENT" value="${ENVIRONMENT:-local}" />
+    <property name="ENVIRONMENT" value="${ENVIRONMENT:-unknown}" />
 
     <appender name="CONSOLE" class="ch.qos.logback.core.ConsoleAppender">
-        <encoder class="net.logstash.logback.encoder.LogstashEncoder">
-            <customFields>{"app":"${APP_NAME}","env":"${ENVIRONMENT}"}</customFields>
-        </encoder>
-    </appender>
-
-    <appender name="JSON_FILE" class="ch.qos.logback.core.rolling.RollingFileAppender">
-        <file>${LOG_DIR}/${APP_NAME}.log</file>
-        <rollingPolicy class="ch.qos.logback.core.rolling.SizeAndTimeBasedRollingPolicy">
-            <fileNamePattern>${LOG_DIR}/archive/${APP_NAME}.%d{yyyy-MM-dd}.%i.log.gz</fileNamePattern>
-            <maxFileSize>50MB</maxFileSize>
-            <maxHistory>30</maxHistory>
-            <totalSizeCap>2GB</totalSizeCap>
-            <cleanHistoryOnStart>true</cleanHistoryOnStart>
-        </rollingPolicy>
         <encoder class="net.logstash.logback.encoder.LogstashEncoder">
             <timestampPattern>yyyy-MM-dd'T'HH:mm:ss.SSS'Z'</timestampPattern>
             <timeZone>UTC</timeZone>
@@ -44,39 +25,25 @@
         </encoder>
     </appender>
 
-    <appender name="ERROR_FILE" class="ch.qos.logback.core.rolling.RollingFileAppender">
-        <file>${LOG_DIR}/${APP_NAME}-errors.log</file>
-        <filter class="ch.qos.logback.classic.filter.ThresholdFilter">
-            <level>ERROR</level>
-        </filter>
-        <rollingPolicy class="ch.qos.logback.core.rolling.SizeAndTimeBasedRollingPolicy">
-            <fileNamePattern>${LOG_DIR}/archive/${APP_NAME}-errors.%d{yyyy-MM-dd}.%i.log.gz</fileNamePattern>
-            <maxFileSize>10MB</maxFileSize>
-            <maxHistory>90</maxHistory>
-            <totalSizeCap>500MB</totalSizeCap>
-        </rollingPolicy>
-        <encoder class="net.logstash.logback.encoder.LogstashEncoder">
-            <customFields>{"app":"${APP_NAME}","env":"${ENVIRONMENT}","stream":"errors"}</customFields>
-        </encoder>
-    </appender>
-
     <appender name="ASYNC_LOGS" class="ch.qos.logback.classic.AsyncAppender">
         <appender-ref ref="CONSOLE" />
-        <appender-ref ref="JSON_FILE" />
         <queueSize>1024</queueSize>
         <discardingThreshold>0</discardingThreshold>
         <neverBlock>true</neverBlock>
         <includeCallerData>false</includeCallerData>
     </appender>
 
-    <appender name="ASYNC_ERROR_FILE" class="ch.qos.logback.classic.AsyncAppender">
-        <appender-ref ref="ERROR_FILE" />
+    <appender name="SENTRY" class="io.sentry.logback.SentryAppender"/>
+
+    <appender name="ASYNC_SENTRY" class="ch.qos.logback.classic.AsyncAppender">
+        <appender-ref ref="SENTRY" />
+        <filter class="ch.qos.logback.classic.filter.ThresholdFilter">
+            <level>ERROR</level>
+        </filter>
         <queueSize>256</queueSize>
         <discardingThreshold>0</discardingThreshold>
         <neverBlock>true</neverBlock>
     </appender>
-
-    <appender name="SENTRY" class="io.sentry.logback.SentryAppender"/>
 
     <logger name="io.netty" level="WARN" />
     <logger name="io.ktor" level="INFO" />
@@ -86,23 +53,21 @@
 
     <condition class="ch.qos.logback.core.boolex.PropertyEqualityCondition">
         <key>ENVIRONMENT</key>
-        <value>production</value>
+        <value>local</value>
     </condition>
     <if>
         <then>
-            <logger name="com.mozgobolt" level="INFO"/>
-            <root level="WARN">
-                <appender-ref ref="ASYNC_LOGS" />
-                <appender-ref ref="ASYNC_ERROR_FILE" />
-                <appender-ref ref="SENTRY"/>
-            </root>
-        </then>
-        <else>
             <logger name="com.mozgobolt" level="DEBUG"/>
             <root level="INFO">
                 <appender-ref ref="ASYNC_LOGS" />
-                <appender-ref ref="ASYNC_ERROR_FILE" />
-                <appender-ref ref="SENTRY"/>
+                <appender-ref ref="ASYNC_SENTRY"/>
+            </root>
+        </then>
+        <else>
+            <logger name="com.mozgobolt" level="INFO"/>
+            <root level="WARN">
+                <appender-ref ref="ASYNC_LOGS" />
+                <appender-ref ref="ASYNC_SENTRY"/>
             </root>
         </else>
     </if>

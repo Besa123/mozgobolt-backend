@@ -13,7 +13,7 @@ This checklist covers infrastructure, reverse-proxy, TLS, OS kernel, Valkey, and
 - **Disable Buffering & Compression on `text/event-stream`:**
   - Honor `X-Accel-Buffering: no` (emitted by `SseConventions.kt`) and explicitly set `proxy_buffering off` on SSE locations.
   - Disable `gzip` / `brotli` on `text/event-stream` to prevent block-buffering stalls and BREACH compression side-channels.
-- **Graceful Rolling Drain:** Fail `/readyz` / health checks before sending `SIGTERM`, emit HTTP/2 `GOAWAY`, and match LB drain timeout to Ktor's `shutdownGracePeriod` (`15 s`) and `shutdownTimeout` (`25 s`).
+- **Graceful Rolling Drain:** Fail `/readyz` / health checks before sending `SIGTERM`, emit HTTP/2 `GOAWAY`, and match LB drain timeout and container `stop_grace_period` / `terminationGracePeriodSeconds` (`>= 40 s`) to Ktor's `shutdownGracePeriod` (`10 s`) and `shutdownTimeout` (`35 s`).
 
 ## 2. TLS 1.3, Certificates & DNS
 

@@ -20,8 +20,13 @@ import io.ktor.server.application.install
 import io.ktor.server.plugins.contentnegotiation.ContentNegotiation
 import io.ktor.server.routing.routing
 import io.ktor.server.testing.testApplication
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.TimeoutCancellationException
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import java.lang.reflect.Proxy
 import java.sql.Connection
@@ -29,13 +34,17 @@ import java.sql.SQLException
 import java.sql.SQLTimeoutException
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 import javax.sql.DataSource
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertTrue
+import kotlin.time.Duration
 import kotlin.time.Duration.Companion.milliseconds
+import kotlin.time.Duration.Companion.seconds
+import kotlin.time.TestTimeSource
 
 class HealthRoutesTest {
     @Test
@@ -148,7 +157,13 @@ class HealthRoutesTest {
                 }
             application {
                 install(ContentNegotiation) { json() }
-                routing { infrastructureRoutes(dataSource = dataSource, ioDispatcher = Dispatchers.IO) }
+                routing {
+                    infrastructureRoutes(
+                        dataSource = dataSource,
+                        ioDispatcher = Dispatchers.IO,
+                        cacheTtl = Duration.ZERO,
+                    )
+                }
             }
 
             val okResponse = client.get("/ready")
@@ -159,6 +174,140 @@ class HealthRoutesTest {
             val downResponse = client.get("/ready")
             assertEquals(HttpStatusCode.ServiceUnavailable, downResponse.status)
             assertTrue(downResponse.bodyAsText().contains("NOT_READY"))
+        }
+
+    @Test
+    fun `ready coalesces concurrent probes within cache window into a single DataSource hit`() =
+        testApplication {
+            val connectionCount = AtomicInteger(0)
+            val probeStarted = CompletableDeferred<Unit>()
+            val allowProbeToFinish = CompletableDeferred<Unit>()
+            val dataSource =
+                stubDataSource(
+                    onGetConnection = { connectionCount.incrementAndGet() },
+                    onIsValid = {
+                        probeStarted.complete(Unit)
+                        runBlocking { allowProbeToFinish.await() }
+                        true
+                    },
+                )
+            application {
+                install(ContentNegotiation) { json() }
+                routing {
+                    infrastructureRoutes(
+                        dataSource = dataSource,
+                        ioDispatcher = Dispatchers.IO,
+                        cacheTtl = 2.seconds,
+                    )
+                }
+            }
+
+            try {
+                val statuses =
+                    coroutineScope {
+                        val requests =
+                            (1..10).map {
+                                async {
+                                    client.get("/ready").status
+                                }
+                            }
+                        probeStarted.await()
+                        allowProbeToFinish.complete(Unit)
+                        requests.awaitAll()
+                    }
+
+                assertTrue(statuses.all { it == HttpStatusCode.OK })
+                assertEquals(1, connectionCount.get())
+            } finally {
+                allowProbeToFinish.complete(Unit)
+            }
+        }
+
+    @Test
+    fun `ready re-probes once cache TTL expires on monotonic clock`() =
+        testApplication {
+            val probeCount = AtomicInteger(0)
+            val timeSource = TestTimeSource()
+            application {
+                install(ContentNegotiation) { json() }
+                routing {
+                    infrastructureRoutes(
+                        cacheTtl = 2.seconds,
+                        timeSource = timeSource,
+                    ) {
+                        probeCount.incrementAndGet()
+                        true
+                    }
+                }
+            }
+
+            assertEquals(HttpStatusCode.OK, client.get("/ready").status)
+            assertEquals(1, probeCount.get())
+
+            timeSource += 1.seconds
+            assertEquals(HttpStatusCode.OK, client.get("/ready").status)
+            assertEquals(1, probeCount.get())
+
+            timeSource += 1.seconds
+            assertEquals(HttpStatusCode.OK, client.get("/ready").status)
+            assertEquals(2, probeCount.get())
+        }
+
+    @Test
+    fun `ready caches negative readiness outcomes within TTL window and recovers after expiry`() =
+        testApplication {
+            var isDatabaseReady = false
+            val probeCount = AtomicInteger(0)
+            val timeSource = TestTimeSource()
+            application {
+                install(ContentNegotiation) { json() }
+                routing {
+                    infrastructureRoutes(
+                        cacheTtl = 2.seconds,
+                        timeSource = timeSource,
+                    ) {
+                        probeCount.incrementAndGet()
+                        isDatabaseReady
+                    }
+                }
+            }
+
+            assertEquals(HttpStatusCode.ServiceUnavailable, client.get("/ready").status)
+            assertEquals(1, probeCount.get())
+
+            isDatabaseReady = true
+            assertEquals(HttpStatusCode.ServiceUnavailable, client.get("/ready").status)
+            assertEquals(1, probeCount.get())
+
+            timeSource += 2.seconds
+            assertEquals(HttpStatusCode.OK, client.get("/ready").status)
+            assertEquals(2, probeCount.get())
+        }
+
+    @Test
+    fun `ready SERVER_DRAINING bypasses cached ready outcome immediately`() =
+        testApplication {
+            val lifecycle = ApplicationLifecycleState().apply { markStarted() }
+            val probeCount = AtomicInteger(0)
+            application {
+                install(ContentNegotiation) { json() }
+                attributes.put(APP_LIFECYCLE_ATTRIBUTE, lifecycle)
+                routing {
+                    infrastructureRoutes(cacheTtl = 2.seconds) {
+                        probeCount.incrementAndGet()
+                        true
+                    }
+                }
+            }
+
+            assertEquals(HttpStatusCode.OK, client.get("/ready").status)
+            assertEquals(1, probeCount.get())
+
+            lifecycle.markDraining()
+            val drainingResponse = client.get("/ready")
+            assertEquals(HttpStatusCode.ServiceUnavailable, drainingResponse.status)
+            assertTrue(drainingResponse.bodyAsText().contains("SERVER_DRAINING"))
+            assertEquals(1, probeCount.get())
         }
 
     @Test
@@ -180,7 +329,13 @@ class HealthRoutesTest {
                 }
             application {
                 install(ContentNegotiation) { json() }
-                routing { infrastructureRoutes(dataSource = dataSource, ioDispatcher = Dispatchers.IO) }
+                routing {
+                    infrastructureRoutes(
+                        dataSource = dataSource,
+                        ioDispatcher = Dispatchers.IO,
+                        cacheTtl = Duration.ZERO,
+                    )
+                }
             }
 
             assertFailsWith<TimeoutCancellationException> {
@@ -267,7 +422,10 @@ class HealthRoutesTest {
             assertTrue(body.contains("Canonical:"))
         }
 
-    private fun stubDataSource(onIsValid: (Int) -> Boolean): DataSource {
+    private fun stubDataSource(
+        onGetConnection: () -> Unit = {},
+        onIsValid: (Int) -> Boolean,
+    ): DataSource {
         val connection =
             Proxy.newProxyInstance(
                 Connection::class.java.classLoader,
@@ -284,8 +442,14 @@ class HealthRoutesTest {
             arrayOf(DataSource::class.java),
         ) { _, method, _ ->
             when (method.name) {
-                "getConnection" -> connection
-                else -> null
+                "getConnection" -> {
+                    onGetConnection()
+                    connection
+                }
+
+                else -> {
+                    null
+                }
             }
         } as DataSource
     }

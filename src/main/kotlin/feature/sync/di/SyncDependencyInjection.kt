@@ -5,6 +5,7 @@
 package com.mozgobolt.feature.sync.di
 
 import com.mozgobolt.core.modules.AppConfig
+import com.mozgobolt.core.modules.RuntimeExecutionDispatchers
 import com.mozgobolt.core.modules.effectiveDirectUrl
 import com.mozgobolt.core.modules.plugin.exemptFromRequestTimeout
 import com.mozgobolt.core.resilience.ExternalServiceResiliencePolicies
@@ -83,7 +84,11 @@ private fun Application.configureSyncHintTransportDependencies() {
             if (config.enabled) {
                 PubNubSyncServiceI(
                     config = config,
-                    client = PubNubSdkSyncClient.create(config),
+                    client =
+                        PubNubSdkSyncClient.create(
+                            config = config,
+                            ioDispatcher = resolve<RuntimeExecutionDispatchers>().pubNub,
+                        ),
                     resilience = resolve<ExternalServiceResiliencePolicies>().pubNub,
                 )
             } else {

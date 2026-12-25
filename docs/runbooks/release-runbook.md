@@ -10,7 +10,7 @@ Single-page checklist for promoting a digest-pinned `mozgobolt` release (`releas
 
 ## 2. Deployment Order
 1. **Preflight migration:** Run the one-shot Flyway job (`--migrate-only`) against `DB_DIRECT_URL` using `DB_MIGRATION_USER`. Abort rollout immediately if migration fails.
-2. **Rolling deploy:** Roll Ktor replicas to the pinned digest (drain honors `STOPSIGNAL SIGTERM` + `/ready` `503 SERVER_DRAINING` + `shutdownGracePeriod = 5s` / `shutdownTimeout = 10s`).
+2. **Rolling deploy:** Roll Ktor replicas to the pinned digest (drain honors `STOPSIGNAL SIGTERM` + `/ready` `503 SERVER_DRAINING` + `shutdownGracePeriod = 10s` / `shutdownTimeout = 35s` + `stop_grace_period` / `terminationGracePeriodSeconds >= 40s`).
 3. **Verify readiness:** Confirm every replica passes `GET /startup` and `GET /ready` (`200`).
 
 ## 3. Post-Deploy Smoke Checks

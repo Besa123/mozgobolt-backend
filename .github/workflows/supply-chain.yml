@@ -10,11 +10,12 @@ on:
   pull_request:
     branches: [ master ]
   schedule:
-    - cron: '41 3 * * 1'
+    - cron: '41 3 * * *'
   workflow_dispatch:
 
 permissions:
   contents: read
+  pull-requests: read
   security-events: write
 
 jobs:
@@ -28,6 +29,30 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Scan repository for leaked secrets (Gitleaks)
+        uses: gitleaks/gitleaks-action@v2
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Scan IaC and container configuration with Trivy
+        uses: aquasecurity/trivy-action@0.28.0
+        with:
+          scan-type: config
+          scan-ref: .
+          format: sarif
+          output: trivy-config-results.sarif
+          exit-code: "1"
+          severity: CRITICAL,HIGH
+
+      - name: Upload Trivy config results to code scanning
+        uses: github/codeql-action/upload-sarif@v4
+        if: always()
+        with:
+          sarif_file: trivy-config-results.sarif
+          category: trivy-config
 
       - name: Set up JDK 21
         uses: actions/setup-java@v6
@@ -59,7 +84,7 @@ jobs:
         # OSV-Scanner v2 exits 1 when any vulnerability is found and 0 when clean, so this step
         # blocks merge on any dependency finding (stricter than the critical/high requirement).
         run: |
-          docker run --rm --volume "$GITHUB_WORKSPACE:/src" ghcr.io/google/osv-scanner:latest \
+          docker run --rm --volume "$GITHUB_WORKSPACE:/src" ghcr.io/google/osv-scanner:v2.0.1 \
             --format sarif --output /src/osv-results.sarif -r /src
 
       - name: Upload OSV-Scanner results to code scanning

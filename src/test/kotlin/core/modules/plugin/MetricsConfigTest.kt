@@ -255,7 +255,7 @@ class MetricsConfigTest {
     }
 
     @Test
-    fun `security txt path is excluded from http request metrics`() {
+    fun `security txt and startup paths are excluded from http request metrics`() {
         val metrics = PrometheusMetrics(enabled = true)
         val dataSource = hikaricpDataSource()
 
@@ -275,8 +275,10 @@ class MetricsConfigTest {
                 }
 
                 assertEquals(HttpStatusCode.OK, client.get("/.well-known/security.txt").status)
+                assertEquals(HttpStatusCode.OK, client.get("/startup").status)
                 val body = client.get("/metrics").bodyAsText()
                 assertFalse(body.contains("route=\"/.well-known/security.txt\""))
+                assertFalse(body.contains("route=\"/startup\""))
             }
         } finally {
             metrics.close()

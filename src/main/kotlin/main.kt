@@ -4,11 +4,13 @@
 
 package com.mozgobolt
 
+import ch.qos.logback.classic.LoggerContext
 import com.mozgobolt.core.database.DatabaseFactory.runFlywayMigration
 import com.mozgobolt.core.modules.AppConfig
 import com.mozgobolt.core.modules.validateForMigration
 import io.github.cdimascio.dotenv.dotenv
 import io.ktor.server.netty.EngineMain
+import org.slf4j.LoggerFactory
 import java.util.TimeZone
 
 private const val MIGRATE_ONLY_FLAG = "--migrate-only"
@@ -29,7 +31,11 @@ fun main(args: Array<String>) {
         return
     }
 
-    EngineMain.main(args)
+    try {
+        EngineMain.main(args)
+    } finally {
+        (LoggerFactory.getILoggerFactory() as? LoggerContext)?.stop()
+    }
 }
 
 internal fun loadMigrationDatabaseConfig(

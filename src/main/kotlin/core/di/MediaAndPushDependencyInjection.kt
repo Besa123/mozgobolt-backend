@@ -20,6 +20,7 @@ import com.mozgobolt.core.domain.push.PushNotificationSender
 import com.mozgobolt.core.domain.security.VirusScanner
 import com.mozgobolt.core.modules.AppConfig
 import com.mozgobolt.core.modules.AppEnvironment
+import com.mozgobolt.core.modules.RuntimeExecutionDispatchers
 import com.mozgobolt.core.resilience.ExternalServiceResiliencePolicies
 import io.github.oshai.kotlinlogging.KotlinLogging
 import io.ktor.server.plugins.di.DependencyRegistry
@@ -34,12 +35,14 @@ internal fun DependencyRegistry.registerMediaAndPushDependencies(
     appConfig: AppConfig,
     appEnv: AppEnvironment,
     resiliencePolicies: ExternalServiceResiliencePolicies,
+    runtimeDispatchers: RuntimeExecutionDispatchers,
 ) {
-    provide<ImageStorage> { createImageStorage(appConfig, appEnv, resiliencePolicies) }
+    provide<ImageStorage> { createImageStorage(appConfig, appEnv, resiliencePolicies, runtimeDispatchers) }
     provide<FirebaseAppHandle> { firebaseAppFor(appConfig.push.serviceAccountJson) }
-    provide<VirusScanner> { createVirusScanner(appConfig, appEnv, resiliencePolicies) }
+    provide<VirusScanner> { createVirusScanner(appConfig, appEnv, resiliencePolicies, runtimeDispatchers) }
     provide<PushNotificationSender> {
-        val baseService = createBasePushSender(appConfig, appEnv) { resolve<FirebaseAppHandle>().app }
+        val baseService =
+            createBasePushSender(appConfig, appEnv, runtimeDispatchers) { resolve<FirebaseAppHandle>().app }
         ResilientPushNotificationSender(baseService, resiliencePolicies.push)
     }
 }
@@ -48,6 +51,7 @@ private fun createImageStorage(
     appConfig: AppConfig,
     appEnv: AppEnvironment,
     resiliencePolicies: ExternalServiceResiliencePolicies,
+    runtimeDispatchers: RuntimeExecutionDispatchers,
 ): ImageStorage =
     when {
         appConfig.objectStorage.enabled -> {
@@ -55,6 +59,7 @@ private fun createImageStorage(
                 client = S3ImageStorage.buildClient(appConfig.objectStorage),
                 bucket = appConfig.objectStorage.bucket,
                 resilience = resiliencePolicies.s3,
+                ioDispatcher = runtimeDispatchers.s3,
                 apiCallTimeoutMs = appConfig.objectStorage.apiCallTimeoutMs,
             )
         }
@@ -80,10 +85,11 @@ private fun createVirusScanner(
     appConfig: AppConfig,
     appEnv: AppEnvironment,
     resiliencePolicies: ExternalServiceResiliencePolicies,
+    runtimeDispatchers: RuntimeExecutionDispatchers,
 ): VirusScanner =
     when {
         appConfig.clamAv.enabled -> {
-            ClamAvVirusScanner(appConfig.clamAv, resiliencePolicies.clamAv)
+            ClamAvVirusScanner(appConfig.clamAv, resiliencePolicies.clamAv, runtimeDispatchers.clamAv)
         }
 
         appEnv.isProductionHardened -> {
@@ -106,11 +112,12 @@ private fun createVirusScanner(
 private inline fun createBasePushSender(
     appConfig: AppConfig,
     appEnv: AppEnvironment,
+    runtimeDispatchers: RuntimeExecutionDispatchers,
     firebaseApp: () -> FirebaseApp,
 ): PushNotificationSender =
     when {
         appConfig.push.enabled && appConfig.push.serviceAccountJson.isNotBlank() -> {
-            FcmPushNotificationSender(FirebaseFcmMessageSender(firebaseApp()))
+            FcmPushNotificationSender(FirebaseFcmMessageSender(firebaseApp()), runtimeDispatchers.push)
         }
 
         appConfig.push.enabled && appEnv.isProductionHardened -> {

@@ -27,6 +27,12 @@ private const val CIRCUIT_BREAKER_OPEN_SECONDS = 30L
 private const val HALF_OPEN_PROBE_CALLS = 3
 private const val RETRY_BACKOFF_BASE = 2.0
 private const val DEFAULT_MAX_RETRY_BACKOFF_SECONDS = 10L
+private const val HTTP_CLIENT_ERROR_MIN = 400
+private const val HTTP_CLIENT_ERROR_MAX = 499
+private const val HTTP_REQUEST_TIMEOUT = 408
+private const val HTTP_TOO_MANY_REQUESTS = 429
+private val HTTP_CLIENT_ERROR_RANGE = HTTP_CLIENT_ERROR_MIN..HTTP_CLIENT_ERROR_MAX
+private val TRANSIENT_HTTP_CLIENT_CODES = setOf(HTTP_REQUEST_TIMEOUT, HTTP_TOO_MANY_REQUESTS)
 
 internal fun createCircuitBreaker(
     name: String,
@@ -130,6 +136,11 @@ internal fun createTimeLimiter(
             .build(),
     )
 }
+
+internal fun isIgnoredClientHttpStatus(statusCode: Int?): Boolean =
+    statusCode != null &&
+        statusCode in HTTP_CLIENT_ERROR_RANGE &&
+        statusCode !in TRANSIENT_HTTP_CLIENT_CODES
 
 private fun logStateTransition(
     dependencyName: String,
