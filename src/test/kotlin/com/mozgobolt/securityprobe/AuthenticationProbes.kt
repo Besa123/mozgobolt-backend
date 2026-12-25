@@ -209,7 +209,13 @@ private suspend fun concurrentRefreshRaceProbe(
             coroutineScope {
                 (1..2)
                     .map {
-                        async { api.postJson("/api/v1/auth/refresh", refreshBody(account.refreshToken)) }
+                        async {
+                            api.postJson(
+                                "/api/v1/auth/refresh",
+                                refreshBody(account.refreshToken),
+                                headers = mapOf("X-Forwarded-For" to forwardedFor(nextOneOffAuthClientAddress())),
+                            )
+                        }
                     }.awaitAll()
             }
         val unexpectedStatuses =
@@ -226,14 +232,24 @@ private suspend fun concurrentRefreshRaceProbe(
                     "(${raceResponses.map { it.status }})",
             )
         }
-        val reuseResponse = api.postJson("/api/v1/auth/refresh", refreshBody(account.refreshToken))
+        val reuseResponse =
+            api.postJson(
+                "/api/v1/auth/refresh",
+                refreshBody(account.refreshToken),
+                headers = mapOf("X-Forwarded-For" to forwardedFor(nextOneOffAuthClientAddress())),
+            )
         if (reuseResponse.status != HTTP_UNAUTHORIZED) {
             return@probe fail("subsequent reuse was not rejected: HTTP ${reuseResponse.status}")
         }
         val rotatedRefreshToken =
             successes.single().stringField("refreshToken")
                 ?: return@probe fail("winning concurrent refresh response lacked refreshToken")
-        val replacementResponse = api.postJson("/api/v1/auth/refresh", refreshBody(rotatedRefreshToken))
+        val replacementResponse =
+            api.postJson(
+                "/api/v1/auth/refresh",
+                refreshBody(rotatedRefreshToken),
+                headers = mapOf("X-Forwarded-For" to forwardedFor(nextOneOffAuthClientAddress())),
+            )
         if (replacementResponse.status == HTTP_UNAUTHORIZED) {
             pass()
         } else {

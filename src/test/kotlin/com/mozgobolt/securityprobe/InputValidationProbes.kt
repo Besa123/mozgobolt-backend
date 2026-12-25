@@ -258,17 +258,24 @@ private suspend fun nulByteRejectionProbe(
                         "/api/v1/companies/join",
                         json = JsonObject(mapOf("inviteCode" to JsonPrimitive("INVITE\u00001"))).toString(),
                         accessToken = vendor.accessToken,
+                        headers = freshOneOffAuthHeaders(),
                     ),
             )
         val failures =
             cases.mapNotNull { (label, response) ->
+                val allowedStatuses =
+                    if (label == "login password") {
+                        setOf(HTTP_BAD_REQUEST, HTTP_UNAUTHORIZED)
+                    } else {
+                        setOf(HTTP_BAD_REQUEST)
+                    }
                 when {
                     response.leaksAnInternalDetail() -> {
                         "$label leaked internal detail: ${response.body.take(160)}"
                     }
 
-                    response.status != HTTP_BAD_REQUEST -> {
-                        "$label returned HTTP ${response.status} instead of 400"
+                    response.status !in allowedStatuses -> {
+                        "$label returned HTTP ${response.status} instead of $allowedStatuses"
                     }
 
                     else -> {

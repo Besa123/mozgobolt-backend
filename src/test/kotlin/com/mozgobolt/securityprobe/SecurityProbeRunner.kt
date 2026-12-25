@@ -42,7 +42,7 @@ internal suspend fun runSecurityProbes(baseUrl: String): ProbeReport {
                 inputValidationProbes(api, accounts) +
                 ssrfAndPictureUrlProbes(api, accounts) +
                 rateLimitProbes(api, http, baseUrl, accounts) +
-                transportProbes(api, http, baseUrl, accounts) +
+                transportProbes(api, accounts) +
                 botPatternProbes(api, accounts)
         outcomes.toReport(baseUrl)
     }

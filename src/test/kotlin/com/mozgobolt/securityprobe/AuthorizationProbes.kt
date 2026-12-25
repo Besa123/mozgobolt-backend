@@ -150,6 +150,7 @@ private suspend fun functionLevelAndMembershipProbes(
                     "/api/v1/companies/join",
                     JsonObject(mapOf("inviteCode" to JsonPrimitive(code))).toString(),
                     memberVendor.accessToken,
+                    headers = mapOf("X-Forwarded-For" to forwardedFor(memberVendor.clientAddress)),
                 )
             if (joined.status !=
                 HttpStatusCode.OK.value

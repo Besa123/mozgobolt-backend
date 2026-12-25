@@ -127,9 +127,10 @@ private suspend fun scannerPathSweepProbe(api: ProbeApi): ProbeOutcome =
         "${SCANNER_TARGET_PATHS.size} well-known scanner paths (.env, .git/config, wp-admin, actuator/env, " +
             "...) -> every one is 404, never 200 or a body containing file/credential-shaped content",
     ) {
+        val sweepHeaders = mapOf("X-Forwarded-For" to forwardedFor(nextOneOffAuthClientAddress()))
         val exposed =
             SCANNER_TARGET_PATHS.mapNotNull { path ->
-                val response = api.get(path)
+                val response = api.get(path, headers = sweepHeaders)
                 when {
                     response.status == HTTP_OK -> "$path responded 200: ${response.body.take(100)}"
 
@@ -155,7 +156,11 @@ private suspend fun securityTxtEndpointProbe(api: ProbeApi): ProbeOutcome =
         "GET /.well-known/security.txt -> 200 OK, text/plain; charset=UTF-8, Contact: and Expires: fields, " +
             "and X-Content-Type-Options: nosniff",
     ) {
-        val response = api.get("/.well-known/security.txt")
+        val response =
+            api.get(
+                "/.well-known/security.txt",
+                headers = mapOf("X-Forwarded-For" to forwardedFor(nextOneOffAuthClientAddress())),
+            )
         val rawContentType = response.headerIgnoreCase("Content-Type")
         val parsedContentType =
             rawContentType?.let { header ->
@@ -206,7 +211,11 @@ private suspend fun idempotencyKeyReplayWithTamperedPayloadProbe(
     ) {
         val buyer = accounts.register("BUYER")
         val key = "probe-replay-${Random.nextInt(Int.MAX_VALUE)}"
-        val headers = mapOf("Idempotency-Key" to key)
+        val headers =
+            mapOf(
+                "Idempotency-Key" to key,
+                "X-Forwarded-For" to forwardedFor(buyer.clientAddress),
+            )
 
         val first =
             api.postJson(
@@ -230,7 +239,12 @@ private suspend fun idempotencyKeyReplayWithTamperedPayloadProbe(
             return@probe fail("expected 422, got HTTP ${replay.status} ${replay.body}")
         }
 
-        val saved = api.get("/api/v1/saved-locations", buyer.accessToken).body
+        val saved =
+            api.get(
+                "/api/v1/saved-locations",
+                buyer.accessToken,
+                headers = mapOf("X-Forwarded-For" to forwardedFor(buyer.clientAddress)),
+            ).body
         if ("Tampered Label" in saved) fail("the tampered replay's label was applied anyway") else pass()
     }
 
