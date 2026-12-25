@@ -71,6 +71,7 @@ jobs:
         with:
           image: mozgobolt:scan
           format: cyclonedx-json
+          output-file: mozgobolt-sbom.cdx.json
           artifact-name: mozgobolt-sbom.cdx.json
 
       - name: Upload SBOM artifact
