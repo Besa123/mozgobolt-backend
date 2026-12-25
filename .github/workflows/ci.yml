@@ -175,6 +175,7 @@ jobs:
             --env PASSWORD_BREACH_CHECK_ENABLED=false \
             --env CLAMAV_ENABLED=false \
             --env METRICS_ENABLED=false \
+            --env TRUSTED_PROXIES=127.0.0.1,::1,172.16.0.0/12 \
             --env REDIS_URL= \
             mozgobolt:ci
 
@@ -217,7 +218,7 @@ jobs:
         uses: gradle/actions/setup-gradle@v6
 
       - name: Run black-box security probes
-        run: ./gradlew runSecurityProbes --args="http://127.0.0.1:18080 build/security-probe/security-probe-report.json" --console=plain
+        run: ./gradlew runSecurityProbes --no-configuration-cache --args="http://127.0.0.1:18080 build/security-probe/security-probe-report.json" --console=plain
 
       - name: Upload security probe report
         if: always()
