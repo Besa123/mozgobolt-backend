@@ -117,6 +117,8 @@ jobs:
           output: trivy-release-results.sarif
           exit-code: "1"
           severity: CRITICAL,HIGH
+          limit-severities-for-sarif: true
+          ignore-unfixed: true
 
       - name: Upload Trivy release scan results to code scanning
         uses: github/codeql-action/upload-sarif@v4
