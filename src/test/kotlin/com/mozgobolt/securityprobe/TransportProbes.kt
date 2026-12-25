@@ -12,9 +12,13 @@ import io.ktor.client.request.url
 import io.ktor.http.HttpMethod
 import kotlinx.coroutines.flow.firstOrNull
 import kotlinx.coroutines.withTimeoutOrNull
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import java.util.UUID
 import kotlin.time.Duration.Companion.seconds
 
 private const val EVIL_ORIGIN = "https://evil.example"
+private const val HTTP_TOO_EARLY = 425
 private val SSE_HANDSHAKE_TIMEOUT = 5.seconds
 
 // Every response (including an error response) must carry these, exactly as configureDefaultHeaders
@@ -86,6 +90,38 @@ internal suspend fun transportProbes(
                     firstSseEventName(sseHttp, "$baseUrl/api/v1/vehicle-tracking/live?scope=all", buyer.accessToken)
                 }
             if (firstEvent == "error") pass() else fail("expected an 'error' event, got: $firstEvent")
+        },
+        probe(
+            ProbeCategory.SECURITY_MISCONFIGURATION,
+            "Early-Data: 1 on a POST mutation is rejected with 425 Too Early",
+            "POST /saved-locations carrying Early-Data: 1 -> 425 Too Early",
+        ) {
+            val buyer = accounts.register("BUYER")
+            val body =
+                JsonObject(
+                    mapOf(
+                        "label" to JsonPrimitive("Early Data Probe"),
+                        "latitude" to JsonPrimitive(0.0),
+                        "longitude" to JsonPrimitive(0.0),
+                        "radiusKm" to JsonPrimitive(1.0),
+                    ),
+                ).toString()
+            val response =
+                api.postJson(
+                    "/api/v1/saved-locations",
+                    json = body,
+                    accessToken = buyer.accessToken,
+                    headers =
+                        mapOf(
+                            "Early-Data" to "1",
+                            "Idempotency-Key" to UUID.randomUUID().toString(),
+                        ),
+                )
+            if (response.status == HTTP_TOO_EARLY) {
+                pass()
+            } else {
+                fail("expected 425, got HTTP ${response.status} ${response.body.take(160)}")
+            }
         },
     )
 

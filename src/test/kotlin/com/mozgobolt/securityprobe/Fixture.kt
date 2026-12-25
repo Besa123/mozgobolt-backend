@@ -13,6 +13,7 @@ import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
+import java.util.UUID
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.random.Random
 
@@ -109,6 +110,51 @@ internal class ProbeAccountFactory(
     private companion object {
         const val RADIX_36 = 36
     }
+}
+
+/** A freshly registered vendor account paired with an owned company and vehicle. */
+internal data class VendorVehicleFixture(
+    val account: ProbeAccount,
+    val companyId: Long,
+    val vehicleId: Long,
+)
+
+/** Creates a vendor account, company, and vehicle for vehicle-scoped security probes. */
+internal suspend fun ProbeAccountFactory.createVendorWithVehicle(
+    api: ProbeApi,
+    companyName: String,
+): VendorVehicleFixture {
+    val account = register("VENDOR")
+    val companyResponse =
+        api.postJson(
+            "/api/v1/companies",
+            JsonObject(mapOf("name" to JsonPrimitive(companyName))).toString(),
+            account.accessToken,
+            headers = mapOf("Idempotency-Key" to UUID.randomUUID().toString()),
+        )
+    val companyId = companyResponse.field("id")?.toString()?.toLongOrNull()
+    checkNotNull(companyId) {
+        "could not create a probe fixture company: HTTP ${companyResponse.status} ${companyResponse.body}"
+    }
+
+    val vehicleResponse =
+        api.postJson(
+            "/api/v1/companies/$companyId/vehicles",
+            JsonObject(
+                mapOf(
+                    "label" to JsonPrimitive("Probe Vehicle"),
+                    "licensePlate" to JsonPrimitive("PR-${account.userId}"),
+                ),
+            ).toString(),
+            account.accessToken,
+            headers = mapOf("Idempotency-Key" to UUID.randomUUID().toString()),
+        )
+    val vehicleId = vehicleResponse.field("id")?.toString()?.toLongOrNull()
+    checkNotNull(vehicleId) {
+        "could not create a probe fixture vehicle: HTTP ${vehicleResponse.status} ${vehicleResponse.body}"
+    }
+
+    return VendorVehicleFixture(account = account, companyId = companyId, vehicleId = vehicleId)
 }
 
 /** The app's own access tokens are JWTs carrying `userId` as an unsigned claim this suite can read back. */

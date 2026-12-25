@@ -5,6 +5,7 @@
 package com.mozgobolt.securityprobe
 
 import com.mozgobolt.loadtest.forwardedFor
+import io.ktor.http.ContentType
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
@@ -124,6 +125,8 @@ internal suspend fun inputValidationProbes(
             }
         },
         adminRoleRegistrationProbe(api),
+        disguisedHtmlPictureUploadProbe(api, accounts),
+        nulByteRejectionProbe(api, accounts),
     )
 }
 
@@ -192,6 +195,88 @@ private suspend fun adminRoleRegistrationProbe(api: ProbeApi): ProbeOutcome =
         } else {
             fail("an account for role=ADMIN appears to exist: HTTP ${loginResponse.status}")
         }
+    }
+
+private suspend fun disguisedHtmlPictureUploadProbe(
+    api: ProbeApi,
+    accounts: ProbeAccountFactory,
+): ProbeOutcome =
+    probe(
+        ProbeCategory.INJECTION,
+        "a disguised HTML/script payload uploaded as a .jpg vehicle picture is rejected",
+        "POST /companies/{companyId}/vehicles/{id}/picture with HTML/script bytes named evil.jpg -> 400",
+    ) {
+        val vendor = accounts.createVendorWithVehicle(api, "Upload Probe Fleet")
+        val payload = "<html><script>alert(1)</script></html>".toByteArray(Charsets.UTF_8)
+        val response =
+            api.postMultipartFile(
+                path = "/api/v1/companies/${vendor.companyId}/vehicles/${vendor.vehicleId}/picture",
+                fieldName = "file",
+                filename = "evil.jpg",
+                contentType = ContentType.Image.JPEG,
+                bytes = payload,
+                accessToken = vendor.account.accessToken,
+            )
+        when {
+            response.leaksAnInternalDetail() -> fail("response leaked an internal detail: ${response.body.take(200)}")
+            response.status == HTTP_BAD_REQUEST -> pass()
+            else -> fail("expected 400, got HTTP ${response.status} ${response.body.take(200)}")
+        }
+    }
+
+private suspend fun nulByteRejectionProbe(
+    api: ProbeApi,
+    accounts: ProbeAccountFactory,
+): ProbeOutcome =
+    probe(
+        ProbeCategory.INJECTION,
+        "NUL bytes in login email/password and inviteCode are cleanly rejected with 400, never 500",
+        "login email/password and POST /companies/join inviteCode containing \\u0000 -> 400 ProblemDetails",
+    ) {
+        val vendor = accounts.register("VENDOR")
+        val runtimeSecret = UUID.randomUUID().toString()
+        val cases =
+            listOf(
+                "login email" to
+                    api.postJson(
+                        "/api/v1/auth/login",
+                        json = credentialsBody("probe\u0000@loadtest.invalid", runtimeSecret),
+                        headers = freshOneOffAuthHeaders(),
+                    ),
+                "login password" to
+                    api.postJson(
+                        "/api/v1/auth/login",
+                        json =
+                            credentialsBody(
+                                "probe-${UUID.randomUUID()}@loadtest.invalid",
+                                "${UUID.randomUUID()}\u0000${UUID.randomUUID()}",
+                            ),
+                        headers = freshOneOffAuthHeaders(),
+                    ),
+                "inviteCode" to
+                    api.postJson(
+                        "/api/v1/companies/join",
+                        json = JsonObject(mapOf("inviteCode" to JsonPrimitive("INVITE\u00001"))).toString(),
+                        accessToken = vendor.accessToken,
+                    ),
+            )
+        val failures =
+            cases.mapNotNull { (label, response) ->
+                when {
+                    response.leaksAnInternalDetail() -> {
+                        "$label leaked internal detail: ${response.body.take(160)}"
+                    }
+
+                    response.status != HTTP_BAD_REQUEST -> {
+                        "$label returned HTTP ${response.status} instead of 400"
+                    }
+
+                    else -> {
+                        null
+                    }
+                }
+            }
+        if (failures.isEmpty()) pass() else fail(failures.joinToString("; "))
     }
 
 private fun expectStatus(

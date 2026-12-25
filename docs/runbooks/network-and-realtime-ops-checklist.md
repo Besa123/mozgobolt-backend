@@ -18,7 +18,7 @@ This checklist covers infrastructure, reverse-proxy, TLS, OS kernel, Valkey, and
 ## 2. TLS 1.3, Certificates & DNS
 
 - **Compact ECDSA Chains:** Serve ECDSA P-256 leaf + intermediate only (`<= 14 KB` / IW10); omit the root certificate.
-- **Session Tickets & 0-RTT:** Rotate STEKs every 1–24 h (`psk_dhe_ke`); reject TLS 1.3 0-RTT early data (`425 Too Early`) on non-idempotent routes.
+- **Session Tickets & 0-RTT:** Rotate STEKs every 1–24 h (`psk_dhe_ke`); unsafe HTTP methods carrying `Early-Data: 1` (TLS 1.3 0-RTT) are rejected by `EarlyDataGuardPlugin` with `425 TOO_EARLY`.
 - **DNS:** Cap EDNS0 UDP payload at `1,232 B`, keep **TCP/53** open, use ECDSA/Ed25519 DNSSEC with `NSEC3` `iterations = 0`, and keep `SOA.MINIMUM` low (`60–300 s`). Application JVMs set `-Dnetworkaddress.cache.ttl=30` and `-Dnetworkaddress.cache.negative.ttl=10` in `Dockerfile`.
 
 ## 3. Linux Kernel, Firewall & Overlay MTU
@@ -36,6 +36,7 @@ This checklist covers infrastructure, reverse-proxy, TLS, OS kernel, Valkey, and
 - **Ephemeral Sizing:** Treat Valkey Pub/Sub nodes as **CPU/NIC-bound**, not RAM-bound. Disable RDB/AOF on pure ephemeral relay nodes (or size `>= 2x` RAM for fork CoW) and avoid aggressive daily autoscaling.
 - **Volatility & Reconciliation:** Valkey Pub/Sub is a volatile delivery layer; `VehicleLocationStateReconciler` (30 s with deterministic per-host jitter) heals missed events from PostgreSQL after any Valkey reconnect.
 - **Cluster Scale Path:** If scaling from standalone Valkey to a multi-node Valkey 7+ Cluster, migrate `RedisMessageRelay` from classic `PUBLISH`/`SUBSCRIBE` to Sharded Pub/Sub (`SPUBLISH`/`SSUBSCRIBE`) partitioned by H3 cell or vehicle shard to avoid `O(N_nodes)` cluster-bus amplification.
+- **Cluster-Wide SSE Leases & Live-Map Privacy:** When `REDIS_URL` is configured, `RateLimitConfig.kt` also wires `RedisSseConnectionLeaseStore` so `SseConnectionLimiter` enforces per-user (`6`) and global (`10,000`) SSE stream caps (`429 TOO_MANY_SSE_CONNECTIONS`) cluster-wide across instances rather than per-JVM only. Buyer live-map streams (`VehicleLocationResponseDto`) emit rotating `LiveVehicleAliasCodec` aliases and coarsened coordinates/timestamps rather than raw `vehicleId`/exact GPS.
 
 ## 5. Telemetry Outbox & Fan-Out Monitoring Alerts
 
@@ -81,21 +82,22 @@ This checklist covers infrastructure, reverse-proxy, TLS, OS kernel, Valkey, and
   Authenticated users behind the same CGNAT address therefore do not consume each other's API/upload budget, while
   global and unauthenticated limits are still shared per public IP. Do not treat source IP as authenticated identity;
   only a trusted, right-to-left sanitized XFF chain is honored.
+- **CORS & Opt-In Cookie Transport:** `CorsConfig.kt` sets `allowCredentials = true` strictly for explicit `CORS_ALLOWED_HOSTS` entries (never `anyHost()`) and allows `X-Auth-Transport`. Web/Wasm-JS clients opting into `X-Auth-Transport: cookie` receive `__Host-refresh_token` (`Secure; HttpOnly; SameSite=Strict; Path=/`), and cookie-authenticated `POST /api/v1/auth/refresh` fails closed (`403 CSRF_REJECTED`) unless `Origin`/`Sec-Fetch-Site` validates against the allowlist.
 
 ## 7. Segment 5 — Outbox, Sync & Background Worker Operations
 
-- **At-least-once, never exactly-once:** `user_email_outbox`, `sync_hint_outbox` and
-  `vehicle_location_history_outbox` deliver asynchronously after the business transaction commits.
-  A crash after the external effect but before the acknowledgement can repeat email/history work;
+- **At-least-once, never exactly-once:** `user_email_outbox`, `sync_hint_outbox`, `vehicle_location_history_outbox`, and `media_deletion_outbox` deliver asynchronously after the business transaction commits.
+  A crash after the external effect but before the acknowledgement can repeat email/history/S3-delete work;
   sync `changed` hints are advisory and clients reconcile with the authoritative `GET /api/v1/sync`
   cursor. Do not add a second client-side retry loop on top of an outbox worker (see ADR 0005
   amendment); outbox workers own full-jitter retries, and sync-hint push uses the single-attempt
   `sendPushOnce` path.
 - **Terminal-failure alerting (quarantine):** Alert on any row with `failed_at IS NOT NULL` in
-  `user_email_outbox`, `sync_hint_outbox` or `vehicle_location_history_outbox`, and on the
+  `user_email_outbox`, `sync_hint_outbox`, `vehicle_location_history_outbox`, or `media_deletion_outbox`, and on the
   `mozgobolt.vehicle_tracking.telemetry.history.outbox.points.failed` counter. Email rows are
   quarantined after 12 transient attempts (or immediately on permanent provider failure); sync
-  hints after 8 attempts; history rows keep their permanent-row quarantine and automatic retry for
+  hints after 8 attempts; media deletion rows after 10 attempts (`MEDIA_DELETION_OUTBOX_MAX_ATTEMPTS`);
+  history rows keep their permanent-row quarantine and automatic retry for
   missing partitions. Inspect, fix the cause, and only then replay/purge by the documented
   retention runbook — terminal rows are excluded from claiming and lag.
 - **Due backlog and lease expiry:** Watch the bounded `(next_attempt_at, id)` partial indexes for
@@ -104,11 +106,11 @@ This checklist covers infrastructure, reverse-proxy, TLS, OS kernel, Valkey, and
   do not compare `lease_until` with application-host clocks. `lease_until <= now` makes a stuck
   claim reclaimable; a `last_failure_type` that keeps growing with the same `attempt_count`
   usually means a provider/config problem rather than a missing worker.
-- **Multi-instance safety:** All three outbox workers claim with `FOR UPDATE SKIP LOCKED` inside
+- **Multi-instance safety:** All four outbox workers (`user_email_outbox`, `sync_hint_outbox`, `vehicle_location_history_outbox`, and `media_deletion_outbox`) claim with `FOR UPDATE SKIP LOCKED` inside
   one transaction; any number of Ktor instances may run them. The stale-session reaper now also
   selects with `SKIP LOCKED`, drains at most 20 × 100 assignments per tick and relies on the
-  conditional `ended_at IS NULL` update as its CAS. Retention purgers remain idempotent set-based
-  deletes and run on every instance by design — overlapping cron work is expected and safe; do
+  conditional `ended_at IS NULL` update as its CAS. Retention purgers (`UserSecurityDataRetentionPurger`, `IdempotencyRetentionPurger`, `VehicleLocationRetentionPurger` + `user_location_erasure_queue`, `SyncEventRetentionPurger`, `ProximityNotificationRetentionPurger`, and `SecurityAuditLogRetentionPurger`) remain idempotent set-based
+  deletes/partition maintenance and run on every instance by design — overlapping cron work is expected and safe; do
   not add leader-election infrastructure without measured contention.
 - **LISTEN/NOTIFY is only a wake-up:** `SyncHintOutboxWorker` also polls every 5 s and SSE
   subscribers re-read the durable cursor. `PostgresNotifyListener` needs the direct PostgreSQL

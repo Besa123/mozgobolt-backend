@@ -191,9 +191,6 @@ private suspend fun securityTxtEndpointProbe(api: ProbeApi): ProbeOutcome =
         }
     }
 
-private fun ProbeResponse.headerIgnoreCase(name: String): String? =
-    headers.entries.firstOrNull { (key, _) -> key.equals(name, ignoreCase = true) }?.value
-
 // Simulates a replay/tampering tool: capture a legitimate request's Idempotency-Key and resend it
 // with a different body, hoping either the new body is silently executed under the old
 // deduplication record, or the old cached response is served for data never actually submitted.

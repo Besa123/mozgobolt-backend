@@ -20,14 +20,22 @@ import io.ktor.server.application.install
 import io.ktor.server.plugins.contentnegotiation.ContentNegotiation
 import io.ktor.server.routing.routing
 import io.ktor.server.testing.testApplication
-import kotlinx.coroutines.delay
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.withTimeout
+import java.lang.reflect.Proxy
+import java.sql.Connection
 import java.sql.SQLException
+import java.sql.SQLTimeoutException
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import javax.sql.DataSource
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertTrue
-import kotlin.time.Duration.Companion.seconds
+import kotlin.time.Duration.Companion.milliseconds
 
 class HealthRoutesTest {
     @Test
@@ -111,23 +119,77 @@ class HealthRoutesTest {
         }
 
     @Test
-    fun `ready returns unavailable when probing the database stalls`() =
+    fun `ready reports unavailable when probing the database times out`() =
         testApplication {
             application {
                 install(ContentNegotiation) { json() }
                 routing {
                     infrastructureRoutes(
-                        checkDatabaseReady = {
-                            delay(10.seconds)
-                            true
-                        },
+                        checkDatabaseReady = { throw SQLTimeoutException("database readiness probe timed out") },
                     )
                 }
             }
 
-            val response = withTimeout(5.seconds) { client.get("/ready") }
+            val response = client.get("/ready")
 
             assertEquals(HttpStatusCode.ServiceUnavailable, response.status)
+            assertTrue(response.bodyAsText().contains("NOT_READY"))
+        }
+
+    @Test
+    fun `ready with DataSource uses JDBC isValid readiness check`() =
+        testApplication {
+            var validResult = true
+            var observedTimeoutSeconds = 0
+            val dataSource =
+                stubDataSource { timeoutSeconds ->
+                    observedTimeoutSeconds = timeoutSeconds
+                    validResult
+                }
+            application {
+                install(ContentNegotiation) { json() }
+                routing { infrastructureRoutes(dataSource = dataSource, ioDispatcher = Dispatchers.IO) }
+            }
+
+            val okResponse = client.get("/ready")
+            assertEquals(HttpStatusCode.OK, okResponse.status)
+            assertEquals(3, observedTimeoutSeconds)
+
+            validResult = false
+            val downResponse = client.get("/ready")
+            assertEquals(HttpStatusCode.ServiceUnavailable, downResponse.status)
+            assertTrue(downResponse.bodyAsText().contains("NOT_READY"))
+        }
+
+    @Test
+    fun `ready interrupts blocked JDBC isValid thread when caller cancels`() =
+        testApplication {
+            val probeStarted = CountDownLatch(1)
+            val wasInterrupted = CountDownLatch(1)
+            val dataSource =
+                stubDataSource { _ ->
+                    probeStarted.countDown()
+                    try {
+                        CountDownLatch(1).await()
+                        true
+                    } catch (_: InterruptedException) {
+                        wasInterrupted.countDown()
+                        Thread.currentThread().interrupt()
+                        false
+                    }
+                }
+            application {
+                install(ContentNegotiation) { json() }
+                routing { infrastructureRoutes(dataSource = dataSource, ioDispatcher = Dispatchers.IO) }
+            }
+
+            assertFailsWith<TimeoutCancellationException> {
+                withTimeout(250.milliseconds) {
+                    client.get("/ready")
+                }
+            }
+            assertTrue(probeStarted.await(1, TimeUnit.SECONDS))
+            assertTrue(wasInterrupted.await(2, TimeUnit.SECONDS))
         }
 
     @Test
@@ -204,4 +266,27 @@ class HealthRoutesTest {
             assertTrue(body.contains("Preferred-Languages:"))
             assertTrue(body.contains("Canonical:"))
         }
+
+    private fun stubDataSource(onIsValid: (Int) -> Boolean): DataSource {
+        val connection =
+            Proxy.newProxyInstance(
+                Connection::class.java.classLoader,
+                arrayOf(Connection::class.java),
+            ) { _, method, args ->
+                when (method.name) {
+                    "isValid" -> onIsValid(args?.firstOrNull() as Int)
+                    "close" -> Unit
+                    else -> null
+                }
+            } as Connection
+        return Proxy.newProxyInstance(
+            DataSource::class.java.classLoader,
+            arrayOf(DataSource::class.java),
+        ) { _, method, _ ->
+            when (method.name) {
+                "getConnection" -> connection
+                else -> null
+            }
+        } as DataSource
+    }
 }

@@ -9,6 +9,7 @@ import com.mozgobolt.core.modules.AppConfig
 import com.mozgobolt.core.modules.appEnvironment
 import com.mozgobolt.core.modules.hosts
 import com.mozgobolt.core.utility.functions.DEVICE_ID_HEADER
+import com.mozgobolt.feature.user.routing.SESSION_TRANSPORT_HEADER
 import io.ktor.http.HttpHeaders
 import io.ktor.http.HttpMethod
 import io.ktor.server.application.Application
@@ -42,6 +43,7 @@ fun Application.configureCors() {
         allowHeader(HttpHeaders.IfNoneMatch)
         allowHeader(IDEMPOTENCY_KEY_HEADER)
         allowHeader(DEVICE_ID_HEADER)
+        allowHeader(SESSION_TRANSPORT_HEADER)
         allowHeader(HttpHeaders.XRequestId)
         allowHeader("Last-Event-ID")
         allowHeader(HttpHeaders.CacheControl)
@@ -65,6 +67,7 @@ fun Application.configureCors() {
         allowMethod(HttpMethod.Delete)
         allowMethod(HttpMethod.Patch)
 
+        allowCredentials = true
         maxAgeInSeconds = CORS_MAX_AGE_SECONDS.inWholeSeconds
     }
 }

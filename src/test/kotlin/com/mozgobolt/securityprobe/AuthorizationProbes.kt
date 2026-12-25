@@ -4,6 +4,8 @@
 
 package com.mozgobolt.securityprobe
 
+import com.mozgobolt.loadtest.forwardedFor
+import io.ktor.http.HttpHeaders
 import io.ktor.http.HttpStatusCode
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
@@ -11,6 +13,7 @@ import kotlinx.serialization.json.JsonPrimitive
 import java.time.Instant
 import java.util.UUID
 
+private const val HTTP_BAD_REQUEST = 400
 private const val HTTP_FORBIDDEN = 403
 private const val HTTP_NOT_FOUND = 404
 
@@ -66,7 +69,9 @@ internal suspend fun authorizationProbes(
             buyerAInstallationId = buyerAInstallationId,
             buyerAInstallationRecordId = buyerAInstallationRecordId,
         )
-    return functionLevelAndMembershipProbes(api, accounts, fixture) + objectLevelProbes(api, fixture)
+    return functionLevelAndMembershipProbes(api, accounts, fixture) +
+        objectLevelProbes(api, fixture) +
+        propertyLevelProbes(api, fixture)
 }
 
 private data class AuthorizationFixture(
@@ -305,6 +310,66 @@ private suspend fun buyerObjectLevelProbes(
         },
     )
 }
+
+private suspend fun propertyLevelProbes(
+    api: ProbeApi,
+    fixture: AuthorizationFixture,
+): List<ProbeOutcome> =
+    listOf(
+        probe(
+            ProbeCategory.BROKEN_OBJECT_PROPERTY_LEVEL_AUTHORIZATION,
+            "mass-assignment of role/isEmailVerified/companyId in register and profile update is rejected",
+            "POST /auth/register and PATCH /users/me/contact-info with extra role, isEmailVerified, " +
+                "companyId fields -> 400 and buyer role remains unchanged",
+        ) {
+            val email = "bopla-probe-${UUID.randomUUID()}@loadtest.invalid"
+            val secretPassphrase = "${UUID.randomUUID()}-${UUID.randomUUID()}"
+            val registerBody =
+                JsonObject(
+                    mapOf(
+                        "email" to JsonPrimitive(email),
+                        "password" to JsonPrimitive(secretPassphrase),
+                        "name" to JsonPrimitive("BOPLA Probe"),
+                        "role" to JsonPrimitive("BUYER"),
+                        "isEmailVerified" to JsonPrimitive(true),
+                        "companyId" to JsonPrimitive(fixture.vendorA.companyId),
+                    ),
+                ).toString()
+            val registerResponse =
+                api.postJson(
+                    "/api/v1/auth/register",
+                    json = registerBody,
+                    headers = mapOf("X-Forwarded-For" to forwardedFor(nextOneOffAuthClientAddress())),
+                )
+            if (registerResponse.status != HTTP_BAD_REQUEST) {
+                return@probe fail("register with extra BOPLA fields returned HTTP ${registerResponse.status}")
+            }
+
+            val patchBody =
+                JsonObject(
+                    mapOf(
+                        "phoneNumber" to JsonPrimitive("+36301234567"),
+                        "role" to JsonPrimitive("VENDOR"),
+                        "isEmailVerified" to JsonPrimitive(true),
+                        "companyId" to JsonPrimitive(fixture.vendorA.companyId),
+                    ),
+                ).toString()
+            val patchResponse =
+                api.patchJson(
+                    "/api/v1/users/me/contact-info",
+                    json = patchBody,
+                    accessToken = fixture.buyerA.accessToken,
+                    headers = mapOf(HttpHeaders.IfMatch to "\"v1\""),
+                )
+            if (patchResponse.status != HTTP_BAD_REQUEST) {
+                return@probe fail("contact-info PATCH with extra BOPLA fields returned HTTP ${patchResponse.status}")
+            }
+
+            val profile = api.get("/api/v1/auth/me", accessToken = fixture.buyerA.accessToken)
+            val role = profile.stringField("role")
+            if (role == "BUYER") pass() else fail("buyer role unexpectedly became '$role'")
+        },
+    )
 
 private suspend fun ProbeAccountFactory.vendorFixture(
     api: ProbeApi,

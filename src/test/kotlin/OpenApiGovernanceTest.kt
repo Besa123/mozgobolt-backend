@@ -92,10 +92,18 @@ class OpenApiGovernanceTest {
 
         assertNoViolations("error response media types", errorResponseMediaTypeViolations(document))
     }
+
+    @Test
+    fun `every SSE live GET operation documents text event-stream response content`() {
+        val document = openApiDocument()
+
+        assertNoViolations("SSE response media types", sseLiveResponseMediaTypeViolations(document))
+    }
 }
 
 private const val OPENAPI_RESOURCE = "openapi/documentation.json"
 private const val PROBLEM_JSON_MEDIA_TYPE = "application/problem+json"
+private const val EVENT_STREAM_MEDIA_TYPE = "text/event-stream"
 private val HTTP_METHODS = setOf("get", "put", "post", "delete", "options", "head", "patch", "trace")
 private val PATH_TEMPLATE_PARAMETER = Regex("\\{([^{}]+)}")
 private val INTERNAL_SERVER_ERROR_FIELDS = setOf("type", "title", "status", "detail", "instance", "code")
@@ -533,4 +541,26 @@ private fun errorResponseMediaTypeViolation(
     if (mediaTypes == listOf(PROBLEM_JSON_MEDIA_TYPE)) return null
     val found = if (mediaTypes.isEmpty()) "<no content>" else mediaTypes.joinToString()
     return "${operation.label} $status response must use only $PROBLEM_JSON_MEDIA_TYPE, found $found"
+}
+
+private fun sseLiveResponseMediaTypeViolations(document: JsonObject): List<String> {
+    val sseOperations =
+        documentedOperations(document).filter { operation ->
+            operation.method == "get" && operation.path.endsWith("/live")
+        }
+    if (sseOperations.isEmpty()) {
+        return listOf("Expected at least one GET .../live SSE operation in OpenAPI document")
+    }
+    return sseOperations.mapNotNull { operation ->
+        val rawSuccessResponse = (operation.operation["responses"] as? JsonObject)?.get("200")
+        val response = rawSuccessResponse?.dereference(document) as? JsonObject
+        val content = response?.get("content") as? JsonObject
+        val mediaTypes = content?.keys?.map(::normalizeMediaType).orEmpty()
+        if (EVENT_STREAM_MEDIA_TYPE in mediaTypes) {
+            null
+        } else {
+            val found = if (mediaTypes.isEmpty()) "<no content>" else mediaTypes.joinToString()
+            "${operation.label} 200 response must document $EVENT_STREAM_MEDIA_TYPE, found $found"
+        }
+    }
 }

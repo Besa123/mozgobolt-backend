@@ -148,6 +148,7 @@ private fun Application.configureCorePlatformDependencies(
     dependencies {
         provide<AppConfig> { appConfig }
         provide<ApplicationBackgroundScope> { backgroundScope }
+        provide<RuntimeExecutionDispatchers> { runtimeDispatchers }
         provide<PrometheusMetrics> { prometheusMetrics }
         provide<ExternalServiceResiliencePolicies> { resiliencePolicies }
         provide<DatabaseRecoveryMetrics> {

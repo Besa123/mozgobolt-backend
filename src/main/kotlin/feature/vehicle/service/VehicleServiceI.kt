@@ -62,8 +62,8 @@ class VehicleServiceI(
             allowedPictureHosts = allowedPictureHosts,
         )
 
-    private val pictureService =
-        VehiclePictureService(
+    private val pictureHandler =
+        VehiclePictureHandler(
             vehicleRepository = vehicleRepository,
             membershipRepository = membershipRepository,
             syncService = syncService,
@@ -96,7 +96,7 @@ class VehicleServiceI(
         companyId: Long,
         vehicleId: Long,
         expectedVersion: Long?,
-    ): VehicleError? = pictureService.canUploadPicture(adminUserId, companyId, vehicleId, expectedVersion)
+    ): VehicleError? = pictureHandler.canUploadPicture(adminUserId, companyId, vehicleId, expectedVersion)
 
     @Suppress("ReturnCount")
     override suspend fun createVehicle(
@@ -320,7 +320,7 @@ class VehicleServiceI(
         file: Path,
         expectedVersion: Long?,
     ): AppResult<Vehicle, VehicleError> =
-        pictureService.uploadVehiclePicture(
+        pictureHandler.uploadVehiclePicture(
             adminUserId = adminUserId,
             companyId = companyId,
             vehicleId = vehicleId,
@@ -332,7 +332,7 @@ class VehicleServiceI(
         viewerUserId: Long,
         vehicleId: Long,
     ): AppResult<VehiclePicture, VehicleError> =
-        pictureService.getVehiclePictureForViewer(
+        pictureHandler.getVehiclePictureForViewer(
             viewerUserId = viewerUserId,
             vehicleId = vehicleId,
             findVehicleForViewer = ::findVehicleForViewer,
@@ -343,7 +343,7 @@ class VehicleServiceI(
         vehicleId: Long,
         isNotModified: (Long) -> Boolean,
     ): AppResult<VehiclePictureResult, VehicleError> =
-        pictureService.getVehiclePictureForViewer(
+        pictureHandler.getVehiclePictureForViewer(
             viewerUserId = viewerUserId,
             vehicleId = vehicleId,
             findVehicleForViewer = ::findVehicleForViewer,

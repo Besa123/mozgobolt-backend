@@ -58,8 +58,10 @@ import com.mozgobolt.feature.user.routing.dto.response.toResponseDto
 import com.mozgobolt.feature.user.service.VERIFICATION_RESEND_COOLDOWN_SECONDS
 import io.ktor.http.HttpHeaders
 import io.ktor.http.HttpStatusCode
+import io.ktor.server.request.receive
 import io.ktor.server.response.respond
 import io.ktor.server.routing.Route
+import io.ktor.server.routing.RoutingContext
 import io.ktor.server.routing.get
 import io.ktor.server.routing.route
 import kotlinx.serialization.json.Json
@@ -72,8 +74,16 @@ fun Route.authRoutes(
     idempotencyStore: IdempotencyStore,
     preparedAccountOperations: PreparedAccountOperations,
     isUserEmailVerified: suspend (Long) -> Boolean = { true },
+    allowedOriginHosts: Set<String>? = null,
+    refreshTokenMaxAgeSeconds: Long? = null,
 ) {
-    authPublicRoutes(userService, idempotencyStore, preparedAccountOperations)
+    authPublicRoutes(
+        userService = userService,
+        idempotencyStore = idempotencyStore,
+        preparedAccountOperations = preparedAccountOperations,
+        allowedOriginHosts = allowedOriginHosts,
+        refreshTokenMaxAgeSeconds = refreshTokenMaxAgeSeconds,
+    )
     authProtectedRoutes(userService, userSessionService, idempotencyStore, isUserEmailVerified)
 }
 
@@ -82,6 +92,8 @@ private fun Route.authPublicRoutes(
     userService: UserService,
     idempotencyStore: IdempotencyStore,
     preparedAccountOperations: PreparedAccountOperations,
+    allowedOriginHosts: Set<String>?,
+    refreshTokenMaxAgeSeconds: Long?,
 ) {
     publicRateLimitedApi(limitName = AUTH_LIMIT) {
         route(ACCOUNT_ROUTE_PREFIX) {
@@ -155,15 +167,26 @@ private fun Route.authPublicRoutes(
                         password = request.password,
                         email = request.email,
                     )
+                val isCookieTransport = call.isCookieTransportRequested()
+                val maxAgeSeconds =
+                    refreshTokenMaxAgeSeconds ?: call.application.configuredRefreshTokenMaxAgeSeconds()
                 signInResult.fold(
                     onSuccess = { authResponse ->
-                        call.respond(
-                            HttpStatusCode.OK,
-                            SignInResponseDto(
-                                accessToken = authResponse.accessToken,
-                                refreshToken = authResponse.refreshToken,
-                            ),
-                        )
+                        if (isCookieTransport) {
+                            call.setRefreshTokenCookie(authResponse.refreshToken, maxAgeSeconds)
+                            call.respond(
+                                HttpStatusCode.OK,
+                                SignInResponseDto(accessToken = authResponse.accessToken, refreshToken = null),
+                            )
+                        } else {
+                            call.respond(
+                                HttpStatusCode.OK,
+                                SignInResponseDto(
+                                    accessToken = authResponse.accessToken,
+                                    refreshToken = authResponse.refreshToken,
+                                ),
+                            )
+                        }
                     },
                     onError = { error ->
                         when (error) {
@@ -180,35 +203,14 @@ private fun Route.authPublicRoutes(
                 )
             }
 
-            validatedPost<RefreshRequestDto>("/refresh", BodyLimit.SMALL, RequestTimeout.FAST) { request ->
-                val refreshResult = userService.refreshToken(oldRefreshToken = request.refreshToken)
-                refreshResult.fold(
-                    onSuccess = { authResponse ->
-                        call.respond(
-                            HttpStatusCode.OK,
-                            SignInResponseDto(
-                                accessToken = authResponse.accessToken,
-                                refreshToken = authResponse.refreshToken,
-                            ),
-                        )
-                    },
-                    onError = { error ->
-                        when (error) {
-                            RefreshError.TOKEN_REUSE_DETECTED -> {
-                                call.respondProblem(
-                                    status = HttpStatusCode.Unauthorized,
-                                    code = "TOKEN_REUSE_DETECTED",
-                                )
-                            }
-
-                            RefreshError.INVALID_CREDENTIALS -> {
-                                call.respondProblem(
-                                    status = HttpStatusCode.Unauthorized,
-                                    code = error.name,
-                                )
-                            }
-                        }
-                    },
+            // Supports empty-body cookie refresh and JSON refresh; JSON mode runs call.receive<RefreshRequestDto>()
+            // so global RequestValidation still validates RefreshRequestDto.
+            limitedPost("/refresh", BodyLimit.SMALL, RequestTimeout.FAST) {
+                handleRefreshRequest(
+                    userService = userService,
+                    allowedOriginHosts = allowedOriginHosts ?: call.application.configuredAllowedOriginHosts(),
+                    refreshTokenMaxAgeSeconds =
+                        refreshTokenMaxAgeSeconds ?: call.application.configuredRefreshTokenMaxAgeSeconds(),
                 )
             }
 
@@ -392,6 +394,9 @@ private fun Route.registerLogoutRoutes(userSessionService: UserSessionService) {
                 ?: return@limitedPost call.respondUnauthorized()
 
         userSessionService.logoutUser(userId = userId, familyId = familyId)
+        if (call.isCookieTransportRequested() || call.refreshTokenCookieOrNull() != null) {
+            call.clearRefreshTokenCookie()
+        }
         call.respond(HttpStatusCode.NoContent)
     }
 
@@ -401,8 +406,78 @@ private fun Route.registerLogoutRoutes(userSessionService: UserSessionService) {
                 ?: return@limitedPost call.respondUnauthorized()
 
         userSessionService.logoutAllSessions(userId)
+        if (call.isCookieTransportRequested() || call.refreshTokenCookieOrNull() != null) {
+            call.clearRefreshTokenCookie()
+        }
         call.respond(HttpStatusCode.NoContent)
     }
+}
+
+private suspend fun RoutingContext.handleRefreshRequest(
+    userService: UserService,
+    allowedOriginHosts: Set<String>,
+    refreshTokenMaxAgeSeconds: Long,
+) {
+    if (call.refreshTokenCookieOrNull() != null || call.isCookieTransportRequested()) {
+        handleCookieRefresh(userService, allowedOriginHosts, refreshTokenMaxAgeSeconds)
+        return
+    }
+    val request = call.receive<RefreshRequestDto>()
+    userService.refreshToken(oldRefreshToken = request.refreshToken).fold(
+        onSuccess = { authResponse ->
+            call.respond(
+                HttpStatusCode.OK,
+                SignInResponseDto(
+                    accessToken = authResponse.accessToken,
+                    refreshToken = authResponse.refreshToken,
+                ),
+            )
+        },
+        onError = { error -> respondRefreshError(error) },
+    )
+}
+
+private suspend fun RoutingContext.handleCookieRefresh(
+    userService: UserService,
+    allowedOriginHosts: Set<String>,
+    refreshTokenMaxAgeSeconds: Long,
+) {
+    if (!call.isValidSameOriginForCookieAuth(allowedOriginHosts)) {
+        call.respondProblem(
+            status = HttpStatusCode.Forbidden,
+            code = CSRF_REJECTED_CODE,
+            detail = "Cross-site cookie refresh rejected",
+        )
+        return
+    }
+    val cookieToken =
+        call.refreshTokenCookieOrNull()
+            ?: return call.respondProblem(
+                status = HttpStatusCode.Unauthorized,
+                code = RefreshError.INVALID_CREDENTIALS.name,
+            )
+    userService.refreshToken(oldRefreshToken = cookieToken).fold(
+        onSuccess = { authResponse ->
+            call.setRefreshTokenCookie(authResponse.refreshToken, refreshTokenMaxAgeSeconds)
+            call.respond(
+                HttpStatusCode.OK,
+                SignInResponseDto(accessToken = authResponse.accessToken, refreshToken = null),
+            )
+        },
+        onError = { error ->
+            call.clearRefreshTokenCookie()
+            respondRefreshError(error)
+        },
+    )
+}
+
+private suspend fun RoutingContext.respondRefreshError(error: RefreshError) {
+    val code =
+        when (error) {
+            RefreshError.TOKEN_REUSE_DETECTED -> "TOKEN_REUSE_DETECTED"
+            RefreshError.INVALID_CREDENTIALS -> error.name
+        }
+    call.respondProblem(status = HttpStatusCode.Unauthorized, code = code)
 }
 
 private fun Route.registerResendVerificationRoute(

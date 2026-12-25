@@ -4,21 +4,34 @@
 
 package com.mozgobolt.securityprobe
 
+import com.mozgobolt.core.utility.functions.runSuspendCatching
 import com.mozgobolt.loadtest.forwardedFor
+import io.ktor.client.HttpClient
+import io.ktor.client.plugins.sse.sse
+import io.ktor.client.request.bearerAuth
+import io.ktor.client.request.url
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import java.time.Instant
+import kotlin.time.Duration.Companion.seconds
 
 private const val HTTP_OK = 200
 private const val HTTP_TOO_MANY_REQUESTS = 429
 
-// One more than the documented AUTH_LIMIT (5/min) and API_LIMIT (60/min) per CLAUDE.md's security section.
+// One more than the documented AUTH_LIMIT (5/min), API_LIMIT (60/min), and per-user SSE cap (6).
 private const val AUTH_LIMIT_PER_MINUTE = 5
 private const val API_LIMIT_PER_MINUTE = 60
+private const val MAX_SSE_CONNECTIONS_PER_USER = 6
+private val SSE_CONNECT_TIMEOUT = 5.seconds
 
 /**
  * Checks the two documented rate limits CLAUDE.md commits to (OWASP API4:2023, Unrestricted
@@ -28,6 +41,8 @@ private const val API_LIMIT_PER_MINUTE = 60
  */
 internal suspend fun rateLimitProbes(
     api: ProbeApi,
+    sseHttp: HttpClient,
+    baseUrl: String,
     accounts: ProbeAccountFactory,
 ): List<ProbeOutcome> =
     listOf(
@@ -97,7 +112,76 @@ internal suspend fun rateLimitProbes(
             val rateLimited = statuses.count { it == HTTP_TOO_MANY_REQUESTS }
             if (rateLimited >= 1) pass() else fail("none of ${statuses.size} requests were rate-limited: $statuses")
         },
+        ssePerUserConnectionCapProbe(api, sseHttp, baseUrl, accounts),
     )
+
+private suspend fun ssePerUserConnectionCapProbe(
+    api: ProbeApi,
+    sseHttp: HttpClient,
+    baseUrl: String,
+    accounts: ProbeAccountFactory,
+): ProbeOutcome =
+    probe(
+        ProbeCategory.UNRESTRICTED_RESOURCE_CONSUMPTION,
+        "per-user concurrent SSE connection cap rejects the 7th stream with 429 TOO_MANY_SSE_CONNECTIONS",
+        "opening $MAX_SSE_CONNECTIONS_PER_USER concurrent GET /sync/live streams succeeds; " +
+            "the 7th -> 429 TOO_MANY_SSE_CONNECTIONS",
+    ) {
+        val account = accounts.register("BUYER")
+        coroutineScope {
+            val connectedSignals = List(MAX_SSE_CONNECTIONS_PER_USER) { CompletableDeferred<Unit>() }
+            val streamJobs =
+                connectedSignals.map { signal ->
+                    launchSseHoldStream(sseHttp, baseUrl, account.accessToken, signal)
+                }
+            try {
+                val allConnected =
+                    withTimeoutOrNull(SSE_CONNECT_TIMEOUT) {
+                        connectedSignals.forEach { signal -> signal.await() }
+                        true
+                    } == true
+                if (!allConnected) {
+                    return@coroutineScope fail(
+                        "could not establish $MAX_SSE_CONNECTIONS_PER_USER concurrent SSE streams",
+                    )
+                }
+                val overflow = api.get("/api/v1/sync/live", accessToken = account.accessToken)
+                when {
+                    overflow.status != HTTP_TOO_MANY_REQUESTS -> {
+                        fail("expected 429 on 7th SSE connection, got HTTP ${overflow.status} ${overflow.body}")
+                    }
+
+                    overflow.stringField("code") != "TOO_MANY_SSE_CONNECTIONS" -> {
+                        fail("expected TOO_MANY_SSE_CONNECTIONS, got ${overflow.body}")
+                    }
+
+                    else -> {
+                        pass()
+                    }
+                }
+            } finally {
+                streamJobs.forEach { job -> job.cancel() }
+            }
+        }
+    }
+
+private fun CoroutineScope.launchSseHoldStream(
+    sseHttp: HttpClient,
+    baseUrl: String,
+    accessToken: String,
+    connectedSignal: CompletableDeferred<Unit>,
+): Job =
+    launch {
+        runSuspendCatching {
+            sseHttp.sse(request = {
+                url("$baseUrl/api/v1/sync/live")
+                bearerAuth(accessToken)
+            }) {
+                connectedSignal.complete(Unit)
+                incoming.collect { }
+            }
+        }
+    }
 
 private fun minimalTelemetryBody(): String =
     JsonObject(

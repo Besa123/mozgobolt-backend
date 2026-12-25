@@ -1,0 +1,354 @@
+/*
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+package com.mozgobolt.feature.user.routing
+
+import com.mozgobolt.core.configureTestEnvironment
+import com.mozgobolt.core.data.idempotency.FakeIdempotencyStore
+import com.mozgobolt.core.data.security.JwtTokenManager
+import com.mozgobolt.core.domain.AppResult
+import com.mozgobolt.core.modules.plugin.configureContentNegotiation
+import com.mozgobolt.core.modules.plugin.configureRateLimit
+import com.mozgobolt.core.modules.plugin.configureStatusPages
+import com.mozgobolt.core.routing.apiV1
+import com.mozgobolt.core.testAccessTokenFor
+import com.mozgobolt.core.testTokenManager
+import com.mozgobolt.feature.user.domain.model.AuthResponse
+import com.mozgobolt.feature.user.domain.model.RefreshError
+import io.ktor.client.request.bearerAuth
+import io.ktor.client.request.header
+import io.ktor.client.request.post
+import io.ktor.client.statement.bodyAsText
+import io.ktor.http.HttpHeaders
+import io.ktor.http.HttpStatusCode
+import io.ktor.server.application.install
+import io.ktor.server.auth.Authentication
+import io.ktor.server.auth.jwt.jwt
+import io.ktor.server.routing.routing
+import io.ktor.server.testing.testApplication
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonNull
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
+import java.util.UUID
+import kotlin.test.Test
+import kotlin.test.assertEquals
+import kotlin.test.assertFalse
+import kotlin.test.assertNotNull
+import kotlin.test.assertNull
+import kotlin.test.assertTrue
+
+class WebCookieAuthRoutesTest {
+    @Test
+    fun `login with X-Auth-Transport cookie emits hardened __Host-refresh_token cookie and omits refreshToken`() =
+        testApplication {
+            configureTestEnvironment()
+            val runtimeAccess = "at-${UUID.randomUUID()}"
+            val runtimeRefresh = "rt-${UUID.randomUUID()}"
+            val userService =
+                FakeUserService().apply {
+                    signInResult =
+                        AppResult.Success(AuthResponse(accessToken = runtimeAccess, refreshToken = runtimeRefresh))
+                }
+            application { installAuthRoutesTestApp(userService) }
+
+            val response =
+                postJson(AuthPaths.LOGIN, runtimeLoginBody()) {
+                    header("X-Auth-Transport", "cookie")
+                }
+
+            assertEquals(HttpStatusCode.OK, response.status)
+            val json = Json.parseToJsonElement(response.bodyAsText()).jsonObject
+            assertEquals(runtimeAccess, json["accessToken"]?.jsonPrimitive?.content)
+            val refreshElement = json["refreshToken"]
+            assertTrue(refreshElement == null || refreshElement is JsonNull)
+
+            val setCookie = assertNotNull(response.headers[HttpHeaders.SetCookie])
+            assertHardenedRefreshCookie(setCookie, expectedValue = runtimeRefresh)
+        }
+
+    @Test
+    fun `login without X-Auth-Transport cookie keeps native JSON tokens and sets no cookie`() =
+        testApplication {
+            configureTestEnvironment()
+            val runtimeAccess = "at-${UUID.randomUUID()}"
+            val runtimeRefresh = "rt-${UUID.randomUUID()}"
+            val userService =
+                FakeUserService().apply {
+                    signInResult =
+                        AppResult.Success(AuthResponse(accessToken = runtimeAccess, refreshToken = runtimeRefresh))
+                }
+            application { installAuthRoutesTestApp(userService) }
+
+            val response = postJson(AuthPaths.LOGIN, runtimeLoginBody())
+
+            assertEquals(HttpStatusCode.OK, response.status)
+            val json = Json.parseToJsonElement(response.bodyAsText()).jsonObject
+            assertEquals(runtimeAccess, json["accessToken"]?.jsonPrimitive?.content)
+            assertEquals(runtimeRefresh, json["refreshToken"]?.jsonPrimitive?.content)
+            assertNull(response.headers[HttpHeaders.SetCookie])
+        }
+
+    @Test
+    fun `cookie refresh with matching Origin and empty body rotates __Host-refresh_token cookie`() =
+        testApplication {
+            configureTestEnvironment(corsAllowedHosts = "app.example.com")
+            val oldRefresh = "old-rt-${UUID.randomUUID()}"
+            val newAccess = "new-at-${UUID.randomUUID()}"
+            val newRefresh = "new-rt-${UUID.randomUUID()}"
+            val userService =
+                FakeUserService().apply {
+                    refreshTokenResult =
+                        AppResult.Success(AuthResponse(accessToken = newAccess, refreshToken = newRefresh))
+                }
+            application { installAuthRoutesTestApp(userService) }
+
+            val response =
+                client.post(AuthPaths.REFRESH) {
+                    header(HttpHeaders.Cookie, "__Host-refresh_token=$oldRefresh")
+                    header(HttpHeaders.Origin, "https://app.example.com")
+                }
+
+            assertEquals(HttpStatusCode.OK, response.status)
+            assertEquals(listOf(oldRefresh), userService.refreshTokenCalls)
+            val json = Json.parseToJsonElement(response.bodyAsText()).jsonObject
+            assertEquals(newAccess, json["accessToken"]?.jsonPrimitive?.content)
+            val refreshElement = json["refreshToken"]
+            assertTrue(refreshElement == null || refreshElement is JsonNull)
+
+            val setCookie = assertNotNull(response.headers[HttpHeaders.SetCookie])
+            assertHardenedRefreshCookie(setCookie, expectedValue = newRefresh)
+        }
+
+    @Test
+    fun `cookie refresh with cross-site Origin or Sec-Fetch-Site is rejected with 403 CSRF_REJECTED`() =
+        testApplication {
+            configureTestEnvironment(corsAllowedHosts = "app.example.com")
+            val userService = FakeUserService()
+            application { installAuthRoutesTestApp(userService) }
+            val cookieToken = "rt-${UUID.randomUUID()}"
+
+            val evilOriginResponse =
+                client.post(AuthPaths.REFRESH) {
+                    header(HttpHeaders.Cookie, "__Host-refresh_token=$cookieToken")
+                    header(HttpHeaders.Origin, "https://evil.example")
+                }
+            assertEquals(HttpStatusCode.Forbidden, evilOriginResponse.status)
+
+            val crossSiteFetchResponse =
+                client.post(AuthPaths.REFRESH) {
+                    header(HttpHeaders.Cookie, "__Host-refresh_token=$cookieToken")
+                    header("Sec-Fetch-Site", "cross-site")
+                }
+            assertEquals(HttpStatusCode.Forbidden, crossSiteFetchResponse.status)
+            assertEquals("CSRF_REJECTED", crossSiteFetchResponse.errorBody().code)
+
+            val sameSiteFetchResponse =
+                client.post(AuthPaths.REFRESH) {
+                    header(HttpHeaders.Cookie, "__Host-refresh_token=$cookieToken")
+                    header("Sec-Fetch-Site", "same-site")
+                }
+            assertEquals(HttpStatusCode.Forbidden, sameSiteFetchResponse.status)
+            assertEquals("CSRF_REJECTED", sameSiteFetchResponse.errorBody().code)
+            assertEquals(emptyList(), userService.refreshTokenCalls)
+        }
+
+    @Test
+    fun `route-level cookie refresh enforces exact scheme host port and accepts uppercase host`() =
+        testApplication {
+            configureTestEnvironment(corsAllowedHosts = "app.example.com")
+            val oldRefresh = "old-rt-${UUID.randomUUID()}"
+            val newAccess = "new-at-${UUID.randomUUID()}"
+            val newRefresh = "new-rt-${UUID.randomUUID()}"
+            val userService =
+                FakeUserService().apply {
+                    refreshTokenResult =
+                        AppResult.Success(AuthResponse(accessToken = newAccess, refreshToken = newRefresh))
+                }
+            application {
+                install(Authentication) {
+                    jwt("auth-jwt") {
+                        verifier((testTokenManager() as JwtTokenManager).accessTokenVerifier)
+                        validate { null }
+                    }
+                }
+                configureContentNegotiation()
+                configureRateLimit()
+                configureStatusPages()
+                routing {
+                    apiV1 {
+                        authRoutes(
+                            userService = userService,
+                            userSessionService = FakeUserSessionService(),
+                            idempotencyStore = FakeIdempotencyStore(),
+                            preparedAccountOperations = userService,
+                            allowedOriginHosts = setOf("app.example.com"),
+                        )
+                    }
+                }
+            }
+
+            val rejectedOrigins =
+                listOf(
+                    "https://evil.example",
+                    "null",
+                    "https://app.example.com:8443",
+                    "https://sub.app.example.com",
+                )
+            for (badOrigin in rejectedOrigins) {
+                val rejected =
+                    client.post(AuthPaths.REFRESH) {
+                        header(HttpHeaders.Cookie, "__Host-refresh_token=$oldRefresh")
+                        header(HttpHeaders.Origin, badOrigin)
+                    }
+                assertEquals(HttpStatusCode.Forbidden, rejected.status, "Expected 403 for Origin=$badOrigin")
+                assertEquals("CSRF_REJECTED", rejected.errorBody().code)
+            }
+            assertEquals(emptyList(), userService.refreshTokenCalls)
+
+            val uppercaseResponse =
+                client.post(AuthPaths.REFRESH) {
+                    header(HttpHeaders.Cookie, "__Host-refresh_token=$oldRefresh")
+                    header(HttpHeaders.Origin, "https://APP.EXAMPLE.COM")
+                }
+            assertEquals(HttpStatusCode.OK, uppercaseResponse.status)
+            assertEquals(listOf(oldRefresh), userService.refreshTokenCalls)
+            assertHardenedRefreshCookie(
+                assertNotNull(uppercaseResponse.headers[HttpHeaders.SetCookie]),
+                expectedValue = newRefresh,
+            )
+        }
+
+    @Test
+    fun `logout with cookie transport or __Host-refresh_token cookie clears the cookie`() =
+        testApplication {
+            configureTestEnvironment()
+            val userSessionService = FakeUserSessionService()
+            application { installAuthRoutesTestApp(userSessionService = userSessionService) }
+            val accessToken = testAccessTokenFor(userId = 7L, familyId = "fam-${UUID.randomUUID()}")
+
+            val headerLogout =
+                client.post(AuthPaths.LOGOUT) {
+                    bearerAuth(accessToken)
+                    header("X-Auth-Transport", "cookie")
+                }
+            assertEquals(HttpStatusCode.NoContent, headerLogout.status)
+            val clearedByHeader = assertNotNull(headerLogout.headers[HttpHeaders.SetCookie])
+            assertClearedRefreshCookie(clearedByHeader)
+
+            val cookieLogout =
+                client.post(AuthPaths.LOGOUT) {
+                    bearerAuth(accessToken)
+                    header(HttpHeaders.Cookie, "__Host-refresh_token=rt-${UUID.randomUUID()}")
+                }
+            assertEquals(HttpStatusCode.NoContent, cookieLogout.status)
+            val clearedByCookie = assertNotNull(cookieLogout.headers[HttpHeaders.SetCookie])
+            assertClearedRefreshCookie(clearedByCookie)
+        }
+
+    @Test
+    fun `cookie refresh without Origin or Sec-Fetch-Site fails closed with 403 CSRF_REJECTED`() =
+        testApplication {
+            configureTestEnvironment(corsAllowedHosts = "app.example.com")
+            val userService = FakeUserService()
+            application { installAuthRoutesTestApp(userService) }
+
+            val response =
+                client.post(AuthPaths.REFRESH) {
+                    header(HttpHeaders.Cookie, "__Host-refresh_token=rt-${UUID.randomUUID()}")
+                }
+
+            assertEquals(HttpStatusCode.Forbidden, response.status)
+            assertEquals("CSRF_REJECTED", response.errorBody().code)
+            assertEquals(emptyList(), userService.refreshTokenCalls)
+        }
+
+    @Test
+    fun `cookie refresh with Sec-Fetch-Site same-origin and no Origin succeeds and clears cookie on reuse error`() =
+        testApplication {
+            configureTestEnvironment(corsAllowedHosts = "app.example.com")
+            val oldRefresh = "old-rt-${UUID.randomUUID()}"
+            val newAccess = "new-at-${UUID.randomUUID()}"
+            val newRefresh = "new-rt-${UUID.randomUUID()}"
+            val userService =
+                FakeUserService().apply {
+                    refreshTokenResult =
+                        AppResult.Success(AuthResponse(accessToken = newAccess, refreshToken = newRefresh))
+                }
+            application { installAuthRoutesTestApp(userService) }
+
+            val okResponse =
+                client.post(AuthPaths.REFRESH) {
+                    header(HttpHeaders.Cookie, "__Host-refresh_token=$oldRefresh")
+                    header("Sec-Fetch-Site", "same-origin")
+                }
+            assertEquals(HttpStatusCode.OK, okResponse.status)
+            assertHardenedRefreshCookie(
+                assertNotNull(okResponse.headers[HttpHeaders.SetCookie]),
+                expectedValue = newRefresh,
+            )
+
+            userService.refreshTokenResult = AppResult.Error(RefreshError.TOKEN_REUSE_DETECTED)
+            val reuseResponse =
+                client.post(AuthPaths.REFRESH) {
+                    header(HttpHeaders.Cookie, "__Host-refresh_token=$oldRefresh")
+                    header("Sec-Fetch-Site", "same-origin")
+                }
+            assertEquals(HttpStatusCode.Unauthorized, reuseResponse.status)
+            assertEquals("TOKEN_REUSE_DETECTED", reuseResponse.errorBody().code)
+            assertClearedRefreshCookie(assertNotNull(reuseResponse.headers[HttpHeaders.SetCookie]))
+        }
+
+    @Test
+    fun `logout-all with __Host-refresh_token cookie clears the cookie`() =
+        testApplication {
+            configureTestEnvironment()
+            val userSessionService = FakeUserSessionService()
+            application { installAuthRoutesTestApp(userSessionService = userSessionService) }
+            val accessToken = testAccessTokenFor(userId = 9L, familyId = "fam-${UUID.randomUUID()}")
+
+            val response =
+                client.post(AuthPaths.LOGOUT_ALL) {
+                    bearerAuth(accessToken)
+                    header(HttpHeaders.Cookie, "__Host-refresh_token=rt-${UUID.randomUUID()}")
+                }
+
+            assertEquals(HttpStatusCode.NoContent, response.status)
+            assertClearedRefreshCookie(assertNotNull(response.headers[HttpHeaders.SetCookie]))
+        }
+
+    private fun runtimeLoginBody(): String =
+        JsonObject(
+            mapOf(
+                "email" to JsonPrimitive("web-${UUID.randomUUID()}@example.com"),
+                "password" to JsonPrimitive("${UUID.randomUUID()}-${UUID.randomUUID()}"),
+            ),
+        ).toString()
+
+    private fun assertHardenedRefreshCookie(
+        setCookie: String,
+        expectedValue: String,
+    ) {
+        val lowered = setCookie.lowercase()
+        assertTrue(setCookie.contains("__Host-refresh_token=$expectedValue"), "Unexpected Set-Cookie: $setCookie")
+        assertTrue("httponly" in lowered, "Missing HttpOnly in $setCookie")
+        assertTrue("samesite=strict" in lowered, "Missing SameSite=Strict in $setCookie")
+        assertTrue("path=/" in lowered, "Missing Path=/ in $setCookie")
+        assertTrue("secure" in lowered, "Missing Secure in $setCookie")
+        assertFalse("domain=" in lowered, "Unexpected Domain attribute on __Host- cookie in $setCookie")
+    }
+
+    private fun assertClearedRefreshCookie(setCookie: String) {
+        val lowered = setCookie.lowercase()
+        assertTrue(setCookie.contains("__Host-refresh_token="), "Missing __Host-refresh_token in $setCookie")
+        assertTrue("max-age=0" in lowered, "Missing Max-Age=0 in $setCookie")
+        assertTrue("path=/" in lowered, "Missing Path=/ in $setCookie")
+        assertTrue("httponly" in lowered, "Missing HttpOnly in $setCookie")
+        assertTrue("samesite=strict" in lowered, "Missing SameSite=Strict in $setCookie")
+        assertTrue("secure" in lowered, "Missing Secure in $setCookie")
+        assertFalse("domain=" in lowered, "Unexpected Domain attribute on __Host- cookie in $setCookie")
+    }
+}

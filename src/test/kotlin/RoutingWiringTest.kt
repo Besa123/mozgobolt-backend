@@ -16,6 +16,7 @@ import com.mozgobolt.core.domain.pagination.PageResult
 import com.mozgobolt.core.domain.pagination.PaginationCursorCodec
 import com.mozgobolt.core.installTestModules
 import com.mozgobolt.core.modules.AppConfig
+import com.mozgobolt.core.modules.RuntimeExecutionDispatchers
 import com.mozgobolt.core.routing.dto.response.ProblemDetails
 import com.mozgobolt.core.testAccessTokenFor
 import com.mozgobolt.core.testPaginationCursorCodec
@@ -88,13 +89,17 @@ import io.ktor.http.contentType
 import io.ktor.server.plugins.di.dependencies
 import io.ktor.server.testing.ApplicationTestBuilder
 import io.ktor.server.testing.testApplication
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.emptyFlow
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.jsonObject
+import java.lang.reflect.Proxy
 import java.nio.file.Path
+import java.sql.Connection
 import java.time.Instant
 import java.util.UUID
+import javax.sql.DataSource
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertNotEquals
@@ -313,9 +318,40 @@ internal fun ApplicationTestBuilder.configureWiredTestApplication(
             provide<IdempotencyStore> { FakeIdempotencyStore() }
             provide<PaginationCursorCodec> { testPaginationCursorCodec() }
             provide<TransactionalRunner> { FakeTransactionalRunner() }
+            provide<DataSource> { stubReadyDataSource() }
+            provide<RuntimeExecutionDispatchers> {
+                RuntimeExecutionDispatchers(
+                    database = Dispatchers.IO,
+                    passwordHashing = Dispatchers.Default,
+                    imageProcessing = Dispatchers.Default,
+                )
+            }
         }
         configureRouting()
     }
+}
+
+private fun stubReadyDataSource(): DataSource {
+    val connection =
+        Proxy.newProxyInstance(
+            Connection::class.java.classLoader,
+            arrayOf(Connection::class.java),
+        ) { _, method, _ ->
+            when (method.name) {
+                "isValid" -> true
+                "close" -> Unit
+                else -> null
+            }
+        } as Connection
+    return Proxy.newProxyInstance(
+        DataSource::class.java.classLoader,
+        arrayOf(DataSource::class.java),
+    ) { _, method, _ ->
+        when (method.name) {
+            "getConnection" -> connection
+            else -> null
+        }
+    } as DataSource
 }
 
 private val OPENAPI_HTTP_METHODS =

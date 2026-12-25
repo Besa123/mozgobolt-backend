@@ -43,6 +43,7 @@ import java.time.Instant
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
+import javax.sql.DataSource
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
@@ -147,7 +148,7 @@ class DatabaseFactoryRealDatabaseTest {
         val tx = ExposedTransactionalRunner(database, sessionTimeouts = dbConfig.toSessionTimeouts())
         try {
             runBlocking { verifyTransactionSettingsAndRetries(database, tx) }
-            assertReadyEndpoint(tx)
+            assertReadyEndpoint(dataSource)
         } finally {
             TransactionManager.closeAndUnregister(database)
         }
@@ -216,18 +217,18 @@ class DatabaseFactoryRealDatabaseTest {
         verifyNestedTransactionSharing(database, tx)
     }
 
-    private fun assertReadyEndpoint(tx: ExposedTransactionalRunner) {
+    private fun assertReadyEndpoint(dataSource: DataSource) {
         testApplication {
-            application { registerReadyRoutes(tx) }
+            application { registerReadyRoutes(dataSource) }
             val response = client.get("/ready")
             assertEquals(HttpStatusCode.OK, response.status)
             assertTrue(response.bodyAsText().contains("ready"))
         }
     }
 
-    private fun Application.registerReadyRoutes(tx: ExposedTransactionalRunner) {
+    private fun Application.registerReadyRoutes(dataSource: DataSource) {
         install(ContentNegotiation) { json() }
-        routing { infrastructureRoutes(tx) }
+        routing { infrastructureRoutes(dataSource = dataSource, ioDispatcher = Dispatchers.IO) }
     }
 
     @Test

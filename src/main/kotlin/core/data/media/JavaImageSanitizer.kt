@@ -198,19 +198,27 @@ class JavaImageSanitizer(
         val targetWidth = (decoded.width * scale).roundToInt().coerceAtLeast(1)
         val targetHeight = (decoded.height * scale).roundToInt().coerceAtLeast(1)
 
-        val resized =
-            Thumbnails
-                .of(flattenToOpaqueRgb(decoded))
-                .size(targetWidth, targetHeight)
-                .asBufferedImage()
-
-        val normalized = flattenToOpaqueRgb(resized)
-        return SanitizedImage(
-            bytes = encodeAsJpeg(normalized, config.jpegQuality),
-            width = normalized.width,
-            height = normalized.height,
-            contentType = "image/jpeg",
-        )
+        var resized: BufferedImage? = null
+        var normalized: BufferedImage? = null
+        return try {
+            resized =
+                Thumbnails
+                    .of(decoded)
+                    .size(targetWidth, targetHeight)
+                    .asBufferedImage()
+            if (resized !== decoded) decoded.flush()
+            normalized = flattenToOpaqueRgb(resized)
+            SanitizedImage(
+                bytes = encodeAsJpeg(normalized, config.jpegQuality),
+                width = normalized.width,
+                height = normalized.height,
+                contentType = "image/jpeg",
+            )
+        } finally {
+            if (normalized != null && normalized !== resized) normalized.flush()
+            if (resized != null && resized !== decoded) resized.flush()
+            decoded.flush()
+        }
     }
 
     private fun encodeAsJpeg(

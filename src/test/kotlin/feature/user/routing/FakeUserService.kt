@@ -75,6 +75,8 @@ class FakeUserService :
     var signInCallCount: Int = 0
         private set
 
+    val refreshTokenCalls = mutableListOf<String>()
+
     var signInResult: AppResult<AuthResponse, LoginError> =
         AppResult.Success(AuthResponse(accessToken = "fake-access", refreshToken = "fake-refresh"))
 
@@ -190,8 +192,10 @@ class FakeUserService :
         return signInResult
     }
 
-    override suspend fun refreshToken(oldRefreshToken: String): AppResult<AuthResponse, RefreshError> =
-        refreshTokenResult
+    override suspend fun refreshToken(oldRefreshToken: String): AppResult<AuthResponse, RefreshError> {
+        refreshTokenCalls += oldRefreshToken
+        return refreshTokenResult
+    }
 
     override suspend fun verifyEmail(token: String): AppResult<Unit, VerifyEmailError> {
         lastVerifyEmailToken = token

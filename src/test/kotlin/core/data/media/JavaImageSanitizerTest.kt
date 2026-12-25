@@ -359,6 +359,30 @@ class JavaImageSanitizerTest {
     }
 
     @Test
+    fun `an indexed-color and 16-bit grayscale PNG normalize cleanly to sRGB JPEG`() {
+        runBlocking {
+            val sanitizer = JavaImageSanitizer(config())
+            val indexedBytes = encodedImage("png", 36, 24, type = BufferedImage.TYPE_BYTE_INDEXED)
+            val ushortGrayBytes = encodedImage("png", 36, 24, type = BufferedImage.TYPE_USHORT_GRAY)
+
+            val indexedResult = withTempFile(indexedBytes) { file -> sanitizer.sanitize(file) }
+            val ushortGrayResult = withTempFile(ushortGrayBytes) { file -> sanitizer.sanitize(file) }
+
+            val indexedSanitized =
+                (indexedResult as? AppResult.Success)?.data ?: fail("expected indexed success, got $indexedResult")
+            val ushortGraySanitized =
+                (ushortGrayResult as? AppResult.Success)?.data
+                    ?: fail("expected ushort-gray success, got $ushortGrayResult")
+            assertEquals("image/jpeg", indexedSanitized.contentType)
+            assertEquals(36, indexedSanitized.width)
+            assertEquals(24, indexedSanitized.height)
+            assertEquals("image/jpeg", ushortGraySanitized.contentType)
+            assertEquals(36, ushortGraySanitized.width)
+            assertEquals(24, ushortGraySanitized.height)
+        }
+    }
+
+    @Test
     fun `corrupt PNG with valid IHDR dimensions returns CORRUPT without throwing`() {
         runBlocking {
             val sanitizer = JavaImageSanitizer(config())

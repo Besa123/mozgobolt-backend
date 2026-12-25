@@ -9,6 +9,8 @@ import io.ktor.client.engine.cio.CIO
 import io.ktor.client.plugins.HttpTimeout
 import io.ktor.client.plugins.sse.SSE
 import io.ktor.client.request.bearerAuth
+import io.ktor.client.request.forms.formData
+import io.ktor.client.request.forms.submitFormWithBinaryData
 import io.ktor.client.request.header
 import io.ktor.client.request.request
 import io.ktor.client.request.setBody
@@ -16,6 +18,8 @@ import io.ktor.client.request.url
 import io.ktor.client.statement.HttpResponse
 import io.ktor.client.statement.bodyAsText
 import io.ktor.http.ContentType
+import io.ktor.http.Headers
+import io.ktor.http.HttpHeaders
 import io.ktor.http.HttpMethod
 import io.ktor.http.contentType
 import kotlinx.serialization.json.Json
@@ -46,6 +50,9 @@ internal data class ProbeResponse(
     fun field(name: String): JsonElement? = runCatching { Json.parseToJsonElement(body).jsonObject[name] }.getOrNull()
 
     fun stringField(name: String): String? = field(name)?.jsonPrimitive?.content
+
+    fun headerIgnoreCase(name: String): String? =
+        headers.entries.firstOrNull { (key, _) -> key.equals(name, ignoreCase = true) }?.value
 }
 
 /**
@@ -82,12 +89,45 @@ internal class ProbeApi(
                     }
                 }
             }
-        return ProbeResponse(
-            status = response.status.value,
-            headers = response.headers.entries().associate { (key, values) -> key to values.joinToString(", ") },
-            body = response.bodyAsText(),
-        )
+        return response.toProbeResponse()
     }
+
+    suspend fun postMultipartFile(
+        path: String,
+        fieldName: String,
+        filename: String,
+        contentType: ContentType,
+        bytes: ByteArray,
+        accessToken: String? = null,
+        headers: Map<String, String> = emptyMap(),
+    ): ProbeResponse {
+        val response: HttpResponse =
+            http.submitFormWithBinaryData(
+                url = "$baseUrl$path",
+                formData =
+                    formData {
+                        append(
+                            fieldName,
+                            bytes,
+                            Headers.build {
+                                append(HttpHeaders.ContentType, contentType.toString())
+                                append(HttpHeaders.ContentDisposition, "filename=\"$filename\"")
+                            },
+                        )
+                    },
+            ) {
+                accessToken?.let { bearerAuth(it) }
+                headers.forEach { (key, value) -> header(key, value) }
+            }
+        return response.toProbeResponse()
+    }
+
+    private suspend fun HttpResponse.toProbeResponse(): ProbeResponse =
+        ProbeResponse(
+            status = status.value,
+            headers = headers.entries().associate { (key, values) -> key to values.joinToString(", ") },
+            body = bodyAsText(),
+        )
 
     suspend fun get(
         path: String,

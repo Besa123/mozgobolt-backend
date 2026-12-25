@@ -8,6 +8,7 @@ import com.mozgobolt.core.configureTestEnvironment
 import com.mozgobolt.core.data.idempotency.IDEMPOTENCY_KEY_HEADER
 import com.mozgobolt.core.installTestModules
 import com.mozgobolt.core.utility.functions.DEVICE_ID_HEADER
+import com.mozgobolt.feature.user.routing.SESSION_TRANSPORT_HEADER
 import io.ktor.client.request.get
 import io.ktor.client.request.header
 import io.ktor.client.request.options
@@ -44,7 +45,7 @@ class CorsConfigTest {
             val response = client.get("/cors-test") { header(HttpHeaders.Origin, "https://allowed.example.com") }
 
             assertEquals("https://allowed.example.com", response.headers[HttpHeaders.AccessControlAllowOrigin])
-            assertNull(response.headers[HttpHeaders.AccessControlAllowCredentials])
+            assertEquals("true", response.headers[HttpHeaders.AccessControlAllowCredentials])
         }
 
     @Test
@@ -139,6 +140,7 @@ class CorsConfigTest {
                     HttpHeaders.ContentType,
                     IDEMPOTENCY_KEY_HEADER,
                     DEVICE_ID_HEADER,
+                    SESSION_TRANSPORT_HEADER,
                     HttpHeaders.XRequestId,
                 ).joinToString(", ")
             val response =
@@ -155,6 +157,12 @@ class CorsConfigTest {
                     .orEmpty()
                     .split(",")
                     .any { it.trim().equals(IDEMPOTENCY_KEY_HEADER, ignoreCase = true) },
+            )
+            assertTrue(
+                response.headers[HttpHeaders.AccessControlAllowHeaders]
+                    .orEmpty()
+                    .split(",")
+                    .any { it.trim().equals(SESSION_TRANSPORT_HEADER, ignoreCase = true) },
             )
         }
 

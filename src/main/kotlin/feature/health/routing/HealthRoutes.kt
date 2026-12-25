@@ -4,7 +4,6 @@
 
 package com.mozgobolt.feature.health.routing
 
-import com.mozgobolt.core.database.TransactionalRunner
 import com.mozgobolt.core.di.APP_LIFECYCLE_ATTRIBUTE
 import com.mozgobolt.core.di.MESSAGE_RELAY_ATTRIBUTE
 import com.mozgobolt.core.modules.plugin.RATE_LIMIT_STORE_ATTRIBUTE
@@ -20,14 +19,13 @@ import io.ktor.server.response.respond
 import io.ktor.server.response.respondText
 import io.ktor.server.routing.Route
 import io.ktor.server.routing.get
-import kotlinx.coroutines.withTimeoutOrNull
-import org.jetbrains.exposed.v1.core.intLiteral
-import org.jetbrains.exposed.v1.jdbc.selectValue
-import kotlin.time.Duration.Companion.seconds
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.runInterruptible
+import javax.sql.DataSource
 
 private val logger = KotlinLogging.logger {}
 private const val STATUS_KEY = "status"
-private val DB_READINESS_TIMEOUT = 3.seconds
+private const val DB_READINESS_TIMEOUT_SECONDS = 3
 private val securityTxtContent: String = loadSecurityTxt()
 
 private fun loadSecurityTxt(): String {
@@ -38,11 +36,16 @@ private fun loadSecurityTxt(): String {
     return stream.bufferedReader(Charsets.UTF_8).use { it.readText() }
 }
 
-fun Route.infrastructureRoutes(tx: TransactionalRunner) {
+fun Route.infrastructureRoutes(
+    dataSource: DataSource,
+    ioDispatcher: CoroutineDispatcher,
+) {
     infrastructureRoutes(
         checkDatabaseReady = {
-            tx.transactional {
-                selectValue(intLiteral(1)) == 1
+            runInterruptible(ioDispatcher) {
+                dataSource.connection.use { connection ->
+                    connection.isValid(DB_READINESS_TIMEOUT_SECONDS)
+                }
             }
         },
     )
@@ -109,17 +112,10 @@ private suspend fun probeDependencyUnavailableCode(
     }
 }
 
-private suspend fun probeDatabaseReadiness(checkDatabaseReady: suspend () -> Boolean): Boolean {
-    val databaseProbe =
-        withTimeoutOrNull(DB_READINESS_TIMEOUT) {
-            runSuspendCatching { checkDatabaseReady() }
-        }
-    if (databaseProbe == null) logger.warn { "Readiness check database probe timed out" }
-    return databaseProbe?.run {
-        onError { logger.warn(it) { "Readiness check database probe failed" } }
-            .getOrElse { false }
-    } ?: false
-}
+private suspend fun probeDatabaseReadiness(checkDatabaseReady: suspend () -> Boolean): Boolean =
+    runSuspendCatching { checkDatabaseReady() }
+        .onError { logger.warn(it) { "Readiness check database probe failed" } }
+        .getOrElse { false }
 
 private suspend fun probeSharedRateLimitStore(call: ApplicationCall): Boolean {
     val rateLimitStore = call.application.attributes.getOrNull(RATE_LIMIT_STORE_ATTRIBUTE) ?: return true

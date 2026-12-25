@@ -7,11 +7,12 @@
 package com.mozgobolt
 
 import com.mozgobolt.core.data.idempotency.IdempotencyStore
-import com.mozgobolt.core.database.TransactionalRunner
 import com.mozgobolt.core.domain.pagination.PaginationCursorCodec
 import com.mozgobolt.core.domain.security.AccessTokenSessionValidator
 import com.mozgobolt.core.modules.AppConfig
+import com.mozgobolt.core.modules.RuntimeExecutionDispatchers
 import com.mozgobolt.core.modules.allowedPictureHosts
+import com.mozgobolt.core.modules.hosts
 import com.mozgobolt.core.modules.plugin.SSE_CONNECTION_LEASE_STORE_ATTRIBUTE
 import com.mozgobolt.core.modules.plugin.SseConnectionLimiter
 import com.mozgobolt.core.modules.plugin.installGlobalRequestBodyLimit
@@ -50,6 +51,9 @@ import io.ktor.server.application.Application
 import io.ktor.server.plugins.di.dependencies
 import io.ktor.server.routing.Route
 import io.ktor.server.routing.routing
+import java.util.Locale
+import javax.sql.DataSource
+import kotlin.time.Duration.Companion.minutes
 
 /** Resolves feature services and registers the application's HTTP routes. */
 fun Application.configureRouting() {
@@ -64,7 +68,10 @@ fun Application.configureRouting() {
 
     routing {
         installGlobalRequestBodyLimit()
-        infrastructureRoutes(wiring.tx)
+        infrastructureRoutes(
+            dataSource = wiring.dataSource,
+            ioDispatcher = wiring.runtimeDispatchers.database,
+        )
 
         apiV1 {
             configureFeatureRoutes(
@@ -95,6 +102,15 @@ private fun Route.configureAccountAndCatalogRoutes(
         idempotencyStore = wiring.idempotencyStore,
         preparedAccountOperations = wiring.preparedAccountOperations,
         isUserEmailVerified = isUserEmailVerified,
+        allowedOriginHosts =
+            wiring.appConfig.cors
+                .hosts()
+                .map { it.lowercase(Locale.ROOT) }
+                .toSet(),
+        refreshTokenMaxAgeSeconds =
+            wiring.appConfig.jwt.refreshTokenExpiration
+                .minutes
+                .inWholeSeconds,
     )
     companyRoutes(
         companyService = wiring.companyService,
@@ -188,7 +204,8 @@ private data class RouteWiring(
     val idempotencyStore: IdempotencyStore,
     val accessTokenSessionValidator: AccessTokenSessionValidator,
     val paginationCursorCodec: PaginationCursorCodec,
-    val tx: TransactionalRunner,
+    val dataSource: DataSource,
+    val runtimeDispatchers: RuntimeExecutionDispatchers,
 )
 
 private fun Application.resolveRouteWiring(): RouteWiring {
@@ -213,7 +230,8 @@ private fun Application.resolveRouteWiring(): RouteWiring {
     val idempotencyStore: IdempotencyStore by dependencies
     val accessTokenSessionValidator: AccessTokenSessionValidator by dependencies
     val paginationCursorCodec: PaginationCursorCodec by dependencies
-    val tx: TransactionalRunner by dependencies
+    val dataSource: DataSource by dependencies
+    val runtimeDispatchers: RuntimeExecutionDispatchers by dependencies
     return RouteWiring(
         appConfig = appConfig,
         userService = userService,
@@ -236,6 +254,7 @@ private fun Application.resolveRouteWiring(): RouteWiring {
         idempotencyStore = idempotencyStore,
         accessTokenSessionValidator = accessTokenSessionValidator,
         paginationCursorCodec = paginationCursorCodec,
-        tx = tx,
+        dataSource = dataSource,
+        runtimeDispatchers = runtimeDispatchers,
     )
 }

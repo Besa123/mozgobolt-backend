@@ -832,6 +832,18 @@
         "schema": {
           "type": "string"
         }
+      },
+      "XAuthTransport": {
+        "name": "X-Auth-Transport",
+        "in": "header",
+        "required": false,
+        "description": "Optional session transport selector for browser/Wasm-JS clients. Set to \"cookie\" to receive/rotate the refresh token in a hardened __Host-refresh_token HttpOnly cookie (omitting refreshToken from JSON) and clear it on logout.",
+        "schema": {
+          "type": "string",
+          "enum": [
+            "cookie"
+          ]
+        }
       }
     },
     "responses": {
@@ -1391,6 +1403,11 @@
           "Auth"
         ],
         "operationId": "loginUser",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/XAuthTransport"
+          }
+        ],
         "requestBody": {
           "required": true,
           "content": {
@@ -1427,7 +1444,11 @@
                       "type": "string"
                     },
                     "refreshToken": {
-                      "type": "string"
+                      "type": [
+                        "string",
+                        "null"
+                      ],
+                      "description": "Refresh token for native clients; omitted or null when X-Auth-Transport: cookie is active."
                     }
                   }
                 }
@@ -1639,8 +1660,14 @@
           "Auth"
         ],
         "operationId": "refreshToken",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/XAuthTransport"
+          }
+        ],
         "requestBody": {
-          "required": true,
+          "required": false,
+          "description": "Required JSON body for native refresh; omitted when authenticating via the __Host-refresh_token cookie.",
           "content": {
             "application/json": {
               "schema": {
@@ -1671,9 +1698,29 @@
                       "type": "string"
                     },
                     "refreshToken": {
-                      "type": "string"
+                      "type": [
+                        "string",
+                        "null"
+                      ],
+                      "description": "Refresh token for native clients; omitted or null when rotating via __Host-refresh_token cookie."
                     }
                   }
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Cross-site or missing-origin cookie refresh rejected",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                },
+                "example": {
+                  "type": "urn:mozgobolt:problem:csrf-rejected",
+                  "title": "Forbidden",
+                  "status": 403,
+                  "code": "CSRF_REJECTED"
                 }
               }
             }
@@ -2195,11 +2242,16 @@
     "/api/v1/auth/logout": {
       "post": {
         "summary": "Log out",
-        "description": "Revokes the given refresh token.",
+        "description": "Revokes the current session family and clears the __Host-refresh_token cookie when cookie transport is active.",
         "tags": [
           "Auth"
         ],
         "operationId": "logoutUser",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/XAuthTransport"
+          }
+        ],
         "responses": {
           "204": {
             "description": "Current session (token family) logged out (empty body). No request body is read."
@@ -2240,11 +2292,16 @@
     "/api/v1/auth/logout-all": {
       "post": {
         "summary": "Log out everywhere",
-        "description": "Revokes every refresh token for the caller — all devices.",
+        "description": "Revokes every refresh token for the caller — all devices — and clears the __Host-refresh_token cookie when cookie transport is active.",
         "tags": [
           "Auth"
         ],
         "operationId": "logoutAllSessions",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/XAuthTransport"
+          }
+        ],
         "responses": {
           "204": {
             "description": "All sessions revoked (empty body)."

@@ -47,7 +47,7 @@ internal data class VehicleMediaPorts(
     val mediaDeletionOutboxRepository: MediaDeletionOutboxRepository,
 )
 
-internal class VehiclePictureService(
+internal class VehiclePictureHandler(
     private val vehicleRepository: VehicleRepository,
     private val membershipRepository: CompanyMembershipRepository,
     private val syncService: SyncService,

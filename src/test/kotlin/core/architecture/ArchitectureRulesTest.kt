@@ -199,6 +199,27 @@ class ArchitectureRulesTest {
         }
     }
 
+    @Test
+    fun `production code does not wrap DataSource getConnection or JDBC calls in coroutine withTimeout`() {
+        val violations =
+            Konsist
+                .scopeFromProduction()
+                .files
+                .mapNotNull { file ->
+                    val stripped = stripCommentsAndLiterals(file.text)
+                    val timeoutBodies = findCallBodies(stripped, WITH_TIMEOUT_CALL_REGEX)
+                    val hasJdbcTimeout =
+                        timeoutBodies.any { body -> JDBC_OR_DB_CALL_REGEX.containsMatchIn(body) }
+                    if (hasJdbcTimeout) file.nameWithExtension else null
+                }
+
+        assertBooleanTrue(
+            violations.isEmpty(),
+            "Do not wrap blocking DataSource/getConnection/JDBC calls in withTimeout/withTimeoutOrNull " +
+                "(use Hikari/statement timeouts instead): $violations",
+        )
+    }
+
     private fun stripCommentsAndLiterals(source: String): String {
         val result = StringBuilder(source.length)
         var index = 0
@@ -291,16 +312,30 @@ class ArchitectureRulesTest {
         return text.length
     }
 
-    private fun findProtectedApiBodies(strippedSource: String): List<String>? {
-        val bodies = mutableListOf<String>()
-        for (match in PROTECTED_API_CALL_REGEX.findAll(strippedSource)) {
-            val afterCall = skipOptionalParentheses(strippedSource, match.range.last + 1)
-            if (afterCall == -1 || strippedSource.getOrNull(afterCall) != '{') return null
-            val closeBrace = findMatchingDelimiter(strippedSource, afterCall, '{', '}')
-            if (closeBrace == -1) return null
-            bodies += strippedSource.substring(afterCall + 1, closeBrace)
-        }
-        return bodies
+    private fun findProtectedApiBodies(strippedSource: String): List<String>? =
+        findCallBodies(strippedSource, PROTECTED_API_CALL_REGEX, strict = true)
+
+    private fun findCallBodies(
+        strippedSource: String,
+        callRegex: Regex,
+        strict: Boolean = false,
+    ): List<String> {
+        val extracted =
+            callRegex
+                .findAll(strippedSource)
+                .map { match -> extractBraceBodyOrNull(strippedSource, match.range.last + 1) }
+                .toList()
+        return if (strict && extracted.any { it == null }) emptyList() else extracted.filterNotNull()
+    }
+
+    private fun extractBraceBodyOrNull(
+        strippedSource: String,
+        afterCallName: Int,
+    ): String? {
+        val afterCall = skipOptionalParentheses(strippedSource, afterCallName)
+        if (afterCall == -1 || strippedSource.getOrNull(afterCall) != '{') return null
+        val closeBrace = findMatchingDelimiter(strippedSource, afterCall, '{', '}')
+        return if (closeBrace == -1) null else strippedSource.substring(afterCall + 1, closeBrace)
     }
 
     private fun hasOnlyRoleWrappersAtTopLevel(body: String): Boolean {
@@ -437,6 +472,16 @@ class ArchitectureRulesTest {
 
         val PROTECTED_API_CALL_REGEX =
             Regex("""(?<![.\w])protectedApi(?=[\s({])""")
+
+        val WITH_TIMEOUT_CALL_REGEX =
+            Regex("""(?<![.\w])(withTimeout|withTimeoutOrNull)(?=[\s(<{])""")
+
+        val JDBC_OR_DB_CALL_REGEX =
+            Regex(
+                """\b(DataSource|getConnection|DriverManager|PreparedStatement|CallableStatement|""" +
+                    """Statement|Connection|selectValue|checkDatabaseReady|transactional|""" +
+                    """suspendTransaction|transaction)\b""",
+            )
 
         val LEGACY_REQUIRE_ROLE_CALL_REGEX =
             Regex("""(?<![.\w])requireRole\s*\(""")
