@@ -13,6 +13,7 @@ import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
+import java.sql.DriverManager
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.random.Random
@@ -77,15 +78,31 @@ internal class ProbeAccountFactory(
                 "HTTP ${loginResponse.status} ${loginResponse.body}"
         }
         val tokens = Json.parseToJsonElement(loginResponse.body).jsonObject
+        val userId = userIdFromAccessToken(tokens.getValue("accessToken").jsonPrimitive.content)
+        markEmailVerifiedIfDatabaseConfigured(userId)
 
         return ProbeAccount(
-            userId = userIdFromAccessToken(tokens.getValue("accessToken").jsonPrimitive.content),
+            userId = userId,
             email = email,
             password = password,
             accessToken = tokens.getValue("accessToken").jsonPrimitive.content,
             refreshToken = tokens.getValue("refreshToken").jsonPrimitive.content,
             clientAddress = clientAddress,
         )
+    }
+
+    private fun markEmailVerifiedIfDatabaseConfigured(userId: Long) {
+        val dbUrl = System.getenv("DB_URL")?.takeIf(String::isNotBlank) ?: return
+        val dbUser = System.getenv("DB_USER")?.takeIf(String::isNotBlank) ?: return
+        val dbPassword = System.getenv("DB_PASSWORD").orEmpty()
+        DriverManager.getConnection(dbUrl, dbUser, dbPassword).use { connection ->
+            connection
+                .prepareStatement("UPDATE users SET is_email_verified = true WHERE id = ?")
+                .use { statement ->
+                    statement.setLong(1, userId)
+                    statement.executeUpdate()
+                }
+        }
     }
 
     private fun registrationBody(
