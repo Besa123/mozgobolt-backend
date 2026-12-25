@@ -63,19 +63,19 @@ jobs:
         run: ./gradlew ktlintCheck --no-configuration-cache --console=plain
 
       - name: Static analysis (detekt)
-        run: ./gradlew detekt detektMain detektTest --console=plain
+        run: ./gradlew detekt detektMain detektTest --no-configuration-cache --console=plain
 
       - name: Validate production AppConfig rules (P0-10)
-        run: ./gradlew test --tests "com.mozgobolt.core.modules.AppConfigValidationTest" --console=plain
+        run: ./gradlew test --tests "com.mozgobolt.core.modules.AppConfigValidationTest" --no-configuration-cache --console=plain
 
       - name: Test and generate coverage reports
-        run: ./gradlew test koverXmlReport koverHtmlReport --console=plain
+        run: ./gradlew test koverXmlReport koverHtmlReport --no-configuration-cache --console=plain
 
       - name: Enforce Kover thresholds
-        run: ./gradlew koverVerify --console=plain
+        run: ./gradlew koverVerify --no-configuration-cache --console=plain
 
       - name: Assemble
-        run: ./gradlew assemble --console=plain
+        run: ./gradlew assemble --no-configuration-cache --console=plain
 
       - name: Upload test report
         if: failure()
