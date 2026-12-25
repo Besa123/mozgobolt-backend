@@ -11,6 +11,7 @@ RUN groupadd --system --gid 10001 mozgobolt \
     && useradd --system --uid 10001 --gid mozgobolt --home-dir /app --no-create-home \
         --shell /usr/sbin/nologin mozgobolt \
     && apt-get update \
+    && DEBIAN_FRONTEND=noninteractive apt-get upgrade -y --no-install-recommends \
     && apt-get install -y --no-install-recommends tini \
     && rm -rf /var/lib/apt/lists/*
 
