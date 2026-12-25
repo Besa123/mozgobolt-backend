@@ -234,10 +234,10 @@ dependencies {
     implementation(libs.swagger.ui.dist)
 
     constraints {
-        // Patch transitive Jackson 3.0.1 CVEs (CVE-2026-91776, CVE-2026-54513, CVE-2026-68494, CVE-2026-68497).
-        implementation("tools.jackson:jackson-bom:3.3.1")
-        implementation("tools.jackson.core:jackson-core:3.3.1")
-        implementation("tools.jackson.core:jackson-databind:3.3.1")
+        // Patch transitive Jackson 3.0.1 CVEs from logstash-logback-encoder 9.0.
+        implementation(libs.jackson3.bom)
+        implementation(libs.jackson3.core)
+        implementation(libs.jackson3.databind)
     }
 
     detektPlugins(libs.kotlin.security.scanner.core)
