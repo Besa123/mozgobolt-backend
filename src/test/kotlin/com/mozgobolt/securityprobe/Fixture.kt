@@ -53,7 +53,7 @@ internal class ProbeAccountFactory(
         val index = nextIndex++
         val clientAddress = syntheticClientAddress(AddressBlock.LOGIN_BURST, index)
         val email = "security-probe-$index-${Random.nextInt(Int.MAX_VALUE)}@loadtest.invalid"
-        val password = "Security-Probe-Only-${Random.nextLong().toString(RADIX_36)}-Passphrase"
+        val password = "Amber-Cedar-Quartz-${Random.nextLong().toString(RADIX_36)}-Lantern"
         val headers = mapOf("X-Forwarded-For" to forwardedFor(clientAddress))
 
         val registerResponse =

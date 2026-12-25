@@ -33,6 +33,7 @@ lettuce = "7.9.0.RELEASE"
 kotlinx-coroutines-reactive = "1.11.0"
 swagger-ui-dist = "5.36.0"
 jackson3 = "3.3.1"
+org-json = "20261213"
 
 [libraries]
 logback-classic = { module = "ch.qos.logback:logback-classic", version.ref = "logback" }
@@ -75,6 +76,7 @@ swagger-ui-dist = { module = "org.webjars.npm:swagger-ui-dist", version.ref = "s
 jackson3-bom = { module = "tools.jackson:jackson-bom", version.ref = "jackson3" }
 jackson3-core = { module = "tools.jackson.core:jackson-core", version.ref = "jackson3" }
 jackson3-databind = { module = "tools.jackson.core:jackson-databind", version.ref = "jackson3" }
+org-json = { module = "org.json:json", version.ref = "org-json" }
 
 [plugins]
 exposed = { id = "org.jetbrains.exposed.plugin", version.ref = "exposed" }

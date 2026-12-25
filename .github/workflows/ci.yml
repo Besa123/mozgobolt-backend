@@ -249,9 +249,6 @@ jobs:
   codeql:
     name: Analyze Kotlin with CodeQL
     if: github.event_name != 'schedule' || github.event.schedule == '23 3 * * 1'
-    # CodeQL bundle v2.27.7 only supports Kotlin < 2.4.30; remove continue-on-error once CodeQL
-    # ships Kotlin 2.5.0 extractor support (detekt + kotlin-security-scanner still block in `build`).
-    continue-on-error: true
     runs-on: ubuntu-latest
     permissions:
       actions: read
@@ -279,6 +276,10 @@ jobs:
           config-file: ./.github/codeql/codeql-config.yml
 
       - name: Build production Kotlin sources
+        id: codeql_build
+        # CodeQL bundle v2.27.7 only supports Kotlin < 2.4.30; remove continue-on-error once CodeQL
+        # ships Kotlin 2.5.0 extractor support (detekt + kotlin-security-scanner still block in `build`).
+        continue-on-error: true
         run: >-
           ./gradlew clean classes
           -PmigrationPreviewScriptName=codeql-analysis
@@ -288,6 +289,7 @@ jobs:
           --console=plain
 
       - name: Analyze
+        if: steps.codeql_build.outcome == 'success'
         uses: github/codeql-action/analyze@v4
         with:
           category: "/language:java-kotlin"
