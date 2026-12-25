@@ -110,7 +110,7 @@ jobs:
           fi
 
       - name: Scan release image with Trivy (fail-closed before push)
-        uses: aquasecurity/trivy-action@0.28.0
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
         with:
           image-ref: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:${{ github.sha }}
           format: sarif
@@ -146,13 +146,14 @@ jobs:
           push-to-registry: true
 
       - name: Record release digest
-        run: echo "Release digest: $RELEASE_DIGEST"
+        run: |
+          echo "Release digest: $RELEASE_DIGEST"
 
   deploy:
     needs: build-and-preflight
     if: github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
-    environment: ${{ inputs.environment }}
+    environment: ${{ inputs.environment || 'staging' }}
     steps:
       - name: Deploy by digest
         # The rollout command is deployment-target-specific (K8s/GitOps, ECS, VM). Wire the
@@ -178,7 +179,7 @@ jobs:
     needs: deploy
     if: failure()
     runs-on: ubuntu-latest
-    environment: ${{ inputs.environment }}
+    environment: ${{ inputs.environment || 'staging' }}
     steps:
       # Rollback = redeploy the previous known-good digest (the deployed-digest artifact from the
       # prior successful deploy), never an incremental patch.

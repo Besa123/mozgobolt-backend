@@ -2,7 +2,7 @@ FROM eclipse-temurin:21-jdk-noble AS build
 
 WORKDIR /workspace
 COPY . .
-RUN ./gradlew --no-daemon installDist --console=plain
+RUN ./gradlew --no-daemon --no-configuration-cache installDist --console=plain
 
 FROM eclipse-temurin:21-jre-noble
 

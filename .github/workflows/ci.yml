@@ -248,6 +248,9 @@ jobs:
   codeql:
     name: Analyze Kotlin with CodeQL
     if: github.event_name != 'schedule' || github.event.schedule == '23 3 * * 1'
+    # CodeQL bundle v2.27.7 only supports Kotlin < 2.4.30; remove continue-on-error once CodeQL
+    # ships Kotlin 2.5.0 extractor support (detekt + kotlin-security-scanner still block in `build`).
+    continue-on-error: true
     runs-on: ubuntu-latest
     permissions:
       actions: read
