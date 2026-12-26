@@ -1,0 +1,13 @@
+# Historical synthetic test-only password fixtures in commit 774fb1e (replaced with runtime-generated
+# values in the subsequent commit; never real credentials).
+774fb1ead196278b2144dbd3414e9b4fee57ac0f:src/test/kotlin/feature/user/routing/dto/request/UserCreationRequestDtoTest.kt:generic-api-key:34
+774fb1ead196278b2144dbd3414e9b4fee57ac0f:src/test/kotlin/feature/user/routing/dto/request/UserCreationRequestDtoTest.kt:generic-api-key:62
+774fb1ead196278b2144dbd3414e9b4fee57ac0f:src/test/kotlin/feature/user/routing/dto/request/UserCreationRequestDtoTest.kt:generic-api-key:311
+774fb1ead196278b2144dbd3414e9b4fee57ac0f:src/test/kotlin/feature/user/routing/dto/request/UserCreationRequestDtoTest.kt:generic-api-key:324
+774fb1ead196278b2144dbd3414e9b4fee57ac0f:src/test/kotlin/feature/user/routing/RegisterRouteTest.kt:generic-api-key:140
+774fb1ead196278b2144dbd3414e9b4fee57ac0f:src/test/kotlin/feature/user/routing/RegisterRouteTest.kt:generic-api-key:249
+774fb1ead196278b2144dbd3414e9b4fee57ac0f:src/test/kotlin/feature/user/routing/RegisterRouteTest.kt:generic-api-key:283
+774fb1ead196278b2144dbd3414e9b4fee57ac0f:src/test/kotlin/feature/user/routing/RegisterRouteTest.kt:generic-api-key:291
+774fb1ead196278b2144dbd3414e9b4fee57ac0f:src/test/kotlin/feature/user/routing/RegisterRouteTest.kt:generic-api-key:310
+774fb1ead196278b2144dbd3414e9b4fee57ac0f:src/test/kotlin/feature/user/routing/RegisterRouteTest.kt:generic-api-key:316
+774fb1ead196278b2144dbd3414e9b4fee57ac0f:src/test/kotlin/feature/user/routing/RegisterRouteTest.kt:generic-api-key:328

@@ -86,6 +86,11 @@ tasks.withType<io.gitlab.arturbosch.detekt.DetektCreateBaselineTask>().configure
     jvmTarget = "21"
 }
 
+tasks.withType<Test>().configureEach {
+    // Argon2id hashes allocate 64 MiB each; concurrent auth tests plus Kover need >512 MiB default heap.
+    maxHeapSize = "2g"
+}
+
 tasks.named("check") {
     dependsOn("detektMain", "detektTest")
 }

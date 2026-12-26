@@ -13,11 +13,13 @@ import kotlin.test.assertEquals
 import kotlin.test.assertTrue
 
 class UserCreationRequestDtoTest {
+    private val samplePassword = UUID.randomUUID().toString()
+
     @Test
     fun `a well-formed request has no validation errors`() {
         val request =
             UserCreationRequestDto(
-                password = "Str0ngPassphrase1",
+                password = samplePassword,
                 email = "user@example.com",
                 name = "Jane Doe",
                 role = "BUYER",
@@ -31,7 +33,7 @@ class UserCreationRequestDtoTest {
     fun `a blank email is rejected`() {
         val request =
             UserCreationRequestDto(
-                password = "Str0ngPassphrase1",
+                password = samplePassword,
                 email = "",
                 name = "Jane Doe",
                 role = "BUYER",
@@ -59,7 +61,7 @@ class UserCreationRequestDtoTest {
     fun `a whitespace-only email is rejected`() {
         val request =
             UserCreationRequestDto(
-                password = "Str0ngPassphrase1",
+                password = samplePassword,
                 email = "   ",
                 name = "Jane Doe",
                 role = "BUYER",
@@ -87,7 +89,7 @@ class UserCreationRequestDtoTest {
     fun `a blank name is rejected`() {
         val request =
             UserCreationRequestDto(
-                password = "Str0ngPassphrase1",
+                password = samplePassword,
                 email = "user@example.com",
                 name = "",
                 role = "BUYER",
@@ -101,7 +103,7 @@ class UserCreationRequestDtoTest {
     fun `a name over one hundred characters is rejected`() {
         val request =
             UserCreationRequestDto(
-                password = "Str0ngPassphrase1",
+                password = samplePassword,
                 email = "user@example.com",
                 name = "a".repeat(101),
                 role = "BUYER",
@@ -115,7 +117,7 @@ class UserCreationRequestDtoTest {
     fun `a name at exactly one hundred characters is accepted`() {
         val request =
             UserCreationRequestDto(
-                password = "Str0ngPassphrase1",
+                password = samplePassword,
                 email = "user@example.com",
                 name = "a".repeat(100),
                 role = "BUYER",
@@ -129,7 +131,7 @@ class UserCreationRequestDtoTest {
     fun `a name with leading whitespace is rejected`() {
         val request =
             UserCreationRequestDto(
-                password = "Str0ngPassphrase1",
+                password = samplePassword,
                 email = "user@example.com",
                 name = " Jane Doe",
                 role = "BUYER",
@@ -143,7 +145,7 @@ class UserCreationRequestDtoTest {
     fun `a name with trailing whitespace is rejected`() {
         val request =
             UserCreationRequestDto(
-                password = "Str0ngPassphrase1",
+                password = samplePassword,
                 email = "user@example.com",
                 name = "Jane Doe ",
                 role = "BUYER",
@@ -157,7 +159,7 @@ class UserCreationRequestDtoTest {
     fun `a name containing markup-like characters is rejected`() {
         val request =
             UserCreationRequestDto(
-                password = "Str0ngPassphrase1",
+                password = samplePassword,
                 email = "user@example.com",
                 name = "<script>Jane</script>",
                 role = "BUYER",
@@ -171,7 +173,7 @@ class UserCreationRequestDtoTest {
     fun `a name containing an ampersand or quote is rejected`() {
         val request =
             UserCreationRequestDto(
-                password = "Str0ngPassphrase1",
+                password = samplePassword,
                 email = "user@example.com",
                 name = "Jane & Bob",
                 role = "BUYER",
@@ -192,7 +194,7 @@ class UserCreationRequestDtoTest {
     fun `a null phone number is accepted`() {
         val request =
             UserCreationRequestDto(
-                password = "Str0ngPassphrase1",
+                password = samplePassword,
                 email = "user@example.com",
                 name = "Jane Doe",
                 role = "BUYER",
@@ -207,7 +209,7 @@ class UserCreationRequestDtoTest {
     fun `a well-formed phone number is accepted`() {
         val request =
             UserCreationRequestDto(
-                password = "Str0ngPassphrase1",
+                password = samplePassword,
                 email = "user@example.com",
                 name = "Jane Doe",
                 role = "BUYER",
@@ -222,7 +224,7 @@ class UserCreationRequestDtoTest {
     fun `a blank phone number is rejected, unlike an absent one`() {
         val request =
             UserCreationRequestDto(
-                password = "Str0ngPassphrase1",
+                password = samplePassword,
                 email = "user@example.com",
                 name = "Jane Doe",
                 role = "BUYER",
@@ -237,7 +239,7 @@ class UserCreationRequestDtoTest {
     fun `a phone number with letters is rejected`() {
         val request =
             UserCreationRequestDto(
-                password = "Str0ngPassphrase1",
+                password = samplePassword,
                 email = "user@example.com",
                 name = "Jane Doe",
                 role = "BUYER",
@@ -294,7 +296,7 @@ class UserCreationRequestDtoTest {
     fun `an unrecognized role is rejected`() {
         val request =
             UserCreationRequestDto(
-                password = "Str0ngPassphrase1",
+                password = samplePassword,
                 email = "user@example.com",
                 name = "Jane Doe",
                 role = "ADMIN",
@@ -308,7 +310,7 @@ class UserCreationRequestDtoTest {
     fun `isAtLeast16 false and omitted isAtLeast16 are rejected`() {
         val falseRequest =
             UserCreationRequestDto(
-                password = "Str0ngPassphrase1",
+                password = samplePassword,
                 email = "user@example.com",
                 name = "Jane Doe",
                 role = "BUYER",
@@ -321,7 +323,7 @@ class UserCreationRequestDtoTest {
 
         val omittedRequest =
             Json.decodeFromString<UserCreationRequestDto>(
-                """{"password":"Str0ngPassphrase1","email":"user@example.com","name":"Jane Doe","role":"BUYER"}""",
+                """{"password":"$samplePassword","email":"user@example.com","name":"Jane Doe","role":"BUYER"}""",
             )
         val omittedIssues = omittedRequest.validateIssues()
         assertEquals(1, omittedIssues.size)

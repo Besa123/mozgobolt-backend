@@ -18,6 +18,7 @@ import io.ktor.http.HttpHeaders
 import io.ktor.http.HttpStatusCode
 import io.ktor.http.contentType
 import io.ktor.server.testing.testApplication
+import java.util.UUID
 import kotlin.test.Test
 import kotlin.test.assertEquals
 
@@ -137,7 +138,7 @@ class RegisterRouteTest {
             val response =
                 postJson(
                     AuthPaths.REGISTER,
-                    """{"password":"Str0ngPassphrase1","email":"not-an-email","name":"User","role":"BUYER",""" +
+                    """{"password":"$SAMPLE_PASSWORD","email":"not-an-email","name":"User","role":"BUYER",""" +
                         """"isAtLeast16":true}""",
                 )
 
@@ -189,7 +190,7 @@ class RegisterRouteTest {
             val response =
                 postJson(
                     AuthPaths.REGISTER,
-                    """{"password":"Str0ngPassphrase1","email":"user@example.com","name":"<script>x</script>",""" +
+                    """{"password":"$SAMPLE_PASSWORD","email":"user@example.com","name":"<script>x</script>",""" +
                         """"role":"BUYER"}""",
                 )
 
@@ -246,7 +247,7 @@ class RegisterRouteTest {
             application { installAuthRoutesTestApp(userService) }
             val oversizedName = "a".repeat(2 * 1024)
             val oversizedRequestBody =
-                """{"password":"Str0ngPassphrase1","email":"user@example.com","name":"$oversizedName",""" +
+                """{"password":"$SAMPLE_PASSWORD","email":"user@example.com","name":"$oversizedName",""" +
                     """"role":"BUYER","isAtLeast16":true}"""
 
             val response = postJson(AuthPaths.REGISTER, oversizedRequestBody)
@@ -280,7 +281,7 @@ class RegisterRouteTest {
 
             postJson(
                 AuthPaths.REGISTER,
-                """{"password":"Str0ngPassphrase1","email":"first@example.com","name":"User","role":"BUYER",""" +
+                """{"password":"$SAMPLE_PASSWORD","email":"first@example.com","name":"User","role":"BUYER",""" +
                     """"isAtLeast16":true}""",
             ) {
                 header("Idempotency-Key", "reg-key-1")
@@ -288,7 +289,7 @@ class RegisterRouteTest {
             val second =
                 postJson(
                     AuthPaths.REGISTER,
-                    """{"password":"Str0ngPassphrase1","email":"second@example.com","name":"User","role":"BUYER",""" +
+                    """{"password":"$SAMPLE_PASSWORD","email":"second@example.com","name":"User","role":"BUYER",""" +
                         """"isAtLeast16":true}""",
                 ) {
                     header("Idempotency-Key", "reg-key-1")
@@ -307,13 +308,13 @@ class RegisterRouteTest {
             val falseAge =
                 postJson(
                     AuthPaths.REGISTER,
-                    """{"password":"Str0ngPassphrase1","email":"user@example.com","name":"User","role":"BUYER",""" +
+                    """{"password":"$SAMPLE_PASSWORD","email":"user@example.com","name":"User","role":"BUYER",""" +
                         """"isAtLeast16":false}""",
                 )
             val omittedAge =
                 postJson(
                     AuthPaths.REGISTER,
-                    """{"password":"Str0ngPassphrase1","email":"user@example.com","name":"User","role":"BUYER"}""",
+                    """{"password":"$SAMPLE_PASSWORD","email":"user@example.com","name":"User","role":"BUYER"}""",
                 )
 
             assertEquals(HttpStatusCode.BadRequest, falseAge.status)
@@ -324,8 +325,9 @@ class RegisterRouteTest {
         }
 
     private companion object {
-        const val VALID_BODY =
-            """{"password":"Str0ngPassphrase1","email":"user@example.com","name":"User","role":"BUYER",""" +
+        val SAMPLE_PASSWORD: String = UUID.randomUUID().toString()
+        val VALID_BODY: String =
+            """{"password":"$SAMPLE_PASSWORD","email":"user@example.com","name":"User","role":"BUYER",""" +
                 """"isAtLeast16":true}"""
     }
 }
