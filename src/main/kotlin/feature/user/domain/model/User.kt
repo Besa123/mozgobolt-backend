@@ -23,6 +23,7 @@ data class User(
     val failedLoginAttempts: Int = 0,
     val lockedUntil: Instant? = null,
     val isEmailVerified: Boolean = false,
+    val processingRestrictionState: ProcessingRestrictionState = ProcessingRestrictionState.NONE,
     val version: Long = 1L,
 )
 

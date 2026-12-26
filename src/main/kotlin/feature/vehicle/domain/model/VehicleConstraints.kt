@@ -13,4 +13,6 @@ package com.mozgobolt.feature.vehicle.domain.model
  */
 object VehicleConstraints {
     const val LICENSE_PLATE_MAX_LENGTH = 20
+    const val QUARANTINE_REASON_CODE_MAX_LENGTH = 64
+    const val QUARANTINE_AUTHORITY_REF_MAX_LENGTH = 200
 }

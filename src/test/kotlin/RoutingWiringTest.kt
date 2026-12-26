@@ -20,19 +20,37 @@ import com.mozgobolt.core.modules.RuntimeExecutionDispatchers
 import com.mozgobolt.core.routing.dto.response.ProblemDetails
 import com.mozgobolt.core.testAccessTokenFor
 import com.mozgobolt.core.testPaginationCursorCodec
+import com.mozgobolt.feature.company.domain.CompanyExportService
 import com.mozgobolt.feature.company.domain.CompanyService
 import com.mozgobolt.feature.company.domain.model.Company
+import com.mozgobolt.feature.company.domain.model.CompanyDataExport
 import com.mozgobolt.feature.company.domain.model.CompanyDetail
 import com.mozgobolt.feature.company.domain.model.CompanyError
 import com.mozgobolt.feature.company.domain.model.CompanyMemberSummary
 import com.mozgobolt.feature.company.domain.model.CompanyMembershipSummary
+import com.mozgobolt.feature.company.domain.model.UpdateCompanyCommand
 import com.mozgobolt.feature.companyFavorite.domain.CompanyFavoriteService
 import com.mozgobolt.feature.companyFavorite.domain.model.CompanyFavorite
 import com.mozgobolt.feature.companyFavorite.domain.model.CompanyFavoriteError
+import com.mozgobolt.feature.compliance.domain.ComplianceService
+import com.mozgobolt.feature.compliance.domain.PrivacyRightsService
+import com.mozgobolt.feature.compliance.domain.model.ComplianceError
+import com.mozgobolt.feature.compliance.domain.model.ConsentPurpose
+import com.mozgobolt.feature.compliance.domain.model.ConsentRecord
+import com.mozgobolt.feature.compliance.domain.model.CurrentConsentState
+import com.mozgobolt.feature.compliance.domain.model.LegalDocumentVersion
+import com.mozgobolt.feature.compliance.domain.model.PersonalDataExport
+import com.mozgobolt.feature.compliance.domain.model.PrivacyExportScope
+import com.mozgobolt.feature.compliance.domain.model.PrivacyRightsError
+import com.mozgobolt.feature.compliance.domain.model.RecordConsentCommand
 import com.mozgobolt.feature.deviceInstallation.domain.DeviceInstallationService
 import com.mozgobolt.feature.deviceInstallation.domain.model.DeviceInstallation
 import com.mozgobolt.feature.deviceInstallation.domain.model.DeviceInstallationError
 import com.mozgobolt.feature.deviceInstallation.domain.model.DevicePlatform
+import com.mozgobolt.feature.moderation.domain.ModerationService
+import com.mozgobolt.feature.moderation.domain.model.ContentReport
+import com.mozgobolt.feature.moderation.domain.model.ModerationError
+import com.mozgobolt.feature.moderation.domain.model.SubmitContentReportCommand
 import com.mozgobolt.feature.savedLocation.domain.SavedLocationService
 import com.mozgobolt.feature.savedLocation.domain.model.SavedLocationError
 import com.mozgobolt.feature.savedLocation.domain.model.UserSavedLocation
@@ -46,17 +64,24 @@ import com.mozgobolt.feature.user.domain.PreparedAccountOperations
 import com.mozgobolt.feature.user.domain.UserService
 import com.mozgobolt.feature.user.domain.UserSessionService
 import com.mozgobolt.feature.user.domain.model.CurrentUserProfile
+import com.mozgobolt.feature.user.domain.model.ProcessingRestrictionState
+import com.mozgobolt.feature.user.domain.model.ProcessingRestrictionStatus
 import com.mozgobolt.feature.user.domain.model.UserContactInfo
 import com.mozgobolt.feature.user.domain.model.UserRole
 import com.mozgobolt.feature.user.routing.FakeUserService
 import com.mozgobolt.feature.user.routing.FakeUserSessionService
+import com.mozgobolt.feature.vehicle.domain.LiveVehicleQueryService
 import com.mozgobolt.feature.vehicle.domain.VehicleService
+import com.mozgobolt.feature.vehicle.domain.model.LiveVehicleDetails
 import com.mozgobolt.feature.vehicle.domain.model.Vehicle
 import com.mozgobolt.feature.vehicle.domain.model.VehicleError
 import com.mozgobolt.feature.vehicle.domain.model.VehiclePicture
+import com.mozgobolt.feature.vehicle.domain.model.VehiclePictureResult
 import com.mozgobolt.feature.vehicle.domain.model.VehicleUpdate
 import com.mozgobolt.feature.vehicleAssignment.domain.VehicleAssignmentService
+import com.mozgobolt.feature.vehicleAssignment.domain.VehicleShiftPauseService
 import com.mozgobolt.feature.vehicleAssignment.domain.model.ActiveVehicleAssignment
+import com.mozgobolt.feature.vehicleAssignment.domain.model.DriverActorCapacity
 import com.mozgobolt.feature.vehicleAssignment.domain.model.VehicleAssignment
 import com.mozgobolt.feature.vehicleAssignment.domain.model.VehicleAssignmentError
 import com.mozgobolt.feature.vehiclePing.domain.VehiclePingHub
@@ -117,15 +142,30 @@ class RoutingWiringTest {
                     "/api/v1/auth/me",
                     "/api/v1/companies",
                     "/api/v1/companies/1",
+                    "/api/v1/companies/1/export",
                     "/api/v1/companies/1/vehicles",
                     "/api/v1/vehicles/1",
                     "/api/v1/vehicles/1/picture",
+                    "/api/v1/live-vehicles/0123456789abcdef",
+                    "/api/v1/live-vehicles/0123456789abcdef/picture",
                     "/api/v1/companies/1/members",
                     "/api/v1/favorites",
                     "/api/v1/saved-locations",
+                    "/api/v1/legal/impresszum",
+                    "/api/v1/legal/terms",
+                    "/api/v1/legal/documents/current",
+                    "/api/v1/consents",
+                    "/api/v1/companies/1/tracking-notice",
+                    "/api/v1/privacy/export",
                 )
 
-            val protectedDeletePaths = listOf("/api/v1/device-installations/1")
+            val protectedDeletePaths =
+                listOf(
+                    "/api/v1/device-installations/1",
+                    "/api/v1/consents/PROXIMITY_ALERTS",
+                    "/api/v1/vehicles/assignments/1/location-history",
+                    "/api/v1/privacy/restriction",
+                )
 
             protectedGetPaths.forEach { path ->
                 val response = client.get(path)
@@ -147,13 +187,24 @@ class RoutingWiringTest {
                     "/api/v1/vehicles/1/link",
                     "/api/v1/vehicles/1/unlink",
                     "/api/v1/vehicles/1/assignments/end-active",
+                    "/api/v1/vehicles/assignments/me/pause",
+                    "/api/v1/vehicles/assignments/me/resume",
                     "/api/v1/vehicle-tracking/telemetry",
                     "/api/v1/vehicles/1/ping",
                     "/api/v1/device-installations",
                     "/api/v1/device-installations/unregister",
+                    "/api/v1/consents",
+                    "/api/v1/companies/1/tracking-notice/acknowledge",
+                    "/api/v1/privacy/restriction",
                 )
 
             protectedPostPaths.forEach { path ->
+                val response = client.post(path)
+                assertNotEquals(HttpStatusCode.NotFound, response.status, "expected $path to be a registered route")
+            }
+
+            val publicPostPaths = listOf("/api/v1/moderation/reports")
+            publicPostPaths.forEach { path ->
                 val response = client.post(path)
                 assertNotEquals(HttpStatusCode.NotFound, response.status, "expected $path to be a registered route")
             }
@@ -305,10 +356,18 @@ internal fun ApplicationTestBuilder.configureWiredTestApplication(
             provide<SyncEventHub> { FakeSyncEventHub() }
             provide<PubNubSyncService> { DisabledPubNubSyncService() }
             provide<CompanyService> { FakeCompanyService() }
+            provide<CompanyExportService> { FakeCompanyExportService() }
             provide<CompanyFavoriteService> { FakeCompanyFavoriteService() }
+            provide<ComplianceService> { FakeComplianceService() }
+            provide<ModerationService> { FakeModerationService() }
+            provide<PrivacyRightsService> { FakePrivacyRightsService() }
             provide<SavedLocationService> { FakeSavedLocationService() }
-            provide<VehicleService> { FakeVehicleService() }
-            provide<VehicleAssignmentService> { FakeVehicleAssignmentService() }
+            val fakeVehicleService = FakeVehicleService()
+            provide<VehicleService> { fakeVehicleService }
+            provide<LiveVehicleQueryService> { fakeVehicleService }
+            val fakeVehicleAssignmentService = FakeVehicleAssignmentService()
+            provide<VehicleAssignmentService> { fakeVehicleAssignmentService }
+            provide<VehicleShiftPauseService> { fakeVehicleAssignmentService }
             provide<VehicleLocationHub> { InMemoryVehicleLocationHub(H3CellIndexer()) }
             provide<LiveVehicleAliasCodec> { LiveVehicleAliasCodec.ephemeralFallback() }
             provide<VehicleTrackingService> { FakeVehicleTrackingService() }
@@ -379,6 +438,7 @@ private val IMPLEMENTED_API_OPERATIONS =
         "post /api/v1/companies",
         "post /api/v1/companies/join",
         "get /api/v1/companies/{id}",
+        "get /api/v1/companies/{id}/export",
         "patch /api/v1/companies/{id}",
         "delete /api/v1/companies/{id}",
         "get /api/v1/companies/{id}/invite-code",
@@ -397,8 +457,13 @@ private val IMPLEMENTED_API_OPERATIONS =
         "post /api/v1/companies/{companyId}/vehicles/{id}/archive",
         "post /api/v1/companies/{companyId}/vehicles/{id}/picture",
         "get /api/v1/vehicles/assignments/me",
+        "post /api/v1/vehicles/assignments/me/pause",
+        "post /api/v1/vehicles/assignments/me/resume",
+        "delete /api/v1/vehicles/assignments/{id}/location-history",
         "get /api/v1/vehicles/{id}",
         "get /api/v1/vehicles/{id}/picture",
+        "get /api/v1/live-vehicles/{vehicleAlias}",
+        "get /api/v1/live-vehicles/{vehicleAlias}/picture",
         "post /api/v1/vehicles/{id}/link",
         "post /api/v1/vehicles/{id}/unlink",
         "post /api/v1/vehicles/{id}/assignments/end-active",
@@ -415,6 +480,18 @@ private val IMPLEMENTED_API_OPERATIONS =
         "get /api/v1/sync",
         "get /api/v1/sync/pubnub-access",
         "get /api/v1/sync/live",
+        "get /api/v1/legal/impresszum",
+        "get /api/v1/legal/terms",
+        "get /api/v1/legal/documents/current",
+        "get /api/v1/consents",
+        "post /api/v1/consents",
+        "delete /api/v1/consents/{purposeCode}",
+        "get /api/v1/companies/{companyId}/tracking-notice",
+        "post /api/v1/companies/{companyId}/tracking-notice/acknowledge",
+        "get /api/v1/privacy/export",
+        "post /api/v1/privacy/restriction",
+        "delete /api/v1/privacy/restriction",
+        "post /api/v1/moderation/reports",
     )
 
 private class FakeSyncEventHub : SyncEventHub {
@@ -443,12 +520,8 @@ private class FakeCompanyService : CompanyService {
         inviteCode: String,
     ): AppResult<Company, CompanyError> = AppResult.Error(CompanyError.INVALID_INVITE_CODE)
 
-    override suspend fun renameCompany(
-        adminUserId: Long,
-        companyId: Long,
-        newName: String,
-        expectedVersion: Long,
-    ): AppResult<Company, CompanyError> = AppResult.Error(CompanyError.NOT_ADMIN)
+    override suspend fun updateCompany(command: UpdateCompanyCommand): AppResult<Company, CompanyError> =
+        AppResult.Error(CompanyError.NOT_ADMIN)
 
     override suspend fun deleteCompany(
         adminUserId: Long,
@@ -503,6 +576,13 @@ private class FakeCompanyService : CompanyService {
     ): AppResult<Unit, CompanyError> = AppResult.Error(CompanyError.NOT_A_MEMBER)
 }
 
+private class FakeCompanyExportService : CompanyExportService {
+    override suspend fun exportCompanyData(
+        adminUserId: Long,
+        companyId: Long,
+    ): AppResult<CompanyDataExport, CompanyError> = AppResult.Error(CompanyError.COMPANY_NOT_FOUND)
+}
+
 private class FakeCompanyFavoriteService : CompanyFavoriteService {
     override suspend fun favoriteCompany(
         userId: Long,
@@ -553,7 +633,20 @@ private class FakeSavedLocationService : SavedLocationService {
     ): AppResult<Unit, SavedLocationError> = AppResult.Error(SavedLocationError.NOT_FOUND)
 }
 
-private class FakeVehicleService : VehicleService {
+private class FakeVehicleService :
+    VehicleService,
+    LiveVehicleQueryService {
+    override suspend fun findLiveVehicleByAlias(
+        alias: String,
+        codec: LiveVehicleAliasCodec,
+    ): AppResult<LiveVehicleDetails, VehicleError> = AppResult.Error(VehicleError.VEHICLE_NOT_FOUND)
+
+    override suspend fun getLiveVehiclePictureByAlias(
+        alias: String,
+        codec: LiveVehicleAliasCodec,
+        isNotModified: (Long) -> Boolean,
+    ): AppResult<VehiclePictureResult, VehicleError> = AppResult.Error(VehicleError.VEHICLE_NOT_FOUND)
+
     override suspend fun createVehicle(
         adminUserId: Long,
         companyId: Long,
@@ -600,13 +693,27 @@ private class FakeVehicleService : VehicleService {
     ): AppResult<VehiclePicture, VehicleError> = AppResult.Error(VehicleError.VEHICLE_NOT_FOUND)
 }
 
-private class FakeVehicleAssignmentService : VehicleAssignmentService {
+private class FakeVehicleAssignmentService :
+    VehicleAssignmentService,
+    VehicleShiftPauseService {
+    override suspend fun pauseActiveAssignment(
+        vendorUserId: Long,
+    ): AppResult<VehicleAssignment, VehicleAssignmentError> =
+        AppResult.Error(VehicleAssignmentError.NO_ACTIVE_ASSIGNMENT)
+
+    override suspend fun resumeActiveAssignment(
+        vendorUserId: Long,
+    ): AppResult<VehicleAssignment, VehicleAssignmentError> =
+        AppResult.Error(VehicleAssignmentError.NO_ACTIVE_ASSIGNMENT)
+
     override suspend fun link(
         vendorUserId: Long,
         vehicleId: Long,
         sessionFamilyId: String,
         shareLocationWithCustomers: Boolean,
         expectedCurrentAssignmentId: Long?,
+        actorCapacity: DriverActorCapacity,
+        driverContactSharingEnabled: Boolean,
     ): AppResult<VehicleAssignment, VehicleAssignmentError> = AppResult.Error(VehicleAssignmentError.VEHICLE_NOT_FOUND)
 
     override suspend fun unlink(
@@ -689,4 +796,40 @@ private class FakeTransactionalRunner : TransactionalRunner {
     override suspend fun <T> transactional(block: suspend () -> T): T = block()
 
     override suspend fun <T> transactionalWithOutcome(block: suspend () -> TransactionOutcome<T>): T = block().value
+}
+
+private class FakeComplianceService : ComplianceService {
+    override suspend fun listCurrentDocuments(language: String?): List<LegalDocumentVersion> = emptyList()
+
+    override suspend fun listUserConsents(userId: Long): List<CurrentConsentState> = emptyList()
+
+    override suspend fun recordConsent(command: RecordConsentCommand): AppResult<ConsentRecord, ComplianceError> =
+        AppResult.Error(ComplianceError.DOCUMENT_VERSION_NOT_FOUND)
+
+    override suspend fun withdrawConsent(
+        userId: Long,
+        purpose: ConsentPurpose,
+        uiSurface: String,
+    ): AppResult<ConsentRecord, ComplianceError> = AppResult.Error(ComplianceError.DOCUMENT_VERSION_NOT_FOUND)
+}
+
+private class FakePrivacyRightsService : PrivacyRightsService {
+    override suspend fun exportPersonalData(
+        userId: Long,
+        scope: PrivacyExportScope,
+    ): AppResult<PersonalDataExport, PrivacyRightsError> = AppResult.Error(PrivacyRightsError.USER_NOT_FOUND)
+
+    override suspend fun requestRestriction(
+        userId: Long,
+        state: ProcessingRestrictionState,
+        reason: String?,
+    ): AppResult<ProcessingRestrictionStatus, PrivacyRightsError> = AppResult.Error(PrivacyRightsError.USER_NOT_FOUND)
+
+    override suspend fun liftRestriction(userId: Long): AppResult<ProcessingRestrictionStatus, PrivacyRightsError> =
+        AppResult.Error(PrivacyRightsError.USER_NOT_FOUND)
+}
+
+private class FakeModerationService : ModerationService {
+    override suspend fun submitReport(command: SubmitContentReportCommand): AppResult<ContentReport, ModerationError> =
+        AppResult.Error(ModerationError.GOOD_FAITH_CONFIRMATION_REQUIRED)
 }

@@ -4,6 +4,8 @@
 
 package com.mozgobolt.feature.deviceInstallation.data.repository
 
+import com.mozgobolt.core.database.PostgresDatabaseClock
+import com.mozgobolt.core.database.deleteChunkedBatchByLongId
 import com.mozgobolt.core.domain.AppResult
 import com.mozgobolt.feature.deviceInstallation.data.database.DeviceInstallationsTable
 import com.mozgobolt.feature.deviceInstallation.data.mapper.toDeviceInstallation
@@ -16,7 +18,9 @@ import org.jetbrains.exposed.v1.core.SortOrder
 import org.jetbrains.exposed.v1.core.and
 import org.jetbrains.exposed.v1.core.eq
 import org.jetbrains.exposed.v1.core.greater
+import org.jetbrains.exposed.v1.core.less
 import org.jetbrains.exposed.v1.core.lessEq
+import org.jetbrains.exposed.v1.core.notInList
 import org.jetbrains.exposed.v1.core.plus
 import org.jetbrains.exposed.v1.core.vendors.ForUpdateOption
 import org.jetbrains.exposed.v1.jdbc.andWhere
@@ -204,6 +208,22 @@ class DeviceInstallationRepositoryI(
 
     override suspend fun deleteAllForUser(userId: Long): Int =
         DeviceInstallationsTable.deleteWhere { DeviceInstallationsTable.userId eq userId }
+
+    override suspend fun currentDatabaseTime(): Instant = PostgresDatabaseClock.now()
+
+    override suspend fun deleteIdleBefore(
+        cutoff: Instant,
+        excludeUserIds: Set<Long>,
+        limit: Int,
+    ): Int =
+        deleteChunkedBatchByLongId(table = DeviceInstallationsTable, batchLimit = limit) {
+            val base = DeviceInstallationsTable.updatedAt less cutoff
+            if (excludeUserIds.isEmpty()) {
+                base
+            } else {
+                base and (DeviceInstallationsTable.userId notInList excludeUserIds)
+            }
+        }
 
     override suspend fun deleteIfCurrent(installation: DeviceInstallation): Boolean {
         val installationIdHash = hashInstallationId(installation.installationId)

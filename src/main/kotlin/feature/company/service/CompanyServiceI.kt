@@ -15,6 +15,10 @@ import com.mozgobolt.core.domain.audit.SecurityAuditOutcome
 import com.mozgobolt.core.domain.media.MediaDeletionOutboxRepository
 import com.mozgobolt.core.domain.pagination.JoinedAtIdKeysetCursor
 import com.mozgobolt.core.domain.pagination.PageResult
+import com.mozgobolt.core.domain.patch.PatchField
+import com.mozgobolt.core.domain.patch.applyNonNullTo
+import com.mozgobolt.core.domain.patch.applyTo
+import com.mozgobolt.core.domain.patch.map
 import com.mozgobolt.core.domain.security.SecureTokenGenerator
 import com.mozgobolt.feature.company.domain.CompanyInviteLookup
 import com.mozgobolt.feature.company.domain.CompanyMembershipRepository
@@ -27,7 +31,11 @@ import com.mozgobolt.feature.company.domain.model.CompanyError
 import com.mozgobolt.feature.company.domain.model.CompanyMemberSummary
 import com.mozgobolt.feature.company.domain.model.CompanyMembershipSummary
 import com.mozgobolt.feature.company.domain.model.CompanyRole
+import com.mozgobolt.feature.company.domain.model.CompanyUpdateFields
+import com.mozgobolt.feature.company.domain.model.UpdateCompanyCommand
 import com.mozgobolt.feature.companyFavorite.domain.CompanyFavoriteRepository
+import com.mozgobolt.feature.compliance.domain.LegalHoldChecker
+import com.mozgobolt.feature.compliance.domain.NoOpLegalHoldChecker
 import com.mozgobolt.feature.sync.domain.SyncService
 import com.mozgobolt.feature.sync.domain.model.SyncChange
 import com.mozgobolt.feature.sync.domain.model.SyncEntityType
@@ -36,6 +44,7 @@ import com.mozgobolt.feature.vehicle.domain.VehicleRepository
 import com.mozgobolt.feature.vehicleAssignment.domain.VehicleAssignmentService
 import com.mozgobolt.feature.vehicleAssignment.domain.model.VehicleAssignment
 import io.github.oshai.kotlinlogging.KotlinLogging
+import java.time.Instant
 
 private val logger = KotlinLogging.logger {}
 
@@ -51,6 +60,7 @@ class CompanyServiceI(
     private val mediaDeletionOutboxRepository: MediaDeletionOutboxRepository,
     private val auditLog: SecurityAuditLog? = null,
     private val idempotencyEraser: (suspend (userId: Long) -> Unit)? = null,
+    private val legalHoldChecker: LegalHoldChecker = NoOpLegalHoldChecker,
 ) : CompanyService {
     private val membershipOperations =
         CompanyMembershipOperations(
@@ -181,41 +191,16 @@ class CompanyServiceI(
             AppResult.Success(company)
         }
 
-    @Suppress("ReturnCount")
-    override suspend fun renameCompany(
-        adminUserId: Long,
-        companyId: Long,
-        newName: String,
-        expectedVersion: Long,
-    ): AppResult<Company, CompanyError> {
-        val trimmedName = newName.trim()
-
-        return tx.transactional {
-            setTenantCompanyIdInCurrentTransaction(companyId)
-            requireAdmin(adminUserId, companyId)?.let { return@transactional it }
-            if (companyRepository.findByIdForUpdate(companyId) == null) {
-                return@transactional AppResult.Error(CompanyError.COMPANY_NOT_FOUND)
-            }
-            requireAdmin(adminUserId, companyId)?.let { return@transactional it }
-
-            val renamed =
-                companyRepository.rename(
-                    companyId = companyId,
-                    newName = trimmedName,
-                    expectedVersion = expectedVersion,
-                ) ?: return@transactional AppResult.Error(CompanyError.PRECONDITION_FAILED)
-            syncService.recordChanges(
-                SyncChange.forUsers(
-                    userIds = membershipRepository.findUserIdsForCompany(companyId),
-                    entityType = SyncEntityType.COMPANY,
-                    entityId = companyId,
-                    operation = SyncOperation.UPSERT,
-                ),
+    override suspend fun updateCompany(command: UpdateCompanyCommand): AppResult<Company, CompanyError> =
+        tx.transactional {
+            setTenantCompanyIdInCurrentTransaction(command.companyId)
+            performCompanyUpdate(
+                companyRepository = companyRepository,
+                membershipRepository = membershipRepository,
+                syncService = syncService,
+                command = command,
             )
-
-            AppResult.Success(renamed)
         }
-    }
 
     override suspend fun deleteCompany(
         adminUserId: Long,
@@ -246,6 +231,9 @@ class CompanyServiceI(
         }
         requireAdmin(adminUserId, companyId)?.let {
             return CompanyDeleteOutcome(result = it)
+        }
+        if (legalHoldChecker.hasActiveHoldForCompany(companyId)) {
+            return CompanyDeleteOutcome(result = AppResult.Error(CompanyError.LEGAL_HOLD_ACTIVE))
         }
 
         val favoriteUserIds = companyFavoriteRepository.findUserIdsFavoritingCompany(companyId).toSet()
@@ -459,6 +447,69 @@ class CompanyServiceI(
         userId: Long,
         companyId: Long,
     ): AppResult.Error<CompanyError>? = membershipRepository.requireAdminError(userId, companyId)
+}
+
+@Suppress("ReturnCount")
+private suspend fun performCompanyUpdate(
+    companyRepository: CompanyRepository,
+    membershipRepository: CompanyMembershipRepository,
+    syncService: SyncService,
+    command: UpdateCompanyCommand,
+): AppResult<Company, CompanyError> {
+    membershipRepository.requireAdminError(command.adminUserId, command.companyId)?.let { return it }
+    val existing =
+        companyRepository.findByIdForUpdate(command.companyId)
+            ?: return AppResult.Error(CompanyError.COMPANY_NOT_FOUND)
+    membershipRepository.requireAdminError(command.adminUserId, command.companyId)?.let { return it }
+    if (existing.version != command.expectedVersion) {
+        return AppResult.Error(CompanyError.PRECONDITION_FAILED)
+    }
+
+    val fields =
+        resolveCompanyUpdateFields(
+            existing = existing,
+            command = command,
+            currentDatabaseTime = { companyRepository.currentDatabaseTime() },
+        )
+    val updated =
+        companyRepository.updateCompany(
+            companyId = command.companyId,
+            fields = fields,
+            expectedVersion = command.expectedVersion,
+        ) ?: return AppResult.Error(CompanyError.PRECONDITION_FAILED)
+    syncService.recordChanges(
+        SyncChange.forUsers(
+            userIds = membershipRepository.findUserIdsForCompany(command.companyId),
+            entityType = SyncEntityType.COMPANY,
+            entityId = command.companyId,
+            operation = SyncOperation.UPSERT,
+        ),
+    )
+
+    return AppResult.Success(updated)
+}
+
+private suspend fun resolveCompanyUpdateFields(
+    existing: Company,
+    command: UpdateCompanyCommand,
+    currentDatabaseTime: suspend () -> Instant,
+): CompanyUpdateFields {
+    val attestedAt =
+        when (command.mozgoboltNoticeAttested) {
+            PatchField.Omitted -> existing.mozgoboltNoticeAttestedAt
+            PatchField.Null -> throw IllegalArgumentException("isMozgoboltNoticeAttested cannot be null")
+            is PatchField.Value -> if (command.mozgoboltNoticeAttested.value) currentDatabaseTime() else null
+        }
+    return CompanyUpdateFields(
+        name = command.name.map(String::trim).applyNonNullTo(existing.name),
+        legalName = command.legalName.map(String::trim).applyTo(existing.legalName),
+        registeredSeat = command.registeredSeat.map(String::trim).applyTo(existing.registeredSeat),
+        taxNumber = command.taxNumber.map(String::trim).applyTo(existing.taxNumber),
+        registrationNumber = command.registrationNumber.map(String::trim).applyTo(existing.registrationNumber),
+        commercialRegisterNumber =
+            command.commercialRegisterNumber.map(String::trim).applyTo(existing.commercialRegisterNumber),
+        mozgoboltNoticeAttestedAt = attestedAt,
+    )
 }
 
 private data class CompanyDeleteOutcome(

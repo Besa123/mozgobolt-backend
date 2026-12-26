@@ -7,12 +7,16 @@ package com.mozgobolt.feature.vehicleAssignment.data.repository
 import com.mozgobolt.core.database.PostgresDatabaseClock
 import com.mozgobolt.feature.vehicle.data.database.VehiclesTable
 import com.mozgobolt.feature.vehicleAssignment.data.database.VehicleAssignmentEntity
+import com.mozgobolt.feature.vehicleAssignment.data.database.VehicleAssignmentPauseIntervalsTable
 import com.mozgobolt.feature.vehicleAssignment.data.database.VehicleAssignmentsTable
 import com.mozgobolt.feature.vehicleAssignment.data.mapper.toVehicleAssignment
+import com.mozgobolt.feature.vehicleAssignment.data.mapper.toVehicleAssignmentPauseInterval
 import com.mozgobolt.feature.vehicleAssignment.domain.VehicleAssignmentRepository
 import com.mozgobolt.feature.vehicleAssignment.domain.model.ActiveVehicleAssignment
+import com.mozgobolt.feature.vehicleAssignment.domain.model.DriverActorCapacity
 import com.mozgobolt.feature.vehicleAssignment.domain.model.TelemetrySequenceReservation
 import com.mozgobolt.feature.vehicleAssignment.domain.model.VehicleAssignment
+import com.mozgobolt.feature.vehicleAssignment.domain.model.VehicleAssignmentPauseInterval
 import org.jetbrains.exposed.v1.core.IntegerColumnType
 import org.jetbrains.exposed.v1.core.LongColumnType
 import org.jetbrains.exposed.v1.core.SortOrder
@@ -25,6 +29,7 @@ import org.jetbrains.exposed.v1.core.or
 import org.jetbrains.exposed.v1.core.plus
 import org.jetbrains.exposed.v1.core.statements.StatementType
 import org.jetbrains.exposed.v1.core.vendors.ForUpdateOption
+import org.jetbrains.exposed.v1.jdbc.insert
 import org.jetbrains.exposed.v1.jdbc.insertIgnore
 import org.jetbrains.exposed.v1.jdbc.select
 import org.jetbrains.exposed.v1.jdbc.selectAll
@@ -35,6 +40,13 @@ import java.time.OffsetDateTime
 
 class VehicleAssignmentRepositoryI : VehicleAssignmentRepository {
     override suspend fun currentDatabaseTime(): Instant = PostgresDatabaseClock.now()
+
+    override suspend fun findById(assignmentId: Long): VehicleAssignment? =
+        VehicleAssignmentsTable
+            .selectAll()
+            .where { VehicleAssignmentsTable.id eq assignmentId }
+            .singleOrNull()
+            ?.toVehicleAssignment()
 
     override suspend fun findActiveForVendor(vendorUserId: Long): VehicleAssignment? =
         VehicleAssignmentsTable
@@ -54,6 +66,8 @@ class VehicleAssignmentRepositoryI : VehicleAssignmentRepository {
                 VehiclesTable.label,
                 VehiclesTable.licensePlate,
                 VehicleAssignmentsTable.locationSharingConsentedAt,
+                VehicleAssignmentsTable.trackingPaused,
+                VehicleAssignmentsTable.trackingPausedAt,
             ).where {
                 (VehicleAssignmentsTable.vendorUserId eq vendorUserId) and
                     VehicleAssignmentsTable.endedAt.isNull()
@@ -67,6 +81,8 @@ class VehicleAssignmentRepositoryI : VehicleAssignmentRepository {
                     licensePlate = row[VehiclesTable.licensePlate],
                     sharesLocationWithCustomers =
                         row[VehicleAssignmentsTable.locationSharingConsentedAt] != null,
+                    trackingPaused = row[VehicleAssignmentsTable.trackingPaused],
+                    trackingPausedAt = row[VehicleAssignmentsTable.trackingPausedAt],
                 )
             }.firstOrNull()
 
@@ -165,6 +181,8 @@ class VehicleAssignmentRepositoryI : VehicleAssignmentRepository {
         startedAt: Instant,
         locationSharingConsentedAt: Instant?,
         sessionFamilyId: String?,
+        actorCapacity: DriverActorCapacity,
+        isDriverContactSharingEnabled: Boolean,
     ): VehicleAssignment? {
         val insertedCount =
             VehicleAssignmentsTable
@@ -174,6 +192,8 @@ class VehicleAssignmentRepositoryI : VehicleAssignmentRepository {
                     it[VehicleAssignmentsTable.startedAt] = startedAt
                     it[VehicleAssignmentsTable.sessionFamilyId] = sessionFamilyId
                     it[VehicleAssignmentsTable.locationSharingConsentedAt] = locationSharingConsentedAt
+                    it[VehicleAssignmentsTable.actorCapacity] = actorCapacity
+                    it[VehicleAssignmentsTable.driverContactSharingEnabled] = isDriverContactSharingEnabled
                 }.insertedCount
 
         return insertedCount.takeIf { it > 0 }?.let {
@@ -186,6 +206,78 @@ class VehicleAssignmentRepositoryI : VehicleAssignmentRepository {
                 ?.toVehicleAssignment()
         }
     }
+
+    override suspend fun pauseActiveAssignment(
+        assignmentId: Long,
+        companyId: Long,
+        pausedAt: Instant,
+    ): VehicleAssignment? {
+        val updated =
+            VehicleAssignmentsTable.update(
+                where = {
+                    (VehicleAssignmentsTable.id eq assignmentId) and
+                        VehicleAssignmentsTable.endedAt.isNull() and
+                        (VehicleAssignmentsTable.trackingPaused eq false)
+                },
+            ) {
+                it[VehicleAssignmentsTable.trackingPaused] = true
+                it[VehicleAssignmentsTable.trackingPausedAt] = pausedAt
+            }
+        if (updated != 1) return null
+
+        VehicleAssignmentPauseIntervalsTable.insert {
+            it[VehicleAssignmentPauseIntervalsTable.assignmentId] = assignmentId
+            it[VehicleAssignmentPauseIntervalsTable.companyId] = companyId
+            it[VehicleAssignmentPauseIntervalsTable.pausedAt] = pausedAt
+            it[VehicleAssignmentPauseIntervalsTable.resumedAt] = null
+        }
+        return VehicleAssignmentsTable
+            .selectAll()
+            .where { VehicleAssignmentsTable.id eq assignmentId }
+            .singleOrNull()
+            ?.toVehicleAssignment()
+    }
+
+    override suspend fun resumeActiveAssignment(
+        assignmentId: Long,
+        resumedAt: Instant,
+    ): VehicleAssignment? {
+        val updated =
+            VehicleAssignmentsTable.update(
+                where = {
+                    (VehicleAssignmentsTable.id eq assignmentId) and
+                        VehicleAssignmentsTable.endedAt.isNull() and
+                        (VehicleAssignmentsTable.trackingPaused eq true)
+                },
+            ) {
+                it[VehicleAssignmentsTable.trackingPaused] = false
+                it[VehicleAssignmentsTable.trackingPausedAt] = null
+            }
+        if (updated != 1) return null
+
+        VehicleAssignmentPauseIntervalsTable.update(
+            where = {
+                (VehicleAssignmentPauseIntervalsTable.assignmentId eq assignmentId) and
+                    VehicleAssignmentPauseIntervalsTable.resumedAt.isNull()
+            },
+        ) {
+            it[VehicleAssignmentPauseIntervalsTable.resumedAt] = resumedAt
+        }
+        return VehicleAssignmentsTable
+            .selectAll()
+            .where { VehicleAssignmentsTable.id eq assignmentId }
+            .singleOrNull()
+            ?.toVehicleAssignment()
+    }
+
+    override suspend fun findPauseIntervals(assignmentId: Long): List<VehicleAssignmentPauseInterval> =
+        VehicleAssignmentPauseIntervalsTable
+            .selectAll()
+            .where { VehicleAssignmentPauseIntervalsTable.assignmentId eq assignmentId }
+            .orderBy(
+                VehicleAssignmentPauseIntervalsTable.pausedAt to SortOrder.ASC,
+                VehicleAssignmentPauseIntervalsTable.id to SortOrder.ASC,
+            ).map { it.toVehicleAssignmentPauseInterval() }
 
     override suspend fun recordTelemetryReceived(
         assignmentId: Long,
@@ -279,6 +371,12 @@ class VehicleAssignmentRepositoryI : VehicleAssignmentRepository {
     override suspend fun endAssignment(
         id: Long,
         endedAt: Instant,
+    ): Boolean = endAssignment(id = id, endedAt = endedAt, shiftDurationSeconds = null)
+
+    override suspend fun endAssignment(
+        id: Long,
+        endedAt: Instant,
+        shiftDurationSeconds: Long?,
     ): Boolean {
         val updated =
             VehicleAssignmentsTable.update(
@@ -288,7 +386,20 @@ class VehicleAssignmentRepositoryI : VehicleAssignmentRepository {
                 },
             ) {
                 it[VehicleAssignmentsTable.endedAt] = endedAt
+                if (shiftDurationSeconds != null) {
+                    it[VehicleAssignmentsTable.shiftDurationSeconds] = shiftDurationSeconds
+                }
             }
+        if (updated == 1) {
+            VehicleAssignmentPauseIntervalsTable.update(
+                where = {
+                    (VehicleAssignmentPauseIntervalsTable.assignmentId eq id) and
+                        VehicleAssignmentPauseIntervalsTable.resumedAt.isNull()
+                },
+            ) {
+                it[VehicleAssignmentPauseIntervalsTable.resumedAt] = endedAt
+            }
+        }
         return updated == 1
     }
 }

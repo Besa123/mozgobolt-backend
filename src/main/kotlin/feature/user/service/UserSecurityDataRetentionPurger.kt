@@ -10,6 +10,8 @@ import com.mozgobolt.core.database.TransactionalRunner
 import com.mozgobolt.core.database.drainChunkedBatchesAcrossTransactions
 import com.mozgobolt.core.utility.ApplicationBackgroundScope
 import com.mozgobolt.core.utility.functions.runSuspendCatching
+import com.mozgobolt.feature.compliance.domain.LegalHoldChecker
+import com.mozgobolt.feature.compliance.domain.NoOpLegalHoldChecker
 import com.mozgobolt.feature.user.domain.UserEmailOutboxRepository
 import com.mozgobolt.feature.user.domain.UserRepository
 import io.github.oshai.kotlinlogging.KotlinLogging
@@ -35,6 +37,7 @@ class UserSecurityDataRetentionPurger(
     private val checkInterval: Duration = DEFAULT_PURGE_CHECK_INTERVAL,
     private val batchSize: Int = DEFAULT_PURGE_BATCH_SIZE,
     private val maxBatchesPerRun: Int = DEFAULT_MAX_PURGE_BATCHES_PER_TICK,
+    private val legalHoldChecker: LegalHoldChecker = NoOpLegalHoldChecker,
 ) {
     init {
         require(checkInterval.isFinite() && checkInterval > Duration.ZERO) {
@@ -75,10 +78,11 @@ class UserSecurityDataRetentionPurger(
             tx.transactional {
                 val now = userRepository.currentDatabaseTime()
                 val cutoff = now.minus(ONE_TIME_TOKEN_RETENTION_PERIOD.toJavaDuration())
+                val heldUserIds = legalHoldChecker.findActiveHeldUserIds()
                 Triple(
                     now,
-                    userRepository.purgeExpiredAuthenticationTokensBatch(now, cutoff, batchSize),
-                    emailOutboxRepository.purgeExpiredBatch(now, batchSize),
+                    purgeTokensBatchInTx(now, cutoff, heldUserIds),
+                    purgeOutboxBatchInTx(now, heldUserIds),
                 )
             }
         val tokenCutoff = databaseNow.minus(ONE_TIME_TOKEN_RETENTION_PERIOD.toJavaDuration())
@@ -89,7 +93,7 @@ class UserSecurityDataRetentionPurger(
                 firstBatchCount = firstTokens,
             ) {
                 tx.transactional {
-                    userRepository.purgeExpiredAuthenticationTokensBatch(databaseNow, tokenCutoff, batchSize)
+                    purgeTokensBatchInTx(databaseNow, tokenCutoff, legalHoldChecker.findActiveHeldUserIds())
                 }
             }
         val totalOutbox =
@@ -99,9 +103,39 @@ class UserSecurityDataRetentionPurger(
                 firstBatchCount = firstOutbox,
             ) {
                 tx.transactional {
-                    emailOutboxRepository.purgeExpiredBatch(databaseNow, batchSize)
+                    purgeOutboxBatchInTx(databaseNow, legalHoldChecker.findActiveHeldUserIds())
                 }
             }
         return totalTokens + totalOutbox
     }
+
+    private suspend fun purgeTokensBatchInTx(
+        databaseNow: java.time.Instant,
+        tokenCutoff: java.time.Instant,
+        heldUserIds: Set<Long>,
+    ): Int =
+        if (heldUserIds.isEmpty()) {
+            userRepository.purgeExpiredAuthenticationTokensBatch(databaseNow, tokenCutoff, batchSize)
+        } else {
+            userRepository.purgeExpiredAuthenticationTokensBatch(
+                databaseNow = databaseNow,
+                oneTimeTokenRetentionCutoff = tokenCutoff,
+                limit = batchSize,
+                excludeUserIds = heldUserIds,
+            )
+        }
+
+    private suspend fun purgeOutboxBatchInTx(
+        databaseNow: java.time.Instant,
+        heldUserIds: Set<Long>,
+    ): Int =
+        if (heldUserIds.isEmpty()) {
+            emailOutboxRepository.purgeExpiredBatch(databaseNow, batchSize)
+        } else {
+            emailOutboxRepository.purgeExpiredBatch(
+                now = databaseNow,
+                limit = batchSize,
+                excludeUserIds = heldUserIds,
+            )
+        }
 }

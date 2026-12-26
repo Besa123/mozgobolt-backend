@@ -23,6 +23,7 @@ import com.mozgobolt.feature.sync.domain.model.SyncEntityType
 import com.mozgobolt.feature.sync.domain.model.SyncOperation
 import com.mozgobolt.feature.vehicle.domain.VehicleRepository
 import com.mozgobolt.feature.vehicle.domain.model.PictureUrl
+import com.mozgobolt.feature.vehicle.domain.model.UpdateVehiclePictureWithConsent
 import com.mozgobolt.feature.vehicle.domain.model.Vehicle
 import com.mozgobolt.feature.vehicle.domain.model.VehicleError
 import com.mozgobolt.feature.vehicle.domain.model.VehiclePicture
@@ -31,6 +32,7 @@ import io.github.oshai.kotlinlogging.KotlinLogging
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.withContext
 import java.nio.file.Path
+import java.time.Clock
 import java.util.UUID
 
 private val logger = KotlinLogging.logger {}
@@ -47,6 +49,7 @@ internal data class VehicleMediaPorts(
     val mediaDeletionOutboxRepository: MediaDeletionOutboxRepository,
 )
 
+@Suppress("LongParameterList")
 internal class VehiclePictureHandler(
     private val vehicleRepository: VehicleRepository,
     private val membershipRepository: CompanyMembershipRepository,
@@ -54,6 +57,7 @@ internal class VehiclePictureHandler(
     private val media: VehicleMediaPorts,
     private val tx: TransactionalRunner,
     private val requireAdminAccess: suspend (adminUserId: Long, companyId: Long) -> VehicleError?,
+    private val clock: Clock = Clock.systemUTC(),
 ) {
     @Suppress("ReturnCount")
     suspend fun canUploadPicture(
@@ -70,7 +74,7 @@ internal class VehiclePictureHandler(
                 is MembershipCheck.Admin -> Unit
             }
             val existing = vehicleRepository.findById(vehicleId) ?: return@transactional VehicleError.VEHICLE_NOT_FOUND
-            if (existing.companyId != companyId || existing.archivedAt != null) {
+            if (existing.companyId != companyId || !existing.isVisible) {
                 return@transactional VehicleError.VEHICLE_NOT_FOUND
             }
             if (expectedVersion != null && existing.version != expectedVersion) {
@@ -174,11 +178,14 @@ internal class VehiclePictureHandler(
         }
 
     @Suppress("ReturnCount")
-    private suspend fun readVehiclePicture(
+    internal suspend fun readVehiclePicture(
         vehicle: Vehicle,
         vehicleId: Long,
         isNotModified: (Long) -> Boolean,
     ): AppResult<VehiclePictureResult, VehicleError> {
+        if (vehicle.isQuarantined) {
+            return AppResult.Error(VehicleError.VEHICLE_NOT_FOUND)
+        }
         val storageKey =
             vehicle.pictureStorageKey?.takeIf { vehicle.pictureUrl == PictureUrl.selfRoute(vehicleId) }
                 ?: return AppResult.Error(VehicleError.VEHICLE_NOT_FOUND)
@@ -215,6 +222,7 @@ internal class VehiclePictureHandler(
                 is AppResult.Success -> {
                     commitUploadedPicture(
                         existing = validation.data,
+                        adminUserId = adminUserId,
                         companyId = companyId,
                         newStorageKey = newStorageKey,
                         expectedVersion = expectedVersion,
@@ -234,7 +242,7 @@ internal class VehiclePictureHandler(
         val existing =
             vehicleRepository.findByIdForUpdate(vehicleId)
                 ?: return AppResult.Error(VehicleError.VEHICLE_NOT_FOUND)
-        if (existing.companyId != companyId || existing.archivedAt != null) {
+        if (existing.companyId != companyId || !existing.isVisible) {
             return AppResult.Error(VehicleError.VEHICLE_NOT_FOUND)
         }
         if (expectedVersion != null && existing.version != expectedVersion) {
@@ -245,6 +253,7 @@ internal class VehiclePictureHandler(
 
     private suspend fun commitUploadedPicture(
         existing: Vehicle,
+        adminUserId: Long,
         companyId: Long,
         newStorageKey: String,
         expectedVersion: Long?,
@@ -253,11 +262,15 @@ internal class VehiclePictureHandler(
         val fallbackError =
             if (expectedVersion != null) VehicleError.PRECONDITION_FAILED else VehicleError.VEHICLE_NOT_FOUND
         val updated =
-            vehicleRepository.updatePictureUrl(
-                vehicleId = existing.id,
-                pictureUrl = PictureUrl.selfRoute(existing.id),
-                pictureStorageKey = newStorageKey,
-                expectedVersion = expectedVersion,
+            vehicleRepository.updatePictureWithConsent(
+                UpdateVehiclePictureWithConsent(
+                    vehicleId = existing.id,
+                    pictureUrl = PictureUrl.selfRoute(existing.id),
+                    pictureStorageKey = newStorageKey,
+                    expectedVersion = expectedVersion,
+                    photoConsentAttestedAt = clock.instant(),
+                    photoConsentAttestedByUserId = adminUserId,
+                ),
             ) ?: return AppResult.Error(fallbackError)
         if (previousStorageKey != null && previousStorageKey != newStorageKey) {
             media.mediaDeletionOutboxRepository.enqueue(listOf(previousStorageKey))

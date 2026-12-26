@@ -48,12 +48,6 @@ class AccountDeletionSyncChangePlannerTest {
             val expectedChanges =
                 listOf(
                     SyncChange(
-                        userId = 2,
-                        entityType = SyncEntityType.VEHICLE_ASSIGNMENT,
-                        entityId = endedAssignment.id,
-                        operation = SyncOperation.DELETE,
-                    ),
-                    SyncChange(
                         userId = 3,
                         entityType = SyncEntityType.VEHICLE_ASSIGNMENT,
                         entityId = activeAssignment.id,

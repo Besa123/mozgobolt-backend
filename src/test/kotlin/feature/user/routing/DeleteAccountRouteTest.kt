@@ -78,6 +78,25 @@ class DeleteAccountRouteTest {
         }
 
     @Test
+    fun `account deletion returns 409 LEGAL_HOLD_ACTIVE when caller is under a legal hold`() =
+        testApplication {
+            configureTestEnvironment()
+            val sessionService = FakeUserSessionService()
+            sessionService.deleteAccountResult = AppResult.Error(AccountDeletionError.LEGAL_HOLD_ACTIVE)
+            application { installAuthRoutesTestApp(userSessionService = sessionService) }
+
+            val response =
+                client.post(AuthPaths.DELETE_ACCOUNT) {
+                    bearerAuth(testAccessTokenFor(userId = 7))
+                    contentType(ContentType.Application.Json)
+                    setBody("""{"currentPassword":"${UUID.randomUUID()}"}""")
+                }
+
+            assertEquals(HttpStatusCode.Conflict, response.status)
+            assertEquals("LEGAL_HOLD_ACTIVE", response.errorBody().code)
+        }
+
+    @Test
     fun `empty current password is rejected before the deletion service runs`() =
         testApplication {
             configureTestEnvironment()

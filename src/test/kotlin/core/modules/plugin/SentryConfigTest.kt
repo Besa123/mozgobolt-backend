@@ -117,6 +117,7 @@ class SentryConfigTest {
 
                     val event =
                         SentryEvent().apply {
+                            serverName = "prod-api-node-1"
                             request =
                                 Request().apply {
                                     headers = mutableMapOf("Authorization" to sentinel)
@@ -130,6 +131,7 @@ class SentryConfigTest {
                                 }
                             user =
                                 User().apply {
+                                    id = "42"
                                     email = "$sentinel@example.com"
                                     ipAddress = "203.0.113.10"
                                     username = sentinel
@@ -141,6 +143,7 @@ class SentryConfigTest {
                         }
 
                     val filtered = options.beforeSend!!.execute(event, Hint())!!
+                    assertNull(filtered.serverName)
                     assertNull(filtered.request?.headers)
                     assertNull(filtered.request?.cookies)
                     assertNull(filtered.request?.queryString)
@@ -149,6 +152,7 @@ class SentryConfigTest {
                     assertNull(filtered.request?.envs)
                     assertNull(filtered.request?.others)
                     assertEquals("https://api.example.com/v1/auth", filtered.request?.url)
+                    assertNull(filtered.user?.id)
                     assertNull(filtered.user?.email)
                     assertNull(filtered.user?.ipAddress)
                     assertNull(filtered.user?.username)
@@ -349,6 +353,46 @@ class SentryConfigTest {
         assertFalse(scrubbed.data.containsKey("x-api-key"))
         assertFalse(scrubbed.data.containsKey("refresh_token"))
         assertEquals("https://api.example.com/reset", scrubbed.data["url"])
+    }
+
+    @Test
+    fun `scrubSentryEvent clears user id, serverName, non-MDC contexts, and fleet or location keys`() {
+        val sentinel = UUID.randomUUID().toString()
+        val event =
+            SentryEvent().apply {
+                serverName = "eu-node-01"
+                user = User().apply { id = "991" }
+                contexts["telemetry"] =
+                    mapOf(
+                        "licensePlate" to "ABC-123",
+                        "vehicleId" to "11",
+                        "assignment_id" to "22",
+                        "company-id" to "33",
+                        "installationId" to sentinel,
+                        "coordinates" to "47.4979,19.0402",
+                        "batchSize" to 5,
+                    )
+                contexts["vehicleId"] = mapOf("id" to "11")
+                setExtra("license_plate", "XYZ-999")
+                setExtra("vehicleId", "11")
+                setTag("companyId", "33")
+                setTag("coordinates", "47.49,19.04")
+                setTag("feature", "tracking")
+            }
+
+        val scrubbed = scrubSentryEvent(event)
+
+        assertNull(scrubbed.serverName)
+        assertNull(scrubbed.user?.id)
+        assertFalse(scrubbed.contexts.containsKey("vehicleId"))
+        assertEquals(mapOf("batchSize" to 5), scrubbed.contexts["telemetry"])
+        val extras = assertNotNull(scrubbed.extras)
+        assertFalse(extras.containsKey("license_plate"))
+        assertFalse(extras.containsKey("vehicleId"))
+        val tags = assertNotNull(scrubbed.tags)
+        assertFalse(tags.containsKey("companyId"))
+        assertFalse(tags.containsKey("coordinates"))
+        assertEquals("tracking", tags["feature"])
     }
 
     private fun syntheticJwt(): String {

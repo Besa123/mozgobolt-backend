@@ -4,10 +4,14 @@
 
 package com.mozgobolt.feature.company.data.repository
 
+import com.mozgobolt.core.assertInstantMatchesPostgresPrecision
 import com.mozgobolt.core.skipIfNoDocker
 import com.mozgobolt.core.withRealDatabase
+import com.mozgobolt.feature.company.domain.model.CompanyUpdateFields
+import java.time.Instant
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 
 class CompanyRepositoryRealDatabaseTest {
@@ -71,6 +75,63 @@ class CompanyRepositoryRealDatabaseTest {
 
             assertNull(tx.transactional { repository.findByInviteCode("' OR 1=1 --") })
             assertEquals(company.id, tx.transactional { repository.findByInviteCode("INVITE01")?.id })
+        }
+    }
+
+    @Test
+    fun `updateCompany persists and clears V7 mozgobolt metadata with optimistic version check`() {
+        skipIfNoDocker()
+
+        withRealDatabase { _, tx ->
+            val repository = CompanyRepositoryI()
+            val company =
+                tx.transactional {
+                    repository.create(name = "Pék Kft.", inviteCode = "MOZGO1")
+                }
+            val attestedAt = Instant.parse("2026-06-01T09:00:00Z")
+
+            val updated =
+                tx.transactional {
+                    repository.updateCompany(
+                        companyId = company.id,
+                        fields =
+                            CompanyUpdateFields(
+                                name = "Pék Kft. Updated",
+                                legalName = "Pék és Társa Kft.",
+                                registeredSeat = "1051 Budapest, Sas u. 10.",
+                                taxNumber = "12345678-2-41",
+                                registrationNumber = "BP-MB-12",
+                                commercialRegisterNumber = "01-09-123456",
+                                mozgoboltNoticeAttestedAt = attestedAt,
+                            ),
+                        expectedVersion = company.version,
+                    )
+                }
+            assertNotNull(updated)
+            assertEquals(2L, updated.version)
+            assertEquals("Pék és Társa Kft.", updated.legalName)
+            assertEquals("1051 Budapest, Sas u. 10.", updated.registeredSeat)
+            assertEquals("12345678-2-41", updated.taxNumber)
+            assertEquals("BP-MB-12", updated.registrationNumber)
+            assertEquals("01-09-123456", updated.commercialRegisterNumber)
+            assertInstantMatchesPostgresPrecision(attestedAt, assertNotNull(updated.mozgoboltNoticeAttestedAt))
+
+            val cleared =
+                tx.transactional {
+                    repository.updateCompany(
+                        companyId = company.id,
+                        fields = CompanyUpdateFields(name = "Pék Kft. Updated"),
+                        expectedVersion = updated.version,
+                    )
+                }
+            assertNotNull(cleared)
+            assertEquals(3L, cleared.version)
+            assertNull(cleared.legalName)
+            assertNull(cleared.registeredSeat)
+            assertNull(cleared.taxNumber)
+            assertNull(cleared.registrationNumber)
+            assertNull(cleared.commercialRegisterNumber)
+            assertNull(cleared.mozgoboltNoticeAttestedAt)
         }
     }
 }

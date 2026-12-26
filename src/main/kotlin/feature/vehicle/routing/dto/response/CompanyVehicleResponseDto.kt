@@ -32,17 +32,24 @@ data class CompanyVehicleResponseDto(
     val currentDriverMessengerLink: String?,
 )
 
-fun Vehicle.toCompanyVehicleResponseDto(currentDriverInfo: DriverContactInfo?) =
-    CompanyVehicleResponseDto(
-        id = id,
-        companyId = companyId,
-        label = label,
-        licensePlate = licensePlate,
-        pictureUrl = pictureUrl,
-        availability = if (currentDriverInfo == null) VehicleAvailability.AVAILABLE else VehicleAvailability.IN_USE,
-        currentDriverName = currentDriverInfo?.displayName,
-        currentDriverPhoneNumber = currentDriverInfo?.phoneNumber,
-        currentDriverWhatsAppLink = currentDriverInfo?.whatsappNumber?.let(::whatsAppLink),
-        currentDriverViberLink = currentDriverInfo?.viberNumber?.let(::viberLink),
-        currentDriverMessengerLink = currentDriverInfo?.messengerUsername?.let(::messengerLink),
-    )
+fun Vehicle.toCompanyVehicleResponseDto(
+    currentDriverInfo: DriverContactInfo?,
+    availabilityOverride: VehicleAvailability? = null,
+) = CompanyVehicleResponseDto(
+    id = id,
+    companyId = companyId,
+    label = label,
+    licensePlate = licensePlate,
+    pictureUrl = pictureUrl,
+    availability =
+        availabilityOverride ?: if (currentDriverInfo == null) {
+            VehicleAvailability.AVAILABLE
+        } else {
+            VehicleAvailability.IN_USE
+        },
+    currentDriverName = currentDriverInfo?.displayName,
+    currentDriverPhoneNumber = currentDriverInfo?.phoneNumber,
+    currentDriverWhatsAppLink = currentDriverInfo?.whatsappNumber?.let(::whatsAppLink),
+    currentDriverViberLink = currentDriverInfo?.viberNumber?.let(::viberLink),
+    currentDriverMessengerLink = currentDriverInfo?.messengerUsername?.let(::messengerLink),
+)

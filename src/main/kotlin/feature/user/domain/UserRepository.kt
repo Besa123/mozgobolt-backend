@@ -47,6 +47,22 @@ interface UserRepository {
     ): Int = purgeExpiredAuthenticationTokens(databaseNow, oneTimeTokenRetentionCutoff)
 
     /**
+     * Removes up to [limit] expired refresh tokens and sufficiently old one-time tokens while
+     * excluding [excludeUserIds] under active legal holds.
+     */
+    suspend fun purgeExpiredAuthenticationTokensBatch(
+        databaseNow: Instant,
+        oneTimeTokenRetentionCutoff: Instant,
+        limit: Int,
+        excludeUserIds: Set<Long>,
+    ): Int =
+        purgeExpiredAuthenticationTokensBatch(
+            databaseNow = databaseNow,
+            oneTimeTokenRetentionCutoff = oneTimeTokenRetentionCutoff,
+            limit = limit,
+        )
+
+    /**
      * Removes expired refresh tokens and sufficiently old one-time tokens using [databaseNow];
      * returns rows removed.
      */

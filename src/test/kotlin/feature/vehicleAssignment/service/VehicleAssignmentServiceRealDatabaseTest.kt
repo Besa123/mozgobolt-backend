@@ -298,7 +298,8 @@ class VehicleAssignmentServiceRealDatabaseTest {
                 recentAssignment.id,
                 harness.tx.transactional { harness.assignmentRepository.findActiveForVendor(2)?.id },
             )
-            assertEquals(setOf(1L, 2L), syncService.recorded.map { it.userId }.toSet())
+            // Peer MEMBER (user 2) must not receive user 1's VEHICLE_ASSIGNMENT sync event (NAIH I.3, II.5)
+            assertEquals(setOf(1L), syncService.recorded.map { it.userId }.toSet())
             assertEquals(setOf(staleAssignment.id), syncService.recorded.map { it.entityId }.toSet())
             assertTrue(staleAssignment.sharesLocationWithCustomers)
         }
@@ -572,8 +573,8 @@ class VehicleAssignmentServiceRealDatabaseTest {
             assertNotNull(activeAssignment, "the winner's assignment must actually be the active one on record")
             val assignmentChanges =
                 harness.syncService.recorded.filter { it.entityType == SyncEntityType.VEHICLE_ASSIGNMENT }
-            assertEquals(2, assignmentChanges.size)
-            assertEquals(setOf(1L, 2L), assignmentChanges.map { it.userId }.toSet())
+            assertEquals(1, assignmentChanges.size)
+            assertEquals(setOf(activeAssignment.vendorUserId), assignmentChanges.map { it.userId }.toSet())
             assertEquals(setOf(activeAssignment.id), assignmentChanges.map { it.entityId }.toSet())
         }
     }
@@ -758,6 +759,72 @@ class VehicleAssignmentServiceRealDatabaseTest {
                     )
                 }
             assertNotNull(activeOnVehicleB, "exactly one of vendor 1 or vendor 2 must hold vehicle B")
+        }
+    }
+
+    @Test
+    fun `pause and resume persist intervals, fire hub hooks post-commit, and isolate peer members in PostgreSQL`() {
+        skipIfNoDocker()
+
+        withRealVehicleAssignmentDatabase { harness ->
+            val vehicleId = harness.seedSharedCompanyWithOneVehicle()
+            val adminId =
+                harness.tx.transactional {
+                    val companyId = harness.vehicleRepository.findById(vehicleId)!!.companyId
+                    val adminCompany =
+                        harness.membershipRepository
+                            .findAllForCompany(companyId)
+                            .firstOrNull()
+                            ?.userId
+                    checkNotNull(adminCompany)
+                    // Promote user 1 to ADMIN; user 2 stays plain MEMBER; add user 2 as driver on vehicleId
+                    harness.membershipRepository.updateRole(companyId, 1L, CompanyRole.ADMIN)
+                    companyId
+                }
+            val hub = RecordingVehicleLocationHub()
+            val syncService = SyncServiceI(SyncRepositoryI(), harness.tx)
+            val service =
+                VehicleAssignmentServiceI(
+                    vehicleAssignmentRepository = harness.assignmentRepository,
+                    companyRepository = harness.companyRepository,
+                    vehicleRepository = harness.vehicleRepository,
+                    membershipRepository = harness.membershipRepository,
+                    syncService = syncService,
+                    hub = hub,
+                    tx = harness.tx,
+                )
+            val started =
+                service.link(vendorUserId = 2L, vehicleId = vehicleId).fold(
+                    onSuccess = { it },
+                    onError = { fail("link failed: $it") },
+                )
+
+            val paused =
+                service.pauseActiveAssignment(vendorUserId = 2L).fold(
+                    onSuccess = { it },
+                    onError = { fail("pause failed: $it") },
+                )
+            assertTrue(paused.trackingPaused)
+            assertNotNull(paused.trackingPausedAt)
+            assertEquals(listOf<Pair<Long, Long?>>(vehicleId to started.id), hub.markedOffline)
+            val openIntervals = harness.tx.transactional { harness.assignmentRepository.findPauseIntervals(started.id) }
+            assertEquals(1, openIntervals.size)
+            assertEquals(adminId, openIntervals.single().companyId)
+            assertNull(openIntervals.single().resumedAt)
+
+            val resumed =
+                service.resumeActiveAssignment(vendorUserId = 2L).fold(
+                    onSuccess = { it },
+                    onError = { fail("resume failed: $it") },
+                )
+            assertFalse(resumed.trackingPaused)
+            assertNull(resumed.trackingPausedAt)
+            val closedIntervals =
+                harness.tx.transactional { harness.assignmentRepository.findPauseIntervals(started.id) }
+            assertEquals(1, closedIntervals.size)
+            assertNotNull(closedIntervals.single().resumedAt)
+            assertEquals(3, syncService.changesSince(userId = 1L, cursor = 0, limit = null).events.size)
+            assertEquals(3, syncService.changesSince(userId = 2L, cursor = 0, limit = null).events.size)
         }
     }
 

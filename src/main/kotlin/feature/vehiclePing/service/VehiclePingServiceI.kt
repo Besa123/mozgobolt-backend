@@ -14,6 +14,7 @@ import com.mozgobolt.core.domain.push.PUSH_DATA_KEY_TYPE
 import com.mozgobolt.core.domain.push.PUSH_DATA_KEY_VEHICLE_ID
 import com.mozgobolt.core.domain.push.PushEventType
 import com.mozgobolt.core.utility.functions.runSuspendCatching
+import com.mozgobolt.feature.compliance.domain.UserRestrictionChecker
 import com.mozgobolt.feature.deviceInstallation.domain.DeviceInstallationService
 import com.mozgobolt.feature.vehicle.domain.VehicleRepository
 import com.mozgobolt.feature.vehicleAssignment.domain.VehicleAssignmentService
@@ -61,6 +62,7 @@ class VehiclePingServiceI(
     private val cellIndexer: CellIndexer,
     private val tx: TransactionalRunner,
     private val vehicleLocationHub: VehicleLocationHub? = null,
+    private val userRestrictionChecker: UserRestrictionChecker = UserRestrictionChecker { false },
 ) : VehiclePingService {
     override suspend fun ping(
         buyerUserId: Long,
@@ -104,17 +106,19 @@ class VehiclePingServiceI(
     ): AppResult<Long, PingError> {
         val vehicle = vehicleRepository.findByIdForUpdate(vehicleId)
         val activeAssignment =
-            if (vehicle != null && vehicle.archivedAt == null) {
+            if (vehicle != null && vehicle.isVisible) {
                 vehicleAssignmentService
                     .findActiveForVehicle(vehicleId)
                     ?.takeIf { it.sharesLocationWithCustomers }
             } else {
                 null
             }
-        // Collapse missing, archived, unlinked, non-sharing, stale, and out-of-range vehicles into
-        // VEHICLE_NOT_FOUND so non-members cannot probe vehicle existence or spam distant drivers.
+        // Collapse missing, archived, quarantined, restricted, unlinked, non-sharing, stale, and
+        // out-of-range vehicles into VEHICLE_NOT_FOUND so non-members cannot probe vehicle existence.
         val isEligible =
-            activeAssignment != null && isWithinPingRange(vehicleId, activeAssignment.id, approxLocation)
+            activeAssignment != null &&
+                !userRestrictionChecker.isProcessingRestricted(activeAssignment.vendorUserId) &&
+                isWithinPingRange(vehicleId, activeAssignment.id, approxLocation)
         return if (isEligible) {
             AppResult.Success(activeAssignment.vendorUserId)
         } else {

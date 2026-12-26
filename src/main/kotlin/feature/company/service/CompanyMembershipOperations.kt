@@ -204,6 +204,7 @@ internal class CompanyMembershipOperations(
             membershipRepository.find(companyId, targetUserId)
                 ?: return AppResult.Error(CompanyError.TARGET_NOT_A_MEMBER) to null
         val memberUserIds = membershipRepository.findUserIdsForCompany(companyId).toSet()
+        val adminUserIds = membershipRepository.findUserIdsForCompany(companyId, CompanyRole.ADMIN).toSet()
 
         if (target.role == CompanyRole.ADMIN) {
             requireNotLastAdmin(companyId)?.let {
@@ -222,6 +223,7 @@ internal class CompanyMembershipOperations(
             buildMembershipRemovalSyncChanges(
                 companyId = companyId,
                 membershipRecipients = memberUserIds + targetUserId,
+                adminRecipients = adminUserIds,
                 endedAssignment = endedAssignment,
             ),
         )
@@ -294,13 +296,14 @@ internal class CompanyMembershipOperations(
 private fun buildMembershipRemovalSyncChanges(
     companyId: Long,
     membershipRecipients: Set<Long>,
+    adminRecipients: Set<Long>,
     endedAssignment: VehicleAssignment?,
 ): List<SyncChange> =
     buildList {
         endedAssignment?.let { assignment ->
             addAll(
                 SyncChange.forUsers(
-                    userIds = membershipRecipients + assignment.vendorUserId,
+                    userIds = (adminRecipients + assignment.vendorUserId).distinct(),
                     entityType = SyncEntityType.VEHICLE_ASSIGNMENT,
                     entityId = assignment.id,
                     operation = SyncOperation.UPSERT,

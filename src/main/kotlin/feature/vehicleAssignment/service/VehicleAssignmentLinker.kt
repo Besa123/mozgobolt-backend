@@ -11,13 +11,16 @@ import com.mozgobolt.core.database.setTenantCompanyIdInCurrentTransaction
 import com.mozgobolt.core.domain.AppResult
 import com.mozgobolt.feature.company.domain.CompanyMembershipRepository
 import com.mozgobolt.feature.company.domain.CompanyRepository
+import com.mozgobolt.feature.company.domain.model.CompanyRole
 import com.mozgobolt.feature.sync.domain.SyncService
 import com.mozgobolt.feature.sync.domain.model.SyncChange
 import com.mozgobolt.feature.sync.domain.model.SyncEntityType
 import com.mozgobolt.feature.sync.domain.model.SyncOperation
 import com.mozgobolt.feature.vehicle.domain.VehicleRepository
 import com.mozgobolt.feature.vehicle.domain.model.Vehicle
+import com.mozgobolt.feature.vehicleAssignment.domain.TrackingNoticeComplianceChecker
 import com.mozgobolt.feature.vehicleAssignment.domain.VehicleAssignmentRepository
+import com.mozgobolt.feature.vehicleAssignment.domain.model.DriverActorCapacity
 import com.mozgobolt.feature.vehicleAssignment.domain.model.VehicleAssignment
 import com.mozgobolt.feature.vehicleAssignment.domain.model.VehicleAssignmentConstraints
 import com.mozgobolt.feature.vehicleAssignment.domain.model.VehicleAssignmentError
@@ -25,6 +28,12 @@ import com.mozgobolt.feature.vehicleAssignment.domain.model.VehicleAssignmentErr
 internal data class VehicleLinkResult(
     val result: AppResult<VehicleAssignment, VehicleAssignmentError>,
     val endedPreviousAssignment: VehicleAssignment?,
+)
+
+internal data class LinkShiftOptions(
+    val shareLocationWithCustomers: Boolean,
+    val actorCapacity: DriverActorCapacity,
+    val isDriverContactSharingEnabled: Boolean,
 )
 
 private data class LinkStartContext(
@@ -54,13 +63,15 @@ internal class VehicleAssignmentLinker(
     private val membershipRepository: CompanyMembershipRepository,
     private val syncService: SyncService,
     private val tx: TransactionalRunner,
+    private val trackingNoticeChecker: TrackingNoticeComplianceChecker =
+        TrackingNoticeComplianceChecker { _, _ -> true },
 ) {
     suspend fun link(
         vendorUserId: Long,
         vehicleId: Long,
         sessionFamilyId: String,
-        shareLocationWithCustomers: Boolean,
         expectedCurrentAssignmentId: Long?,
+        options: LinkShiftOptions,
     ): VehicleLinkResult {
         require(
             sessionFamilyId.isNotBlank() &&
@@ -89,7 +100,7 @@ internal class VehicleAssignmentLinker(
                             context = preparation.context,
                             vendorUserId = vendorUserId,
                             sessionFamilyId = sessionFamilyId,
-                            shareLocationWithCustomers = shareLocationWithCustomers,
+                            options = options,
                         )
                     }
                 }
@@ -120,6 +131,10 @@ internal class VehicleAssignmentLinker(
 
         existingTargetResult(vehicle, vendorUserId, sessionFamilyId)?.let { return it }
 
+        if (!trackingNoticeChecker.hasAcknowledgedCurrentTrackingNotice(vendorUserId, vehicle.companyId)) {
+            return LinkPreparation.Finished(AppResult.Error(VehicleAssignmentError.TRACKING_NOTICE_REQUIRED))
+        }
+
         val previousAssignment = assignmentRepository.findActiveForVendor(vendorUserId)
         if (previousAssignment?.id != previousState.assignment?.id ||
             previousAssignment?.id != expectedCurrentAssignmentId
@@ -127,33 +142,39 @@ internal class VehicleAssignmentLinker(
             return LinkPreparation.Finished(AppResult.Error(VehicleAssignmentError.STALE_ASSIGNMENT))
         }
 
-        val targetMembers = membershipRepository.findUserIdsForCompany(vehicle.companyId).toSet()
-        val previousMembers =
-            when {
-                previousAssignment == null -> {
-                    emptySet()
-                }
-
-                previousState.previousCompanyId == vehicle.companyId -> {
-                    targetMembers
-                }
-
-                else -> {
-                    val previousCompanyId = checkNotNull(previousState.previousCompanyId)
-                    setTenantCompanyIdInCurrentTransaction(previousCompanyId)
-                    val members = membershipRepository.findUserIdsForCompany(previousCompanyId).toSet()
-                    setTenantCompanyIdInCurrentTransaction(vehicle.companyId)
-                    members
-                }
-            }
+        val targetAdmins =
+            membershipRepository.findUserIdsForCompany(vehicle.companyId, CompanyRole.ADMIN).toSet()
+        val previousAdmins =
+            resolvePreviousCompanyAdmins(
+                hasPreviousAssignment = previousAssignment != null,
+                previousCompanyId = previousState.previousCompanyId,
+                targetCompanyId = vehicle.companyId,
+                targetAdmins = targetAdmins,
+            )
         return LinkPreparation.Ready(
             LinkStartContext(
                 vehicle = vehicle,
                 previousAssignment = previousAssignment,
-                previousAssignmentRecipients = previousMembers + vendorUserId,
-                targetAssignmentRecipients = targetMembers + vendorUserId,
+                previousAssignmentRecipients = previousAdmins + vendorUserId,
+                targetAssignmentRecipients = targetAdmins + vendorUserId,
             ),
         )
+    }
+
+    private suspend fun resolvePreviousCompanyAdmins(
+        hasPreviousAssignment: Boolean,
+        previousCompanyId: Long?,
+        targetCompanyId: Long,
+        targetAdmins: Set<Long>,
+    ): Set<Long> {
+        if (!hasPreviousAssignment) return emptySet()
+        if (previousCompanyId == targetCompanyId) return targetAdmins
+        val resolvedPreviousCompanyId = checkNotNull(previousCompanyId)
+        setTenantCompanyIdInCurrentTransaction(resolvedPreviousCompanyId)
+        val admins =
+            membershipRepository.findUserIdsForCompany(resolvedPreviousCompanyId, CompanyRole.ADMIN).toSet()
+        setTenantCompanyIdInCurrentTransaction(targetCompanyId)
+        return admins
     }
 
     private data class PreviousAssignmentState(
@@ -208,17 +229,19 @@ internal class VehicleAssignmentLinker(
         context: LinkStartContext,
         vendorUserId: Long,
         sessionFamilyId: String,
-        shareLocationWithCustomers: Boolean,
+        options: LinkShiftOptions,
     ): LinkTransactionOutcome {
         val now = assignmentRepository.currentDatabaseTime()
         val endedPreviousAssignment =
             context.previousAssignment?.let { previous ->
-                if (!assignmentRepository.endAssignment(previous.id, now)) {
+                val pauseIntervals = assignmentRepository.findPauseIntervals(previous.id)
+                val shiftDurationSeconds = computeShiftDurationSeconds(previous.startedAt, now, pauseIntervals)
+                if (!assignmentRepository.endAssignment(previous.id, now, shiftDurationSeconds)) {
                     return TransactionOutcome.Commit(
                         AppResult.Error(VehicleAssignmentError.STALE_ASSIGNMENT) to null,
                     )
                 }
-                previous.copy(endedAt = now)
+                previous.copy(endedAt = now, shiftDurationSeconds = shiftDurationSeconds)
             }
 
         val created =
@@ -226,8 +249,10 @@ internal class VehicleAssignmentLinker(
                 vehicleId = context.vehicle.id,
                 vendorUserId = vendorUserId,
                 startedAt = now,
-                locationSharingConsentedAt = now.takeIf { shareLocationWithCustomers },
+                locationSharingConsentedAt = now.takeIf { options.shareLocationWithCustomers },
                 sessionFamilyId = sessionFamilyId,
+                actorCapacity = options.actorCapacity,
+                isDriverContactSharingEnabled = options.isDriverContactSharingEnabled,
             ) ?: return handleConcurrentStartConflict(
                 context = context,
                 vendorUserId = vendorUserId,
@@ -331,6 +356,7 @@ internal class VehicleAssignmentLinker(
         if (vehicle.companyId != initialVehicle.companyId) {
             return AppResult.Error(VehicleAssignmentError.VEHICLE_NOT_FOUND)
         }
+        if (vehicle.isQuarantined) return AppResult.Error(VehicleAssignmentError.VEHICLE_NOT_FOUND)
         if (vehicle.archivedAt != null) return AppResult.Error(VehicleAssignmentError.VEHICLE_ARCHIVED)
         if (membershipRepository.find(vehicle.companyId, vendorUserId) == null) {
             return AppResult.Error(VehicleAssignmentError.VEHICLE_NOT_FOUND)

@@ -332,6 +332,7 @@ private suspend fun propertyLevelProbes(
                         "password" to JsonPrimitive(secretPassphrase),
                         "name" to JsonPrimitive("BOPLA Probe"),
                         "role" to JsonPrimitive("BUYER"),
+                        "isAtLeast16" to JsonPrimitive(true),
                         "isEmailVerified" to JsonPrimitive(true),
                         "companyId" to JsonPrimitive(fixture.vendorA.companyId),
                     ),

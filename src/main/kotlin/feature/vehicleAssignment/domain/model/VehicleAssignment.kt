@@ -15,6 +15,12 @@ data class VehicleAssignment(
     val locationSharingConsentedAt: Instant? = null,
     val lastTelemetryAt: Instant? = null,
     val sessionFamilyId: String? = null,
+    val trackingPaused: Boolean = false,
+    val trackingPausedAt: Instant? = null,
+    val actorCapacity: DriverActorCapacity = DriverActorCapacity.EMPLOYEE,
+    val driverContactSharingEnabled: Boolean = false,
+    val shiftDurationSeconds: Long? = null,
+    val shiftDistanceMeters: Double? = null,
 ) {
     val isActive: Boolean
         get() = endedAt == null

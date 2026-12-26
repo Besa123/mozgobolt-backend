@@ -39,6 +39,7 @@ data class AppConfig(
     val runtimeCapacity: RuntimeCapacityConfig = RuntimeCapacityConfig(),
     val metrics: Metrics = Metrics(),
     val retention: Retention = Retention(),
+    val legal: Legal = Legal(),
 ) {
     @Serializable
     data class Database(
@@ -170,6 +171,26 @@ data class AppConfig(
         val syncEventsRetentionDays: Int = 30,
         val proximityNotificationsRetentionDays: Int = 30,
         val securityAuditLogRetentionDays: Int = 365,
+        val vehicleLocationsRetentionHours: Int = 72,
+        val vehicleAccessAuditLogRetentionDays: Int = 180,
+        val deviceInstallationIdleDays: Int = 90,
+    )
+
+    @Serializable
+    data class Legal(
+        val providerName: String = "TODO(legal/product): company name",
+        val seatAddress: String = "TODO(legal/product): registered seat address",
+        val contactEmail: String = "TODO(legal/product): contact@example.invalid",
+        val registrationCourt: String = "TODO(legal/product): registration court",
+        val registrationNumber: String = "TODO(legal/product): registration number",
+        val taxNumber: String = "TODO(legal/product): tax number",
+        val hostingProviderName: String = "TODO(legal/product): hosting provider name",
+        val hostingProviderAddress: String = "TODO(legal/product): hosting provider address",
+        val hostingProviderEmail: String = "TODO(legal/product): hosting@example.invalid",
+        val dsaAuthorityContactEmail: String = "TODO(legal/product): dsa-authority@example.invalid",
+        val dsaUserContactEmail: String = "TODO(legal/product): dsa-user@example.invalid",
+        val dsaUserContactUrl: String = "TODO(legal/product): https://example.invalid/contact",
+        val dsaAcceptedLanguages: String = "hu,en",
     )
 }
 
@@ -191,15 +212,7 @@ fun AppConfig.validateForEnvironment(environment: String) {
         "CLAMAV_TIMEOUT_MS must be between 1 and ${Int.MAX_VALUE} milliseconds"
     }
     objectStorage.validateTimeouts()
-    require(retention.syncEventsRetentionDays > 0) {
-        "RETENTION_SYNC_EVENTS_DAYS must be greater than zero"
-    }
-    require(retention.proximityNotificationsRetentionDays > 0) {
-        "RETENTION_PROXIMITY_NOTIFICATIONS_DAYS must be greater than zero"
-    }
-    require(retention.securityAuditLogRetentionDays > 0) {
-        "RETENTION_SECURITY_AUDIT_LOG_DAYS must be greater than zero"
-    }
+    retention.validate()
     database.validateTimeoutsAndMigrationCredentials()
 
     if (pubNub.enabled) {
@@ -231,6 +244,7 @@ private fun AppConfig.validateProductionHardening() {
     }
     val baseHost = requireNotNull(URI.create(baseUrl).host).lowercase(Locale.ROOT)
     ProductionConfigValidator.validateObjectStorage(objectStorage)
+    sentry.validateProduction()
     ProductionConfigValidator.validateEmail(email = email, baseHost = baseHost)
     val corsHosts = cors.hosts()
     require(cors.allowedHosts.isNotBlank() && corsHosts.isNotEmpty()) {
@@ -388,6 +402,13 @@ private object ProductionConfigValidator {
         }
         require(objectStorage.secretAccessKey.isNotBlank()) {
             "OBJECT_STORAGE_SECRET_ACCESS_KEY must be configured when object storage is enabled in production"
+        }
+        val normalizedRegion = objectStorage.region.trim().lowercase(Locale.ROOT)
+        val isEeaRegion =
+            normalizedRegion.isNotEmpty() &&
+                (normalizedRegion.startsWith("eu-") || normalizedRegion == "weur" || normalizedRegion == "eeur")
+        require(isEeaRegion) {
+            "OBJECT_STORAGE_REGION must be an EU/EEA region (eu-*, weur, or eeur) in production"
         }
     }
 

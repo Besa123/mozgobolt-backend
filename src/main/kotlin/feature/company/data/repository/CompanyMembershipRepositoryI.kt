@@ -120,24 +120,39 @@ class CompanyMembershipRepositoryI : CompanyMembershipRepository {
         return pageResultFromOversized(rows, limit)
     }
 
-    override suspend fun findUserIdsForCompany(companyId: Long): List<Long> =
-        CompanyMembershipsTable
-            .select(CompanyMembershipsTable.userId)
-            .where { CompanyMembershipsTable.companyId eq companyId }
-            .map { it[CompanyMembershipsTable.userId] }
+    override suspend fun findUserIdsForCompany(
+        companyId: Long,
+        role: CompanyRole?,
+    ): List<Long> {
+        val query =
+            CompanyMembershipsTable
+                .select(CompanyMembershipsTable.userId)
+                .where { CompanyMembershipsTable.companyId eq companyId }
+        if (role != null) {
+            query.andWhere { CompanyMembershipsTable.role eq role }
+        }
+        return query.map { it[CompanyMembershipsTable.userId] }
+    }
 
-    override suspend fun findUserIdsForCompanies(companyIds: Set<Long>): Map<Long, List<Long>> {
+    override suspend fun findUserIdsForCompanies(
+        companyIds: Set<Long>,
+        role: CompanyRole?,
+    ): Map<Long, List<Long>> {
         if (companyIds.isEmpty()) return emptyMap()
 
         val userIdsByCompanyId = companyIds.associateWith { mutableListOf<Long>() }
-        CompanyMembershipsTable
-            .select(CompanyMembershipsTable.companyId, CompanyMembershipsTable.userId)
-            .where { CompanyMembershipsTable.companyId inList companyIds }
-            .forEach { row ->
-                userIdsByCompanyId
-                    .getValue(row[CompanyMembershipsTable.companyId])
-                    .add(row[CompanyMembershipsTable.userId])
-            }
+        val query =
+            CompanyMembershipsTable
+                .select(CompanyMembershipsTable.companyId, CompanyMembershipsTable.userId)
+                .where { CompanyMembershipsTable.companyId inList companyIds }
+        if (role != null) {
+            query.andWhere { CompanyMembershipsTable.role eq role }
+        }
+        query.forEach { row ->
+            userIdsByCompanyId
+                .getValue(row[CompanyMembershipsTable.companyId])
+                .add(row[CompanyMembershipsTable.userId])
+        }
 
         return userIdsByCompanyId.mapValues { (_, userIds) -> userIds.toList() }
     }

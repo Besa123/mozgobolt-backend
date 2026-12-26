@@ -15,7 +15,9 @@ import com.mozgobolt.feature.vehicle.service.FakeCompanyMembershipRepository
 import com.mozgobolt.feature.vehicle.service.FakeVehicleRepository
 import com.mozgobolt.feature.vehicleAssignment.domain.VehicleAssignmentRepository
 import com.mozgobolt.feature.vehicleAssignment.domain.model.ActiveVehicleAssignment
+import com.mozgobolt.feature.vehicleAssignment.domain.model.DriverActorCapacity
 import com.mozgobolt.feature.vehicleAssignment.domain.model.VehicleAssignment
+import com.mozgobolt.feature.vehicleAssignment.domain.model.VehicleAssignmentPauseInterval
 import com.mozgobolt.feature.vehicleTracking.domain.VehicleLocationHub
 import com.mozgobolt.feature.vehicleTracking.domain.model.VehicleLiveEvent
 import com.mozgobolt.feature.vehicleTracking.domain.model.VehicleLocationUpdate
@@ -116,6 +118,7 @@ class VehicleAssignmentStaleSessionReaperTest {
             val membershipRepository = FakeCompanyMembershipRepository()
             membershipRepository.seed(companyId = 1, userId = 8, role = CompanyRole.MEMBER)
             membershipRepository.seed(companyId = 1, userId = 9, role = CompanyRole.ADMIN)
+            membershipRepository.seed(companyId = 1, userId = 11, role = CompanyRole.MEMBER)
             membershipRepository.seed(companyId = 2, userId = 10, role = CompanyRole.ADMIN)
             val assignment =
                 VehicleAssignment(
@@ -366,15 +369,76 @@ class VehicleAssignmentStaleSessionReaperTest {
                 backgroundScope.cancel()
             }
         }
+
+    @Test
+    fun `stale assignment reaping computes shiftDurationSeconds subtracting pause intervals`() =
+        runBlocking {
+            val start = Instant.parse("2026-12-26T00:00:00Z")
+            val databaseTime = start.plusSeconds(45_000)
+            val vehicleRepository = FakeVehicleRepository()
+            val vehicle =
+                checkNotNull(
+                    vehicleRepository.create(
+                        companyId = 1,
+                        label = "Test vehicle",
+                        licensePlate = "STALE-DUR-1",
+                    ),
+                )
+            val membershipRepository = FakeCompanyMembershipRepository()
+            membershipRepository.seed(companyId = 1, userId = 8, role = CompanyRole.MEMBER)
+            val assignment =
+                VehicleAssignment(
+                    id = 77L,
+                    vehicleId = vehicle.id,
+                    vendorUserId = 8,
+                    startedAt = start,
+                )
+            val repository =
+                FakeVehicleAssignmentRepository(
+                    staleAssignments = listOf(assignment),
+                    databaseTime = databaseTime,
+                    pauseIntervals =
+                        listOf(
+                            VehicleAssignmentPauseInterval(
+                                id = 1L,
+                                assignmentId = assignment.id,
+                                companyId = 1L,
+                                pausedAt = start.plusSeconds(1_000),
+                                resumedAt = start.plusSeconds(6_000),
+                            ),
+                        ),
+                )
+            val backgroundScope = ApplicationBackgroundScope()
+            val reaper =
+                VehicleAssignmentStaleSessionReaper(
+                    vehicleAssignmentRepository = repository,
+                    vehicleRepository = vehicleRepository,
+                    membershipRepository = membershipRepository,
+                    syncService = FakeSyncService(),
+                    hub = RecordingVehicleLocationHub(),
+                    tx = InlineTransactionalRunner,
+                    backgroundScope = backgroundScope,
+                    inactivityWindow = 1.milliseconds,
+                )
+
+            try {
+                assertEquals(1, reaper.expireStaleAssignments())
+                assertEquals(listOf<Long?>(40_000L), repository.recordedShiftDurations)
+            } finally {
+                backgroundScope.cancel()
+            }
+        }
 }
 
 private class FakeVehicleAssignmentRepository(
     staleAssignments: List<VehicleAssignment>,
     private val endSucceeds: Boolean = true,
     private val databaseTime: Instant = Instant.now(),
+    private val pauseIntervals: List<VehicleAssignmentPauseInterval> = emptyList(),
 ) : VehicleAssignmentRepository {
     private val activeAssignments = staleAssignments.toMutableList()
     val endedAssignmentIds = mutableListOf<Long>()
+    val recordedShiftDurations = mutableListOf<Long?>()
     var lastRequestedCutoff: Instant? = null
         private set
     var lastRequestedLimit: Int? = null
@@ -422,16 +486,28 @@ private class FakeVehicleAssignmentRepository(
         startedAt: Instant,
         locationSharingConsentedAt: Instant?,
         sessionFamilyId: String?,
+        actorCapacity: DriverActorCapacity,
+        isDriverContactSharingEnabled: Boolean,
     ): VehicleAssignment? = error("not exercised")
+
+    override suspend fun findPauseIntervals(assignmentId: Long): List<VehicleAssignmentPauseInterval> =
+        pauseIntervals.filter { it.assignmentId == assignmentId }
 
     override suspend fun endAssignment(
         id: Long,
         endedAt: Instant,
+    ): Boolean = endAssignment(id = id, endedAt = endedAt, shiftDurationSeconds = null)
+
+    override suspend fun endAssignment(
+        id: Long,
+        endedAt: Instant,
+        shiftDurationSeconds: Long?,
     ): Boolean {
         if (!endSucceeds) return false
         val removed = activeAssignments.removeAll { it.id == id }
         if (!removed) return false
         endedAssignmentIds += id
+        recordedShiftDurations += shiftDurationSeconds
         return true
     }
 }

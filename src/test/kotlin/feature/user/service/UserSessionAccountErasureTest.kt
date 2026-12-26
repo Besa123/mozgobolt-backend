@@ -11,6 +11,8 @@ import com.mozgobolt.core.domain.audit.SecurityAuditEventType
 import com.mozgobolt.core.domain.audit.SecurityAuditLog
 import com.mozgobolt.core.domain.audit.SecurityAuditOutcome
 import com.mozgobolt.core.domain.security.PasswordService
+import com.mozgobolt.feature.compliance.domain.ErasureTombstoneRecorder
+import com.mozgobolt.feature.compliance.domain.LegalHoldChecker
 import com.mozgobolt.feature.user.domain.UserRepository
 import com.mozgobolt.feature.user.domain.model.AccountDeletionError
 import com.mozgobolt.feature.user.domain.model.LockoutPolicy
@@ -263,5 +265,64 @@ class UserSessionAccountErasureTest {
             // Keep reference to sessionService to ensure concurrent verifyPassword-time lock also stays intact:
             val lockedResult = sessionService.deleteAccount(created.id, runtimePassword)
             assertEquals(AppResult.Error(AccountDeletionError.INVALID_CREDENTIALS), lockedResult)
+        }
+
+    @Test
+    fun `deleteAccount is blocked with LEGAL_HOLD_ACTIVE when held and records erasure tombstone on clean delete`() =
+        runTest {
+            val harness = newHarness()
+            val now = Instant.parse("2026-06-15T10:00:00Z")
+            harness.repository.databaseNow = now
+            val runtimePassword = UUID.randomUUID().toString()
+            val created =
+                requireNotNull(
+                    harness.repository.createUser(
+                        email = "held-user@example.invalid",
+                        password = harness.passwordService.hashPassword(runtimePassword),
+                        name = "Held User",
+                        role = UserRole.BUYER,
+                        phoneNumber = null,
+                        whatsappNumber = null,
+                        viberNumber = null,
+                        messengerUsername = null,
+                    ),
+                )
+            var isHeld = true
+            val recordedTombstones = mutableListOf<Pair<Long, Instant>>()
+            val sessionService =
+                UserSessionServiceI(
+                    userRepository = harness.repository,
+                    passwordService = harness.passwordService,
+                    vehicleAssignmentSessionTerminator = harness.assignmentTerminator,
+                    accountDeletionSyncChangePlanner = { emptyList() },
+                    syncService = harness.syncService,
+                    tx = NoopTransactionalRunner(),
+                    legalHoldChecker =
+                        object : LegalHoldChecker {
+                            override suspend fun hasActiveHoldForUser(userId: Long): Boolean =
+                                isHeld && userId == created.id
+
+                            override suspend fun findActiveHeldUserIds(): Set<Long> =
+                                if (isHeld) setOf(created.id) else emptySet()
+
+                            override suspend fun hasAnyActiveHold(): Boolean = isHeld
+                        },
+                    erasureTombstoneRecorder =
+                        ErasureTombstoneRecorder { userId, erasedAt ->
+                            recordedTombstones += userId to erasedAt
+                        },
+                )
+
+            val heldResult = sessionService.deleteAccount(created.id, runtimePassword)
+            assertEquals(AppResult.Error(AccountDeletionError.LEGAL_HOLD_ACTIVE), heldResult)
+            assertNotNull(harness.repository.findUserById(created.id))
+            assertEquals(0, harness.repository.findUserById(created.id)?.failedLoginAttempts)
+            assertEquals(emptyList(), recordedTombstones)
+
+            isHeld = false
+            val cleanResult = sessionService.deleteAccount(created.id, runtimePassword)
+            assertIs<AppResult.Success<Unit>>(cleanResult)
+            assertNull(harness.repository.findUserById(created.id))
+            assertEquals(listOf(created.id to now), recordedTombstones)
         }
 }

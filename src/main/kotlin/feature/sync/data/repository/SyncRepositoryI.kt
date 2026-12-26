@@ -20,6 +20,7 @@ import org.jetbrains.exposed.v1.core.eq
 import org.jetbrains.exposed.v1.core.greater
 import org.jetbrains.exposed.v1.core.inSubQuery
 import org.jetbrains.exposed.v1.core.less
+import org.jetbrains.exposed.v1.core.notInList
 import org.jetbrains.exposed.v1.core.statements.StatementType
 import org.jetbrains.exposed.v1.jdbc.deleteWhere
 import org.jetbrains.exposed.v1.jdbc.insert
@@ -114,13 +115,21 @@ class SyncRepositoryI : SyncRepository {
     override suspend fun purgeOlderThan(
         cutoff: Instant,
         limit: Int,
+    ): Int = purgeOlderThan(cutoff = cutoff, limit = limit, excludeUserIds = emptySet())
+
+    override suspend fun purgeOlderThan(
+        cutoff: Instant,
+        limit: Int,
+        excludeUserIds: Set<Long>,
     ): Int {
         require(limit > 0) { "Sync purge limit must be positive, got $limit" }
         val batchIds =
             SyncEventsTable
                 .select(SyncEventsTable.id)
-                .where { SyncEventsTable.occurredAt less cutoff }
-                .limit(limit)
+                .where {
+                    val base = SyncEventsTable.occurredAt less cutoff
+                    if (excludeUserIds.isEmpty()) base else base and (SyncEventsTable.userId notInList excludeUserIds)
+                }.limit(limit)
         return SyncEventsTable.deleteWhere { SyncEventsTable.id inSubQuery batchIds }
     }
 }

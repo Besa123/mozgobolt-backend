@@ -19,13 +19,17 @@ import com.mozgobolt.feature.company.domain.model.CompanyMemberSummary
 import com.mozgobolt.feature.company.domain.model.CompanyMembership
 import com.mozgobolt.feature.company.domain.model.CompanyMembershipSummary
 import com.mozgobolt.feature.company.domain.model.CompanyRole
+import com.mozgobolt.feature.company.domain.model.CompanyUpdateFields
 import com.mozgobolt.feature.companyFavorite.domain.CompanyFavoriteRepository
 import com.mozgobolt.feature.companyFavorite.domain.model.CompanyFavorite
+import com.mozgobolt.feature.compliance.domain.LegalHoldChecker
+import com.mozgobolt.feature.compliance.domain.NoOpLegalHoldChecker
 import com.mozgobolt.feature.sync.routing.FakeSyncService
 import com.mozgobolt.feature.user.service.NoopTransactionalRunner
 import com.mozgobolt.feature.vehicle.domain.VehicleRepository
 import com.mozgobolt.feature.vehicle.domain.model.Vehicle
 import com.mozgobolt.feature.vehicleAssignment.domain.VehicleAssignmentRepository
+import com.mozgobolt.feature.vehicleAssignment.domain.model.DriverActorCapacity
 import com.mozgobolt.feature.vehicleAssignment.domain.model.VehicleAssignment
 import com.mozgobolt.feature.vehicleAssignment.service.VehicleAssignmentServiceI
 import com.mozgobolt.feature.vehicleTracking.domain.VehicleLocationHub
@@ -92,6 +96,28 @@ internal class FakeCompanyRepository : CompanyRepository {
         val renamed = current.copy(name = newName, version = expectedVersion + 1L)
         companiesById[companyId] = renamed
         return renamed
+    }
+
+    override suspend fun updateCompany(
+        companyId: Long,
+        fields: CompanyUpdateFields,
+        expectedVersion: Long,
+    ): Company? {
+        val current = companiesById[companyId] ?: return null
+        if (current.version != expectedVersion) return null
+        val updated =
+            current.copy(
+                name = fields.name,
+                legalName = fields.legalName,
+                registeredSeat = fields.registeredSeat,
+                taxNumber = fields.taxNumber,
+                registrationNumber = fields.registrationNumber,
+                commercialRegisterNumber = fields.commercialRegisterNumber,
+                mozgoboltNoticeAttestedAt = fields.mozgoboltNoticeAttestedAt,
+                version = expectedVersion + 1L,
+            )
+        companiesById[companyId] = updated
+        return updated
     }
 
     override suspend fun updateInviteCode(
@@ -219,8 +245,13 @@ internal class FakeCompanyMembershipRepository(
         return pageResultFromOversized(matching, limit)
     }
 
-    override suspend fun findUserIdsForCompany(companyId: Long): List<Long> =
-        memberships.filter { it.companyId == companyId }.map(CompanyMembership::userId)
+    override suspend fun findUserIdsForCompany(
+        companyId: Long,
+        role: CompanyRole?,
+    ): List<Long> =
+        memberships
+            .filter { it.companyId == companyId && (role == null || it.role == role) }
+            .map(CompanyMembership::userId)
 
     override suspend fun findCompanySummariesForUser(userId: Long): List<CompanyMembershipSummary> =
         memberships
@@ -429,6 +460,8 @@ internal class FakeVehicleAssignmentRepository(
         startedAt: Instant,
         locationSharingConsentedAt: Instant?,
         sessionFamilyId: String?,
+        actorCapacity: DriverActorCapacity,
+        isDriverContactSharingEnabled: Boolean,
     ) = error("not exercised by this test")
 
     override suspend fun endAssignment(
@@ -468,7 +501,9 @@ internal class SpyVehicleLocationHub : VehicleLocationHub {
     ) = error("not exercised by this test")
 }
 
-internal class CompanyServiceFixture {
+internal class CompanyServiceFixture(
+    legalHoldChecker: LegalHoldChecker = NoOpLegalHoldChecker,
+) {
     val companyRepository = FakeCompanyRepository()
     val membershipRepository =
         FakeCompanyMembershipRepository(companyRepository).also { memberships ->
@@ -518,5 +553,6 @@ internal class CompanyServiceFixture {
                     }
                 },
             idempotencyEraser = { userId -> erasedIdempotencyUserIds += userId },
+            legalHoldChecker = legalHoldChecker,
         )
 }

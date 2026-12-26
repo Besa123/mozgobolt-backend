@@ -109,6 +109,24 @@ interface VehicleLocationHub {
         return true
     }
 
+    /**
+     * Re-opens the assignment fence for an active, resumed shift so subsequent updates with higher
+     * sequence numbers can be published again after a pause-induced [markOffline].
+     */
+    fun resumeAssignment(
+        vehicleId: Long,
+        assignmentId: Long,
+    ) {}
+
+    /**
+     * Resolves an ephemeral live-map [alias] to its active, customer-sharing vehicle ID across the
+     * current and previous 900-second alias buckets, or returns `null` when unknown, paused, or offline.
+     */
+    fun resolveActiveVehicleIdByAlias(
+        alias: String,
+        codec: LiveVehicleAliasCodec,
+    ): Long? = null
+
     /** The vehicle's own last published location, regardless of anyone's viewport — `null` if it
      * has never published, or if its session has since ended (see [markOffline]). Used to
      * sanity-check the *next* point against, not for display. */

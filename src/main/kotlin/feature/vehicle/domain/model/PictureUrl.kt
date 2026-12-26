@@ -57,6 +57,15 @@ value class PictureUrl private constructor(
             return "/api/v1/vehicles/$vehicleId/picture"
         }
 
+        /** Parses [raw] only when it matches [selfRoute] for [vehicleId]. */
+        fun parseSelfRoute(
+            raw: String,
+            vehicleId: Long,
+        ): PictureUrl? {
+            val trimmed = raw.trim()
+            return if (trimmed == selfRoute(vehicleId)) PictureUrl(trimmed) else null
+        }
+
         /** Parses an external `https://` [raw] URL whose host is in [allowedHosts], or returns `null`. */
         fun parseExternal(
             raw: String,
@@ -151,14 +160,19 @@ value class PictureUrl private constructor(
         private fun issue(
             code: String,
             detail: String,
-        ): ValidationIssue =
-            ValidationIssue(
-                pointer = PICTURE_URL_POINTER,
-                code = code,
-                detail = detail,
-            )
+        ): ValidationIssue = pictureValidationIssue(code, detail)
     }
 }
+
+private fun pictureValidationIssue(
+    code: String,
+    detail: String,
+): ValidationIssue =
+    ValidationIssue(
+        pointer = PICTURE_URL_POINTER,
+        code = code,
+        detail = detail,
+    )
 
 private fun extractValidPublicHttpsHost(rawUrl: String): String? {
     if (!rawUrl.codePoints().allMatch(::isAllowedPictureUrlCodePoint)) return null

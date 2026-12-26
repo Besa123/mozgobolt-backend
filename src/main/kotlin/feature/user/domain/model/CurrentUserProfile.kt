@@ -11,5 +11,6 @@ data class CurrentUserProfile(
     val role: UserRole,
     val emailVerified: Boolean,
     val contactInfo: UserContactInfo,
+    val processingRestrictionState: ProcessingRestrictionState = ProcessingRestrictionState.NONE,
     val version: Long = 1L,
 )

@@ -216,6 +216,7 @@ private suspend fun disguisedHtmlPictureUploadProbe(
                 contentType = ContentType.Image.JPEG,
                 bytes = payload,
                 accessToken = vendor.account.accessToken,
+                headers = mapOf("X-Photo-Consent-Attested" to "true"),
             )
         when {
             response.leaksAnInternalDetail() -> fail("response leaked an internal detail: ${response.body.take(200)}")
@@ -320,6 +321,7 @@ private fun registrationBodyWithOversizedField(oversizedName: String): String =
             "password" to JsonPrimitive("Security-Probe-Only-Oversized-Field-2026"),
             "name" to JsonPrimitive(oversizedName),
             "role" to JsonPrimitive("BUYER"),
+            "isAtLeast16" to JsonPrimitive(true),
         ),
     ).toString()
 
@@ -333,6 +335,7 @@ private fun registrationBodyWithRole(
             "password" to JsonPrimitive("Security-Probe-Only-Admin-Role-Attempt-2026"),
             "name" to JsonPrimitive("Security Probe"),
             "role" to JsonPrimitive(role),
+            "isAtLeast16" to JsonPrimitive(true),
         ),
     ).toString()
 

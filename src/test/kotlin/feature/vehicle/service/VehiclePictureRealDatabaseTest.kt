@@ -23,14 +23,19 @@ import com.mozgobolt.feature.company.domain.model.CompanyRole
 import com.mozgobolt.feature.sync.domain.SyncService
 import com.mozgobolt.feature.sync.domain.model.SyncChange
 import com.mozgobolt.feature.sync.routing.FakeSyncService
+import com.mozgobolt.feature.vehicle.data.database.VehiclesTable
 import com.mozgobolt.feature.vehicle.data.repository.VehicleRepositoryI
+import com.mozgobolt.feature.vehicle.domain.model.VehicleError
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.withTimeout
+import org.jetbrains.exposed.v1.core.eq
+import org.jetbrains.exposed.v1.jdbc.update
 import java.nio.file.Files
 import java.nio.file.Path
+import java.time.Instant
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.test.Test
@@ -234,6 +239,69 @@ class VehiclePictureRealDatabaseTest {
                     onError = { fail("previous picture should remain available: $it") },
                 ),
             )
+        }
+    }
+
+    @Test
+    fun `uploading a picture persists Ptk 2_48 consent metadata and quarantine hides picture without S3 deletion`() {
+        skipIfNoDocker()
+
+        withRealDatabase { _, tx ->
+            val companyRepository = CompanyRepositoryI()
+            val membershipRepository = CompanyMembershipRepositoryI()
+            val vehicleRepository = VehicleRepositoryI()
+            val outbox = MediaDeletionOutboxRepositoryI()
+            val (companyId, vehicleId) =
+                createAdminVehicle(
+                    tx = tx,
+                    companyRepository = companyRepository,
+                    membershipRepository = membershipRepository,
+                    vehicleRepository = vehicleRepository,
+                    plate = "CONSENT-QRN",
+                )
+            val imageStorage = FakeImageStorage()
+            val service =
+                createVehicleService(
+                    companyRepository = companyRepository,
+                    membershipRepository = membershipRepository,
+                    vehicleRepository = vehicleRepository,
+                    tx = tx,
+                    syncService = FakeSyncService(),
+                    imageStorage = imageStorage,
+                )
+
+            val uploaded =
+                withTempUploadFile(byteArrayOf(7, 8, 9)) { file ->
+                    service.uploadVehiclePicture(1L, companyId, vehicleId, file)
+                }.fold(onSuccess = { it }, onError = { fail("upload failed: $it") })
+
+            val persisted = requireNotNull(tx.transactional { vehicleRepository.findById(vehicleId) })
+            assertEquals(1L, persisted.photoConsentAttestedByUserId)
+            assertTrue(persisted.photoConsentAttestedAt != null)
+            val storageKey = requireNotNull(uploaded.pictureStorageKey)
+
+            tx.transactional {
+                VehiclesTable.update({ VehiclesTable.id eq vehicleId }) {
+                    it[VehiclesTable.quarantinedAt] = Instant.now()
+                    it[VehiclesTable.quarantineReasonCode] = "EKERTV_13_IP"
+                }
+            }
+
+            assertEquals(
+                AppResult.Error(VehicleError.VEHICLE_NOT_FOUND),
+                service.getVehiclePictureForViewer(1L, vehicleId),
+            )
+            assertTrue(
+                tx.transactional {
+                    outbox.claimBatch(
+                        limit = 10,
+                        now = Instant.now(),
+                        leaseDuration = java.time.Duration.ofSeconds(30),
+                    )
+                }.items.isEmpty(),
+                "Quarantined picture must not enqueue S3 deletion into media_deletion_outbox",
+            )
+            assertTrue(storageKey in imageStorage.stored)
         }
     }
 

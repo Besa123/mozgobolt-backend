@@ -27,6 +27,7 @@ import org.jetbrains.exposed.v1.core.greaterEq
 import org.jetbrains.exposed.v1.core.isNull
 import org.jetbrains.exposed.v1.core.less
 import org.jetbrains.exposed.v1.core.lessEq
+import org.jetbrains.exposed.v1.core.notInList
 import org.jetbrains.exposed.v1.core.or
 import org.jetbrains.exposed.v1.core.plus
 import org.jetbrains.exposed.v1.core.vendors.ForUpdateOption
@@ -83,9 +84,20 @@ class UserEmailOutboxRepositoryI(
     override suspend fun purgeExpiredBatch(
         now: Instant,
         limit: Int,
+    ): Int = purgeExpiredBatch(now = now, limit = limit, excludeUserIds = emptySet())
+
+    override suspend fun purgeExpiredBatch(
+        now: Instant,
+        limit: Int,
+        excludeUserIds: Set<Long>,
     ): Int =
         deleteChunkedBatchByLongId(table = UserEmailOutboxTable, batchLimit = limit) {
-            UserEmailOutboxTable.expiresAt less now
+            val base = UserEmailOutboxTable.expiresAt less now
+            if (excludeUserIds.isEmpty()) {
+                base
+            } else {
+                base and (UserEmailOutboxTable.userId notInList excludeUserIds)
+            }
         }
 
     override suspend fun purgeExpired(now: Instant): Int =
@@ -100,8 +112,6 @@ class UserEmailOutboxRepositoryI(
     ): List<UserEmailOutboxDelivery> {
         require(limit > 0) { "Email outbox batch limit must be positive" }
         require(leaseUntil > now) { "Email outbox lease must expire after claim time" }
-
-        UserEmailOutboxTable.deleteWhere { UserEmailOutboxTable.expiresAt less now }
 
         val candidates = selectClaimCandidates(now, limit)
 
@@ -162,6 +172,7 @@ class UserEmailOutboxRepositoryI(
             .selectAll()
             .where {
                 UserEmailOutboxTable.failedAt.isNull() and
+                    (UserEmailOutboxTable.expiresAt greaterEq now) and
                     (UserEmailOutboxTable.nextAttemptAt lessEq now) and
                     (
                         UserEmailOutboxTable.leaseUntil.isNull() or

@@ -7,6 +7,7 @@ package com.mozgobolt.feature.user.data.repository
 import com.mozgobolt.core.database.TransactionalRunner
 import com.mozgobolt.core.skipIfNoDocker
 import com.mozgobolt.core.withRealDatabase
+import com.mozgobolt.feature.user.data.database.UserEmailOutboxTable
 import com.mozgobolt.feature.user.data.security.UserEmailTokenCipherI
 import com.mozgobolt.feature.user.domain.model.UserEmailOutboxDelivery
 import com.mozgobolt.feature.user.domain.model.UserEmailType
@@ -16,6 +17,8 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.withTimeout
+import org.jetbrains.exposed.v1.core.eq
+import org.jetbrains.exposed.v1.jdbc.selectAll
 import java.time.Instant
 import java.util.concurrent.CyclicBarrier
 import java.util.concurrent.TimeUnit
@@ -59,6 +62,38 @@ class UserEmailOutboxRepositoryRealDatabaseTest {
                         .map { it.tokenHash }
                 },
             )
+        }
+    }
+
+    @Test
+    fun `claimBatch skips expired outbox rows without deleting them`() {
+        skipIfNoDocker()
+
+        withRealDatabase { _, tx ->
+            val userRepository = UserRepositoryI()
+            val outboxRepository = UserEmailOutboxRepositoryI(cipher)
+            val now = Instant.now()
+            val expiredAt = now.minusSeconds(10)
+
+            tx.transactional {
+                userRepository.createVerificationToken(1, "expired-hold-hash", expiredAt)
+                outboxRepository.enqueue(1, UserEmailType.VERIFICATION, "expired-hold-hash", "raw", expiredAt)
+            }
+
+            val claimed =
+                tx.transactional {
+                    outboxRepository.claimBatch(now, now.plusSeconds(30), limit = 10)
+                }
+            assertTrue(claimed.isEmpty())
+
+            val stillPresent =
+                tx.transactional {
+                    UserEmailOutboxTable
+                        .selectAll()
+                        .where { UserEmailOutboxTable.tokenHash eq "expired-hold-hash" }
+                        .count()
+                }
+            assertEquals(1L, stillPresent)
         }
     }
 

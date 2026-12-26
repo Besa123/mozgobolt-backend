@@ -7,12 +7,14 @@ package com.mozgobolt.feature.vehicleAssignment.data.database
 import com.mozgobolt.core.database.timestamptz
 import com.mozgobolt.feature.user.data.database.UsersTable
 import com.mozgobolt.feature.vehicle.data.database.VehiclesTable
+import com.mozgobolt.feature.vehicleAssignment.domain.model.DriverActorCapacity
 import com.mozgobolt.feature.vehicleAssignment.domain.model.VehicleAssignmentConstraints
 import org.jetbrains.exposed.v1.core.ReferenceOption
 import org.jetbrains.exposed.v1.core.and
 import org.jetbrains.exposed.v1.core.dao.id.EntityID
 import org.jetbrains.exposed.v1.core.dao.id.LongIdTable
 import org.jetbrains.exposed.v1.core.greaterEq
+import org.jetbrains.exposed.v1.core.inList
 import org.jetbrains.exposed.v1.core.isNotNull
 import org.jetbrains.exposed.v1.core.isNull
 import org.jetbrains.exposed.v1.dao.LongEntity
@@ -42,6 +44,16 @@ data object VehicleAssignmentsTable : LongIdTable("vehicle_assignments") {
     val lastTelemetryAt = timestamptz("last_telemetry_at").nullable()
     val lastLocationSequence = long("last_location_sequence").default(0)
     val lastProximitySequence = long("last_proximity_sequence").default(0)
+    val trackingPaused = bool("tracking_paused").default(false)
+    val trackingPausedAt = timestamptz("tracking_paused_at").nullable()
+    val actorCapacity =
+        enumerationByName<DriverActorCapacity>(
+            "actor_capacity",
+            VehicleAssignmentConstraints.ACTOR_CAPACITY_COLUMN_LENGTH,
+        ).default(DriverActorCapacity.EMPLOYEE)
+    val driverContactSharingEnabled = bool("driver_contact_sharing_enabled").default(false)
+    val shiftDurationSeconds = long("shift_duration_seconds").nullable()
+    val shiftDistanceMeters = double("shift_distance_meters").nullable()
 
     init {
         uniqueIndex(id, vehicleId)
@@ -67,6 +79,9 @@ data object VehicleAssignmentsTable : LongIdTable("vehicle_assignments") {
             (lastProximitySequence greaterEq 0L) and
                 (lastLocationSequence greaterEq lastProximitySequence)
         }
+        check("vehicle_assignments_actor_capacity_check") {
+            actorCapacity inList DriverActorCapacity.entries
+        }
     }
 }
 
@@ -82,6 +97,12 @@ class VehicleAssignmentEntity(
     var lastTelemetryAt by VehicleAssignmentsTable.lastTelemetryAt
     var lastLocationSequence by VehicleAssignmentsTable.lastLocationSequence
     var lastProximitySequence by VehicleAssignmentsTable.lastProximitySequence
+    var trackingPaused by VehicleAssignmentsTable.trackingPaused
+    var trackingPausedAt by VehicleAssignmentsTable.trackingPausedAt
+    var actorCapacity by VehicleAssignmentsTable.actorCapacity
+    var driverContactSharingEnabled by VehicleAssignmentsTable.driverContactSharingEnabled
+    var shiftDurationSeconds by VehicleAssignmentsTable.shiftDurationSeconds
+    var shiftDistanceMeters by VehicleAssignmentsTable.shiftDistanceMeters
 
     companion object : LongEntityClass<VehicleAssignmentEntity>(VehicleAssignmentsTable)
 }

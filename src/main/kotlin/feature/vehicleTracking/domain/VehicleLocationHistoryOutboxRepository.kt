@@ -71,8 +71,23 @@ interface VehicleLocationHistoryOutboxRepository {
         limit: Int = 1_000,
     ): Int = purgeOlderThan(cutoff)
 
+    /**
+     * Deletes up to [limit] staged points while excluding rows for [excludeUserIds],
+     * [excludeVehicleIds], or vehicles owned by [excludeCompanyIds].
+     */
+    suspend fun purgeOlderThanBatch(
+        cutoff: Instant,
+        limit: Int,
+        excludeUserIds: Set<Long>,
+        excludeVehicleIds: Set<Long> = emptySet(),
+        excludeCompanyIds: Set<Long> = emptySet(),
+    ): Int = purgeOlderThanBatch(cutoff = cutoff, limit = limit)
+
     /** Deletes staged points for sessions that ended before [cutoff]. */
     suspend fun purgeOlderThan(cutoff: Instant): Int
+
+    /** Deletes all staged outbox rows for [assignmentId] and returns the number removed. */
+    suspend fun deleteByAssignmentId(assignmentId: Long): Int = 0
 
     /** Returns the oldest pending (`failedAt IS NULL`) timestamps, or `null` when empty. */
     suspend fun findOldestPendingTimestamps(): PendingOutboxTimestamps?

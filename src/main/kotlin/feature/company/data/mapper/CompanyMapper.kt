@@ -16,6 +16,12 @@ fun CompanyEntity.toCompany() =
         inviteCode = inviteCode,
         createdAt = createdAt,
         version = version,
+        legalName = legalName,
+        registeredSeat = registeredSeat,
+        taxNumber = taxNumber,
+        registrationNumber = registrationNumber,
+        commercialRegisterNumber = commercialRegisterNumber,
+        mozgoboltNoticeAttestedAt = mozgoboltNoticeAttestedAt,
     )
 
 fun ResultRow.toCompany() =
@@ -25,4 +31,10 @@ fun ResultRow.toCompany() =
         inviteCode = this[CompaniesTable.inviteCode],
         createdAt = this[CompaniesTable.createdAt],
         version = this[CompaniesTable.version],
+        legalName = this[CompaniesTable.legalName],
+        registeredSeat = this[CompaniesTable.registeredSeat],
+        taxNumber = this[CompaniesTable.taxNumber],
+        registrationNumber = this[CompaniesTable.registrationNumber],
+        commercialRegisterNumber = this[CompaniesTable.commercialRegisterNumber],
+        mozgoboltNoticeAttestedAt = this[CompaniesTable.mozgoboltNoticeAttestedAt],
     )

@@ -30,6 +30,7 @@ import org.jetbrains.exposed.v1.core.inSubQuery
 import org.jetbrains.exposed.v1.core.isNull
 import org.jetbrains.exposed.v1.core.less
 import org.jetbrains.exposed.v1.core.lessEq
+import org.jetbrains.exposed.v1.core.notInList
 import org.jetbrains.exposed.v1.core.or
 import org.jetbrains.exposed.v1.core.statements.StatementType
 import org.jetbrains.exposed.v1.core.vendors.ForUpdateOption
@@ -308,9 +309,20 @@ class ProximityNotificationRepositoryI : ProximityNotificationRepository {
     override suspend fun purgeOlderThan(
         cutoff: Instant,
         limit: Int,
+    ): Int = purgeOlderThan(cutoff = cutoff, limit = limit, excludeUserIds = emptySet())
+
+    override suspend fun purgeOlderThan(
+        cutoff: Instant,
+        limit: Int,
+        excludeUserIds: Set<Long>,
     ): Int =
         deleteChunkedBatchByLongId(table = ProximityNotificationsTable, batchLimit = limit) {
-            ProximityNotificationsTable.lastAttemptedAt less cutoff
+            val base = ProximityNotificationsTable.lastAttemptedAt less cutoff
+            if (excludeUserIds.isEmpty()) {
+                base
+            } else {
+                base and (ProximityNotificationsTable.buyerUserId notInList excludeUserIds)
+            }
         }
 
     private fun filterCandidatesByBuyerVehicleCooldown(

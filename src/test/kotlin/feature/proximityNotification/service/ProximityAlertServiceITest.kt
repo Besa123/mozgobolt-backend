@@ -17,6 +17,7 @@ import com.mozgobolt.core.domain.push.PUSH_DATA_KEY_TYPE
 import com.mozgobolt.core.domain.push.PUSH_DATA_KEY_VEHICLE_ID
 import com.mozgobolt.core.domain.push.PushEventType
 import com.mozgobolt.feature.companyFavorite.domain.CompanyFavoriteRepository
+import com.mozgobolt.feature.compliance.domain.UserRestrictionChecker
 import com.mozgobolt.feature.deviceInstallation.domain.FakeDeviceInstallationRepository
 import com.mozgobolt.feature.deviceInstallation.service.DeviceInstallationServiceI
 import com.mozgobolt.feature.proximityNotification.domain.ProximityAlertCandidateRepository
@@ -513,6 +514,7 @@ class ProximityAlertServiceITest {
     private class Fixture(
         transactionRunner: TransactionalRunner = NoopTransactionalRunner(),
         metrics: VehicleTrackingMetrics = NoOpVehicleTrackingMetrics,
+        userRestrictionChecker: UserRestrictionChecker = UserRestrictionChecker { false },
     ) {
         private val vehicleId = 100L
         private val assignmentId = 200L
@@ -534,6 +536,7 @@ class ProximityAlertServiceITest {
                 deviceInstallationService = deviceInstallationService,
                 tx = transactionRunner,
                 metrics = metrics,
+                userRestrictionChecker = userRestrictionChecker,
             )
 
         suspend fun evaluate(
@@ -1447,6 +1450,39 @@ class ProximityAlertServiceITest {
                 fx.pushSender.sent.size,
                 "overlapping saved locations for the same buyer and vehicle must emit only one push",
             )
+        }
+    }
+
+    @Test
+    fun `restricted buyers are skipped while unrestricted buyers still receive proximity pushes`() {
+        runBlocking {
+            val fx = Fixture(userRestrictionChecker = UserRestrictionChecker { userId -> userId == 10L })
+            fx.favoriteRepository.seedFavorite(companyId = 1, userId = 10L)
+            fx.favoriteRepository.seedFavorite(companyId = 1, userId = 11L)
+            val (savedLat, savedLon) = savedPoint
+            fx.savedLocationRepository.seed(
+                userId = 10L,
+                label = "Restricted Home",
+                latitude = savedLat,
+                longitude = savedLon,
+                radiusKm = 1.0,
+            )
+            fx.savedLocationRepository.seed(
+                userId = 11L,
+                label = "Unrestricted Home",
+                latitude = savedLat,
+                longitude = savedLon,
+                radiusKm = 1.0,
+            )
+            fx.deviceInstallationRepository.seed(userId = 10L, installationId = "restricted-device")
+            fx.deviceInstallationRepository.seed(userId = 11L, installationId = "active-device")
+            val (insideLat, insideLon) = insidePoint
+
+            fx.evaluate(latitude = insideLat, longitude = insideLon)
+
+            assertEquals(1, fx.pushSender.sent.size)
+            val sentPush = fx.pushSender.sent.single()
+            assertEquals("active-device", sentPush.installationId)
         }
     }
 }

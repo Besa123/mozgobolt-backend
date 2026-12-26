@@ -11,20 +11,26 @@ import com.mozgobolt.core.domain.pagination.PaginationCursorCodec
 import com.mozgobolt.core.domain.security.AccessTokenSessionValidator
 import com.mozgobolt.core.modules.AppConfig
 import com.mozgobolt.core.modules.RuntimeExecutionDispatchers
-import com.mozgobolt.core.modules.allowedPictureHosts
 import com.mozgobolt.core.modules.hosts
 import com.mozgobolt.core.modules.plugin.SSE_CONNECTION_LEASE_STORE_ATTRIBUTE
 import com.mozgobolt.core.modules.plugin.SseConnectionLimiter
 import com.mozgobolt.core.modules.plugin.installGlobalRequestBodyLimit
 import com.mozgobolt.core.routing.apiV1
 import com.mozgobolt.core.routing.dto.response.respondProblem
+import com.mozgobolt.feature.company.domain.CompanyExportService
 import com.mozgobolt.feature.company.domain.CompanyService
 import com.mozgobolt.feature.company.routing.companyRoutes
 import com.mozgobolt.feature.companyFavorite.domain.CompanyFavoriteService
 import com.mozgobolt.feature.companyFavorite.routing.companyFavoriteRoutes
+import com.mozgobolt.feature.compliance.domain.ComplianceService
+import com.mozgobolt.feature.compliance.domain.PrivacyRightsService
+import com.mozgobolt.feature.compliance.routing.complianceRoutes
+import com.mozgobolt.feature.compliance.routing.privacyRightsRoutes
 import com.mozgobolt.feature.deviceInstallation.domain.DeviceInstallationService
 import com.mozgobolt.feature.deviceInstallation.routing.deviceInstallationRoutes
 import com.mozgobolt.feature.health.routing.infrastructureRoutes
+import com.mozgobolt.feature.moderation.domain.ModerationService
+import com.mozgobolt.feature.moderation.routing.moderationRoutes
 import com.mozgobolt.feature.savedLocation.domain.SavedLocationService
 import com.mozgobolt.feature.savedLocation.routing.savedLocationRoutes
 import com.mozgobolt.feature.sync.domain.PubNubSyncService
@@ -35,10 +41,12 @@ import com.mozgobolt.feature.user.domain.PreparedAccountOperations
 import com.mozgobolt.feature.user.domain.UserService
 import com.mozgobolt.feature.user.domain.UserSessionService
 import com.mozgobolt.feature.user.routing.authRoutes
+import com.mozgobolt.feature.vehicle.domain.LiveVehicleQueryService
 import com.mozgobolt.feature.vehicle.domain.VehicleService
 import com.mozgobolt.feature.vehicle.routing.VehicleRouteDependencies
 import com.mozgobolt.feature.vehicle.routing.vehicleRoutes
 import com.mozgobolt.feature.vehicleAssignment.domain.VehicleAssignmentService
+import com.mozgobolt.feature.vehicleAssignment.domain.VehicleShiftPauseService
 import com.mozgobolt.feature.vehicleAssignment.routing.vehicleAssignmentRoutes
 import com.mozgobolt.feature.vehiclePing.domain.VehiclePingHub
 import com.mozgobolt.feature.vehiclePing.domain.VehiclePingService
@@ -88,12 +96,12 @@ private fun Route.configureFeatureRoutes(
     sseLimiter: SseConnectionLimiter,
     isUserEmailVerified: suspend (Long) -> Boolean,
 ) {
-    configureAccountAndCatalogRoutes(wiring, isUserEmailVerified)
-    configureRealtimeAndFleetRoutes(wiring, sseLimiter, isUserEmailVerified)
+    configureAccountAndCatalogRoutes(wiring.accountAndCatalog, isUserEmailVerified)
+    configureRealtimeAndFleetRoutes(wiring.realtimeAndFleet, sseLimiter, isUserEmailVerified)
 }
 
 private fun Route.configureAccountAndCatalogRoutes(
-    wiring: RouteWiring,
+    wiring: AccountAndCatalogWiring,
     isUserEmailVerified: suspend (Long) -> Boolean,
 ) {
     authRoutes(
@@ -114,6 +122,7 @@ private fun Route.configureAccountAndCatalogRoutes(
     )
     companyRoutes(
         companyService = wiring.companyService,
+        companyExportService = wiring.companyExportService,
         idempotencyStore = wiring.idempotencyStore,
         paginationCursorCodec = wiring.paginationCursorCodec,
         isUserEmailVerified = isUserEmailVerified,
@@ -133,10 +142,24 @@ private fun Route.configureAccountAndCatalogRoutes(
         deviceInstallationService = wiring.deviceInstallationService,
         isUserEmailVerified = isUserEmailVerified,
     )
+    complianceRoutes(
+        complianceService = wiring.complianceService,
+        legalConfig = wiring.appConfig.legal,
+        idempotencyStore = wiring.idempotencyStore,
+        isUserEmailVerified = isUserEmailVerified,
+    )
+    privacyRightsRoutes(
+        privacyRightsService = wiring.privacyRightsService,
+        idempotencyStore = wiring.idempotencyStore,
+    )
+    moderationRoutes(
+        moderationService = wiring.moderationService,
+        idempotencyStore = wiring.idempotencyStore,
+    )
 }
 
 private fun Route.configureRealtimeAndFleetRoutes(
-    wiring: RouteWiring,
+    wiring: RealtimeAndFleetWiring,
     sseLimiter: SseConnectionLimiter,
     isUserEmailVerified: suspend (Long) -> Boolean,
 ) {
@@ -151,17 +174,19 @@ private fun Route.configureRealtimeAndFleetRoutes(
     vehicleRoutes(
         VehicleRouteDependencies(
             vehicleService = wiring.vehicleService,
+            liveVehicleQueryService = wiring.liveVehicleQueryService,
             vehicleAssignmentService = wiring.vehicleAssignmentService,
             userService = wiring.userService,
             idempotencyStore = wiring.idempotencyStore,
             isUserEmailVerified = isUserEmailVerified,
             paginationCursorCodec = wiring.paginationCursorCodec,
-            allowedPictureHosts = wiring.appConfig.allowedPictureHosts(),
+            liveVehicleAliasCodec = wiring.liveVehicleAliasCodec,
         ),
     )
     vehicleAssignmentRoutes(
         vehicleAssignmentService = wiring.vehicleAssignmentService,
         isUserEmailVerified = isUserEmailVerified,
+        vehicleShiftPauseService = wiring.vehicleShiftPauseService,
     )
     vehicleTrackingRoutes(
         vehicleTrackingService = wiring.vehicleTrackingService,
@@ -183,78 +208,132 @@ private fun Route.configureRealtimeAndFleetRoutes(
 }
 
 private data class RouteWiring(
+    val accountAndCatalog: AccountAndCatalogWiring,
+    val realtimeAndFleet: RealtimeAndFleetWiring,
+    val userService: UserService,
+    val dataSource: DataSource,
+    val runtimeDispatchers: RuntimeExecutionDispatchers,
+)
+
+private data class AccountAndCatalogWiring(
     val appConfig: AppConfig,
     val userService: UserService,
     val userSessionService: UserSessionService,
     val preparedAccountOperations: PreparedAccountOperations,
+    val companyService: CompanyService,
+    val companyExportService: CompanyExportService,
+    val companyFavoriteService: CompanyFavoriteService,
+    val complianceService: ComplianceService,
+    val moderationService: ModerationService,
+    val privacyRightsService: PrivacyRightsService,
+    val savedLocationService: SavedLocationService,
+    val deviceInstallationService: DeviceInstallationService,
+    val idempotencyStore: IdempotencyStore,
+    val paginationCursorCodec: PaginationCursorCodec,
+)
+
+private data class RealtimeAndFleetWiring(
+    val userService: UserService,
     val syncService: SyncService,
     val syncEventHub: SyncEventHub,
     val pubNubSyncService: PubNubSyncService,
-    val companyService: CompanyService,
-    val companyFavoriteService: CompanyFavoriteService,
-    val savedLocationService: SavedLocationService,
     val vehicleService: VehicleService,
+    val liveVehicleQueryService: LiveVehicleQueryService,
     val vehicleAssignmentService: VehicleAssignmentService,
+    val vehicleShiftPauseService: VehicleShiftPauseService,
     val vehicleLocationHub: VehicleLocationHub,
     val liveVehicleAliasCodec: LiveVehicleAliasCodec,
     val vehicleTrackingService: VehicleTrackingService,
     val vehiclePingService: VehiclePingService,
     val vehiclePingHub: VehiclePingHub,
-    val deviceInstallationService: DeviceInstallationService,
     val idempotencyStore: IdempotencyStore,
     val accessTokenSessionValidator: AccessTokenSessionValidator,
     val paginationCursorCodec: PaginationCursorCodec,
-    val dataSource: DataSource,
-    val runtimeDispatchers: RuntimeExecutionDispatchers,
 )
 
 private fun Application.resolveRouteWiring(): RouteWiring {
-    val appConfig: AppConfig by dependencies
     val userService: UserService by dependencies
+    val idempotencyStore: IdempotencyStore by dependencies
+    val paginationCursorCodec: PaginationCursorCodec by dependencies
+    val dataSource: DataSource by dependencies
+    val runtimeDispatchers: RuntimeExecutionDispatchers by dependencies
+    return RouteWiring(
+        accountAndCatalog = resolveAccountAndCatalogWiring(userService, idempotencyStore, paginationCursorCodec),
+        realtimeAndFleet = resolveRealtimeAndFleetWiring(userService, idempotencyStore, paginationCursorCodec),
+        userService = userService,
+        dataSource = dataSource,
+        runtimeDispatchers = runtimeDispatchers,
+    )
+}
+
+private fun Application.resolveAccountAndCatalogWiring(
+    userService: UserService,
+    idempotencyStore: IdempotencyStore,
+    paginationCursorCodec: PaginationCursorCodec,
+): AccountAndCatalogWiring {
+    val appConfig: AppConfig by dependencies
     val userSessionService: UserSessionService by dependencies
     val preparedAccountOperations: PreparedAccountOperations by dependencies
+    val companyService: CompanyService by dependencies
+    val companyExportService: CompanyExportService by dependencies
+    val companyFavoriteService: CompanyFavoriteService by dependencies
+    val complianceService: ComplianceService by dependencies
+    val moderationService: ModerationService by dependencies
+    val privacyRightsService: PrivacyRightsService by dependencies
+    val savedLocationService: SavedLocationService by dependencies
+    val deviceInstallationService: DeviceInstallationService by dependencies
+    return AccountAndCatalogWiring(
+        appConfig = appConfig,
+        userService = userService,
+        userSessionService = userSessionService,
+        preparedAccountOperations = preparedAccountOperations,
+        companyService = companyService,
+        companyExportService = companyExportService,
+        companyFavoriteService = companyFavoriteService,
+        complianceService = complianceService,
+        moderationService = moderationService,
+        privacyRightsService = privacyRightsService,
+        savedLocationService = savedLocationService,
+        deviceInstallationService = deviceInstallationService,
+        idempotencyStore = idempotencyStore,
+        paginationCursorCodec = paginationCursorCodec,
+    )
+}
+
+private fun Application.resolveRealtimeAndFleetWiring(
+    userService: UserService,
+    idempotencyStore: IdempotencyStore,
+    paginationCursorCodec: PaginationCursorCodec,
+): RealtimeAndFleetWiring {
     val syncService: SyncService by dependencies
     val syncEventHub: SyncEventHub by dependencies
     val pubNubSyncService: PubNubSyncService by dependencies
-    val companyService: CompanyService by dependencies
-    val companyFavoriteService: CompanyFavoriteService by dependencies
-    val savedLocationService: SavedLocationService by dependencies
     val vehicleService: VehicleService by dependencies
+    val liveVehicleQueryService: LiveVehicleQueryService by dependencies
     val vehicleAssignmentService: VehicleAssignmentService by dependencies
+    val vehicleShiftPauseService: VehicleShiftPauseService by dependencies
     val vehicleLocationHub: VehicleLocationHub by dependencies
     val liveVehicleAliasCodec: LiveVehicleAliasCodec by dependencies
     val vehicleTrackingService: VehicleTrackingService by dependencies
     val vehiclePingService: VehiclePingService by dependencies
     val vehiclePingHub: VehiclePingHub by dependencies
-    val deviceInstallationService: DeviceInstallationService by dependencies
-    val idempotencyStore: IdempotencyStore by dependencies
     val accessTokenSessionValidator: AccessTokenSessionValidator by dependencies
-    val paginationCursorCodec: PaginationCursorCodec by dependencies
-    val dataSource: DataSource by dependencies
-    val runtimeDispatchers: RuntimeExecutionDispatchers by dependencies
-    return RouteWiring(
-        appConfig = appConfig,
+    return RealtimeAndFleetWiring(
         userService = userService,
-        userSessionService = userSessionService,
-        preparedAccountOperations = preparedAccountOperations,
         syncService = syncService,
         syncEventHub = syncEventHub,
         pubNubSyncService = pubNubSyncService,
-        companyService = companyService,
-        companyFavoriteService = companyFavoriteService,
-        savedLocationService = savedLocationService,
         vehicleService = vehicleService,
+        liveVehicleQueryService = liveVehicleQueryService,
         vehicleAssignmentService = vehicleAssignmentService,
+        vehicleShiftPauseService = vehicleShiftPauseService,
         vehicleLocationHub = vehicleLocationHub,
         liveVehicleAliasCodec = liveVehicleAliasCodec,
         vehicleTrackingService = vehicleTrackingService,
         vehiclePingService = vehiclePingService,
         vehiclePingHub = vehiclePingHub,
-        deviceInstallationService = deviceInstallationService,
         idempotencyStore = idempotencyStore,
         accessTokenSessionValidator = accessTokenSessionValidator,
         paginationCursorCodec = paginationCursorCodec,
-        dataSource = dataSource,
-        runtimeDispatchers = runtimeDispatchers,
     )
 }

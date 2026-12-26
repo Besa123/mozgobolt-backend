@@ -72,6 +72,7 @@ class CompanyServiceMembershipRemovalTest {
             val fx = CompanyServiceFixture()
             val created = fx.service.createCompany(1, "FamilyFrost").fold(onSuccess = { it }, onError = { fail("$it") })
             fx.service.joinCompany(2, created.inviteCode).fold(onSuccess = {}, onError = { fail("$it") })
+            fx.service.joinCompany(3, created.inviteCode).fold(onSuccess = {}, onError = { fail("$it") })
             val vehicle = fx.vehicleRepository.seed(created.id)
             val activeAssignment = fx.assignmentRepository.seedActive(vehicle.id, vendorUserId = 2)
             val syncCountBeforeRemoval = fx.syncService.recorded.size
@@ -88,7 +89,7 @@ class CompanyServiceMembershipRemovalTest {
             assertEquals(setOf(activeAssignment.id), assignmentChanges.map { it.entityId }.toSet())
             assertTrue(assignmentChanges.all { it.operation == SyncOperation.UPSERT })
             val membershipChanges = removalChanges.filter { it.entityType == SyncEntityType.COMPANY_MEMBERSHIP }
-            assertEquals(setOf(1L, 2L), membershipChanges.map { it.userId }.toSet())
+            assertEquals(setOf(1L, 2L, 3L), membershipChanges.map { it.userId }.toSet())
             assertEquals(setOf(created.id), membershipChanges.map { it.entityId }.toSet())
             assertTrue(membershipChanges.all { it.operation == SyncOperation.DELETE })
             // Ending the assignment clears the live map; the caller batches its sync event with

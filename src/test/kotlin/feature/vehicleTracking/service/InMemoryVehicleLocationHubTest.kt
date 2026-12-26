@@ -6,6 +6,8 @@ package com.mozgobolt.feature.vehicleTracking.service
 
 import com.mozgobolt.feature.vehicleTracking.domain.CellIndexer
 import com.mozgobolt.feature.vehicleTracking.domain.EARTH_RADIUS_KM
+import com.mozgobolt.feature.vehicleTracking.domain.LIVE_VEHICLE_ALIAS_WINDOW_SECONDS
+import com.mozgobolt.feature.vehicleTracking.domain.LiveVehicleAliasCodec
 import com.mozgobolt.feature.vehicleTracking.domain.buyerVisiblePoint
 import com.mozgobolt.feature.vehicleTracking.domain.haversineKm
 import com.mozgobolt.feature.vehicleTracking.domain.model.ActiveVehicleLocationAssignmentSnapshot
@@ -33,7 +35,9 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.yield
+import java.time.Clock
 import java.time.Instant
+import java.time.ZoneOffset
 import java.util.UUID
 import kotlin.math.cos
 import kotlin.test.Test
@@ -1270,6 +1274,53 @@ class InMemoryVehicleLocationHubTest {
             }
             assertEquals(0, hub.indexedNearbyQueryGroupCount())
         }
+
+    @Test
+    fun `resumeAssignment reopens paused assignment fence for higher sequences while rejecting stale replays`() {
+        val hub = InMemoryVehicleLocationHub(FakeCellIndexer())
+        val first =
+            update(vehicleId = 1, latitude = 10.0, longitude = 10.0, assignmentId = 10)
+                .copy(locationSequence = 5L)
+        assertTrue(hub.publishIfCurrent(first))
+        assertTrue(hub.markOffline(vehicleId = 1, assignmentId = 10))
+        assertNull(hub.lastKnownLocation(1))
+
+        hub.resumeAssignment(vehicleId = 1, assignmentId = 10)
+        assertFalse(hub.publishIfCurrent(first))
+        val afterResume = first.copy(locationSequence = 6L, recordedAt = Instant.now())
+        assertTrue(hub.publishIfCurrent(afterResume))
+        assertEquals(afterResume, hub.lastKnownLocation(1))
+    }
+
+    @Test
+    fun `resolveActiveVehicleIdByAlias matches current and previous 900s buckets and rejects private or offline`() {
+        val fixedNow = Instant.parse("2026-12-25T10:15:00Z")
+        val clock = Clock.fixed(fixedNow, ZoneOffset.UTC)
+        val hub = InMemoryVehicleLocationHub(FakeCellIndexer(), clock = clock)
+        val codec = LiveVehicleAliasCodec.ephemeralFallback()
+
+        val publicUpdate =
+            update(vehicleId = 7, latitude = 10.0, longitude = 10.0, assignmentId = 99)
+                .copy(recordedAt = fixedNow, receivedAt = fixedNow, sharesLocationWithCustomers = true)
+        val privateUpdate =
+            update(vehicleId = 8, latitude = 10.0, longitude = 10.0, assignmentId = 100)
+                .copy(recordedAt = fixedNow, receivedAt = fixedNow, sharesLocationWithCustomers = false)
+        assertTrue(hub.publishIfCurrent(publicUpdate))
+        assertTrue(hub.publishIfCurrent(privateUpdate))
+
+        val currentAlias = codec.encode(7L, 99L, fixedNow)
+        val prevBucketAlias = codec.encode(7L, 99L, fixedNow.minusSeconds(LIVE_VEHICLE_ALIAS_WINDOW_SECONDS))
+        val expiredAlias = codec.encode(7L, 99L, fixedNow.minusSeconds(LIVE_VEHICLE_ALIAS_WINDOW_SECONDS * 2))
+        val privateAlias = codec.encode(8L, 100L, fixedNow)
+
+        assertEquals(7L, hub.resolveActiveVehicleIdByAlias(currentAlias, codec))
+        assertEquals(7L, hub.resolveActiveVehicleIdByAlias(prevBucketAlias, codec))
+        assertNull(hub.resolveActiveVehicleIdByAlias(expiredAlias, codec))
+        assertNull(hub.resolveActiveVehicleIdByAlias(privateAlias, codec))
+
+        assertTrue(hub.markOffline(7L, 99L))
+        assertNull(hub.resolveActiveVehicleIdByAlias(currentAlias, codec))
+    }
 }
 
 // Far more events than the old fixed 64-slot subscriber buffer could hold.

@@ -12,8 +12,13 @@ import com.mozgobolt.core.domain.audit.SecurityAuditEventType
 import com.mozgobolt.core.domain.audit.SecurityAuditLog
 import com.mozgobolt.core.domain.audit.SecurityAuditOutcome
 import com.mozgobolt.core.domain.security.PasswordService
+import com.mozgobolt.feature.compliance.domain.ErasureTombstoneRecorder
+import com.mozgobolt.feature.compliance.domain.LegalHoldChecker
+import com.mozgobolt.feature.compliance.domain.NoOpErasureTombstoneRecorder
+import com.mozgobolt.feature.compliance.domain.NoOpLegalHoldChecker
 import com.mozgobolt.feature.deviceInstallation.domain.DeviceInstallationRepository
 import com.mozgobolt.feature.sync.domain.SyncService
+import com.mozgobolt.feature.sync.domain.model.SyncChange
 import com.mozgobolt.feature.user.domain.UserRepository
 import com.mozgobolt.feature.user.domain.UserSessionService
 import com.mozgobolt.feature.user.domain.model.AccountDeletionError
@@ -53,6 +58,8 @@ class UserSessionServiceI(
     private val idempotencyEraser: (suspend (userId: Long) -> Unit)? = null,
     private val auditLog: SecurityAuditLog? = null,
     private val deviceInstallationRepository: DeviceInstallationRepository? = null,
+    private val legalHoldChecker: LegalHoldChecker = NoOpLegalHoldChecker,
+    private val erasureTombstoneRecorder: ErasureTombstoneRecorder = NoOpErasureTombstoneRecorder,
 ) : UserSessionService {
     override suspend fun logoutUser(
         userId: Long,
@@ -186,14 +193,19 @@ class UserSessionServiceI(
         tx.transactional {
             val currentUser = userRepository.findUserByIdForUpdate(userId) ?: return@transactional
             val databaseNow = userRepository.currentDatabaseTime()
-            val isLockStateUnchanged =
-                currentUser.passwordHash == reserved.passwordHash &&
-                    (!currentUser.isLockedAt(databaseNow) || currentUser.lockedUntil == reserved.lockedUntil)
-            if (isLockStateUnchanged) {
+            if (isLockStateUnchanged(currentUser, reserved, databaseNow)) {
                 userRepository.resetFailedLogins(userId)
             }
         }
     }
+
+    private fun isLockStateUnchanged(
+        currentUser: User,
+        reserved: DeletionReservation.Reserved,
+        databaseNow: Instant,
+    ): Boolean =
+        currentUser.passwordHash == reserved.passwordHash &&
+            (!currentUser.isLockedAt(databaseNow) || currentUser.lockedUntil == reserved.lockedUntil)
 
     private suspend fun executeAccountDeletion(
         userId: Long,
@@ -217,6 +229,10 @@ class UserSessionServiceI(
                 return@transactional AppResult.Error(AccountDeletionError.INVALID_CREDENTIALS) to null
             }
 
+            if (legalHoldChecker.hasActiveHoldForUser(userId)) {
+                return@transactional rejectDeletionForLegalHold(currentUser, reserved, databaseNow) to null
+            }
+
             // The user-row lock prevents a concurrent FK-backed assignment from committing
             // after this snapshot. Deletion cascades the assignment; clear its live-map
             // entry only after the account transaction commits.
@@ -226,20 +242,54 @@ class UserSessionServiceI(
             if (!userRepository.deleteUser(userId)) {
                 return@transactional AppResult.Error(AccountDeletionError.USER_NOT_FOUND) to null
             }
-            // idempotency_keys has no FK to users; erase cached response bodies in the same TX.
-            idempotencyEraser?.invoke(userId)
-            // security_audit_log has no FK to users; record permanent deletion atomically.
-            appendDeletionAudit(
-                occurredAt = databaseNow,
+            recordDeletionArtifacts(
                 userId = userId,
                 actorRole = currentUser.role,
-                outcome = SecurityAuditOutcome.SUCCEEDED,
+                databaseNow = databaseNow,
+                syncChanges = syncChanges,
             )
-            // The deleted user's sync rows cascade; preserve tombstones for surviving company members.
-            if (syncChanges.isNotEmpty()) syncService.recordChanges(syncChanges)
 
             AppResult.Success(Unit) to activeAssignment
         }
+
+    private suspend fun rejectDeletionForLegalHold(
+        currentUser: User,
+        reserved: DeletionReservation.Reserved,
+        databaseNow: Instant,
+    ): AppResult<Unit, AccountDeletionError> {
+        if (isLockStateUnchanged(currentUser, reserved, databaseNow)) {
+            userRepository.resetFailedLogins(currentUser.id)
+        }
+        appendDeletionAudit(
+            occurredAt = databaseNow,
+            userId = currentUser.id,
+            actorRole = currentUser.role,
+            outcome = SecurityAuditOutcome.FAILED,
+            reasonCode = AccountDeletionError.LEGAL_HOLD_ACTIVE.name,
+        )
+        return AppResult.Error(AccountDeletionError.LEGAL_HOLD_ACTIVE)
+    }
+
+    private suspend fun recordDeletionArtifacts(
+        userId: Long,
+        actorRole: UserRole,
+        databaseNow: Instant,
+        syncChanges: List<SyncChange>,
+    ) {
+        // Keyed HMAC erasure tombstone enables backup/PITR erasure replay without storing PII.
+        erasureTombstoneRecorder.recordUserErasure(userId, databaseNow)
+        // idempotency_keys has no FK to users; erase cached response bodies in the same TX.
+        idempotencyEraser?.invoke(userId)
+        // security_audit_log has no FK to users; record permanent deletion atomically.
+        appendDeletionAudit(
+            occurredAt = databaseNow,
+            userId = userId,
+            actorRole = actorRole,
+            outcome = SecurityAuditOutcome.SUCCEEDED,
+        )
+        // The deleted user's sync rows cascade; preserve tombstones for surviving company members.
+        if (syncChanges.isNotEmpty()) syncService.recordChanges(syncChanges)
+    }
 
     private fun deletionRejectionReason(
         currentUser: User,

@@ -5,13 +5,12 @@
 package com.mozgobolt.feature.vehicleTracking.data.repository
 
 import com.mozgobolt.core.database.DEFAULT_PURGE_BATCH_SIZE
-import com.mozgobolt.core.database.InstantTimestamptzColumnType
 import com.mozgobolt.core.database.PostgresDatabaseClock
 import com.mozgobolt.core.database.drainChunkedDeletes
 import com.mozgobolt.feature.user.data.database.UsersTable
+import com.mozgobolt.feature.user.domain.model.ProcessingRestrictionState
 import com.mozgobolt.feature.vehicle.data.database.VehiclesTable
 import com.mozgobolt.feature.vehicleAssignment.data.database.VehicleAssignmentsTable
-import com.mozgobolt.feature.vehicleTracking.data.database.UserLocationErasureQueueTable
 import com.mozgobolt.feature.vehicleTracking.data.database.VehicleLocationHistoryOutboxTable
 import com.mozgobolt.feature.vehicleTracking.data.database.VehicleLocationsTable
 import com.mozgobolt.feature.vehicleTracking.domain.VehicleLocationRepository
@@ -22,8 +21,7 @@ import com.mozgobolt.feature.vehicleTracking.domain.model.GeoBounds
 import com.mozgobolt.feature.vehicleTracking.domain.model.VehicleLocationStateSnapshot
 import com.mozgobolt.feature.vehicleTracking.domain.model.VehicleLocationUpdate
 import com.mozgobolt.feature.vehicleTracking.service.H3CellIndexer
-import org.jetbrains.exposed.v1.core.IntegerColumnType
-import org.jetbrains.exposed.v1.core.LongColumnType
+import org.jetbrains.exposed.v1.core.Op
 import org.jetbrains.exposed.v1.core.ResultRow
 import org.jetbrains.exposed.v1.core.SortOrder
 import org.jetbrains.exposed.v1.core.and
@@ -34,12 +32,9 @@ import org.jetbrains.exposed.v1.core.inSubQuery
 import org.jetbrains.exposed.v1.core.isNotNull
 import org.jetbrains.exposed.v1.core.isNull
 import org.jetbrains.exposed.v1.core.lessEq
-import org.jetbrains.exposed.v1.core.statements.StatementType
 import org.jetbrains.exposed.v1.core.vendors.ForUpdateOption
 import org.jetbrains.exposed.v1.jdbc.batchInsert
-import org.jetbrains.exposed.v1.jdbc.deleteWhere
 import org.jetbrains.exposed.v1.jdbc.select
-import org.jetbrains.exposed.v1.jdbc.transactions.TransactionManager
 import java.math.BigDecimal
 import java.time.Duration
 import java.time.Instant
@@ -89,8 +84,25 @@ class VehicleLocationRepositoryI : VehicleLocationRepository {
                 row[VehicleAssignmentsTable.vehicleId] to row[VehicleAssignmentsTable.id].value
             }
 
+    private fun eligibleAssignmentsJoin() = VehicleAssignmentsTable innerJoin VehiclesTable innerJoin UsersTable
+
+    private fun eligibleActiveAssignmentCondition(): Op<Boolean> =
+        VehicleAssignmentsTable.endedAt.isNull() and
+            (VehicleAssignmentsTable.trackingPaused eq false) and
+            VehiclesTable.archivedAt.isNull() and
+            VehiclesTable.quarantinedAt.isNull() and
+            (UsersTable.processingRestrictionState eq ProcessingRestrictionState.NONE)
+
+    private fun activeConsentedAssignmentsSubQuery() =
+        eligibleAssignmentsJoin()
+            .select(VehicleAssignmentsTable.id)
+            .where {
+                eligibleActiveAssignmentCondition() and
+                    VehicleAssignmentsTable.locationSharingConsentedAt.isNotNull()
+            }
+
     private fun activeLocationAssignments() =
-        VehicleAssignmentsTable
+        eligibleAssignmentsJoin()
             .select(
                 VehicleAssignmentsTable.id,
                 VehicleAssignmentsTable.vehicleId,
@@ -98,7 +110,7 @@ class VehicleLocationRepositoryI : VehicleLocationRepository {
                 VehicleAssignmentsTable.startedAt,
                 VehicleAssignmentsTable.locationSharingConsentedAt,
                 VehicleAssignmentsTable.lastLocationSequence,
-            ).where { VehicleAssignmentsTable.endedAt.isNull() }
+            ).where { eligibleActiveAssignmentCondition() }
             .map { row ->
                 ActiveVehicleLocationAssignmentSnapshot(
                     vehicleId = row[VehicleAssignmentsTable.vehicleId],
@@ -119,13 +131,7 @@ class VehicleLocationRepositoryI : VehicleLocationRepository {
             return emptyList()
         }
 
-        val activeConsentedAssignments =
-            VehicleAssignmentsTable
-                .select(VehicleAssignmentsTable.id)
-                .where {
-                    VehicleAssignmentsTable.endedAt.isNull() and
-                        VehicleAssignmentsTable.locationSharingConsentedAt.isNotNull()
-                }
+        val activeConsentedAssignments = activeConsentedAssignmentsSubQuery()
         return VehicleLocationsTable
             .select(
                 VehicleLocationsTable.id,
@@ -165,13 +171,7 @@ class VehicleLocationRepositoryI : VehicleLocationRepository {
             return emptyList()
         }
 
-        val activeConsentedAssignments =
-            VehicleAssignmentsTable
-                .select(VehicleAssignmentsTable.id)
-                .where {
-                    VehicleAssignmentsTable.endedAt.isNull() and
-                        VehicleAssignmentsTable.locationSharingConsentedAt.isNotNull()
-                }
+        val activeConsentedAssignments = activeConsentedAssignmentsSubQuery()
         return VehicleLocationHistoryOutboxTable
             .select(
                 VehicleLocationHistoryOutboxTable.id,
@@ -266,71 +266,6 @@ class VehicleLocationRepositoryI : VehicleLocationRepository {
                     receivedAt = row[VehicleLocationsTable.receivedAt],
                 )
             }
-    }
-
-    private fun ResultRow.toLiveLocationUpdate(
-        activeAssignmentsById: Map<Long, ActiveVehicleLocationAssignmentSnapshot>,
-    ): VehicleLocationUpdate {
-        val assignmentId =
-            checkNotNull(this[VehicleLocationsTable.assignmentId]) {
-                "A consented assignment location must have an assignment id"
-            }
-        val assignment =
-            checkNotNull(activeAssignmentsById[assignmentId]) {
-                "A live-location snapshot row must belong to a current assignment"
-            }
-        val vendorUserId = checkNotNull(this[VehicleLocationsTable.vendorUserId])
-        check(
-            this[VehicleLocationsTable.vehicleId] == assignment.vehicleId &&
-                vendorUserId == assignment.vendorUserId,
-        ) {
-            "A live-location snapshot row must match its current assignment"
-        }
-
-        return VehicleLocationUpdate(
-            vehicleId = assignment.vehicleId,
-            vendorUserId = assignment.vendorUserId,
-            latitude = this[VehicleLocationsTable.latitude].toDouble(),
-            longitude = this[VehicleLocationsTable.longitude].toDouble(),
-            recordedAt = this[VehicleLocationsTable.recordedAt],
-            cellId = CellId(this[VehicleLocationsTable.cellId]),
-            sharesLocationWithCustomers = true,
-            assignmentId = assignment.assignmentId,
-            idempotencyKey = UUID.fromString(this[VehicleLocationsTable.idempotencyKey]),
-            locationSequence = this[VehicleLocationsTable.locationSequence],
-            receivedAt = this[VehicleLocationsTable.receivedAt],
-        )
-    }
-
-    private fun ResultRow.toOutboxLiveLocationUpdate(
-        activeAssignmentsById: Map<Long, ActiveVehicleLocationAssignmentSnapshot>,
-    ): VehicleLocationUpdate {
-        val assignmentId = this[VehicleLocationHistoryOutboxTable.assignmentId]
-        val assignment =
-            checkNotNull(activeAssignmentsById[assignmentId]) {
-                "A live-location outbox row must belong to a current assignment"
-            }
-        val vendorUserId = this[VehicleLocationHistoryOutboxTable.vendorUserId]
-        check(
-            this[VehicleLocationHistoryOutboxTable.vehicleId] == assignment.vehicleId &&
-                vendorUserId == assignment.vendorUserId,
-        ) {
-            "A live-location outbox row must match its current assignment"
-        }
-
-        return VehicleLocationUpdate(
-            vehicleId = assignment.vehicleId,
-            vendorUserId = assignment.vendorUserId,
-            latitude = this[VehicleLocationHistoryOutboxTable.latitude].toDouble(),
-            longitude = this[VehicleLocationHistoryOutboxTable.longitude].toDouble(),
-            recordedAt = this[VehicleLocationHistoryOutboxTable.recordedAt],
-            cellId = CellId(this[VehicleLocationHistoryOutboxTable.cellId]),
-            sharesLocationWithCustomers = true,
-            assignmentId = assignment.assignmentId,
-            idempotencyKey = UUID.fromString(this[VehicleLocationHistoryOutboxTable.idempotencyKey]),
-            locationSequence = this[VehicleLocationHistoryOutboxTable.locationSequence],
-            receivedAt = this[VehicleLocationHistoryOutboxTable.receivedAt],
-        )
     }
 
     override suspend fun insertAll(updates: List<VehicleLocationUpdate>) {
@@ -455,120 +390,111 @@ class VehicleLocationRepositoryI : VehicleLocationRepository {
         limit: Int,
     ): Int = purgeVehicleLocationsOlderThanBatch(cutoff = cutoff, limit = limit)
 
+    override suspend fun purgeOlderThanBatch(
+        cutoff: Instant,
+        limit: Int,
+        excludeUserIds: Set<Long>,
+        excludeVehicleIds: Set<Long>,
+        excludeCompanyIds: Set<Long>,
+    ): Int {
+        val hasExclusions =
+            excludeUserIds.isNotEmpty() || excludeVehicleIds.isNotEmpty() || excludeCompanyIds.isNotEmpty()
+        return if (!hasExclusions) {
+            purgeVehicleLocationsOlderThanBatch(cutoff = cutoff, limit = limit)
+        } else {
+            purgeVehicleLocationsOlderThanBatchExcluding(
+                cutoff = cutoff,
+                limit = limit,
+                excludeUserIds = excludeUserIds,
+                excludeVehicleIds = excludeVehicleIds,
+                excludeCompanyIds = excludeCompanyIds,
+            )
+        }
+    }
+
     override suspend fun purgeOlderThan(cutoff: Instant): Int =
         drainChunkedDeletes(DEFAULT_PURGE_BATCH_SIZE) {
             purgeOlderThanBatch(cutoff = cutoff, limit = DEFAULT_PURGE_BATCH_SIZE)
         }
 
     override suspend fun eraseNextQueuedUserLocationsBatch(batchLimit: Int): Int? =
-        eraseNextQueuedUserLocationsBatchInTx(batchLimit)
+        eraseNextQueuedUserLocationsBatchInTx(batchLimit = batchLimit, excludeUserIds = emptySet())
+
+    override suspend fun eraseNextQueuedUserLocationsBatch(
+        batchLimit: Int,
+        excludeUserIds: Set<Long>,
+    ): Int? = eraseNextQueuedUserLocationsBatchInTx(batchLimit = batchLimit, excludeUserIds = excludeUserIds)
+
+    override suspend fun deleteByAssignmentId(assignmentId: Long): Int =
+        drainChunkedDeletes(DEFAULT_PURGE_BATCH_SIZE) {
+            deleteVehicleLocationsByAssignmentBatch(
+                assignmentId = assignmentId,
+                limit = DEFAULT_PURGE_BATCH_SIZE,
+            )
+        }
 }
 
-@Suppress("CommandInjection")
-private fun purgeVehicleLocationsOlderThanBatch(
-    cutoff: Instant,
-    limit: Int,
-): Int {
-    require(limit > 0) { "Vehicle location purge limit must be positive, got $limit" }
-    val sql =
-        """
-        WITH stale_assignments AS (
-            SELECT id
-            FROM vehicle_assignments
-            WHERE ended_at IS NOT NULL
-              AND ended_at < ?
-        ),
-        target AS (
-            SELECT id, received_at
-            FROM vehicle_locations
-            WHERE assignment_id IN (SELECT id FROM stale_assignments)
-               OR (assignment_id IS NULL AND recorded_at < ?)
-            LIMIT ?
-        ),
-        deleted AS (
-            DELETE FROM vehicle_locations AS vl
-            USING target
-            WHERE vl.id = target.id
-              AND vl.received_at = target.received_at
-            RETURNING 1
-        )
-        SELECT count(*) FROM deleted
-        """.trimIndent()
-    return checkNotNull(
-        TransactionManager.current().exec(
-            stmt = sql,
-            args =
-                listOf(
-                    InstantTimestamptzColumnType() to cutoff,
-                    InstantTimestamptzColumnType() to cutoff,
-                    IntegerColumnType() to limit,
-                ),
-            explicitStatementType = StatementType.SELECT,
-        ) { rs ->
-            if (rs.next()) rs.getInt(1) else 0
-        },
+private fun ResultRow.toLiveLocationUpdate(
+    activeAssignmentsById: Map<Long, ActiveVehicleLocationAssignmentSnapshot>,
+): VehicleLocationUpdate {
+    val assignmentId =
+        checkNotNull(this[VehicleLocationsTable.assignmentId]) {
+            "A consented assignment location must have an assignment id"
+        }
+    val assignment =
+        checkNotNull(activeAssignmentsById[assignmentId]) {
+            "A live-location snapshot row must belong to a current assignment"
+        }
+    val vendorUserId = checkNotNull(this[VehicleLocationsTable.vendorUserId])
+    check(
+        this[VehicleLocationsTable.vehicleId] == assignment.vehicleId &&
+            vendorUserId == assignment.vendorUserId,
+    ) {
+        "A live-location snapshot row must match its current assignment"
+    }
+
+    return VehicleLocationUpdate(
+        vehicleId = assignment.vehicleId,
+        vendorUserId = assignment.vendorUserId,
+        latitude = this[VehicleLocationsTable.latitude].toDouble(),
+        longitude = this[VehicleLocationsTable.longitude].toDouble(),
+        recordedAt = this[VehicleLocationsTable.recordedAt],
+        cellId = CellId(this[VehicleLocationsTable.cellId]),
+        sharesLocationWithCustomers = true,
+        assignmentId = assignment.assignmentId,
+        idempotencyKey = UUID.fromString(this[VehicleLocationsTable.idempotencyKey]),
+        locationSequence = this[VehicleLocationsTable.locationSequence],
+        receivedAt = this[VehicleLocationsTable.receivedAt],
     )
 }
 
-@Suppress("CommandInjection")
-private fun eraseNextQueuedUserLocationsBatchInTx(batchLimit: Int): Int? {
-    require(batchLimit > 0) { "User location erasure batch limit must be positive, got $batchLimit" }
-    val queuedUserId = claimNextQueuedErasureUserId() ?: return null
-    val deleteBatchSql =
-        """
-        WITH target AS (
-            SELECT id, received_at
-            FROM vehicle_locations
-            WHERE vendor_user_id = ?
-            LIMIT ?
-        ),
-        deleted AS (
-            DELETE FROM vehicle_locations AS vl
-            USING target
-            WHERE vl.id = target.id
-              AND vl.received_at = target.received_at
-            RETURNING 1
-        )
-        SELECT count(*) FROM deleted
-        """.trimIndent()
-    val deletedCount =
-        checkNotNull(
-            TransactionManager.current().exec(
-                stmt = deleteBatchSql,
-                args =
-                    listOf(
-                        LongColumnType() to queuedUserId,
-                        IntegerColumnType() to batchLimit,
-                    ),
-                explicitStatementType = StatementType.SELECT,
-            ) { rs ->
-                if (rs.next()) rs.getInt(1) else 0
-            },
-        )
-    if (deletedCount < batchLimit && !hasRemainingLocationsForVendor(queuedUserId)) {
-        UserLocationErasureQueueTable.deleteWhere { UserLocationErasureQueueTable.userId eq queuedUserId }
+private fun ResultRow.toOutboxLiveLocationUpdate(
+    activeAssignmentsById: Map<Long, ActiveVehicleLocationAssignmentSnapshot>,
+): VehicleLocationUpdate {
+    val assignmentId = this[VehicleLocationHistoryOutboxTable.assignmentId]
+    val assignment =
+        checkNotNull(activeAssignmentsById[assignmentId]) {
+            "A live-location outbox row must belong to a current assignment"
+        }
+    val vendorUserId = this[VehicleLocationHistoryOutboxTable.vendorUserId]
+    check(
+        this[VehicleLocationHistoryOutboxTable.vehicleId] == assignment.vehicleId &&
+            vendorUserId == assignment.vendorUserId,
+    ) {
+        "A live-location outbox row must match its current assignment"
     }
-    return deletedCount
+
+    return VehicleLocationUpdate(
+        vehicleId = assignment.vehicleId,
+        vendorUserId = assignment.vendorUserId,
+        latitude = this[VehicleLocationHistoryOutboxTable.latitude].toDouble(),
+        longitude = this[VehicleLocationHistoryOutboxTable.longitude].toDouble(),
+        recordedAt = this[VehicleLocationHistoryOutboxTable.recordedAt],
+        cellId = CellId(this[VehicleLocationHistoryOutboxTable.cellId]),
+        sharesLocationWithCustomers = true,
+        assignmentId = assignment.assignmentId,
+        idempotencyKey = UUID.fromString(this[VehicleLocationHistoryOutboxTable.idempotencyKey]),
+        locationSequence = this[VehicleLocationHistoryOutboxTable.locationSequence],
+        receivedAt = this[VehicleLocationHistoryOutboxTable.receivedAt],
+    )
 }
-
-private fun claimNextQueuedErasureUserId(): Long? =
-    UserLocationErasureQueueTable
-        .select(UserLocationErasureQueueTable.userId)
-        .orderBy(
-            UserLocationErasureQueueTable.requestedAt to SortOrder.ASC,
-            UserLocationErasureQueueTable.userId to SortOrder.ASC,
-        ).limit(1)
-        .forUpdate(
-            ForUpdateOption.PostgreSQL.ForUpdate(
-                mode = ForUpdateOption.PostgreSQL.MODE.SKIP_LOCKED,
-                UserLocationErasureQueueTable,
-            ),
-        ).singleOrNull()
-        ?.get(UserLocationErasureQueueTable.userId)
-
-private fun hasRemainingLocationsForVendor(vendorUserId: Long): Boolean =
-    VehicleLocationsTable
-        .select(VehicleLocationsTable.id)
-        .where { VehicleLocationsTable.vendorUserId eq vendorUserId }
-        .limit(1)
-        .singleOrNull() != null

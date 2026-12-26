@@ -4,6 +4,7 @@
 
 package com.mozgobolt.feature.vehicleAssignment.domain
 
+import com.mozgobolt.feature.vehicleAssignment.domain.model.DriverActorCapacity
 import com.mozgobolt.feature.vehicleAssignment.domain.model.TelemetrySequenceReservation
 import com.mozgobolt.feature.vehicleAssignment.domain.model.VehicleAssignment
 import java.time.Instant
@@ -30,14 +31,29 @@ interface VehicleAssignmentCommandRepository {
         locationSharingConsentedAt: Instant?,
     ): VehicleAssignment?
 
-    /** Starts an assignment bound to the authenticated session that initiated the shift. */
+    /** Starts an assignment bound to the authenticated session and explicit shift compliance options. */
     suspend fun startAssignment(
         vehicleId: Long,
         vendorUserId: Long,
         startedAt: Instant,
         locationSharingConsentedAt: Instant?,
         sessionFamilyId: String?,
+        actorCapacity: DriverActorCapacity = DriverActorCapacity.EMPLOYEE,
+        isDriverContactSharingEnabled: Boolean = false,
     ): VehicleAssignment?
+
+    /** Pauses tracking for an active, unpaused assignment and opens a pause interval. */
+    suspend fun pauseActiveAssignment(
+        assignmentId: Long,
+        companyId: Long,
+        pausedAt: Instant,
+    ): VehicleAssignment? = null
+
+    /** Resumes tracking for an active, paused assignment and closes its open pause interval. */
+    suspend fun resumeActiveAssignment(
+        assignmentId: Long,
+        resumedAt: Instant,
+    ): VehicleAssignment? = null
 
     /** Updates the assignment's last telemetry time and binds it to [sessionFamilyId]. */
     suspend fun recordTelemetryReceived(
@@ -73,4 +89,11 @@ interface VehicleAssignmentCommandRepository {
         id: Long,
         endedAt: Instant,
     ): Boolean
+
+    /** Ends an assignment while persisting its computed [shiftDurationSeconds] (`Mt. § 134`). */
+    suspend fun endAssignment(
+        id: Long,
+        endedAt: Instant,
+        shiftDurationSeconds: Long?,
+    ): Boolean = endAssignment(id, endedAt)
 }

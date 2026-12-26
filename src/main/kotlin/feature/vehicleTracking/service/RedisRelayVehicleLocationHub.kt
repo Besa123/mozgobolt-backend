@@ -105,6 +105,13 @@ private sealed interface VehicleLocationRelayMessage {
         val vehicleId: Long,
         val assignmentId: Long? = null,
     ) : VehicleLocationRelayMessage
+
+    @Serializable
+    @SerialName("Resume")
+    data class Resume(
+        val vehicleId: Long,
+        val assignmentId: Long,
+    ) : VehicleLocationRelayMessage
 }
 
 private fun VehicleLocationUpdate.toRelayPosition() =
@@ -216,6 +223,11 @@ private sealed interface PendingVehicleRelayEvent {
     ) : PendingVehicleRelayEvent
 }
 
+private data class DrainedRelayEvents(
+    val events: List<PendingVehicleRelayEvent>,
+    val resumes: Map<Long, Long>,
+)
+
 /**
  * Serializes outbound relay hints through a per-vehicle conflated state map so terminal
  * [PendingVehicleRelayEvent.Offline] transitions overwrite pending positions and are never
@@ -229,6 +241,7 @@ private class VehicleLocationRelayPublisher(
 ) {
     private val lock = Any()
     private val pendingByVehicle = LinkedHashMap<Long, PendingVehicleRelayEvent>()
+    private val pendingResumes = LinkedHashMap<Long, Long>()
     private val wakeUp = Channel<Unit>(Channel.CONFLATED)
     private val worker =
         backgroundScope.launch(
@@ -237,7 +250,7 @@ private class VehicleLocationRelayPublisher(
         ) {
             while (true) {
                 val drained = drainPending()
-                if (drained.isEmpty()) {
+                if (drained.events.isEmpty() && drained.resumes.isEmpty()) {
                     if (wakeUp.receiveCatching().isClosed) return@launch
                     continue
                 }
@@ -269,11 +282,37 @@ private class VehicleLocationRelayPublisher(
     ) {
         worker.start()
         synchronized(lock) {
+            if (shouldClearPendingResume(pendingResumes[vehicleId], assignmentId)) {
+                pendingResumes.remove(vehicleId)
+            }
             pendingByVehicle.remove(vehicleId)
             pendingByVehicle[vehicleId] = PendingVehicleRelayEvent.Offline(vehicleId, assignmentId)
         }
         wakeUp.trySend(Unit)
     }
+
+    fun enqueueResume(
+        vehicleId: Long,
+        assignmentId: Long,
+    ) {
+        worker.start()
+        synchronized(lock) {
+            val offlineAssignmentId =
+                (pendingByVehicle[vehicleId] as? PendingVehicleRelayEvent.Offline)?.assignmentId
+            if (offlineAssignmentId != null && offlineAssignmentId <= assignmentId) {
+                pendingByVehicle.remove(vehicleId)
+            }
+            pendingResumes[vehicleId] = assignmentId
+        }
+        wakeUp.trySend(Unit)
+    }
+
+    private fun shouldClearPendingResume(
+        pendingResumeAssignmentId: Long?,
+        offlineAssignmentId: Long?,
+    ): Boolean =
+        offlineAssignmentId == null ||
+            (pendingResumeAssignmentId != null && pendingResumeAssignmentId <= offlineAssignmentId)
 
     private fun offerPositionLocked(position: VehicleLocationRelayPosition): Boolean {
         val existing = pendingByVehicle[position.vehicleId]
@@ -296,24 +335,34 @@ private class VehicleLocationRelayPublisher(
     private fun pendingPositionCountLocked(): Int =
         pendingByVehicle.values.count { it is PendingVehicleRelayEvent.Position }
 
-    private fun drainPending(): List<PendingVehicleRelayEvent> =
+    private fun drainPending(): DrainedRelayEvents =
         synchronized(lock) {
-            if (pendingByVehicle.isEmpty()) return@synchronized emptyList()
-            pendingByVehicle.values.toList().also { pendingByVehicle.clear() }
+            if (pendingByVehicle.isEmpty() && pendingResumes.isEmpty()) {
+                return@synchronized DrainedRelayEvents(emptyList(), emptyMap())
+            }
+            val events = pendingByVehicle.values.toList().also { pendingByVehicle.clear() }
+            val resumes = LinkedHashMap(pendingResumes).also { pendingResumes.clear() }
+            DrainedRelayEvents(events, resumes)
         }
 
-    private suspend fun publishDrained(events: List<PendingVehicleRelayEvent>) {
-        val positions = events.filterIsInstance<PendingVehicleRelayEvent.Position>().map { it.position }
+    private suspend fun publishDrained(drained: DrainedRelayEvents) {
+        drained.events.filterIsInstance<PendingVehicleRelayEvent.Offline>().forEach { offline ->
+            publishMessage(
+                message = VehicleLocationRelayMessage.Offline(offline.vehicleId, offline.assignmentId),
+                failureContext = "a vehicle offline signal",
+            )
+        }
+        drained.resumes.forEach { (vehicleId, assignmentId) ->
+            publishMessage(
+                message = VehicleLocationRelayMessage.Resume(vehicleId, assignmentId),
+                failureContext = "a vehicle resume signal",
+            )
+        }
+        val positions = drained.events.filterIsInstance<PendingVehicleRelayEvent.Position>().map { it.position }
         if (positions.isNotEmpty()) {
             publishMessage(
                 message = VehicleLocationRelayMessage.Batch(positions),
                 failureContext = "a vehicle location batch",
-            )
-        }
-        events.filterIsInstance<PendingVehicleRelayEvent.Offline>().forEach { offline ->
-            publishMessage(
-                message = VehicleLocationRelayMessage.Offline(offline.vehicleId, offline.assignmentId),
-                failureContext = "a vehicle offline signal",
             )
         }
     }
@@ -387,6 +436,16 @@ class RedisRelayVehicleLocationHub(
         return true
     }
 
+    override fun resumeAssignment(
+        vehicleId: Long,
+        assignmentId: Long,
+    ) {
+        delegate.resumeAssignment(vehicleId, assignmentId)
+        if (relay.isCrossInstanceRelaySupported) {
+            publisher.enqueueResume(vehicleId = vehicleId, assignmentId = assignmentId)
+        }
+    }
+
     @Synchronized
     fun start() {
         if (!relay.isCrossInstanceRelaySupported || job?.isActive == true) return
@@ -440,6 +499,10 @@ class RedisRelayVehicleLocationHub(
                         message.assignmentId?.let { assignmentId ->
                             delegate.markOffline(message.vehicleId, assignmentId)
                         } ?: delegate.markOffline(message.vehicleId)
+                    }
+
+                    is VehicleLocationRelayMessage.Resume -> {
+                        delegate.resumeAssignment(message.vehicleId, message.assignmentId)
                     }
                 }
             }

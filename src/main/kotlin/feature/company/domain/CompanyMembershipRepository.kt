@@ -43,14 +43,20 @@ interface CompanyMembershipRepository {
         cursor: JoinedAtIdKeysetCursor? = null,
     ): PageResult<CompanyMemberSummary>
 
-    /** Lists only the user IDs of a company's current members. */
-    suspend fun findUserIdsForCompany(companyId: Long): List<Long>
+    /** Lists the user IDs of a company's current members, optionally filtered to [role]. */
+    suspend fun findUserIdsForCompany(
+        companyId: Long,
+        role: CompanyRole? = null,
+    ): List<Long>
 
-    /** Lists member IDs for several companies in one query when supported. */
-    suspend fun findUserIdsForCompanies(companyIds: Set<Long>): Map<Long, List<Long>> {
+    /** Lists member IDs (optionally filtered to [role]) for several companies in one query when supported. */
+    suspend fun findUserIdsForCompanies(
+        companyIds: Set<Long>,
+        role: CompanyRole? = null,
+    ): Map<Long, List<Long>> {
         val userIdsByCompanyId = mutableMapOf<Long, List<Long>>()
         for (companyId in companyIds) {
-            userIdsByCompanyId[companyId] = findUserIdsForCompany(companyId)
+            userIdsByCompanyId[companyId] = findUserIdsForCompany(companyId, role)
         }
         return userIdsByCompanyId
     }

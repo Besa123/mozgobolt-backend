@@ -62,7 +62,9 @@ class AppConfigValidationTest {
                 bucket = "media-bucket",
                 accessKeyId = newSecret(),
                 secretAccessKey = newSecret(),
+                region = "eu-central-1",
             ),
+        sentry: AppConfig.Sentry = AppConfig.Sentry(),
         databaseUrl: String = "jdbc:postgresql://localhost:5432/app?sslmode=verify-full",
         databaseDirectUrl: String = "",
         migrationUser: String = "flyway_migrator",
@@ -118,6 +120,7 @@ class AppConfigValidationTest {
             email = AppConfig.Email(fromAddress = emailFromAddress),
             clamAv = AppConfig.ClamAv(enabled = true),
             objectStorage = objectStorage,
+            sentry = sentry,
             redis = AppConfig.Redis(url = redisUrl),
             metrics = metrics,
             retention = retention,
@@ -365,6 +368,7 @@ class AppConfigValidationTest {
                     bucket = "media-bucket",
                     accessKeyId = newSecret(),
                     secretAccessKey = newSecret(),
+                    region = "eu-central-1",
                 ),
         ).validateForEnvironment("production")
 
@@ -375,6 +379,7 @@ class AppConfigValidationTest {
                 bucket = "media-bucket",
                 accessKeyId = newSecret(),
                 secretAccessKey = newSecret(),
+                region = "eu-central-1",
             )
         assertFailsWith<IllegalArgumentException> {
             validProdConfig(objectStorage = validCreds.copy(endpoint = "http://s3.example.com"))
@@ -781,7 +786,105 @@ class AppConfigValidationTest {
     }
 
     @Test
-    fun `application conf exposes retention env var overrides`() {
+    fun `production requires EEA objectStorage region and EEA sentry DSN when configured`() {
+        listOf("eu-central-1", "eu-west-1", "weur", "eeur", " EU-North-1 ").forEach { region ->
+            validProdConfig(
+                objectStorage =
+                    AppConfig.ObjectStorage(
+                        enabled = true,
+                        endpoint = "https://s3.example.com",
+                        bucket = "media-bucket",
+                        accessKeyId = newSecret(),
+                        secretAccessKey = newSecret(),
+                        region = region,
+                    ),
+            ).validateForEnvironment("production")
+        }
+
+        listOf("auto", "us-east-1", "ap-south-1", "", "   ").forEach { nonEeaRegion ->
+            assertFailsWith<IllegalArgumentException> {
+                validProdConfig(
+                    objectStorage =
+                        AppConfig.ObjectStorage(
+                            enabled = true,
+                            endpoint = "https://s3.example.com",
+                            bucket = "media-bucket",
+                            accessKeyId = newSecret(),
+                            secretAccessKey = newSecret(),
+                            region = nonEeaRegion,
+                        ),
+                ).validateForEnvironment("production")
+            }
+        }
+
+        listOf(
+            "",
+            "https://public@o0.ingest.de.sentry.io/123",
+            "https://public@o0.ingest.eu.sentry.io/123",
+            "https://public@eu.sentry.io/123",
+        ).forEach { eeaDsn ->
+            validProdConfig(sentry = AppConfig.Sentry(dsn = eeaDsn)).validateForEnvironment("production")
+        }
+
+        listOf(
+            "https://public@o0.ingest.us.sentry.io/123",
+            "https://public@o0.ingest.sentry.io/123",
+            "https://public@evil.eu.example.org/123",
+            "https://public@o0.ingest.de.sentry.io.evil.org/123",
+            "http://public@o0.ingest.de.sentry.io/123",
+            "not a uri",
+        ).forEach { invalidDsn ->
+            assertFailsWith<IllegalArgumentException> {
+                validProdConfig(sentry = AppConfig.Sentry(dsn = invalidDsn)).validateForEnvironment("production")
+            }
+        }
+
+        validProdConfig(sentry = AppConfig.Sentry(dsn = "https://public@o0.ingest.us.sentry.io/123"))
+            .validateForEnvironment("local")
+    }
+
+    @Test
+    fun `retention windows validate positive bounds and EDPB 180-day access-log cap`() {
+        val baseConfig = validProdConfig()
+        listOf("local", "production").forEach { env ->
+            listOf(0, -1).forEach { invalid ->
+                assertFailsWith<IllegalArgumentException> {
+                    baseConfig
+                        .copy(retention = AppConfig.Retention(vehicleLocationsRetentionHours = invalid))
+                        .validateForEnvironment(env)
+                }
+                assertFailsWith<IllegalArgumentException> {
+                    baseConfig
+                        .copy(retention = AppConfig.Retention(deviceInstallationIdleDays = invalid))
+                        .validateForEnvironment(env)
+                }
+                assertFailsWith<IllegalArgumentException> {
+                    baseConfig
+                        .copy(retention = AppConfig.Retention(vehicleAccessAuditLogRetentionDays = invalid))
+                        .validateForEnvironment(env)
+                }
+            }
+            assertFailsWith<IllegalArgumentException> {
+                baseConfig
+                    .copy(retention = AppConfig.Retention(vehicleAccessAuditLogRetentionDays = 181))
+                    .validateForEnvironment(env)
+            }
+            listOf(1, 180).forEach { validAccessDays ->
+                baseConfig
+                    .copy(
+                        retention =
+                            AppConfig.Retention(
+                                vehicleLocationsRetentionHours = 72,
+                                vehicleAccessAuditLogRetentionDays = validAccessDays,
+                                deviceInstallationIdleDays = 90,
+                            ),
+                    ).validateForEnvironment(env)
+            }
+        }
+    }
+
+    @Test
+    fun `application conf exposes retention and legal env var overrides`() {
         val hoconText =
             requireNotNull(this::class.java.classLoader.getResource("application.conf")) {
                 "application.conf resource missing"
@@ -790,5 +893,10 @@ class AppConfigValidationTest {
         assertEquals(true, "RETENTION_SYNC_EVENTS_DAYS" in hoconText)
         assertEquals(true, "RETENTION_PROXIMITY_NOTIFICATIONS_DAYS" in hoconText)
         assertEquals(true, "RETENTION_SECURITY_AUDIT_LOG_DAYS" in hoconText)
+        assertEquals(true, "RETENTION_VEHICLE_LOCATIONS_HOURS" in hoconText)
+        assertEquals(true, "RETENTION_VEHICLE_ACCESS_AUDIT_LOG_DAYS" in hoconText)
+        assertEquals(true, "RETENTION_DEVICE_INSTALLATION_IDLE_DAYS" in hoconText)
+        assertEquals(true, "LEGAL_PROVIDER_NAME" in hoconText)
+        assertEquals(true, "LEGAL_DSA_USER_CONTACT_EMAIL" in hoconText)
     }
 }

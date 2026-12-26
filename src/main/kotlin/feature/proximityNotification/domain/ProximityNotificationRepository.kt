@@ -113,6 +113,16 @@ interface ProximityNotificationRepository {
         cutoff: Instant,
         limit: Int = 1_000,
     ): Int = 0
+
+    /**
+     * Deletes up to [limit] stale notification state rows older than [cutoff] while excluding
+     * [excludeUserIds] under active legal holds.
+     */
+    suspend fun purgeOlderThan(
+        cutoff: Instant,
+        limit: Int,
+        excludeUserIds: Set<Long>,
+    ): Int = purgeOlderThan(cutoff = cutoff, limit = limit)
 }
 
 /** A sequence-fence token scoped to one caller-owned transaction. */

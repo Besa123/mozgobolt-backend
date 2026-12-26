@@ -63,6 +63,19 @@ interface DeviceInstallationRepository {
     /** Deletes every device installation currently owned by [userId] and returns the number of rows removed. */
     suspend fun deleteAllForUser(userId: Long): Int
 
+    /** Returns PostgreSQL's authoritative time within the caller's active transaction. */
+    suspend fun currentDatabaseTime(): Instant = Instant.now()
+
+    /**
+     * Deletes up to [limit] idle device installations whose `updatedAt` is before [cutoff],
+     * excluding any user IDs in [excludeUserIds] under active legal holds.
+     */
+    suspend fun deleteIdleBefore(
+        cutoff: Instant,
+        excludeUserIds: Set<Long> = emptySet(),
+        limit: Int = 1_000,
+    ): Int = 0
+
     /**
      * Removes [installation] only if it is still the exact registration snapshot delivered to.
      * A stale push failure must not delete an installation that was transferred or re-registered

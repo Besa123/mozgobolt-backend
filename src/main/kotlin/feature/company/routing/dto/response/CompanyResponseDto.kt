@@ -12,6 +12,12 @@ data class CompanyResponseDto(
     val id: Long,
     val name: String,
     val inviteCode: String? = null,
+    val legalName: String? = null,
+    val registeredSeat: String? = null,
+    val taxNumber: String? = null,
+    val registrationNumber: String? = null,
+    val commercialRegisterNumber: String? = null,
+    val mozgoboltNoticeAttestedAt: String? = null,
 )
 
 @Serializable
@@ -24,10 +30,22 @@ fun Company.toResponseDto() =
         id = id,
         name = name,
         inviteCode = inviteCode,
+        legalName = legalName,
+        registeredSeat = registeredSeat,
+        taxNumber = taxNumber,
+        registrationNumber = registrationNumber,
+        commercialRegisterNumber = commercialRegisterNumber,
+        mozgoboltNoticeAttestedAt = mozgoboltNoticeAttestedAt?.toString(),
     )
 
 fun Company.toMemberResponseDto() =
     CompanyResponseDto(
         id = id,
         name = name,
+        legalName = legalName,
+        registeredSeat = registeredSeat,
+        taxNumber = taxNumber,
+        registrationNumber = registrationNumber,
+        commercialRegisterNumber = commercialRegisterNumber,
+        mozgoboltNoticeAttestedAt = mozgoboltNoticeAttestedAt?.toString(),
     )

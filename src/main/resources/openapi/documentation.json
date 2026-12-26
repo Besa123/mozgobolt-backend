@@ -197,6 +197,54 @@
               "null"
             ],
             "description": "Present for company admins on admin responses; null/absent for a standard member."
+          },
+          "legalName": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "maxLength": 200,
+            "description": "Statutory registered legal name under 210/2009. Korm. r."
+          },
+          "registeredSeat": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "maxLength": 300,
+            "description": "Statutory registered seat address under 210/2009. Korm. r."
+          },
+          "taxNumber": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "maxLength": 32,
+            "description": "Tax number (adószám) under 210/2009. Korm. r."
+          },
+          "registrationNumber": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "maxLength": 64,
+            "description": "Mozgóbolt municipal registration number under 210/2009. Korm. r."
+          },
+          "commercialRegisterNumber": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "maxLength": 64,
+            "description": "Commercial register / sole proprietor register number under 210/2009. Korm. r."
+          },
+          "mozgoboltNoticeAttestedAt": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "description": "UTC timestamp when the admin attested compliance with 210/2009. Korm. r. mobile-shop notice duties."
           }
         },
         "required": [
@@ -290,6 +338,19 @@
           "canSubmitTelemetry": {
             "type": "boolean",
             "description": "True when this login session owns the shift or may claim a legacy unbound shift on first telemetry. A different bound session may explicitly end the shift, but cannot submit GPS or take it over."
+          },
+          "trackingPaused": {
+            "type": "boolean",
+            "default": false,
+            "description": "True when mid-shift GPS tracking is paused for private use."
+          },
+          "trackingPausedAt": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "description": "UTC timestamp when the current pause started, or null when active."
           }
         },
         "required": [
@@ -332,6 +393,69 @@
         },
         "required": [
           "companyId"
+        ],
+        "additionalProperties": false
+      },
+      "BuyerLiveVehicle": {
+        "type": "object",
+        "description": "Buyer-facing live-map vehicle details resolved from a rotating alias. License plate is omitted for driver privacy; contact links appear only when both shift contact sharing and per-channel user visibility are enabled.",
+        "properties": {
+          "vehicleAlias": {
+            "type": "string",
+            "description": "Current rotating 16-hex-char ephemeral vehicle alias."
+          },
+          "companyId": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "companyName": {
+            "type": "string"
+          },
+          "label": {
+            "type": "string"
+          },
+          "hasPicture": {
+            "type": "boolean"
+          },
+          "pictureUrl": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Alias-scoped picture endpoint URL (`/api/v1/live-vehicles/{vehicleAlias}/picture`) or external CDN URL when available; null when hasPicture is false."
+          },
+          "currentDriverPhoneNumber": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "currentDriverWhatsAppLink": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "currentDriverViberLink": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "currentDriverMessengerLink": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "vehicleAlias",
+          "companyId",
+          "companyName",
+          "label",
+          "hasPicture",
+          "pictureUrl"
         ],
         "additionalProperties": false
       },
@@ -434,7 +558,7 @@
               "string",
               "null"
             ],
-            "description": "Active driver's display name, independent of contact visibility; null when AVAILABLE."
+            "description": "Active driver's display name for company admins or the driver's own active shift; null when AVAILABLE or when a non-admin member views another driver's shift."
           },
           "currentDriverPhoneNumber": {
             "type": [
@@ -492,6 +616,29 @@
             "format": "int64"
           },
           "sharesLocationWithCustomers": {
+            "type": "boolean",
+            "default": false
+          },
+          "trackingPaused": {
+            "type": "boolean",
+            "default": false
+          },
+          "trackingPausedAt": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "actorCapacity": {
+            "type": "string",
+            "enum": [
+              "EMPLOYEE",
+              "CONTRACTOR_SOLE_PROPRIETOR"
+            ],
+            "default": "EMPLOYEE"
+          },
+          "driverContactSharingEnabled": {
             "type": "boolean",
             "default": false
           }
@@ -601,11 +748,28 @@
             "type": "object",
             "description": "Present on the initial snapshot only. The center is the one supplied by the caller; radiusKm is the effective distance tier. Membership uses the same three-decimal public coordinates as the returned pins.",
             "properties": {
-              "latitude": { "type": "number", "format": "double" },
-              "longitude": { "type": "number", "format": "double" },
-              "radiusKm": { "type": "number", "enum": [5, 10, 15] }
+              "latitude": {
+                "type": "number",
+                "format": "double"
+              },
+              "longitude": {
+                "type": "number",
+                "format": "double"
+              },
+              "radiusKm": {
+                "type": "number",
+                "enum": [
+                  5,
+                  10,
+                  15
+                ]
+              }
             },
-            "required": ["latitude", "longitude", "radiusKm"],
+            "required": [
+              "latitude",
+              "longitude",
+              "radiusKm"
+            ],
             "additionalProperties": false
           }
         },
@@ -764,6 +928,1396 @@
           "events",
           "nextCursor",
           "hasMore"
+        ],
+        "additionalProperties": false
+      },
+      "Impresszum": {
+        "type": "object",
+        "properties": {
+          "providerName": {
+            "type": "string"
+          },
+          "seatAddress": {
+            "type": "string"
+          },
+          "contactEmail": {
+            "type": "string"
+          },
+          "registrationCourt": {
+            "type": "string"
+          },
+          "registrationNumber": {
+            "type": "string"
+          },
+          "taxNumber": {
+            "type": "string"
+          },
+          "hostingProviderName": {
+            "type": "string"
+          },
+          "hostingProviderAddress": {
+            "type": "string"
+          },
+          "hostingProviderEmail": {
+            "type": "string"
+          },
+          "dsaAuthorityContactEmail": {
+            "type": "string"
+          },
+          "dsaUserContactEmail": {
+            "type": "string"
+          },
+          "dsaUserContactUrl": {
+            "type": "string"
+          },
+          "dsaAcceptedLanguages": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "isNonAutomatedUserContact": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "providerName",
+          "seatAddress",
+          "contactEmail",
+          "registrationCourt",
+          "registrationNumber",
+          "taxNumber",
+          "hostingProviderName",
+          "hostingProviderAddress",
+          "hostingProviderEmail",
+          "dsaAuthorityContactEmail",
+          "dsaUserContactEmail",
+          "dsaUserContactUrl",
+          "dsaAcceptedLanguages",
+          "isNonAutomatedUserContact"
+        ],
+        "additionalProperties": false
+      },
+      "ModerationPolicySummary": {
+        "type": "object",
+        "properties": {
+          "prohibitedContentCategories": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "restrictionMeasures": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "isNoticeAndActionSupported": {
+            "type": "boolean"
+          },
+          "isStatementOfReasonsProvided": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "prohibitedContentCategories",
+          "restrictionMeasures",
+          "isNoticeAndActionSupported",
+          "isStatementOfReasonsProvided"
+        ],
+        "additionalProperties": false
+      },
+      "AlgorithmicTransparency": {
+        "type": "object",
+        "properties": {
+          "hasAutomatedModeration": {
+            "type": "boolean"
+          },
+          "hasAlgorithmicAdProfiling": {
+            "type": "boolean"
+          },
+          "recommenderParameters": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "isNonProfilingModeAvailable": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "hasAutomatedModeration",
+          "hasAlgorithmicAdProfiling",
+          "recommenderParameters",
+          "isNonProfilingModeAvailable"
+        ],
+        "additionalProperties": false
+      },
+      "HumanReviewSummary": {
+        "type": "object",
+        "properties": {
+          "isHumanReviewAvailable": {
+            "type": "boolean"
+          },
+          "humanReviewTrigger": {
+            "type": "string"
+          },
+          "contactEmail": {
+            "type": "string"
+          },
+          "contactUrl": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "isHumanReviewAvailable",
+          "humanReviewTrigger",
+          "contactEmail",
+          "contactUrl"
+        ],
+        "additionalProperties": false
+      },
+      "ComplaintHandlingSummary": {
+        "type": "object",
+        "properties": {
+          "isAvailable": {
+            "type": "boolean"
+          },
+          "responseSlaDays": {
+            "type": "integer"
+          },
+          "retentionYears": {
+            "type": "integer"
+          },
+          "complaintEmail": {
+            "type": "string"
+          },
+          "complaintUrl": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "isAvailable",
+          "responseSlaDays",
+          "retentionYears",
+          "complaintEmail",
+          "complaintUrl"
+        ],
+        "additionalProperties": false
+      },
+      "LegalDocumentSummary": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "docType": {
+            "type": "string",
+            "enum": [
+              "PRIVACY_NOTICE",
+              "TERMS_AND_CONDITIONS",
+              "WORKPLACE_TRACKING_NOTICE"
+            ]
+          },
+          "language": {
+            "type": "string"
+          },
+          "version": {
+            "type": "string"
+          },
+          "contentSha256": {
+            "type": "string"
+          },
+          "effectiveAt": {
+            "type": "string",
+            "format": "date-time"
+          }
+        },
+        "required": [
+          "id",
+          "docType",
+          "language",
+          "version",
+          "contentSha256",
+          "effectiveAt"
+        ],
+        "additionalProperties": false
+      },
+      "MachineReadableTerms": {
+        "type": "object",
+        "properties": {
+          "schemaVersion": {
+            "type": "string"
+          },
+          "serviceName": {
+            "type": "string"
+          },
+          "acceptedLanguages": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "moderationPolicies": {
+            "$ref": "#/components/schemas/ModerationPolicySummary"
+          },
+          "algorithmicTransparency": {
+            "$ref": "#/components/schemas/AlgorithmicTransparency"
+          },
+          "humanReview": {
+            "$ref": "#/components/schemas/HumanReviewSummary"
+          },
+          "internalComplaintHandling": {
+            "$ref": "#/components/schemas/ComplaintHandlingSummary"
+          },
+          "currentDocuments": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/LegalDocumentSummary"
+            }
+          }
+        },
+        "required": [
+          "schemaVersion",
+          "serviceName",
+          "acceptedLanguages",
+          "moderationPolicies",
+          "algorithmicTransparency",
+          "humanReview",
+          "internalComplaintHandling",
+          "currentDocuments"
+        ],
+        "additionalProperties": false
+      },
+      "LegalDocumentVersion": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "docType": {
+            "type": "string",
+            "enum": [
+              "PRIVACY_NOTICE",
+              "TERMS_AND_CONDITIONS",
+              "WORKPLACE_TRACKING_NOTICE"
+            ]
+          },
+          "language": {
+            "type": "string"
+          },
+          "version": {
+            "type": "string"
+          },
+          "contentSha256": {
+            "type": "string"
+          },
+          "contentText": {
+            "type": "string"
+          },
+          "effectiveAt": {
+            "type": "string",
+            "format": "date-time"
+          }
+        },
+        "required": [
+          "id",
+          "docType",
+          "language",
+          "version",
+          "contentSha256",
+          "contentText",
+          "effectiveAt"
+        ],
+        "additionalProperties": false
+      },
+      "TrackingNoticeStatus": {
+        "type": "object",
+        "properties": {
+          "companyId": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "documentVersion": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/LegalDocumentVersion"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "acknowledged": {
+            "type": "boolean"
+          },
+          "acknowledgedAt": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          }
+        },
+        "required": [
+          "companyId",
+          "documentVersion",
+          "acknowledged",
+          "acknowledgedAt"
+        ],
+        "additionalProperties": false
+      },
+      "UserPolicyAcknowledgement": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "userId": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "companyId": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "actorCapacity": {
+            "type": "string",
+            "enum": [
+              "EMPLOYEE",
+              "CONTRACTOR_SOLE_PROPRIETOR"
+            ]
+          },
+          "legalDocumentVersionId": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "noticeSha256": {
+            "type": "string"
+          },
+          "acknowledgedAt": {
+            "type": "string",
+            "format": "date-time"
+          }
+        },
+        "required": [
+          "id",
+          "userId",
+          "companyId",
+          "actorCapacity",
+          "legalDocumentVersionId",
+          "noticeSha256",
+          "acknowledgedAt"
+        ],
+        "additionalProperties": false
+      },
+      "CurrentConsentState": {
+        "type": "object",
+        "properties": {
+          "purpose": {
+            "type": "string",
+            "enum": [
+              "PROXIMITY_ALERTS",
+              "OPTIONAL_ANALYTICS",
+              "DRIVER_PUBLIC_CONTACT",
+              "LIVE_MAP_SHARING"
+            ]
+          },
+          "granted": {
+            "type": "boolean"
+          },
+          "legalDocumentVersionId": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "updatedAt": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "expiresAt": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          }
+        },
+        "required": [
+          "purpose",
+          "granted",
+          "legalDocumentVersionId",
+          "updatedAt",
+          "expiresAt"
+        ],
+        "additionalProperties": false
+      },
+      "ConsentRecord": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "purpose": {
+            "type": "string",
+            "enum": [
+              "PROXIMITY_ALERTS",
+              "OPTIONAL_ANALYTICS",
+              "DRIVER_PUBLIC_CONTACT",
+              "LIVE_MAP_SHARING"
+            ]
+          },
+          "action": {
+            "type": "string",
+            "enum": [
+              "GRANTED",
+              "WITHDRAWN",
+              "EXPIRED"
+            ]
+          },
+          "legalDocumentVersionId": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "uiSurface": {
+            "type": "string"
+          },
+          "method": {
+            "type": "string"
+          },
+          "occurredAt": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "expiresAt": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          }
+        },
+        "required": [
+          "id",
+          "purpose",
+          "action",
+          "legalDocumentVersionId",
+          "uiSurface",
+          "method",
+          "occurredAt",
+          "expiresAt"
+        ],
+        "additionalProperties": false
+      },
+      "RecordConsentRequest": {
+        "type": "object",
+        "description": "Strict JSON object; unknown properties are rejected.",
+        "properties": {
+          "purpose": {
+            "type": "string",
+            "enum": [
+              "PROXIMITY_ALERTS",
+              "OPTIONAL_ANALYTICS",
+              "DRIVER_PUBLIC_CONTACT",
+              "LIVE_MAP_SHARING"
+            ]
+          },
+          "legalDocumentVersionId": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 1
+          },
+          "uiSurface": {
+            "type": "string",
+            "maxLength": 100
+          },
+          "method": {
+            "type": "string",
+            "maxLength": 50
+          },
+          "expiresAt": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          }
+        },
+        "required": [
+          "purpose",
+          "legalDocumentVersionId",
+          "uiSurface",
+          "method"
+        ],
+        "additionalProperties": false
+      },
+      "ProcessingRestrictionState": {
+        "type": "string",
+        "enum": [
+          "NONE",
+          "RESTRICTED_ACCURACY",
+          "RESTRICTED_UNLAWFUL_ALT",
+          "RESTRICTED_LEGAL_CLAIM",
+          "RESTRICTED_OBJECTION_PENDING"
+        ]
+      },
+      "ModerationTrack": {
+        "type": "string",
+        "enum": [
+          "DSA_ART16",
+          "EKERTV_13_IP",
+          "EKERTV_13_MINOR",
+          "AUTHORITY_ORDER"
+        ]
+      },
+      "ModerationTargetType": {
+        "type": "string",
+        "enum": [
+          "VEHICLE",
+          "VEHICLE_PICTURE",
+          "COMPANY"
+        ]
+      },
+      "ContentReportStatus": {
+        "type": "string",
+        "enum": [
+          "OPEN",
+          "ACTIONED",
+          "REJECTED",
+          "RESTORED"
+        ]
+      },
+      "SubmitContentReportRequest": {
+        "type": "object",
+        "description": "DSA Art. 16 / Ekertv. § 13 notice-and-action report payload. Strict JSON; unknown properties are rejected.",
+        "properties": {
+          "track": {
+            "$ref": "#/components/schemas/ModerationTrack",
+            "default": "DSA_ART16"
+          },
+          "targetType": {
+            "$ref": "#/components/schemas/ModerationTargetType"
+          },
+          "targetId": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 1
+          },
+          "reason": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 2000
+          },
+          "exactLocation": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 500
+          },
+          "reporterName": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "maxLength": 120
+          },
+          "reporterEmail": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "email",
+            "maxLength": 254
+          },
+          "isGoodFaithConfirmed": {
+            "type": "boolean"
+          },
+          "isCsamReport": {
+            "type": "boolean",
+            "default": false
+          }
+        },
+        "required": [
+          "targetType",
+          "targetId",
+          "reason",
+          "exactLocation",
+          "isGoodFaithConfirmed"
+        ],
+        "additionalProperties": false
+      },
+      "ContentReportResponse": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "track": {
+            "$ref": "#/components/schemas/ModerationTrack"
+          },
+          "status": {
+            "$ref": "#/components/schemas/ContentReportStatus"
+          },
+          "submittedAt": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "slaDueAt": {
+            "type": "string",
+            "format": "date-time"
+          }
+        },
+        "required": [
+          "id",
+          "track",
+          "status",
+          "submittedAt",
+          "slaDueAt"
+        ],
+        "additionalProperties": false
+      },
+      "RequestRestrictionRequest": {
+        "type": "object",
+        "properties": {
+          "state": {
+            "type": "string",
+            "enum": [
+              "RESTRICTED_ACCURACY",
+              "RESTRICTED_UNLAWFUL_ALT",
+              "RESTRICTED_LEGAL_CLAIM",
+              "RESTRICTED_OBJECTION_PENDING"
+            ]
+          },
+          "reason": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "maxLength": 500
+          }
+        },
+        "required": [
+          "state"
+        ],
+        "additionalProperties": false
+      },
+      "ProcessingRestrictionResponse": {
+        "type": "object",
+        "properties": {
+          "state": {
+            "$ref": "#/components/schemas/ProcessingRestrictionState"
+          },
+          "reason": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "restrictedAt": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          }
+        },
+        "required": [
+          "state",
+          "reason",
+          "restrictedAt"
+        ],
+        "additionalProperties": false
+      },
+      "ExportedUserProfile": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "email": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "role": {
+            "type": "string",
+            "enum": [
+              "BUYER",
+              "VENDOR"
+            ]
+          },
+          "emailVerified": {
+            "type": "boolean"
+          },
+          "phoneNumber": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "phoneNumberVisible": {
+            "type": "boolean"
+          },
+          "whatsappNumber": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "whatsappVisible": {
+            "type": "boolean"
+          },
+          "viberNumber": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "viberVisible": {
+            "type": "boolean"
+          },
+          "messengerUsername": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "messengerVisible": {
+            "type": "boolean"
+          },
+          "processingRestrictionState": {
+            "$ref": "#/components/schemas/ProcessingRestrictionState"
+          },
+          "restrictedAt": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "restrictionReason": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "id",
+          "email",
+          "name",
+          "role",
+          "emailVerified",
+          "phoneNumber",
+          "phoneNumberVisible",
+          "whatsappNumber",
+          "whatsappVisible",
+          "viberNumber",
+          "viberVisible",
+          "messengerUsername",
+          "messengerVisible",
+          "processingRestrictionState",
+          "restrictedAt",
+          "restrictionReason"
+        ],
+        "additionalProperties": false
+      },
+      "ExportedCompanyMembership": {
+        "type": "object",
+        "properties": {
+          "companyId": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "role": {
+            "type": "string",
+            "enum": [
+              "ADMIN",
+              "MEMBER"
+            ]
+          },
+          "joinedAt": {
+            "type": "string",
+            "format": "date-time"
+          }
+        },
+        "required": [
+          "companyId",
+          "role",
+          "joinedAt"
+        ],
+        "additionalProperties": false
+      },
+      "ExportedSavedLocation": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "label": {
+            "type": "string"
+          },
+          "latitude": {
+            "type": "number",
+            "format": "double"
+          },
+          "longitude": {
+            "type": "number",
+            "format": "double"
+          },
+          "radiusKm": {
+            "type": "number",
+            "format": "double"
+          },
+          "createdAt": {
+            "type": "string",
+            "format": "date-time"
+          }
+        },
+        "required": [
+          "id",
+          "label",
+          "latitude",
+          "longitude",
+          "radiusKm",
+          "createdAt"
+        ],
+        "additionalProperties": false
+      },
+      "ExportedCompanyFavorite": {
+        "type": "object",
+        "properties": {
+          "companyId": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "createdAt": {
+            "type": "string",
+            "format": "date-time"
+          }
+        },
+        "required": [
+          "companyId",
+          "createdAt"
+        ],
+        "additionalProperties": false
+      },
+      "ExportedVehicleAssignment": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "vehicleId": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "companyId": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "startedAt": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "endedAt": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "shiftDurationSeconds": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64"
+          },
+          "sharesLocationWithCustomers": {
+            "type": "boolean"
+          },
+          "actorCapacity": {
+            "type": "string",
+            "enum": [
+              "EMPLOYEE",
+              "CONTRACTOR_SOLE_PROPRIETOR"
+            ]
+          }
+        },
+        "required": [
+          "id",
+          "vehicleId",
+          "companyId",
+          "startedAt",
+          "endedAt",
+          "shiftDurationSeconds",
+          "sharesLocationWithCustomers",
+          "actorCapacity"
+        ],
+        "additionalProperties": false
+      },
+      "ExportRetentionWindows": {
+        "type": "object",
+        "properties": {
+          "syncEventsRetentionDays": {
+            "type": "integer"
+          },
+          "proximityNotificationsRetentionDays": {
+            "type": "integer"
+          },
+          "securityAuditLogRetentionDays": {
+            "type": "integer"
+          },
+          "vehicleLocationsRetentionHours": {
+            "type": "integer"
+          },
+          "vehicleAccessAuditLogRetentionDays": {
+            "type": "integer"
+          },
+          "deviceInstallationIdleDays": {
+            "type": "integer"
+          }
+        },
+        "required": [
+          "syncEventsRetentionDays",
+          "proximityNotificationsRetentionDays",
+          "securityAuditLogRetentionDays",
+          "vehicleLocationsRetentionHours",
+          "vehicleAccessAuditLogRetentionDays",
+          "deviceInstallationIdleDays"
+        ],
+        "additionalProperties": false
+      },
+      "ExportMetadata": {
+        "type": "object",
+        "properties": {
+          "exportedAt": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "legalBasisSummary": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "retentionWindows": {
+            "$ref": "#/components/schemas/ExportRetentionWindows"
+          },
+          "configuredProcessors": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "rightsSummary": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "supervisoryAuthority": {
+            "type": "string"
+          },
+          "enumLegend": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "object",
+              "additionalProperties": {
+                "type": "string"
+              }
+            }
+          }
+        },
+        "required": [
+          "exportedAt",
+          "legalBasisSummary",
+          "retentionWindows",
+          "configuredProcessors",
+          "rightsSummary",
+          "supervisoryAuthority",
+          "enumLegend"
+        ],
+        "additionalProperties": false
+      },
+      "PersonalDataExport": {
+        "type": "object",
+        "properties": {
+          "scope": {
+            "type": "string",
+            "enum": [
+              "ACCESS",
+              "PORTABILITY"
+            ]
+          },
+          "exportedAt": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "profile": {
+            "$ref": "#/components/schemas/ExportedUserProfile"
+          },
+          "companyMemberships": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "$ref": "#/components/schemas/ExportedCompanyMembership"
+            }
+          },
+          "savedLocations": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ExportedSavedLocation"
+            }
+          },
+          "companyFavorites": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ExportedCompanyFavorite"
+            }
+          },
+          "vehicleAssignments": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ExportedVehicleAssignment"
+            }
+          },
+          "consents": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ConsentRecord"
+            }
+          },
+          "policyAcknowledgements": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "$ref": "#/components/schemas/UserPolicyAcknowledgement"
+            }
+          },
+          "metadata": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/ExportMetadata"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "scope",
+          "exportedAt",
+          "profile",
+          "companyMemberships",
+          "savedLocations",
+          "companyFavorites",
+          "vehicleAssignments",
+          "consents",
+          "policyAcknowledgements",
+          "metadata"
+        ],
+        "additionalProperties": false
+      },
+      "UpdateCompanyRequestDto": {
+        "type": "object",
+        "description": "Strict JSON object; unknown properties are rejected. Omitted fields are preserved; explicit null clears nullable mozgóbolt metadata fields.",
+        "properties": {
+          "name": {
+            "type": "string",
+            "maxLength": 100,
+            "description": "New company display name: max 100 characters, no control characters or <>\"'&; characters."
+          },
+          "legalName": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "maxLength": 200,
+            "description": "Registered legal name (210/2009. Korm. r.). Pass null to clear."
+          },
+          "registeredSeat": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "maxLength": 300,
+            "description": "Registered seat address (210/2009. Korm. r.). Pass null to clear."
+          },
+          "taxNumber": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "maxLength": 32,
+            "description": "Tax number (210/2009. Korm. r.). Pass null to clear."
+          },
+          "registrationNumber": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "maxLength": 64,
+            "description": "Mozgóbolt municipal registration number (210/2009. Korm. r.). Pass null to clear."
+          },
+          "commercialRegisterNumber": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "maxLength": 64,
+            "description": "Commercial/sole proprietor register number (210/2009. Korm. r.). Pass null to clear."
+          },
+          "isMozgoboltNoticeAttested": {
+            "type": "boolean",
+            "description": "When true, records current timestamp in mozgoboltNoticeAttestedAt; when false, clears it to null."
+          }
+        },
+        "additionalProperties": false
+      },
+      "ExportedCompanyDetails": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "name": {
+            "type": "string"
+          },
+          "legalName": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "registeredSeat": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "taxNumber": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "registrationNumber": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "commercialRegisterNumber": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "mozgoboltNoticeAttestedAt": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "createdAt": {
+            "type": "string",
+            "format": "date-time"
+          }
+        },
+        "required": [
+          "id",
+          "name",
+          "legalName",
+          "registeredSeat",
+          "taxNumber",
+          "registrationNumber",
+          "commercialRegisterNumber",
+          "mozgoboltNoticeAttestedAt",
+          "createdAt"
+        ],
+        "additionalProperties": false
+      },
+      "ExportedCompanyVehicle": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "label": {
+            "type": "string"
+          },
+          "licensePlate": {
+            "type": "string"
+          },
+          "hasPicture": {
+            "type": "boolean"
+          },
+          "isQuarantined": {
+            "type": "boolean"
+          },
+          "archivedAt": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "createdAt": {
+            "type": "string",
+            "format": "date-time"
+          }
+        },
+        "required": [
+          "id",
+          "label",
+          "licensePlate",
+          "hasPicture",
+          "isQuarantined",
+          "archivedAt",
+          "createdAt"
+        ],
+        "additionalProperties": false
+      },
+      "ExportedCompanyMembershipItem": {
+        "type": "object",
+        "properties": {
+          "userId": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "role": {
+            "type": "string",
+            "enum": [
+              "ADMIN",
+              "MEMBER"
+            ]
+          },
+          "joinedAt": {
+            "type": "string",
+            "format": "date-time"
+          }
+        },
+        "required": [
+          "userId",
+          "role",
+          "joinedAt"
+        ],
+        "additionalProperties": false
+      },
+      "ExportedCompanyShiftSummary": {
+        "type": "object",
+        "properties": {
+          "assignmentId": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "vehicleId": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "vendorUserId": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "actorCapacity": {
+            "type": "string",
+            "enum": [
+              "EMPLOYEE",
+              "CONTRACTOR_SOLE_PROPRIETOR"
+            ]
+          },
+          "startedAt": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "endedAt": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "shiftDurationSeconds": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64"
+          },
+          "sharesLocationWithCustomers": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "assignmentId",
+          "vehicleId",
+          "vendorUserId",
+          "actorCapacity",
+          "startedAt",
+          "endedAt",
+          "shiftDurationSeconds",
+          "sharesLocationWithCustomers"
+        ],
+        "additionalProperties": false
+      },
+      "CompanyDataExportResponseDto": {
+        "type": "object",
+        "properties": {
+          "exportedAt": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "dataActNotice": {
+            "type": "string"
+          },
+          "company": {
+            "$ref": "#/components/schemas/ExportedCompanyDetails"
+          },
+          "vehicles": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ExportedCompanyVehicle"
+            }
+          },
+          "memberships": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ExportedCompanyMembershipItem"
+            }
+          },
+          "shiftSummaries": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ExportedCompanyShiftSummary"
+            }
+          }
+        },
+        "required": [
+          "exportedAt",
+          "dataActNotice",
+          "company",
+          "vehicles",
+          "memberships",
+          "shiftSummaries"
         ],
         "additionalProperties": false
       }
@@ -1237,6 +2791,10 @@
                       "VENDOR"
                     ]
                   },
+                  "isAtLeast16": {
+                    "type": "boolean",
+                    "description": "Confirmation that the registering user is at least 16 years old (GDPR Art. 8(1) / Hungarian Infotv.)."
+                  },
                   "phoneNumber": {
                     "type": [
                       "string",
@@ -1270,7 +2828,8 @@
                   "password",
                   "email",
                   "name",
-                  "role"
+                  "role",
+                  "isAtLeast16"
                 ],
                 "additionalProperties": false
               }
@@ -1576,6 +3135,9 @@
                     },
                     "contactInfo": {
                       "$ref": "#/components/schemas/ContactInfo"
+                    },
+                    "processingRestrictionState": {
+                      "$ref": "#/components/schemas/ProcessingRestrictionState"
                     }
                   },
                   "required": [
@@ -1584,7 +3146,8 @@
                     "name",
                     "role",
                     "emailVerified",
-                    "contactInfo"
+                    "contactInfo",
+                    "processingRestrictionState"
                   ],
                   "additionalProperties": false
                 }
@@ -2445,17 +4008,29 @@
             }
           },
           "409": {
-            "description": "Caller is the last administrator of a company",
+            "description": "Caller is the last administrator of a company (`LAST_COMPANY_ADMIN`) or is blocked by an active statutory legal hold (`LEGAL_HOLD_ACTIVE`)",
             "content": {
               "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ProblemDetails"
                 },
-                "example": {
-                  "type": "urn:mozgobolt:problem:last-company-admin",
-                  "title": "Conflict",
-                  "status": 409,
-                  "code": "LAST_COMPANY_ADMIN"
+                "examples": {
+                  "lastCompanyAdmin": {
+                    "value": {
+                      "type": "urn:mozgobolt:problem:last-company-admin",
+                      "title": "Conflict",
+                      "status": 409,
+                      "code": "LAST_COMPANY_ADMIN"
+                    }
+                  },
+                  "legalHoldActive": {
+                    "value": {
+                      "type": "urn:mozgobolt:problem:legal-hold-active",
+                      "title": "Conflict",
+                      "status": 409,
+                      "code": "LEGAL_HOLD_ACTIVE"
+                    }
+                  }
                 }
               }
             }
@@ -3361,8 +4936,8 @@
         ]
       },
       "patch": {
-        "summary": "Rename a company",
-        "description": "Admin-of-this-company only.",
+        "summary": "Update a company",
+        "description": "Admin-of-this-company only. Partially updates company display name and 210/2009. Korm. r. mozgóbolt metadata.",
         "tags": [
           "Companies"
         ],
@@ -3377,19 +4952,7 @@
           "content": {
             "application/json": {
               "schema": {
-                "type": "object",
-                "description": "Strict JSON object; unknown properties are rejected.",
-                "properties": {
-                  "name": {
-                    "type": "string",
-                    "maxLength": 100,
-                    "description": "New company display name: max 100 characters, no control characters or <>\"'&; characters."
-                  }
-                },
-                "required": [
-                  "name"
-                ],
-                "additionalProperties": false
+                "$ref": "#/components/schemas/UpdateCompanyRequestDto"
               }
             }
           }
@@ -3589,8 +5152,137 @@
               }
             }
           },
+          "409": {
+            "description": "Company is protected by an active statutory legal hold (`LEGAL_HOLD_ACTIVE`).",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                },
+                "example": {
+                  "type": "urn:mozgobolt:problem:legal-hold-active",
+                  "title": "Conflict",
+                  "status": 409,
+                  "code": "LEGAL_HOLD_ACTIVE"
+                }
+              }
+            }
+          },
           "425": {
             "$ref": "#/components/responses/TooEarly"
+          },
+          "429": {
+            "$ref": "#/components/responses/TooManyRequests"
+          },
+          "500": {
+            "$ref": "#/components/responses/InternalServerError"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ]
+      }
+    },
+    "/api/v1/companies/{id}/export": {
+      "parameters": [
+        {
+          "name": "id",
+          "in": "path",
+          "required": true,
+          "description": "Company id",
+          "schema": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 1
+          }
+        }
+      ],
+      "get": {
+        "summary": "Export company data (EU Data Act Ch. VI)",
+        "description": "Admin-of-this-company only. Free B2B SaaS portability export under Regulation (EU) 2023/2854 Arts. 23-31. Excludes inviteCode, member personal contact/credential fields (GDPR Art. 15(4)), and raw GPS breadcrumbs.",
+        "tags": [
+          "Companies"
+        ],
+        "operationId": "exportCompanyData",
+        "responses": {
+          "200": {
+            "description": "Company B2B SaaS portability export",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CompanyDataExportResponseDto"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid company id",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                },
+                "example": {
+                  "type": "urn:mozgobolt:problem:invalid-company-id",
+                  "title": "Bad Request",
+                  "status": 400,
+                  "code": "INVALID_COMPANY_ID"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or invalid access token",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                },
+                "example": {
+                  "type": "urn:mozgobolt:problem:unauthorized",
+                  "title": "Unauthorized",
+                  "status": 401,
+                  "code": "UNAUTHORIZED"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Caller is not an admin of this company (`NOT_COMPANY_ADMIN`) or email is not verified",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                },
+                "example": {
+                  "type": "urn:mozgobolt:problem:not-company-admin",
+                  "title": "Forbidden",
+                  "status": 403,
+                  "code": "NOT_COMPANY_ADMIN"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Company not found or caller is not a member (`COMPANY_NOT_FOUND`)",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                },
+                "example": {
+                  "type": "urn:mozgobolt:problem:company-not-found",
+                  "title": "Not Found",
+                  "status": 404,
+                  "code": "COMPANY_NOT_FOUND"
+                }
+              }
+            }
+          },
+          "406": {
+            "$ref": "#/components/responses/NotAcceptable"
           },
           "429": {
             "$ref": "#/components/responses/TooManyRequests"
@@ -4600,6 +6292,22 @@
               }
             }
           },
+          "409": {
+            "description": "Company is protected by an active statutory legal hold (`LEGAL_HOLD_ACTIVE`).",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                },
+                "example": {
+                  "type": "urn:mozgobolt:problem:legal-hold-active",
+                  "title": "Conflict",
+                  "status": 409,
+                  "code": "LEGAL_HOLD_ACTIVE"
+                }
+              }
+            }
+          },
           "425": {
             "$ref": "#/components/responses/TooEarly"
           },
@@ -4756,7 +6464,7 @@
                       "string",
                       "null"
                     ],
-                    "description": "Optional public https:// picture URL: printable US-ASCII, default/443 port only, no userinfo or fragment, no IP literal or reserved/internal host suffix. Omitted or null means no picture URL."
+                    "description": "Must be omitted or null on vehicle creation; external URLs are rejected (400 VALIDATION_FAILED). Upload vehicle photos via POST /api/v1/companies/{companyId}/vehicles/{id}/picture so ClamAV, EXIF stripping, and Ptk. § 2:48 consent attestation are enforced."
                   }
                 },
                 "required": [
@@ -4919,7 +6627,7 @@
       },
       "get": {
         "summary": "List a company's vehicles",
-        "description": "Any member of the company. Includes explicit AVAILABLE/IN_USE status and the active driver's display name, including for private shifts; public contact fields remain visibility-filtered. Archived vehicles are excluded. This company-scoped snapshot is not a reservation; linking remains authoritative.",
+        "description": "Any member of the company. Includes explicit AVAILABLE/IN_USE status. Company admins see the active driver's display name and visibility-filtered contact fields; non-admin members see `currentDriverName` and driver contact fields as `null` for shifts driven by other users (they continue to see their own). Archived vehicles are excluded. This company-scoped snapshot is not a reservation; linking remains authoritative.",
         "tags": [
           "Vehicles"
         ],
@@ -5076,7 +6784,7 @@
                       "string",
                       "null"
                     ],
-                    "description": "Three-state: omitted preserves the current URL; explicit null clears it; a non-null string must be a valid printable-US-ASCII public https URL (default/443 port only, no userinfo/fragment, no IP literal or reserved host suffix) and replaces the URL."
+                    "description": "Three-state: omitted preserves the current URL; explicit null clears it; a non-null string may only be this vehicle's own uploaded picture self-route (/api/v1/vehicles/{id}/picture) when already uploaded. External URLs are rejected (400 VALIDATION_FAILED); upload photos via POST /api/v1/companies/{companyId}/vehicles/{id}/picture."
                   }
                 },
                 "additionalProperties": false
@@ -5365,7 +7073,7 @@
     "/api/v1/companies/{companyId}/vehicles/{id}/picture": {
       "post": {
         "summary": "Upload a vehicle picture",
-        "description": "Admin-only. Rate limit: UPLOAD_LIMIT 10/min keyed by authenticated user ID (source-IP fallback only for anonymous). Multipart/form-data with exactly one `file` part (JPEG or PNG, max 5 MB); accepted images are re-encoded to JPEG. ClamAV scanning is required in production and fails closed; scanner unavailability returns 503 with Retry-After: 5 (VIRUS_SCANNER_UNAVAILABLE). A vehicle has at most one current picture; each upload stores a versioned object and atomically switches the private storage key. Rejected for an already-archived vehicle. Path: `/api/v1/companies/{companyId}/vehicles/{id}/picture`; both companyId and id are required path parameters.",
+        "description": "Admin-only. Requires header `X-Photo-Consent-Attested: true` under Ptk. § 2:48 (missing or non-true => 400 PHOTO_CONSENT_ATTESTATION_REQUIRED) and persists attestation metadata. Rate limit: UPLOAD_LIMIT 10/min keyed by authenticated user ID (source-IP fallback only for anonymous). Multipart/form-data with exactly one `file` part (JPEG or PNG, max 5 MB); accepted images are re-encoded to JPEG. ClamAV scanning is required in production and fails closed; scanner unavailability returns 503 with Retry-After: 5 (VIRUS_SCANNER_UNAVAILABLE). A vehicle has at most one current picture; each upload stores a versioned object and atomically switches the private storage key. Rejected for an already-archived vehicle. Path: `/api/v1/companies/{companyId}/vehicles/{id}/picture`; both companyId and id are required path parameters.",
         "tags": [
           "Vehicles"
         ],
@@ -5373,6 +7081,18 @@
         "security": [
           {
             "bearerAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "X-Photo-Consent-Attested",
+            "in": "header",
+            "required": true,
+            "description": "Mandatory Ptk. § 2:48 consent attestation confirming that any recognizable third-party person depicted in the vehicle photo has consented. Must be `true`.",
+            "schema": {
+              "type": "string",
+              "const": "true"
+            }
           }
         ],
         "requestBody": {
@@ -5431,7 +7151,7 @@
             }
           },
           "400": {
-            "description": "Invalid company/vehicle id, missing file (`MISSING_FILE`), multiple files (`MULTIPLE_FILES`), or an unsupported/corrupt/infected image (`INVALID_IMAGE`).",
+            "description": "Invalid company/vehicle id, missing `X-Photo-Consent-Attested: true` header (`PHOTO_CONSENT_ATTESTATION_REQUIRED`), missing file (`MISSING_FILE`), multiple files (`MULTIPLE_FILES`), or an unsupported/corrupt/infected image (`INVALID_IMAGE`).",
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -5640,10 +7360,242 @@
         ]
       }
     },
+    "/api/v1/vehicles/assignments/me/pause": {
+      "post": {
+        "summary": "Pause GPS tracking for the active shift",
+        "description": "Vendor-only. Marks the active assignment as paused (`trackingPaused = true`), opens a pause interval, drops subsequent telemetry while paused, and clears the vehicle from the live map post-commit. Returns 409 (`ALREADY_PAUSED` or `NO_ACTIVE_ASSIGNMENT`) when invalid. Rate limit: 60/min.",
+        "tags": [
+          "Vehicle Assignments"
+        ],
+        "operationId": "pauseMyActiveVehicleAssignment",
+        "responses": {
+          "200": {
+            "description": "Paused assignment",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/VehicleAssignment"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or invalid access token",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Caller must have the VENDOR account role and verified email",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "406": {
+            "$ref": "#/components/responses/NotAcceptable"
+          },
+          "409": {
+            "description": "No active assignment (`NO_ACTIVE_ASSIGNMENT`) or already paused (`ALREADY_PAUSED`).",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "425": {
+            "$ref": "#/components/responses/TooEarly"
+          },
+          "429": {
+            "$ref": "#/components/responses/TooManyRequests"
+          },
+          "500": {
+            "$ref": "#/components/responses/InternalServerError"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ]
+      }
+    },
+    "/api/v1/vehicles/assignments/me/resume": {
+      "post": {
+        "summary": "Resume GPS tracking for the active shift",
+        "description": "Vendor-only. Closes the open pause interval and sets `trackingPaused = false`. Telemetry recorded inside any closed pause interval remains rejected. Returns 409 (`NOT_PAUSED` or `NO_ACTIVE_ASSIGNMENT`) when invalid. Rate limit: 60/min.",
+        "tags": [
+          "Vehicle Assignments"
+        ],
+        "operationId": "resumeMyActiveVehicleAssignment",
+        "responses": {
+          "200": {
+            "description": "Resumed assignment",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/VehicleAssignment"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or invalid access token",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Caller must have the VENDOR account role and verified email",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "406": {
+            "$ref": "#/components/responses/NotAcceptable"
+          },
+          "409": {
+            "description": "No active assignment (`NO_ACTIVE_ASSIGNMENT`) or not currently paused (`NOT_PAUSED`).",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "425": {
+            "$ref": "#/components/responses/TooEarly"
+          },
+          "429": {
+            "$ref": "#/components/responses/TooManyRequests"
+          },
+          "500": {
+            "$ref": "#/components/responses/InternalServerError"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ]
+      }
+    },
+    "/api/v1/vehicles/assignments/{id}/location-history": {
+      "delete": {
+        "summary": "Delete raw GPS location history for my vehicle assignment",
+        "description": "Vendor-only. Driver handover wipe deleting raw `vehicle_locations` points for the caller's assignment while keeping the `vehicle_assignments` record and `shiftDurationSeconds` summary intact. Returns 404 (`ASSIGNMENT_NOT_FOUND`) when missing or owned by another user, and 409 (`LEGAL_HOLD_ACTIVE`) when an active legal hold protects the caller. Rate limit: 60/min.",
+        "tags": [
+          "Vehicle Assignments"
+        ],
+        "operationId": "deleteAssignmentLocationHistory",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int64",
+              "minimum": 1
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Raw assignment location history deleted"
+          },
+          "400": {
+            "description": "Invalid assignment ID",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or invalid access token",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Caller must have the VENDOR account role and verified email",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Assignment not found or owned by another user (`ASSIGNMENT_NOT_FOUND`).",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "406": {
+            "$ref": "#/components/responses/NotAcceptable"
+          },
+          "409": {
+            "description": "Caller is subject to an active statutory legal hold (`LEGAL_HOLD_ACTIVE`).",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "425": {
+            "$ref": "#/components/responses/TooEarly"
+          },
+          "429": {
+            "$ref": "#/components/responses/TooManyRequests"
+          },
+          "500": {
+            "$ref": "#/components/responses/InternalServerError"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ]
+      }
+    },
     "/api/v1/vehicles/{id}": {
       "get": {
-        "summary": "Get a vehicle's public details",
-        "description": "Any authenticated user (buyer or vendor) — this is the buyer-facing counterpart to the admin fleet list, deliberately not company/membership-scoped.",
+        "summary": "Get a vehicle's company-member details",
+        "description": "Restricted to same-company members; buyers and non-members receive 404 (`VEHICLE_NOT_FOUND`). Buyers must use `/api/v1/live-vehicles/{vehicleAlias}`.",
         "tags": [
           "Vehicles"
         ],
@@ -5746,8 +7698,8 @@
     },
     "/api/v1/vehicles/{id}/picture": {
       "get": {
-        "summary": "Get a vehicle's picture",
-        "description": "Any authenticated user, subject to the buyer email-verification guard (unverified BUYER => 403 EMAIL_NOT_VERIFIED; VENDOR unaffected). Returns the raw JPEG bytes. Sets `Cache-Control: private, no-cache` and a strong `ETag` (`\"v<n>\"`); a matching `If-None-Match` returns `304 Not Modified` with the same ETag and no body. Successful responses also carry `Content-Disposition: attachment; filename=vehicle-<id>.jpg` and `Content-Type: image/jpeg`. Rate limit: API_LIMIT 60/min.",
+        "summary": "Get a vehicle's picture (company members only)",
+        "description": "Restricted to same-company members; buyers and non-members receive 404 (`VEHICLE_NOT_FOUND`). Buyers must use `/api/v1/live-vehicles/{vehicleAlias}/picture`. Returns the raw JPEG bytes. Sets `Cache-Control: private, no-cache` and a strong `ETag` (`\"v<n>\"`); a matching `If-None-Match` returns `304 Not Modified` with the same ETag and no body. Successful responses also carry `Content-Disposition: attachment; filename=vehicle-<id>.jpg` and `Content-Type: image/jpeg`. Rate limit: API_LIMIT 60/min.",
         "tags": [
           "Vehicles"
         ],
@@ -5888,6 +7840,169 @@
         }
       ]
     },
+    "/api/v1/live-vehicles/{vehicleAlias}": {
+      "get": {
+        "summary": "Get live buyer-facing vehicle details by rotating alias",
+        "description": "Any verified authenticated user. Resolves an ephemeral rotating live-map vehicle alias across the current and previous 900s windows. Omits license plate completely. Driver contact fields appear only when customer sharing is active, not paused, `driverContactSharingEnabled` is true, and the driver's per-channel visibility flags allow it. Returns 404 (`VEHICLE_NOT_FOUND`) when unknown, paused, or not sharing.",
+        "tags": [
+          "Vehicles"
+        ],
+        "operationId": "getLiveVehicleByAlias",
+        "parameters": [
+          {
+            "name": "vehicleAlias",
+            "in": "path",
+            "required": true,
+            "description": "Rotating 16-hex-char live vehicle alias from the live-map SSE feed",
+            "schema": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{16}$"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Buyer-facing live vehicle details",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BuyerLiveVehicle"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or invalid access token",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Email address not verified (`EMAIL_NOT_VERIFIED`).",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Alias unknown, expired, paused, or not sharing (`VEHICLE_NOT_FOUND`).",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "406": {
+            "$ref": "#/components/responses/NotAcceptable"
+          },
+          "429": {
+            "$ref": "#/components/responses/TooManyRequests"
+          },
+          "500": {
+            "$ref": "#/components/responses/InternalServerError"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ]
+      }
+    },
+    "/api/v1/live-vehicles/{vehicleAlias}/picture": {
+      "get": {
+        "summary": "Get live vehicle picture by rotating alias",
+        "description": "Any verified authenticated user. Serves JPEG bytes only when the rotating alias resolves to an active, unpaused, customer-sharing vehicle. Supports `If-None-Match` (`304 Not Modified`). Returns 404 (`VEHICLE_NOT_FOUND`) when unknown, paused, not sharing, or no picture exists.",
+        "tags": [
+          "Vehicles"
+        ],
+        "operationId": "getLiveVehiclePictureByAlias",
+        "parameters": [
+          {
+            "name": "vehicleAlias",
+            "in": "path",
+            "required": true,
+            "description": "Rotating 16-hex-char live vehicle alias from the live-map SSE feed",
+            "schema": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{16}$"
+            }
+          },
+          {
+            "$ref": "#/components/parameters/IfNoneMatch"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "JPEG picture bytes (image/jpeg).",
+            "content": {
+              "image/jpeg": {
+                "schema": {
+                  "type": "string",
+                  "contentMediaType": "image/jpeg"
+                }
+              }
+            }
+          },
+          "304": {
+            "description": "Not Modified"
+          },
+          "401": {
+            "description": "Missing or invalid access token",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Email address not verified (`EMAIL_NOT_VERIFIED`).",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Alias unknown, paused, not sharing, or picture missing (`VEHICLE_NOT_FOUND`).",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "406": {
+            "$ref": "#/components/responses/NotAcceptable"
+          },
+          "429": {
+            "$ref": "#/components/responses/TooManyRequests"
+          },
+          "500": {
+            "$ref": "#/components/responses/InternalServerError"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ]
+      }
+    },
     "/api/v1/vehicles/{id}/link": {
       "post": {
         "summary": "Start a driving session",
@@ -5915,6 +8030,19 @@
                     "format": "int64",
                     "minimum": 1,
                     "description": "Current assignment ID from GET /api/v1/vehicles/assignments/me, or null when no assignment is active. Non-null values must be positive."
+                  },
+                  "driverContactSharingEnabled": {
+                    "type": "boolean",
+                    "default": false,
+                    "description": "Explicit per-shift opt-in allowing buyers to see visible driver contact methods on the live map."
+                  },
+                  "actorCapacity": {
+                    "type": "string",
+                    "enum": [
+                      "EMPLOYEE",
+                      "CONTRACTOR_SOLE_PROPRIETOR"
+                    ],
+                    "default": "EMPLOYEE"
                   }
                 },
                 "required": [
@@ -6073,6 +8201,22 @@
           },
           "425": {
             "$ref": "#/components/responses/TooEarly"
+          },
+          "428": {
+            "description": "Workplace tracking notice acknowledgement required (`TRACKING_NOTICE_REQUIRED`).",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                },
+                "example": {
+                  "type": "urn:mozgobolt:problem:tracking-notice-required",
+                  "title": "Precondition Required",
+                  "status": 428,
+                  "code": "TRACKING_NOTICE_REQUIRED"
+                }
+              }
+            }
           },
           "429": {
             "$ref": "#/components/responses/TooManyRequests"
@@ -6416,7 +8560,7 @@
             }
           },
           "403": {
-            "description": "Caller does not have the VENDOR account role (`FORBIDDEN`).",
+            "description": "Caller does not have the VENDOR account role (`FORBIDDEN`), email is not verified (`EMAIL_NOT_VERIFIED`), or processing is restricted under GDPR Art. 18 (`PROCESSING_RESTRICTED`).",
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -6646,7 +8790,9 @@
             "description": "INVALID_REQUEST: invalid discovery query, including repeated scope, lat, lon, or radiusKm; the stream is not opened.",
             "content": {
               "application/problem+json": {
-                "schema": { "$ref": "#/components/schemas/ProblemDetails" }
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
               }
             }
           },
@@ -8032,6 +10178,991 @@
             }
           }
         ]
+      }
+    },
+    "/api/v1/legal/impresszum": {
+      "get": {
+        "summary": "Get public service-provider impresszum",
+        "description": "Returns mandatory Ekertv. § 4(a)–(h) provider and hosting disclosures alongside DSA Arts. 11–12 non-automated single points of contact. Rate limit: API_LIMIT 60/min.",
+        "tags": [
+          "Compliance"
+        ],
+        "operationId": "getImpresszum",
+        "responses": {
+          "200": {
+            "description": "Public impresszum and DSA contact metadata",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Impresszum"
+                }
+              }
+            }
+          },
+          "406": {
+            "$ref": "#/components/responses/NotAcceptable"
+          },
+          "429": {
+            "$ref": "#/components/responses/TooManyRequests"
+          },
+          "500": {
+            "$ref": "#/components/responses/InternalServerError"
+          }
+        }
+      }
+    },
+    "/api/v1/legal/terms": {
+      "get": {
+        "summary": "Get machine-readable terms and DSA Art. 14 metadata",
+        "description": "Returns DSA Art. 14 machine-readable moderation policies, algorithmic transparency, human review, complaint handling, and current legal document version metadata. Rate limit: API_LIMIT 60/min.",
+        "tags": [
+          "Compliance"
+        ],
+        "operationId": "getMachineReadableTerms",
+        "parameters": [
+          {
+            "name": "language",
+            "in": "query",
+            "required": false,
+            "description": "Optional BCP-47 language tag filter (e.g. hu, en).",
+            "schema": {
+              "type": "string",
+              "maxLength": 16
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Machine-readable terms and DSA Art. 14 disclosures",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MachineReadableTerms"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid language query parameter (`INVALID_LANGUAGE`).",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "406": {
+            "$ref": "#/components/responses/NotAcceptable"
+          },
+          "429": {
+            "$ref": "#/components/responses/TooManyRequests"
+          },
+          "500": {
+            "$ref": "#/components/responses/InternalServerError"
+          }
+        }
+      }
+    },
+    "/api/v1/legal/documents/current": {
+      "get": {
+        "summary": "List current effective legal document versions",
+        "description": "Returns the latest active legal document version per document type and language (`effectiveAt <= now`), optionally filtered by `language`. Rate limit: API_LIMIT 60/min.",
+        "tags": [
+          "Compliance"
+        ],
+        "operationId": "listCurrentLegalDocuments",
+        "parameters": [
+          {
+            "name": "language",
+            "in": "query",
+            "required": false,
+            "description": "Optional BCP-47 language tag filter (e.g. hu, en).",
+            "schema": {
+              "type": "string",
+              "maxLength": 16
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Active legal document versions",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/LegalDocumentVersion"
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid language query parameter (`INVALID_LANGUAGE`).",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "406": {
+            "$ref": "#/components/responses/NotAcceptable"
+          },
+          "429": {
+            "$ref": "#/components/responses/TooManyRequests"
+          },
+          "500": {
+            "$ref": "#/components/responses/InternalServerError"
+          }
+        }
+      }
+    },
+    "/api/v1/consents": {
+      "get": {
+        "summary": "List current consent states for authenticated user",
+        "description": "Returns the caller's current effective consent state per recorded purpose. Permitted for both verified and unverified authenticated sessions. Rate limit: API_LIMIT 60/min.",
+        "tags": [
+          "Compliance"
+        ],
+        "operationId": "listUserConsents",
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Current consent states",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/CurrentConsentState"
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or invalid access token",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "406": {
+            "$ref": "#/components/responses/NotAcceptable"
+          },
+          "429": {
+            "$ref": "#/components/responses/TooManyRequests"
+          },
+          "500": {
+            "$ref": "#/components/responses/InternalServerError"
+          }
+        }
+      },
+      "post": {
+        "summary": "Record explicit opt-in consent grant",
+        "description": "Appends a GRANTED consent event referencing an existing frozen legal document version. Accepts an optional `Idempotency-Key`. Permitted for both verified and unverified authenticated sessions. Rate limit: API_LIMIT 60/min.",
+        "tags": [
+          "Compliance"
+        ],
+        "operationId": "recordConsent",
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/IdempotencyKeyOptional"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RecordConsentRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "Consent record appended",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ConsentRecord"
+                }
+              }
+            },
+            "headers": {
+              "X-Idempotency-Replayed": {
+                "description": "Present with value true only when replayed from a previously completed request with the same Idempotency-Key.",
+                "schema": {
+                  "type": "string",
+                  "const": "true"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Validation failed, malformed request, or invalid consent parameters (`VALIDATION_FAILED`, `INVALID_IDEMPOTENCY_KEY`, `INVALID_CONSENT_REQUEST`).",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or invalid access token",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Legal document version not found (`DOCUMENT_VERSION_NOT_FOUND`).",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "406": {
+            "$ref": "#/components/responses/NotAcceptable"
+          },
+          "409": {
+            "description": "In-flight idempotent request (`REQUEST_IN_PROGRESS`).",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "415": {
+            "$ref": "#/components/responses/UnsupportedMediaType"
+          },
+          "422": {
+            "description": "Idempotency key reused with a different payload (`IDEMPOTENCY_KEY_REUSED_WITH_DIFFERENT_PAYLOAD`).",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "425": {
+            "$ref": "#/components/responses/TooEarly"
+          },
+          "429": {
+            "$ref": "#/components/responses/TooManyRequests"
+          },
+          "500": {
+            "$ref": "#/components/responses/InternalServerError"
+          }
+        }
+      }
+    },
+    "/api/v1/consents/{purposeCode}": {
+      "delete": {
+        "summary": "Withdraw GDPR consent for a purpose",
+        "description": "Appends a WITHDRAWN consent event referencing the prior granted legal document version. Returns 404 if the caller never recorded consent for the purpose. Permitted for both verified and unverified authenticated sessions. Rate limit: API_LIMIT 60/min.",
+        "tags": [
+          "Compliance"
+        ],
+        "operationId": "withdrawConsent",
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "purposeCode",
+            "in": "path",
+            "required": true,
+            "description": "Consent purpose enum code",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "PROXIMITY_ALERTS",
+                "OPTIONAL_ANALYTICS",
+                "DRIVER_PUBLIC_CONTACT",
+                "LIVE_MAP_SHARING"
+              ]
+            }
+          },
+          {
+            "name": "X-Ui-Surface",
+            "in": "header",
+            "required": false,
+            "description": "Optional UI surface identifier where withdrawal occurred.",
+            "schema": {
+              "type": "string",
+              "maxLength": 100
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Withdrawal recorded",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ConsentRecord"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid consent purpose (`INVALID_PURPOSE`).",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or invalid access token",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No prior consent record exists for this purpose (`DOCUMENT_VERSION_NOT_FOUND`).",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "406": {
+            "$ref": "#/components/responses/NotAcceptable"
+          },
+          "425": {
+            "$ref": "#/components/responses/TooEarly"
+          },
+          "429": {
+            "$ref": "#/components/responses/TooManyRequests"
+          },
+          "500": {
+            "$ref": "#/components/responses/InternalServerError"
+          }
+        }
+      }
+    },
+    "/api/v1/companies/{companyId}/tracking-notice": {
+      "get": {
+        "summary": "Get workplace tracking notice status for a company",
+        "description": "Company members only (verified email required). Returns the active `WORKPLACE_TRACKING_NOTICE` version (if any) and whether the caller has acknowledged it for this company.",
+        "tags": [
+          "Compliance"
+        ],
+        "operationId": "getTrackingNoticeStatus",
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "companyId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int64",
+              "minimum": 1
+            }
+          },
+          {
+            "name": "language",
+            "in": "query",
+            "required": false,
+            "description": "Optional BCP-47 language tag filter (e.g. hu, en)",
+            "schema": {
+              "type": "string",
+              "maxLength": 16
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Current tracking notice status",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TrackingNoticeStatus"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid companyId or language filter",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or invalid access token",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Caller is not a member of the company (`NOT_A_MEMBER`) or email not verified (`EMAIL_NOT_VERIFIED`).",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "406": {
+            "$ref": "#/components/responses/NotAcceptable"
+          },
+          "429": {
+            "$ref": "#/components/responses/TooManyRequests"
+          },
+          "500": {
+            "$ref": "#/components/responses/InternalServerError"
+          }
+        }
+      }
+    },
+    "/api/v1/companies/{companyId}/tracking-notice/acknowledge": {
+      "post": {
+        "summary": "Acknowledge the active workplace tracking notice",
+        "description": "Company members only (verified email required). Idempotently records written proof (`user_policy_acknowledgements`) for the specified `WORKPLACE_TRACKING_NOTICE` version and actor capacity. Supports `Idempotency-Key`.",
+        "tags": [
+          "Compliance"
+        ],
+        "operationId": "acknowledgeTrackingNotice",
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "companyId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int64",
+              "minimum": 1
+            }
+          },
+          {
+            "$ref": "#/components/parameters/IdempotencyKeyOptional"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "legalDocumentVersionId": {
+                    "type": "integer",
+                    "format": "int64",
+                    "minimum": 1
+                  },
+                  "actorCapacity": {
+                    "type": "string",
+                    "enum": [
+                      "EMPLOYEE",
+                      "CONTRACTOR_SOLE_PROPRIETOR"
+                    ]
+                  }
+                },
+                "required": [
+                  "legalDocumentVersionId",
+                  "actorCapacity"
+                ],
+                "additionalProperties": false
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Tracking notice acknowledgement recorded",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UserPolicyAcknowledgement"
+                }
+              }
+            },
+            "headers": {
+              "X-Idempotency-Replayed": {
+                "description": "Present with value true only when replayed from a previously completed request with the same Idempotency-Key.",
+                "schema": {
+                  "type": "string",
+                  "const": "true"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Validation failed, invalid document type (`INVALID_DOCUMENT_TYPE`), or invalid actor capacity (`INVALID_ACTOR_CAPACITY`).",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or invalid access token",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Not a company member (`NOT_A_MEMBER`) or email not verified (`EMAIL_NOT_VERIFIED`).",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Document version not found (`DOCUMENT_VERSION_NOT_FOUND`).",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "406": {
+            "$ref": "#/components/responses/NotAcceptable"
+          },
+          "409": {
+            "description": "In-flight idempotent request (`REQUEST_IN_PROGRESS`).",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "415": {
+            "$ref": "#/components/responses/UnsupportedMediaType"
+          },
+          "422": {
+            "description": "Idempotency key reused with a different payload (`IDEMPOTENCY_KEY_REUSED_WITH_DIFFERENT_PAYLOAD`).",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "425": {
+            "$ref": "#/components/responses/TooEarly"
+          },
+          "429": {
+            "$ref": "#/components/responses/TooManyRequests"
+          },
+          "500": {
+            "$ref": "#/components/responses/InternalServerError"
+          }
+        }
+      }
+    },
+    "/api/v1/privacy/export": {
+      "get": {
+        "summary": "Export authenticated user's personal data (GDPR Art. 15 / Art. 20)",
+        "description": "Exports exclusively the authenticated caller's own personal data. `scope=access` (default) returns the full GDPR Art. 15 package including processing metadata, retention windows, processors, and enum legend (`EDPB 1/2022 Ex. 27`). `scope=portability` returns strictly machine-readable GDPR Art. 20 provided/observed user data without `metadata`, `companyMemberships`, or `policyAcknowledgements`. Accessible even if email is unverified or processing is restricted. Rate limit: API_LIMIT 60/min.",
+        "tags": [
+          "Compliance"
+        ],
+        "operationId": "exportPersonalData",
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "scope",
+            "in": "query",
+            "required": false,
+            "description": "Export scope (`access` for GDPR Art. 15, `portability` for GDPR Art. 20). Defaults to `access`.",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "access",
+                "portability"
+              ],
+              "default": "access"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Personal data export",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PersonalDataExport"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid scope query parameter (`INVALID_EXPORT_SCOPE`).",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or invalid access token",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Authenticated user account not found (`USER_NOT_FOUND`).",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "406": {
+            "$ref": "#/components/responses/NotAcceptable"
+          },
+          "429": {
+            "$ref": "#/components/responses/TooManyRequests"
+          },
+          "500": {
+            "$ref": "#/components/responses/InternalServerError"
+          }
+        }
+      }
+    },
+    "/api/v1/privacy/restriction": {
+      "post": {
+        "summary": "Request GDPR Art. 18 processing restriction",
+        "description": "Applies a processing restriction state to the authenticated user (`RESTRICTED_ACCURACY`, `RESTRICTED_UNLAWFUL_ALT`, `RESTRICTED_LEGAL_CLAIM`, or `RESTRICTED_OBJECTION_PENDING`), rejects `NONE`, and removes any active driver shift from the live map post-commit. Accessible even if email is unverified. Supports optional `Idempotency-Key`. Rate limit: API_LIMIT 60/min.",
+        "tags": [
+          "Compliance"
+        ],
+        "operationId": "requestProcessingRestriction",
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/IdempotencyKeyOptional"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RequestRestrictionRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Processing restriction applied",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProcessingRestrictionResponse"
+                }
+              }
+            },
+            "headers": {
+              "X-Idempotency-Replayed": {
+                "description": "Present with value true only when replayed from a previously completed request with the same Idempotency-Key.",
+                "schema": {
+                  "type": "string",
+                  "const": "true"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Validation failed (`VALIDATION_FAILED`, `INVALID_IDEMPOTENCY_KEY`, `INVALID_RESTRICTION_STATE`, `INVALID_RESTRICTION_REASON`).",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or invalid access token",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Authenticated user account not found (`USER_NOT_FOUND`).",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "406": {
+            "$ref": "#/components/responses/NotAcceptable"
+          },
+          "409": {
+            "description": "In-flight idempotent request (`REQUEST_IN_PROGRESS`).",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "415": {
+            "$ref": "#/components/responses/UnsupportedMediaType"
+          },
+          "422": {
+            "description": "Idempotency key reused with a different payload (`IDEMPOTENCY_KEY_REUSED_WITH_DIFFERENT_PAYLOAD`).",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "425": {
+            "$ref": "#/components/responses/TooEarly"
+          },
+          "429": {
+            "$ref": "#/components/responses/TooManyRequests"
+          },
+          "500": {
+            "$ref": "#/components/responses/InternalServerError"
+          }
+        }
+      },
+      "delete": {
+        "summary": "Lift GDPR Art. 18 processing restriction",
+        "description": "Lifts the authenticated user's processing restriction back to `NONE`. Accessible even when restricted or email-unverified. Rate limit: API_LIMIT 60/min.",
+        "tags": [
+          "Compliance"
+        ],
+        "operationId": "liftProcessingRestriction",
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Processing restriction lifted",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProcessingRestrictionResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or invalid access token",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Authenticated user account not found (`USER_NOT_FOUND`).",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "406": {
+            "$ref": "#/components/responses/NotAcceptable"
+          },
+          "429": {
+            "$ref": "#/components/responses/TooManyRequests"
+          },
+          "500": {
+            "$ref": "#/components/responses/InternalServerError"
+          }
+        }
+      }
+    },
+    "/api/v1/moderation/reports": {
+      "post": {
+        "summary": "Submit a DSA Art. 16 / Ekertv. § 13 content report",
+        "description": "Public notice-and-action intake endpoint (`DSA Art. 16`, `Ekertv. §§ 12-13`). Supports optional anonymous reporting (`EDPB 3/2025 § 31`); strips reporter PII automatically when `isCsamReport` is `true` (`DSA Art. 16(2)(c)`); enforces `isReporterIdentitySecret = true` for `EKERTV_13_MINOR` (`Ekertv. § 13(14)(d)`); computes track SLA automatically (`12h` IP, `24h` minor/authority, `72h` general DSA). Supports optional `Idempotency-Key`. Rate limit: AUTH_LIMIT 5/min per source IP.",
+        "tags": [
+          "Moderation"
+        ],
+        "operationId": "submitContentReport",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/IdempotencyKeyOptional"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SubmitContentReportRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "Content report accepted and queued for review",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ContentReportResponse"
+                }
+              }
+            },
+            "headers": {
+              "X-Idempotency-Replayed": {
+                "description": "Present with value true only when replayed from a previously completed request with the same Idempotency-Key.",
+                "schema": {
+                  "type": "string",
+                  "const": "true"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Validation failed (`VALIDATION_FAILED`, `INVALID_IDEMPOTENCY_KEY`, `GOOD_FAITH_CONFIRMATION_REQUIRED`, `INVALID_REPORTER_EMAIL`).",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "406": {
+            "$ref": "#/components/responses/NotAcceptable"
+          },
+          "409": {
+            "description": "In-flight idempotent request (`REQUEST_IN_PROGRESS`).",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "415": {
+            "$ref": "#/components/responses/UnsupportedMediaType"
+          },
+          "422": {
+            "description": "Idempotency key reused with a different payload (`IDEMPOTENCY_KEY_REUSED_WITH_DIFFERENT_PAYLOAD`).",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "425": {
+            "$ref": "#/components/responses/TooEarly"
+          },
+          "429": {
+            "$ref": "#/components/responses/TooManyRequests"
+          },
+          "500": {
+            "$ref": "#/components/responses/InternalServerError"
+          }
+        }
       }
     }
   },

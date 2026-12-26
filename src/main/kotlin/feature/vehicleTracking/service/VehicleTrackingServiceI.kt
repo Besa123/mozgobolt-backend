@@ -8,13 +8,16 @@ import com.mozgobolt.core.database.TransactionalRunner
 import com.mozgobolt.core.database.setSystemRlsScopeInCurrentTransaction
 import com.mozgobolt.core.domain.AppResult
 import com.mozgobolt.core.utility.functions.runSuspendCatching
+import com.mozgobolt.feature.compliance.domain.UserRestrictionChecker
 import com.mozgobolt.feature.proximityNotification.domain.ProximityAlertService
 import com.mozgobolt.feature.proximityNotification.domain.model.ProximityAlertBatch
 import com.mozgobolt.feature.proximityNotification.domain.model.ProximityAlertPoint
 import com.mozgobolt.feature.vehicle.domain.VehicleRepository
 import com.mozgobolt.feature.vehicleAssignment.domain.VehicleAssignmentService
 import com.mozgobolt.feature.vehicleAssignment.domain.VehicleAssignmentTelemetryPort
+import com.mozgobolt.feature.vehicleAssignment.domain.VehicleShiftPauseService
 import com.mozgobolt.feature.vehicleAssignment.domain.model.VehicleAssignment
+import com.mozgobolt.feature.vehicleAssignment.domain.model.VehicleAssignmentPauseInterval
 import com.mozgobolt.feature.vehicleTracking.domain.CellIndexer
 import com.mozgobolt.feature.vehicleTracking.domain.GpsPlausibility
 import com.mozgobolt.feature.vehicleTracking.domain.NoOpVehicleTrackingMetrics
@@ -50,6 +53,9 @@ class VehicleTrackingServiceI(
     private val locationRepository: VehicleLocationRepository? = null,
     private val vehicleAssignmentTelemetry: VehicleAssignmentTelemetryPort =
         VehicleAssignmentTelemetryPort { _, _, _ -> true },
+    private val vehicleShiftPauseService: VehicleShiftPauseService? =
+        vehicleAssignmentService as? VehicleShiftPauseService,
+    private val userRestrictionChecker: UserRestrictionChecker = UserRestrictionChecker { false },
 ) : VehicleTrackingService {
     private data class TelemetryContext(
         val assignment: VehicleAssignment,
@@ -72,34 +78,45 @@ class VehicleTrackingServiceI(
         sessionFamilyId: String,
         points: List<TelemetryPoint>,
     ): AppResult<TelemetryDispatchPlan, TelemetryError> {
+        if (userRestrictionChecker.isProcessingRestricted(vendorUserId)) {
+            return AppResult.Error(TelemetryError.PROCESSING_RESTRICTED)
+        }
         val context =
             when (val contextResult = resolveTelemetryContext(vendorUserId, sessionFamilyId)) {
                 is AppResult.Error -> return contextResult
                 is AppResult.Success -> contextResult.data
             }
-        // Lock the assignment row (FOR NO KEY UPDATE) before clientEventId deduplication so
-        // concurrent duplicate retries serialize and cannot burn sequence gaps.
-        val isLocked =
-            vehicleAssignmentTelemetry.lockActiveAssignmentForTelemetry(
-                assignmentId = context.assignment.id,
-                vendorUserId = vendorUserId,
-                sessionFamilyId = sessionFamilyId,
-            )
-        if (!isLocked) {
-            return AppResult.Error(resolveAssignmentLockFailure(vendorUserId, context.assignment.id, sessionFamilyId))
-        }
+        val lockedAssignment =
+            when (
+                val lockResult =
+                    lockAndLoadTelemetryAssignment(
+                        assignmentId = context.assignment.id,
+                        vendorUserId = vendorUserId,
+                        sessionFamilyId = sessionFamilyId,
+                    )
+            ) {
+                is AppResult.Error -> return lockResult
+                is AppResult.Success -> lockResult.data
+            }
+        val pauseIntervals =
+            if (lockedAssignment.trackingPaused) {
+                emptyList()
+            } else {
+                vehicleShiftPauseService?.findPauseIntervals(lockedAssignment.id).orEmpty()
+            }
         val requestReceivedAt = outbox.currentDatabaseTime()
-        val lastKnown = resolveLastKnownLocation(context.assignment)
+        val lastKnown = resolveLastKnownLocation(lockedAssignment)
         val plausible =
             TelemetryPlausibilityFilter(cellIndexer).filter(
-                assignment = context.assignment,
+                assignment = lockedAssignment,
                 vendorUserId = vendorUserId,
                 points = filterExistingClientEventIds(points),
                 requestReceivedAt = requestReceivedAt,
                 lastKnown = lastKnown,
+                pauseIntervals = pauseIntervals,
             )
         return reserveSequenceRange(
-            assignment = context.assignment,
+            assignment = lockedAssignment,
             vendorUserId = vendorUserId,
             sessionFamilyId = sessionFamilyId,
             updates = plausible.allUpdates,
@@ -110,14 +127,37 @@ class VehicleTrackingServiceI(
                     .filter(VehicleLocationUpdate::isFreshAtReceipt)
             outbox.enqueue(dispatchUpdates)
             TelemetryDispatchPlan(
-                vehicleId = context.assignment.vehicleId,
-                assignmentId = context.assignment.id,
+                vehicleId = lockedAssignment.vehicleId,
+                assignmentId = lockedAssignment.id,
                 companyId = context.companyId,
-                sharesLocationWithCustomers = context.assignment.sharesLocationWithCustomers,
+                sharesLocationWithCustomers = lockedAssignment.sharesLocationWithCustomers,
                 updates = dispatchUpdates,
                 liveUpdates = dispatchLiveUpdates,
             )
         }
+    }
+
+    private suspend fun lockAndLoadTelemetryAssignment(
+        assignmentId: Long,
+        vendorUserId: Long,
+        sessionFamilyId: String,
+    ): AppResult<VehicleAssignment, TelemetryError> {
+        // Lock the assignment row (FOR NO KEY UPDATE) before clientEventId deduplication so
+        // concurrent duplicate retries serialize and cannot burn sequence gaps.
+        val isLocked =
+            vehicleAssignmentTelemetry.lockActiveAssignmentForTelemetry(
+                assignmentId = assignmentId,
+                vendorUserId = vendorUserId,
+                sessionFamilyId = sessionFamilyId,
+            )
+        if (!isLocked) {
+            return AppResult.Error(resolveAssignmentLockFailure(vendorUserId, assignmentId, sessionFamilyId))
+        }
+        val lockedAssignment =
+            vehicleAssignmentService.findActiveForVendor(vendorUserId)
+                ?.takeIf { it.id == assignmentId }
+        return lockedAssignment?.let { AppResult.Success(it) }
+            ?: AppResult.Error(TelemetryError.NOT_LINKED_TO_VEHICLE)
     }
 
     private suspend fun filterExistingClientEventIds(points: List<TelemetryPoint>): List<TelemetryPoint> {
@@ -282,6 +322,7 @@ private class TelemetryPlausibilityFilter(
         val vendorUserId: Long,
         val requestReceivedAt: Instant,
         val futureTimestampShift: Duration,
+        val pauseIntervals: List<VehicleAssignmentPauseInterval>,
     )
 
     private data class State(
@@ -296,6 +337,7 @@ private class TelemetryPlausibilityFilter(
         points: List<TelemetryPoint>,
         requestReceivedAt: Instant,
         lastKnown: VehicleLocationUpdate?,
+        pauseIntervals: List<VehicleAssignmentPauseInterval> = emptyList(),
     ): PlausibleUpdates {
         val orderedPoints =
             deduplicateByClientEventId(points)
@@ -317,6 +359,7 @@ private class TelemetryPlausibilityFilter(
                 vendorUserId = vendorUserId,
                 requestReceivedAt = requestReceivedAt,
                 futureTimestampShift = futureTimestampShift,
+                pauseIntervals = pauseIntervals,
             )
         val historicalUpdates = evaluatePlausibility(context, historicalPoints, initialPreviousPoint = null)
         val boundedHistoricalUpdates =
@@ -413,8 +456,16 @@ private class TelemetryPlausibilityFilter(
         movementRecordedAt: Instant,
     ): String? =
         when {
-            point.recordedAt.isBefore(context.assignment.startedAt) -> {
-                "Dropping telemetry recorded before assignment start"
+            context.assignment.trackingPaused -> {
+                "Dropping telemetry while assignment tracking is paused"
+            }
+
+            isOutsideAssignmentWindow(point.recordedAt, context.assignment) -> {
+                "Dropping telemetry outside assignment active window"
+            }
+
+            isInsidePauseInterval(point.recordedAt, context.pauseIntervals) -> {
+                "Dropping telemetry recorded during a pause interval"
             }
 
             !GpsPlausibility.isTimestampWithinWindow(point.recordedAt, context.requestReceivedAt) -> {
@@ -438,6 +489,22 @@ private class TelemetryPlausibilityFilter(
             else -> {
                 null
             }
+        }
+
+    private fun isOutsideAssignmentWindow(
+        recordedAt: Instant,
+        assignment: VehicleAssignment,
+    ): Boolean =
+        recordedAt.isBefore(assignment.startedAt) ||
+            (assignment.endedAt != null && recordedAt.isAfter(assignment.endedAt))
+
+    private fun isInsidePauseInterval(
+        recordedAt: Instant,
+        pauseIntervals: List<VehicleAssignmentPauseInterval>,
+    ): Boolean =
+        pauseIntervals.any { interval ->
+            !recordedAt.isBefore(interval.pausedAt) &&
+                (interval.resumedAt == null || !recordedAt.isAfter(interval.resumedAt))
         }
 
     private fun hasNonMonotonicClientSequence(

@@ -11,6 +11,7 @@ import com.mozgobolt.core.modules.plugin.exemptFromRequestTimeout
 import com.mozgobolt.core.resilience.ExternalServiceResiliencePolicies
 import com.mozgobolt.core.routing.API_V1_PREFIX
 import com.mozgobolt.core.utility.ApplicationBackgroundScope
+import com.mozgobolt.feature.compliance.domain.LegalHoldChecker
 import com.mozgobolt.feature.deviceInstallation.domain.DeviceInstallationService
 import com.mozgobolt.feature.sync.data.DisabledPubNubSyncService
 import com.mozgobolt.feature.sync.data.PubNubSdkSyncClient
@@ -59,6 +60,7 @@ fun Application.configureSyncDependencyInjection() {
                 tx = resolve(),
                 backgroundScope = resolve<ApplicationBackgroundScope>(),
                 retentionPeriod = resolve<AppConfig>().retention.syncEventsRetentionDays.days,
+                legalHoldChecker = resolve<LegalHoldChecker>(),
             )
         }
         provide<PostgresNotifyListener> {

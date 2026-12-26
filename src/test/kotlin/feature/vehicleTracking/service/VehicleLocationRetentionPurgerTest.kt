@@ -7,6 +7,7 @@ package com.mozgobolt.feature.vehicleTracking.service
 import com.mozgobolt.core.database.TransactionOutcome
 import com.mozgobolt.core.database.TransactionalRunner
 import com.mozgobolt.core.utility.ApplicationBackgroundScope
+import com.mozgobolt.feature.compliance.domain.LegalHoldChecker
 import com.mozgobolt.feature.vehicleTracking.domain.ClaimedOutboxBatch
 import com.mozgobolt.feature.vehicleTracking.domain.PendingOutboxTimestamps
 import com.mozgobolt.feature.vehicleTracking.domain.VehicleLocationHistoryOutboxRepository
@@ -23,6 +24,8 @@ import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.fail
+import kotlin.time.Duration.Companion.days
+import kotlin.time.Duration.Companion.hours
 import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.toJavaDuration
 
@@ -75,6 +78,10 @@ class VehicleLocationRetentionPurgerTest {
 
     private class FakeVehicleLocationRepository : VehicleLocationRepository {
         val purgeCutoffs = mutableListOf<Instant>()
+        val excludedUsersOnPurge = mutableListOf<Set<Long>>()
+        val excludedVehiclesOnPurge = mutableListOf<Set<Long>>()
+        val excludedCompaniesOnPurge = mutableListOf<Set<Long>>()
+        val excludedUsersOnErasure = mutableListOf<Set<Long>>()
 
         // Counts every attempt, including ones that go on to throw — mirrors
         // VehicleLocationHistoryOutboxWorkerTest's own reasoning for why this can't just be inferred from
@@ -103,14 +110,38 @@ class VehicleLocationRetentionPurgerTest {
             return deletedCountToReturn
         }
 
+        override suspend fun purgeOlderThanBatch(
+            cutoff: Instant,
+            limit: Int,
+            excludeUserIds: Set<Long>,
+            excludeVehicleIds: Set<Long>,
+            excludeCompanyIds: Set<Long>,
+        ): Int {
+            excludedUsersOnPurge += excludeUserIds
+            excludedVehiclesOnPurge += excludeVehicleIds
+            excludedCompaniesOnPurge += excludeCompanyIds
+            return purgeOlderThan(cutoff)
+        }
+
         override suspend fun eraseNextQueuedUserLocationsBatch(batchLimit: Int): Int? =
             if (queuedErasureBatches.isEmpty()) null else queuedErasureBatches.removeFirst()
+
+        override suspend fun eraseNextQueuedUserLocationsBatch(
+            batchLimit: Int,
+            excludeUserIds: Set<Long>,
+        ): Int? {
+            excludedUsersOnErasure += excludeUserIds
+            return eraseNextQueuedUserLocationsBatch(batchLimit)
+        }
     }
 
     private class FakeHistoryOutbox(
         private val databaseTime: Instant,
     ) : VehicleLocationHistoryOutboxRepository {
         val purgeCutoffs = mutableListOf<Instant>()
+        val excludedUsersOnPurge = mutableListOf<Set<Long>>()
+        val excludedVehiclesOnPurge = mutableListOf<Set<Long>>()
+        val excludedCompaniesOnPurge = mutableListOf<Set<Long>>()
         var currentDatabaseTimeCalls = 0
             private set
         var deletedCountToReturn = 0
@@ -144,6 +175,19 @@ class VehicleLocationRetentionPurgerTest {
         override suspend fun purgeOlderThan(cutoff: Instant): Int {
             purgeCutoffs += cutoff
             return deletedCountToReturn
+        }
+
+        override suspend fun purgeOlderThanBatch(
+            cutoff: Instant,
+            limit: Int,
+            excludeUserIds: Set<Long>,
+            excludeVehicleIds: Set<Long>,
+            excludeCompanyIds: Set<Long>,
+        ): Int {
+            excludedUsersOnPurge += excludeUserIds
+            excludedVehiclesOnPurge += excludeVehicleIds
+            excludedCompaniesOnPurge += excludeCompanyIds
+            return purgeOlderThan(cutoff)
         }
 
         override suspend fun findOldestPendingTimestamps(): PendingOutboxTimestamps? = null
@@ -304,6 +348,107 @@ class VehicleLocationRetentionPurgerTest {
                 assertEquals(1_250, purger.drainUserErasureQueue())
                 // Two non-null batches + one trailing null check = 3 transactions.
                 assertEquals(3, tx.callCount)
+            } finally {
+                backgroundScope.cancel()
+            }
+        }
+
+    @Test
+    fun `default retention periods are 72h operational GPS TTL and 7d partition grace`() {
+        assertEquals(72.hours, LOCATION_RETENTION_PERIOD)
+        assertEquals(72.hours + 7.days, PARTITION_RETENTION_PERIOD)
+    }
+
+    @Test
+    fun `active legal hold skips held users on purge and erasure and defers partition drops`() =
+        runBlocking {
+            val repository = FakeVehicleLocationRepository()
+            repository.deletedCountToReturn = 2
+            repository.queuedErasureBatches.add(4)
+            val databaseTime = Instant.parse("2026-03-15T12:00:00Z")
+            val outbox = FakeHistoryOutbox(databaseTime)
+            outbox.deletedCountToReturn = 1
+            val dropCutoffs = mutableListOf<Instant>()
+            val partitionManager =
+                object : VehicleLocationPartitionManager {
+                    override suspend fun ensurePartitions(anchor: Instant?): Int = 0
+
+                    override suspend fun dropExpiredPartitions(retentionCutoff: Instant): List<String> {
+                        dropCutoffs += retentionCutoff
+                        return listOf("vehicle_locations_p_20260105")
+                    }
+                }
+            val heldUsers = setOf(42L, 99L)
+            val legalHoldChecker =
+                object : LegalHoldChecker {
+                    override suspend fun hasActiveHoldForUser(userId: Long): Boolean = userId in heldUsers
+
+                    override suspend fun findActiveHeldUserIds(): Set<Long> = heldUsers
+
+                    override suspend fun hasAnyActiveHold(): Boolean = true
+                }
+            val backgroundScope = ApplicationBackgroundScope()
+            val purger =
+                VehicleLocationRetentionPurger(
+                    repository = repository,
+                    outbox = outbox,
+                    tx = CountingTransactionalRunner(),
+                    backgroundScope = backgroundScope,
+                    partitionManager = partitionManager,
+                    legalHoldChecker = legalHoldChecker,
+                )
+
+            try {
+                assertEquals(3, purger.purge())
+                assertEquals(listOf(heldUsers), repository.excludedUsersOnPurge)
+                assertEquals(listOf(heldUsers), outbox.excludedUsersOnPurge)
+                assertEquals(listOf(heldUsers, heldUsers), repository.excludedUsersOnErasure)
+                assertEquals(emptyList(), dropCutoffs)
+            } finally {
+                backgroundScope.cancel()
+            }
+        }
+
+    @Test
+    fun `active vehicle and company legal holds are forwarded on purge`() =
+        runBlocking {
+            val repository = FakeVehicleLocationRepository()
+            repository.deletedCountToReturn = 1
+            val outbox = FakeHistoryOutbox(Instant.parse("2026-03-15T12:00:00Z"))
+            val heldVehicles = setOf(77L)
+            val heldCompanies = setOf(88L)
+            val legalHoldChecker =
+                object : LegalHoldChecker {
+                    override suspend fun hasActiveHoldForUser(userId: Long): Boolean = false
+
+                    override suspend fun hasActiveHoldForCompany(companyId: Long): Boolean = companyId in heldCompanies
+
+                    override suspend fun hasActiveHoldForVehicle(vehicleId: Long): Boolean = vehicleId in heldVehicles
+
+                    override suspend fun findActiveHeldUserIds(): Set<Long> = emptySet()
+
+                    override suspend fun findActiveHeldCompanyIds(): Set<Long> = heldCompanies
+
+                    override suspend fun findActiveHeldVehicleIds(): Set<Long> = heldVehicles
+
+                    override suspend fun hasAnyActiveHold(): Boolean = true
+                }
+            val backgroundScope = ApplicationBackgroundScope()
+            val purger =
+                VehicleLocationRetentionPurger(
+                    repository = repository,
+                    outbox = outbox,
+                    tx = CountingTransactionalRunner(),
+                    backgroundScope = backgroundScope,
+                    legalHoldChecker = legalHoldChecker,
+                )
+
+            try {
+                assertEquals(1, purger.purge())
+                assertEquals(listOf(heldVehicles), repository.excludedVehiclesOnPurge)
+                assertEquals(listOf(heldCompanies), repository.excludedCompaniesOnPurge)
+                assertEquals(listOf(heldVehicles), outbox.excludedVehiclesOnPurge)
+                assertEquals(listOf(heldCompanies), outbox.excludedCompaniesOnPurge)
             } finally {
                 backgroundScope.cancel()
             }

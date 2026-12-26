@@ -13,6 +13,7 @@ import com.mozgobolt.core.domain.AppResult
 import com.mozgobolt.core.domain.pagination.IdKeysetCursor
 import com.mozgobolt.core.domain.push.PUSH_DATA_KEY_LATITUDE
 import com.mozgobolt.core.domain.push.PUSH_DATA_KEY_LONGITUDE
+import com.mozgobolt.feature.compliance.domain.UserRestrictionChecker
 import com.mozgobolt.feature.deviceInstallation.domain.DeviceInstallationRepository
 import com.mozgobolt.feature.deviceInstallation.domain.DeviceInstallationService
 import com.mozgobolt.feature.deviceInstallation.domain.FakeDeviceInstallationRepository
@@ -23,6 +24,7 @@ import com.mozgobolt.feature.vehicle.domain.VehicleRepository
 import com.mozgobolt.feature.vehicle.domain.model.Vehicle
 import com.mozgobolt.feature.vehicleAssignment.domain.VehicleAssignmentService
 import com.mozgobolt.feature.vehicleAssignment.domain.model.ActiveVehicleAssignment
+import com.mozgobolt.feature.vehicleAssignment.domain.model.DriverActorCapacity
 import com.mozgobolt.feature.vehicleAssignment.domain.model.VehicleAssignment
 import com.mozgobolt.feature.vehiclePing.domain.VehiclePingHub
 import com.mozgobolt.feature.vehiclePing.domain.VehiclePingRepository
@@ -76,6 +78,14 @@ class VehiclePingServiceITest {
 
         fun seedArchived(id: Long) {
             vehiclesById[id] = seed(id).copy(archivedAt = Instant.parse("2026-01-01T00:00:00Z"))
+        }
+
+        fun seedQuarantined(id: Long) {
+            vehiclesById[id] =
+                seed(id).copy(
+                    quarantinedAt = Instant.parse("2026-01-01T00:00:00Z"),
+                    quarantineReasonCode = "DSA_ART16",
+                )
         }
 
         override suspend fun create(
@@ -157,6 +167,8 @@ class VehiclePingServiceITest {
             sessionFamilyId: String,
             shareLocationWithCustomers: Boolean,
             expectedCurrentAssignmentId: Long?,
+            actorCapacity: DriverActorCapacity,
+            driverContactSharingEnabled: Boolean,
         ) = error("not exercised by this test")
 
         override suspend fun unlink(
@@ -253,6 +265,7 @@ class VehiclePingServiceITest {
         clock: Clock = Clock.systemUTC(),
         installationServiceOverride: DeviceInstallationService? = null,
         vehicleLocationHub: VehicleLocationHub? = null,
+        val restrictedUserIds: MutableSet<Long> = mutableSetOf(),
     ) {
         val vehicleRepository = FakeVehicleRepository()
         val assignmentService = FakeVehicleAssignmentService()
@@ -274,6 +287,7 @@ class VehiclePingServiceITest {
                 cellIndexer = cellIndexer,
                 tx = tx,
                 vehicleLocationHub = vehicleLocationHub,
+                userRestrictionChecker = UserRestrictionChecker { userId -> userId in restrictedUserIds },
             )
 
         /** Every test that doesn't care about the coarsening itself pings from this fixed,
@@ -820,6 +834,29 @@ class VehiclePingServiceITest {
             fx.ping(buyerUserId = 1, vehicleId = 10, latitude = BUYER_LATITUDE, longitude = BUYER_LONGITUDE).fold(
                 onSuccess = {},
                 onError = { fail("expected nearby live vehicle ping to succeed but got $it") },
+            )
+        }
+    }
+
+    @Test
+    fun `pinging a quarantined vehicle or an Art 18 restricted driver is rejected as VEHICLE_NOT_FOUND`() {
+        runBlocking {
+            val fx = Fixture()
+            fx.vehicleRepository.seedQuarantined(10)
+            fx.assignmentService.seedActive(vehicleId = 10, vendorUserId = 500)
+
+            fx.ping(buyerUserId = 1, vehicleId = 10).fold(
+                onSuccess = { fail("expected VEHICLE_NOT_FOUND for quarantined vehicle") },
+                onError = { assertEquals(PingError.VEHICLE_NOT_FOUND, it) },
+            )
+
+            fx.vehicleRepository.seed(11)
+            fx.assignmentService.seedActive(vehicleId = 11, vendorUserId = 501)
+            fx.restrictedUserIds += 501L
+
+            fx.ping(buyerUserId = 1, vehicleId = 11).fold(
+                onSuccess = { fail("expected VEHICLE_NOT_FOUND for Art. 18 restricted driver") },
+                onError = { assertEquals(PingError.VEHICLE_NOT_FOUND, it) },
             )
         }
     }

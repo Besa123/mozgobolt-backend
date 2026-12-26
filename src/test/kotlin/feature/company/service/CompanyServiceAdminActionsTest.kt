@@ -8,6 +8,8 @@ import com.mozgobolt.core.domain.audit.SecurityAuditEventType
 import com.mozgobolt.core.domain.audit.SecurityAuditOutcome
 import com.mozgobolt.feature.company.domain.model.CompanyError
 import com.mozgobolt.feature.company.domain.model.CompanyRole
+import com.mozgobolt.feature.company.domain.renameCompany
+import com.mozgobolt.feature.compliance.domain.LegalHoldChecker
 import com.mozgobolt.feature.sync.domain.model.SyncEntityType
 import com.mozgobolt.feature.sync.domain.model.SyncOperation
 import kotlinx.coroutines.runBlocking
@@ -182,6 +184,37 @@ class CompanyServiceAdminActionsTest {
 
             result.fold(onSuccess = {}, onError = { fail("expected success but got $it") })
             assertNull(fx.companyRepository.findById(created.id))
+        }
+    }
+
+    @Test
+    fun `deleteCompany rejects deletion with LEGAL_HOLD_ACTIVE when an active company hold exists`() {
+        runBlocking {
+            val heldCompanies = mutableSetOf<Long>()
+            val fx =
+                CompanyServiceFixture(
+                    legalHoldChecker =
+                        object : LegalHoldChecker {
+                            override suspend fun hasActiveHoldForUser(userId: Long): Boolean = false
+
+                            override suspend fun hasActiveHoldForCompany(companyId: Long): Boolean =
+                                companyId in heldCompanies
+
+                            override suspend fun findActiveHeldUserIds(): Set<Long> = emptySet()
+
+                            override suspend fun findActiveHeldCompanyIds(): Set<Long> = heldCompanies.toSet()
+
+                            override suspend fun hasAnyActiveHold(): Boolean = heldCompanies.isNotEmpty()
+                        },
+                )
+            val created = fx.service.createCompany(1, "Held Co").fold(onSuccess = { it }, onError = { fail("$it") })
+            heldCompanies += created.id
+
+            fx.service.deleteCompany(adminUserId = 1, companyId = created.id).fold(
+                onSuccess = { fail("expected LEGAL_HOLD_ACTIVE") },
+                onError = { assertEquals(CompanyError.LEGAL_HOLD_ACTIVE, it) },
+            )
+            assertEquals(created.id, fx.companyRepository.findById(created.id)?.id)
         }
     }
 

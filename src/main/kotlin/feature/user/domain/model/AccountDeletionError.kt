@@ -8,4 +8,5 @@ enum class AccountDeletionError {
     USER_NOT_FOUND,
     INVALID_CREDENTIALS,
     LAST_COMPANY_ADMIN,
+    LEGAL_HOLD_ACTIVE,
 }

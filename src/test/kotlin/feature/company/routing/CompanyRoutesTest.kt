@@ -10,25 +10,36 @@ import com.mozgobolt.core.domain.AppResult
 import com.mozgobolt.core.domain.pagination.JoinedAtIdKeysetCursor
 import com.mozgobolt.core.domain.pagination.PageResult
 import com.mozgobolt.core.domain.pagination.pageResultFromOversized
+import com.mozgobolt.core.domain.patch.PatchField
 import com.mozgobolt.core.installTestModules
 import com.mozgobolt.core.routing.apiV1
 import com.mozgobolt.core.routing.dto.response.ProblemDetails
 import com.mozgobolt.core.routing.pagination.PaginatedResponseDto
 import com.mozgobolt.core.testAccessTokenFor
 import com.mozgobolt.core.testPaginationCursorCodec
+import com.mozgobolt.feature.company.domain.CompanyExportService
 import com.mozgobolt.feature.company.domain.CompanyService
 import com.mozgobolt.feature.company.domain.model.Company
+import com.mozgobolt.feature.company.domain.model.CompanyDataExport
 import com.mozgobolt.feature.company.domain.model.CompanyDetail
 import com.mozgobolt.feature.company.domain.model.CompanyError
+import com.mozgobolt.feature.company.domain.model.CompanyExportDetails
+import com.mozgobolt.feature.company.domain.model.CompanyExportMembership
+import com.mozgobolt.feature.company.domain.model.CompanyExportShiftSummary
+import com.mozgobolt.feature.company.domain.model.CompanyExportVehicle
 import com.mozgobolt.feature.company.domain.model.CompanyMemberSummary
 import com.mozgobolt.feature.company.domain.model.CompanyMembershipSummary
 import com.mozgobolt.feature.company.domain.model.CompanyRole
+import com.mozgobolt.feature.company.domain.model.EU_DATA_ACT_PORTABILITY_NOTICE
+import com.mozgobolt.feature.company.domain.model.UpdateCompanyCommand
+import com.mozgobolt.feature.company.routing.dto.response.CompanyDataExportResponseDto
 import com.mozgobolt.feature.company.routing.dto.response.CompanyMembershipResponseDto
 import com.mozgobolt.feature.company.routing.dto.response.CompanyResponseDto
 import com.mozgobolt.feature.company.routing.dto.response.InviteCodeResponseDto
 import com.mozgobolt.feature.company.routing.dto.response.MyCompanyResponseDto
 import com.mozgobolt.feature.user.routing.patchJson
 import com.mozgobolt.feature.user.routing.postJson
+import com.mozgobolt.feature.vehicleAssignment.domain.model.DriverActorCapacity
 import io.ktor.client.request.bearerAuth
 import io.ktor.client.request.delete
 import io.ktor.client.request.get
@@ -49,6 +60,7 @@ import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertNotNull
 import kotlin.test.assertNull
+import kotlin.test.assertTrue
 
 class CompanyRoutesTest {
     private class FakeCompanyService : CompanyService {
@@ -113,6 +125,9 @@ class CompanyRoutesTest {
             private set
         var lastRenameExpectedVersion: Long? = null
             private set
+        var lastUpdateCompanyCommand: UpdateCompanyCommand? = null
+            private set
+        var updateCompanyResult: AppResult<Company, CompanyError>? = null
         var deleteCompanyResult: AppResult<Unit, CompanyError> = AppResult.Success(Unit)
         var lastDeleteCompanyCall: Pair<Long, Long>? = null
             private set
@@ -168,15 +183,13 @@ class CompanyRoutesTest {
             return joinCompanyResult
         }
 
-        override suspend fun renameCompany(
-            adminUserId: Long,
-            companyId: Long,
-            newName: String,
-            expectedVersion: Long,
-        ): AppResult<Company, CompanyError> {
-            lastRenameCompanyCall = Triple(adminUserId, companyId, newName)
-            lastRenameExpectedVersion = expectedVersion
-            return renameCompanyResult
+        override suspend fun updateCompany(command: UpdateCompanyCommand): AppResult<Company, CompanyError> {
+            lastUpdateCompanyCommand = command
+            lastRenameExpectedVersion = command.expectedVersion
+            if (command.name is PatchField.Value) {
+                lastRenameCompanyCall = Triple(command.adminUserId, command.companyId, command.name.value)
+            }
+            return updateCompanyResult ?: renameCompanyResult
         }
 
         override suspend fun deleteCompany(
@@ -283,6 +296,21 @@ class CompanyRoutesTest {
         }
     }
 
+    private class FakeCompanyExportService : CompanyExportService {
+        var exportResult: AppResult<CompanyDataExport, CompanyError> =
+            AppResult.Error(CompanyError.COMPANY_NOT_FOUND)
+        var lastExportCall: Pair<Long, Long>? = null
+            private set
+
+        override suspend fun exportCompanyData(
+            adminUserId: Long,
+            companyId: Long,
+        ): AppResult<CompanyDataExport, CompanyError> {
+            lastExportCall = adminUserId to companyId
+            return exportResult
+        }
+    }
+
     @Test
     fun `joining a company replays the result and never returns its invite code to a member`() =
         testApplication {
@@ -295,6 +323,7 @@ class CompanyRoutesTest {
                     apiV1 {
                         companyRoutes(
                             service,
+                            FakeCompanyExportService(),
                             idempotencyStore,
                             testPaginationCursorCodec(),
                             isUserEmailVerified = { true },
@@ -343,6 +372,7 @@ class CompanyRoutesTest {
                     apiV1 {
                         companyRoutes(
                             service,
+                            FakeCompanyExportService(),
                             FakeIdempotencyStore(),
                             testPaginationCursorCodec(),
                             isUserEmailVerified = { true },
@@ -405,6 +435,7 @@ class CompanyRoutesTest {
                     apiV1 {
                         companyRoutes(
                             service,
+                            FakeCompanyExportService(),
                             FakeIdempotencyStore(),
                             testPaginationCursorCodec(),
                             isUserEmailVerified = { true },
@@ -454,6 +485,7 @@ class CompanyRoutesTest {
                     apiV1 {
                         companyRoutes(
                             service,
+                            FakeCompanyExportService(),
                             FakeIdempotencyStore(),
                             testPaginationCursorCodec(),
                             isUserEmailVerified = { true },
@@ -492,6 +524,7 @@ class CompanyRoutesTest {
                     apiV1 {
                         companyRoutes(
                             service,
+                            FakeCompanyExportService(),
                             FakeIdempotencyStore(),
                             testPaginationCursorCodec(),
                             isUserEmailVerified = { true },
@@ -571,6 +604,7 @@ class CompanyRoutesTest {
                     apiV1 {
                         companyRoutes(
                             service,
+                            FakeCompanyExportService(),
                             FakeIdempotencyStore(),
                             codec,
                             isUserEmailVerified = { true },
@@ -626,6 +660,7 @@ class CompanyRoutesTest {
                     apiV1 {
                         companyRoutes(
                             service,
+                            FakeCompanyExportService(),
                             FakeIdempotencyStore(),
                             testPaginationCursorCodec(),
                             isUserEmailVerified = { true },
@@ -654,6 +689,7 @@ class CompanyRoutesTest {
                     apiV1 {
                         companyRoutes(
                             service,
+                            FakeCompanyExportService(),
                             FakeIdempotencyStore(),
                             testPaginationCursorCodec(),
                             isUserEmailVerified = { true },
@@ -696,6 +732,7 @@ class CompanyRoutesTest {
                     apiV1 {
                         companyRoutes(
                             service,
+                            FakeCompanyExportService(),
                             FakeIdempotencyStore(),
                             testPaginationCursorCodec(),
                             isUserEmailVerified = { true },
@@ -724,6 +761,7 @@ class CompanyRoutesTest {
                     apiV1 {
                         companyRoutes(
                             service,
+                            FakeCompanyExportService(),
                             FakeIdempotencyStore(),
                             testPaginationCursorCodec(),
                             isUserEmailVerified = { true },
@@ -756,6 +794,7 @@ class CompanyRoutesTest {
                     apiV1 {
                         companyRoutes(
                             service,
+                            FakeCompanyExportService(),
                             FakeIdempotencyStore(),
                             testPaginationCursorCodec(),
                             isUserEmailVerified = { true },
@@ -797,6 +836,7 @@ class CompanyRoutesTest {
                     apiV1 {
                         companyRoutes(
                             service,
+                            FakeCompanyExportService(),
                             FakeIdempotencyStore(),
                             testPaginationCursorCodec(),
                             isUserEmailVerified = { true },
@@ -836,6 +876,7 @@ class CompanyRoutesTest {
                     apiV1 {
                         companyRoutes(
                             service,
+                            FakeCompanyExportService(),
                             FakeIdempotencyStore(),
                             testPaginationCursorCodec(),
                             isUserEmailVerified = { true },
@@ -876,6 +917,7 @@ class CompanyRoutesTest {
                     apiV1 {
                         companyRoutes(
                             service,
+                            FakeCompanyExportService(),
                             FakeIdempotencyStore(),
                             testPaginationCursorCodec(),
                             isUserEmailVerified = { true },
@@ -905,6 +947,7 @@ class CompanyRoutesTest {
                     apiV1 {
                         companyRoutes(
                             service,
+                            FakeCompanyExportService(),
                             FakeIdempotencyStore(),
                             testPaginationCursorCodec(),
                             isUserEmailVerified = { true },
@@ -939,6 +982,7 @@ class CompanyRoutesTest {
                     apiV1 {
                         companyRoutes(
                             service,
+                            FakeCompanyExportService(),
                             FakeIdempotencyStore(),
                             testPaginationCursorCodec(),
                             isUserEmailVerified = { true },
@@ -967,6 +1011,7 @@ class CompanyRoutesTest {
                     apiV1 {
                         companyRoutes(
                             service,
+                            FakeCompanyExportService(),
                             FakeIdempotencyStore(),
                             testPaginationCursorCodec(),
                             isUserEmailVerified = { true },
@@ -994,6 +1039,7 @@ class CompanyRoutesTest {
                     apiV1 {
                         companyRoutes(
                             service,
+                            FakeCompanyExportService(),
                             FakeIdempotencyStore(),
                             testPaginationCursorCodec(),
                             isUserEmailVerified = { true },
@@ -1020,6 +1066,7 @@ class CompanyRoutesTest {
                     apiV1 {
                         companyRoutes(
                             service,
+                            FakeCompanyExportService(),
                             FakeIdempotencyStore(),
                             testPaginationCursorCodec(),
                             isUserEmailVerified = { true },
@@ -1069,6 +1116,7 @@ class CompanyRoutesTest {
                     apiV1 {
                         companyRoutes(
                             service,
+                            FakeCompanyExportService(),
                             FakeIdempotencyStore(),
                             testPaginationCursorCodec(),
                             isUserEmailVerified = { true },
@@ -1109,6 +1157,11 @@ class CompanyRoutesTest {
             assertEquals(HttpStatusCode.Forbidden, delete.status)
             assertEquals(HttpStatusCode.NotFound, members.status)
             assertEquals(HttpStatusCode.Conflict, demote.status)
+
+            service.deleteCompanyResult = AppResult.Error(CompanyError.LEGAL_HOLD_ACTIVE)
+            val heldDelete = client.delete("/api/v1/companies/1") { bearerAuth(token) }
+            assertEquals(HttpStatusCode.Conflict, heldDelete.status)
+            assertTrue(heldDelete.bodyAsText().contains("LEGAL_HOLD_ACTIVE"))
         }
 
     @Test
@@ -1122,6 +1175,7 @@ class CompanyRoutesTest {
                     apiV1 {
                         companyRoutes(
                             service,
+                            FakeCompanyExportService(),
                             FakeIdempotencyStore(),
                             testPaginationCursorCodec(),
                             isUserEmailVerified = { true },
@@ -1172,6 +1226,7 @@ class CompanyRoutesTest {
                     apiV1 {
                         companyRoutes(
                             service,
+                            FakeCompanyExportService(),
                             FakeIdempotencyStore(),
                             testPaginationCursorCodec(),
                             isUserEmailVerified = { true },
@@ -1227,6 +1282,7 @@ class CompanyRoutesTest {
                     apiV1 {
                         companyRoutes(
                             service,
+                            FakeCompanyExportService(),
                             FakeIdempotencyStore(),
                             testPaginationCursorCodec(),
                             isUserEmailVerified = { true },
@@ -1291,6 +1347,7 @@ class CompanyRoutesTest {
                     apiV1 {
                         companyRoutes(
                             service,
+                            FakeCompanyExportService(),
                             FakeIdempotencyStore(),
                             testPaginationCursorCodec(),
                             isUserEmailVerified = { false },
@@ -1332,6 +1389,7 @@ class CompanyRoutesTest {
                     apiV1 {
                         companyRoutes(
                             service,
+                            FakeCompanyExportService(),
                             FakeIdempotencyStore(),
                             testPaginationCursorCodec(),
                             isUserEmailVerified = { true },
@@ -1364,6 +1422,7 @@ class CompanyRoutesTest {
                     apiV1 {
                         companyRoutes(
                             service,
+                            FakeCompanyExportService(),
                             FakeIdempotencyStore(),
                             testPaginationCursorCodec(),
                             isUserEmailVerified = { true },
@@ -1393,6 +1452,7 @@ class CompanyRoutesTest {
                     apiV1 {
                         companyRoutes(
                             service,
+                            FakeCompanyExportService(),
                             FakeIdempotencyStore(),
                             testPaginationCursorCodec(),
                             isUserEmailVerified = { true },
@@ -1436,5 +1496,291 @@ class CompanyRoutesTest {
             assertNull(service.lastDemoteMemberCall)
             assertNull(service.lastRemoveMemberCall)
             assertNull(service.lastLeaveCompanyCall)
+        }
+
+    @Test
+    fun `GET companies id export returns full EU Data Act JSON without inviteCode or member personal contacts`() =
+        testApplication {
+            configureTestEnvironment()
+            val service = FakeCompanyService()
+            val exportService = FakeCompanyExportService()
+            val exportedAt = Instant.parse("2026-06-01T10:15:30Z")
+            val attestedAt = Instant.parse("2026-05-20T08:00:00Z")
+            val createdAt = Instant.parse("2026-01-10T00:00:00Z")
+            exportService.exportResult =
+                AppResult.Success(
+                    CompanyDataExport(
+                        exportedAt = exportedAt,
+                        dataActNotice = EU_DATA_ACT_PORTABILITY_NOTICE,
+                        company =
+                            CompanyExportDetails(
+                                id = 5L,
+                                name = "Pék-Kofa",
+                                legalName = "Pék-Kofa Kft.",
+                                registeredSeat = "1111 Budapest, Fő u. 1.",
+                                taxNumber = "12345678-2-41",
+                                registrationNumber = "BP-MB-10",
+                                commercialRegisterNumber = "01-09-101010",
+                                mozgoboltNoticeAttestedAt = attestedAt,
+                                createdAt = createdAt,
+                            ),
+                        vehicles =
+                            listOf(
+                                CompanyExportVehicle(
+                                    id = 11L,
+                                    label = "Furgon 1",
+                                    licensePlate = "ABC-123",
+                                    hasPicture = true,
+                                    isQuarantined = false,
+                                    archivedAt = null,
+                                    createdAt = createdAt,
+                                ),
+                            ),
+                        memberships =
+                            listOf(
+                                CompanyExportMembership(
+                                    userId = 42L,
+                                    role = CompanyRole.ADMIN,
+                                    joinedAt = createdAt,
+                                ),
+                                CompanyExportMembership(
+                                    userId = 43L,
+                                    role = CompanyRole.MEMBER,
+                                    joinedAt = createdAt,
+                                ),
+                            ),
+                        shiftSummaries =
+                            listOf(
+                                CompanyExportShiftSummary(
+                                    assignmentId = 201L,
+                                    vehicleId = 11L,
+                                    vendorUserId = 43L,
+                                    actorCapacity = DriverActorCapacity.EMPLOYEE,
+                                    startedAt = createdAt,
+                                    endedAt = attestedAt,
+                                    shiftDurationSeconds = 3600L,
+                                    sharesLocationWithCustomers = true,
+                                ),
+                            ),
+                    ),
+                )
+            application {
+                installTestModules()
+                routing {
+                    apiV1 {
+                        companyRoutes(
+                            service,
+                            exportService,
+                            FakeIdempotencyStore(),
+                            testPaginationCursorCodec(),
+                            isUserEmailVerified = { true },
+                        )
+                    }
+                }
+            }
+
+            val response =
+                client.get("/api/v1/companies/5/export") {
+                    bearerAuth(testAccessTokenFor(userId = 42L, role = "VENDOR"))
+                }
+
+            assertEquals(HttpStatusCode.OK, response.status)
+            assertEquals(42L to 5L, exportService.lastExportCall)
+            val rawBody = response.bodyAsText()
+            assertFalse(rawBody.contains("inviteCode"))
+            assertFalse(rawBody.contains("email"))
+            assertFalse(rawBody.contains("phoneNumber"))
+            assertFalse(rawBody.contains("passwordHash"))
+
+            val dto = Json.decodeFromString<CompanyDataExportResponseDto>(rawBody)
+            assertEquals(exportedAt.toString(), dto.exportedAt)
+            assertEquals(EU_DATA_ACT_PORTABILITY_NOTICE, dto.dataActNotice)
+            assertEquals("Pék-Kofa Kft.", dto.company.legalName)
+            assertEquals(attestedAt.toString(), dto.company.mozgoboltNoticeAttestedAt)
+            assertEquals(1, dto.vehicles.size)
+            assertEquals(2, dto.memberships.size)
+            assertEquals(1, dto.shiftSummaries.size)
+            assertEquals(3600L, dto.shiftSummaries.single().shiftDurationSeconds)
+        }
+
+    @Test
+    fun `GET companies id export maps MEMBER to 403, outsider to 404, and enforces guards`() =
+        testApplication {
+            configureTestEnvironment()
+            val service = FakeCompanyService()
+            val exportService = FakeCompanyExportService()
+            application {
+                installTestModules()
+                routing {
+                    apiV1 {
+                        companyRoutes(
+                            service,
+                            exportService,
+                            FakeIdempotencyStore(),
+                            testPaginationCursorCodec(),
+                            isUserEmailVerified = { true },
+                        )
+                    }
+                }
+            }
+            val vendorToken = testAccessTokenFor(userId = 42L, role = "VENDOR")
+            val buyerToken = testAccessTokenFor(userId = 43L, role = "BUYER")
+
+            exportService.exportResult = AppResult.Error(CompanyError.NOT_COMPANY_ADMIN)
+            val memberResponse = client.get("/api/v1/companies/5/export") { bearerAuth(vendorToken) }
+            assertEquals(HttpStatusCode.Forbidden, memberResponse.status)
+            assertEquals(
+                "NOT_COMPANY_ADMIN",
+                Json.decodeFromString<ProblemDetails>(memberResponse.bodyAsText()).code,
+            )
+
+            exportService.exportResult = AppResult.Error(CompanyError.COMPANY_NOT_FOUND)
+            val outsiderResponse = client.get("/api/v1/companies/5/export") { bearerAuth(vendorToken) }
+            assertEquals(HttpStatusCode.NotFound, outsiderResponse.status)
+            assertEquals(
+                "COMPANY_NOT_FOUND",
+                Json.decodeFromString<ProblemDetails>(outsiderResponse.bodyAsText()).code,
+            )
+
+            val buyerResponse = client.get("/api/v1/companies/5/export") { bearerAuth(buyerToken) }
+            assertEquals(HttpStatusCode.Forbidden, buyerResponse.status)
+
+            val invalidIdResponse = client.get("/api/v1/companies/0/export") { bearerAuth(vendorToken) }
+            assertEquals(HttpStatusCode.BadRequest, invalidIdResponse.status)
+        }
+
+    @Test
+    fun `PATCH companies id round-trips nullable mozgobolt metadata and rejects NUL or overlong values`() =
+        testApplication {
+            configureTestEnvironment()
+            val service = FakeCompanyService()
+            val exportService = FakeCompanyExportService()
+            val attestedAt = Instant.parse("2026-06-01T12:00:00Z")
+            application {
+                installTestModules()
+                routing {
+                    apiV1 {
+                        companyRoutes(
+                            service,
+                            exportService,
+                            FakeIdempotencyStore(),
+                            testPaginationCursorCodec(),
+                            isUserEmailVerified = { true },
+                        )
+                    }
+                }
+            }
+            val token = testAccessTokenFor(userId = 42L, role = "VENDOR")
+
+            service.updateCompanyResult =
+                AppResult.Success(
+                    Company(
+                        id = 7L,
+                        name = "FamilyFrost",
+                        inviteCode = "abc123",
+                        createdAt = Instant.parse("2026-01-01T00:00:00Z"),
+                        version = 2L,
+                        legalName = "FamilyFrost Kft.",
+                        registeredSeat = "1111 Budapest, Fő u. 1.",
+                        taxNumber = "12345678-2-41",
+                        registrationNumber = "BP-MB-1",
+                        commercialRegisterNumber = "01-09-123456",
+                        mozgoboltNoticeAttestedAt = attestedAt,
+                    ),
+                )
+
+            val updated =
+                patchJson(
+                    "/api/v1/companies/7",
+                    """
+                    {
+                      "legalName": "FamilyFrost Kft.",
+                      "registeredSeat": "1111 Budapest, Fő u. 1.",
+                      "taxNumber": "12345678-2-41",
+                      "registrationNumber": "BP-MB-1",
+                      "commercialRegisterNumber": "01-09-123456",
+                      "isMozgoboltNoticeAttested": true
+                    }
+                    """.trimIndent(),
+                ) {
+                    bearerAuth(token)
+                    header(HttpHeaders.IfMatch, "\"v1\"")
+                }
+
+            assertEquals(HttpStatusCode.OK, updated.status)
+            assertEquals("\"v2\"", updated.headers[HttpHeaders.ETag])
+            val command = assertNotNull(service.lastUpdateCompanyCommand)
+            assertEquals(PatchField.Omitted, command.name)
+            assertEquals(PatchField.Value("FamilyFrost Kft."), command.legalName)
+            assertEquals(PatchField.Value("1111 Budapest, Fő u. 1."), command.registeredSeat)
+            assertEquals(PatchField.Value("12345678-2-41"), command.taxNumber)
+            assertEquals(PatchField.Value("BP-MB-1"), command.registrationNumber)
+            assertEquals(PatchField.Value("01-09-123456"), command.commercialRegisterNumber)
+            assertEquals(PatchField.Value(true), command.mozgoboltNoticeAttested)
+
+            val responseDto = Json.decodeFromString<CompanyResponseDto>(updated.bodyAsText())
+            assertEquals("FamilyFrost Kft.", responseDto.legalName)
+            assertEquals("1111 Budapest, Fő u. 1.", responseDto.registeredSeat)
+            assertEquals("12345678-2-41", responseDto.taxNumber)
+            assertEquals("BP-MB-1", responseDto.registrationNumber)
+            assertEquals("01-09-123456", responseDto.commercialRegisterNumber)
+            assertEquals(attestedAt.toString(), responseDto.mozgoboltNoticeAttestedAt)
+
+            service.updateCompanyResult =
+                AppResult.Success(
+                    Company(
+                        id = 7L,
+                        name = "FamilyFrost",
+                        inviteCode = "abc123",
+                        createdAt = Instant.parse("2026-01-01T00:00:00Z"),
+                        version = 3L,
+                    ),
+                )
+            val cleared =
+                patchJson(
+                    "/api/v1/companies/7",
+                    """{"legalName":null,"taxNumber":null,"isMozgoboltNoticeAttested":false}""",
+                ) {
+                    bearerAuth(token)
+                    header(HttpHeaders.IfMatch, "\"v2\"")
+                }
+            assertEquals(HttpStatusCode.OK, cleared.status)
+            val clearCommand = assertNotNull(service.lastUpdateCompanyCommand)
+            assertEquals(PatchField.Null, clearCommand.legalName)
+            assertEquals(PatchField.Null, clearCommand.taxNumber)
+            assertEquals(PatchField.Value(false), clearCommand.mozgoboltNoticeAttested)
+            assertNull(Json.decodeFromString<CompanyResponseDto>(cleared.bodyAsText()).legalName)
+
+            val nulPayload =
+                patchJson("/api/v1/companies/7", """{"legalName":"Bad\u0000Name"}""") {
+                    bearerAuth(token)
+                    header(HttpHeaders.IfMatch, "\"v3\"")
+                }
+            assertEquals(HttpStatusCode.BadRequest, nulPayload.status)
+            assertEquals(
+                "VALIDATION_FAILED",
+                Json.decodeFromString<ProblemDetails>(nulPayload.bodyAsText()).code,
+            )
+
+            val overlongTax =
+                patchJson("/api/v1/companies/7", """{"taxNumber":"${"1".repeat(33)}"}""") {
+                    bearerAuth(token)
+                    header(HttpHeaders.IfMatch, "\"v3\"")
+                }
+            assertEquals(HttpStatusCode.BadRequest, overlongTax.status)
+
+            val nullAttestation =
+                patchJson("/api/v1/companies/7", """{"isMozgoboltNoticeAttested":null}""") {
+                    bearerAuth(token)
+                    header(HttpHeaders.IfMatch, "\"v3\"")
+                }
+            assertEquals(HttpStatusCode.BadRequest, nullAttestation.status)
+
+            val nullName =
+                patchJson("/api/v1/companies/7", """{"name":null}""") {
+                    bearerAuth(token)
+                    header(HttpHeaders.IfMatch, "\"v3\"")
+                }
+            assertEquals(HttpStatusCode.BadRequest, nullName.status)
         }
 }

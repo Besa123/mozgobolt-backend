@@ -310,8 +310,12 @@ private fun Route.registerAccountDeletionRoute(userSessionService: UserSessionSe
                 val status =
                     when (error) {
                         AccountDeletionError.USER_NOT_FOUND -> HttpStatusCode.NotFound
+
                         AccountDeletionError.INVALID_CREDENTIALS -> HttpStatusCode.Unauthorized
-                        AccountDeletionError.LAST_COMPANY_ADMIN -> HttpStatusCode.Conflict
+
+                        AccountDeletionError.LAST_COMPANY_ADMIN,
+                        AccountDeletionError.LEGAL_HOLD_ACTIVE,
+                        -> HttpStatusCode.Conflict
                     }
                 call.respondProblem(status = status, code = error.name)
             },

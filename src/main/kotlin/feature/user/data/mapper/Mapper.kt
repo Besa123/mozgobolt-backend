@@ -27,6 +27,7 @@ fun UserEntity.toUser() =
         failedLoginAttempts = failedLoginAttempts,
         lockedUntil = lockedUntil,
         isEmailVerified = isEmailVerified,
+        processingRestrictionState = processingRestrictionState,
         version = version,
     )
 
@@ -48,5 +49,6 @@ fun ResultRow.toUser() =
         failedLoginAttempts = this[UsersTable.failedLoginAttempts],
         lockedUntil = this[UsersTable.lockedUntil],
         isEmailVerified = this[UsersTable.isEmailVerified],
+        processingRestrictionState = this[UsersTable.processingRestrictionState],
         version = this[UsersTable.version],
     )

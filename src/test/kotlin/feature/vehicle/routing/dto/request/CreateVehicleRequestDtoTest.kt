@@ -88,4 +88,15 @@ class CreateVehicleRequestDtoTest {
             ).validate().isEmpty(),
         )
     }
+
+    @Test
+    fun `any non-null picture url including external https is rejected`() {
+        assertTrue(
+            CreateVehicleRequestDto(
+                label = "Truck 1",
+                licensePlate = VALID_PLATE,
+                pictureUrl = "https://cdn.example.com/truck.jpg",
+            ).validate().isNotEmpty(),
+        )
+    }
 }

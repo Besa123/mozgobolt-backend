@@ -5,7 +5,6 @@
 package com.mozgobolt.feature.vehicleTracking.data.repository
 
 import com.mozgobolt.core.skipIfNoDocker
-import com.mozgobolt.core.utility.functions.runSuspendCatching
 import com.mozgobolt.feature.vehicle.data.repository.VehicleRepositoryI
 import com.mozgobolt.feature.vehicleAssignment.data.database.VehicleAssignmentsTable
 import com.mozgobolt.feature.vehicleTracking.data.database.VehicleLocationsTable
@@ -13,12 +12,6 @@ import com.mozgobolt.feature.vehicleTracking.domain.model.CellId
 import com.mozgobolt.feature.vehicleTracking.domain.model.GeoBounds
 import com.mozgobolt.feature.vehicleTracking.domain.model.VehicleLocationUpdate
 import com.mozgobolt.feature.vehicleTracking.withRealVehicleTrackingDatabase
-import kotlinx.coroutines.CompletableDeferred
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.async
-import kotlinx.coroutines.coroutineScope
-import kotlinx.coroutines.withTimeout
-import kotlinx.coroutines.withTimeoutOrNull
 import org.jetbrains.exposed.v1.core.SortOrder
 import org.jetbrains.exposed.v1.core.eq
 import org.jetbrains.exposed.v1.jdbc.deleteWhere
@@ -31,7 +24,6 @@ import java.util.UUID
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFails
-import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
 class VehicleLocationRepositoryRealDatabaseTest {
@@ -131,7 +123,7 @@ class VehicleLocationRepositoryRealDatabaseTest {
     }
 
     @Test
-    fun `a missing vehicle vendor or assignment foreign key rolls back every row in the batch`() {
+    fun `a missing vehicle foreign key rolls back the batch and missing assignment references are skipped`() {
         skipIfNoDocker()
 
         withRealVehicleTrackingDatabase { harness ->
@@ -147,12 +139,13 @@ class VehicleLocationRepositoryRealDatabaseTest {
                     },
                 ).id
             val valid = locationUpdate(vehicleId, recordedAt = Instant.parse("2026-01-01T00:00:00Z"))
-            val orphans =
+            val missingVehicle =
+                locationUpdate(
+                    vehicleId = Long.MAX_VALUE,
+                    recordedAt = Instant.parse("2026-01-01T00:00:01Z"),
+                )
+            val staleReferences =
                 listOf(
-                    locationUpdate(
-                        vehicleId = Long.MAX_VALUE,
-                        recordedAt = Instant.parse("2026-01-01T00:00:01Z"),
-                    ),
                     locationUpdate(
                         vehicleId = vehicleId,
                         assignmentId = Long.MAX_VALUE,
@@ -167,17 +160,21 @@ class VehicleLocationRepositoryRealDatabaseTest {
                 )
 
             harness.ensurePartitionFor(valid.receivedAt)
-            orphans.forEach { orphan ->
-                val failure =
-                    assertFails {
-                        harness.tx.transactional {
-                            harness.locationRepository.insertAll(listOf(valid, orphan))
-                        }
+            val failure =
+                assertFails {
+                    harness.tx.transactional {
+                        harness.locationRepository.insertAll(listOf(valid, missingVehicle))
                     }
+                }
+            assertSqlState(failure, "23503")
+            assertEquals(0L, harness.countLocations())
 
-                assertSqlState(failure, "23503")
-                assertEquals(0L, harness.countLocations())
-            }
+            val skipped =
+                harness.tx.transactional {
+                    harness.locationRepository.insertAllForCurrentReferences(staleReferences)
+                }
+            assertEquals(staleReferences.size, skipped)
+            assertEquals(0L, harness.countLocations())
         }
     }
 
@@ -222,22 +219,13 @@ class VehicleLocationRepositoryRealDatabaseTest {
                 )
 
             harness.ensurePartitionFor(Instant.parse("2026-01-01T00:00:00Z"))
-            inconsistentUpdates.forEach { inconsistent ->
-                val failure =
-                    assertFails {
-                        harness.tx.transactional {
-                            harness.locationRepository.insertAll(
-                                listOf(
-                                    locationUpdate(vehicleId, recordedAt = Instant.parse("2026-01-01T00:00:03Z")),
-                                    inconsistent,
-                                ),
-                            )
-                        }
-                    }
+            val skipped =
+                harness.tx.transactional {
+                    harness.locationRepository.insertAllForCurrentReferences(inconsistentUpdates)
+                }
 
-                assertSqlState(failure, "23503")
-                assertEquals(0L, harness.countLocations())
-            }
+            assertEquals(inconsistentUpdates.size, skipped)
+            assertEquals(0L, harness.countLocations())
         }
     }
 
@@ -282,7 +270,7 @@ class VehicleLocationRepositoryRealDatabaseTest {
     }
 
     @Test
-    fun `deleting an assignment cascades only locations linked to that assignment`() {
+    fun `deleting an assignment does not synchronously cascade vehicle_locations`() {
         skipIfNoDocker()
 
         withRealVehicleTrackingDatabase { harness ->
@@ -321,13 +309,13 @@ class VehicleLocationRepositoryRealDatabaseTest {
                 },
             )
 
-            assertEquals(0, harness.countLocationsForAssignment(assignmentId))
+            assertEquals(1, harness.countLocationsForAssignment(assignmentId))
             assertEquals(1, harness.countLocationsForAssignment(null))
         }
     }
 
     @Test
-    fun `assignment deletion racing a telemetry insert cannot leave an orphan`() {
+    fun `background persistence after assignment deletion skips orphaned location`() {
         skipIfNoDocker()
 
         withRealVehicleTrackingDatabase { harness ->
@@ -342,61 +330,30 @@ class VehicleLocationRepositoryRealDatabaseTest {
                         )
                     },
                 ).id
-            val deletionStarted = CompletableDeferred<Unit>()
-            val allowDeletionToCommit = CompletableDeferred<Unit>()
-            val insertionStarted = CompletableDeferred<Unit>()
 
             harness.ensurePartitionFor(Instant.parse("2026-01-01T00:00:01Z"))
-            coroutineScope {
-                val deletion =
-                    async(Dispatchers.IO) {
-                        harness.tx.transactional {
-                            val deleted =
-                                VehicleAssignmentsTable.deleteWhere {
-                                    VehicleAssignmentsTable.id eq assignmentId
-                                }
-                            deletionStarted.complete(Unit)
-                            allowDeletionToCommit.await()
-                            deleted
-                        }
-                    }
+            assertEquals(
+                1,
+                harness.tx.transactional {
+                    VehicleAssignmentsTable.deleteWhere { VehicleAssignmentsTable.id eq assignmentId }
+                },
+            )
 
-                try {
-                    withTimeout(5_000) { deletionStarted.await() }
-                    val insertion =
-                        async(Dispatchers.IO) {
-                            insertionStarted.complete(Unit)
-                            runSuspendCatching {
-                                harness.tx.transactional {
-                                    harness.locationRepository.insertAll(
-                                        listOf(
-                                            locationUpdate(
-                                                vehicleId = vehicleId,
-                                                assignmentId = assignmentId,
-                                                recordedAt = Instant.parse("2026-01-01T00:00:01Z"),
-                                            ),
-                                        ),
-                                    )
-                                }
-                            }
-                        }
-                    withTimeout(5_000) { insertionStarted.await() }
-
-                    assertNull(
-                        withTimeoutOrNull(250) { insertion.await() },
-                        "the insert must wait for the in-flight assignment deletion",
+            val skipped =
+                harness.tx.transactional {
+                    harness.locationRepository.insertAllForCurrentReferences(
+                        listOf(
+                            locationUpdate(
+                                vehicleId = vehicleId,
+                                assignmentId = assignmentId,
+                                recordedAt = Instant.parse("2026-01-01T00:00:01Z"),
+                            ),
+                        ),
                     )
-
-                    allowDeletionToCommit.complete(Unit)
-                    assertEquals(1, deletion.await())
-                    val insertionResult = withTimeout(5_000) { insertion.await() }
-                    val insertionFailure = checkNotNull(insertionResult.errorOrNull())
-                    assertSqlState(insertionFailure, "23503")
-                    assertEquals(0L, harness.countLocations())
-                } finally {
-                    allowDeletionToCommit.complete(Unit)
                 }
-            }
+
+            assertEquals(1, skipped)
+            assertEquals(0L, harness.countLocations())
         }
     }
 

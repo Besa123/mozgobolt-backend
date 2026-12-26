@@ -12,6 +12,7 @@ import com.mozgobolt.feature.company.data.mapper.toCompany
 import com.mozgobolt.feature.company.domain.CompanyInviteLookup
 import com.mozgobolt.feature.company.domain.CompanyRepository
 import com.mozgobolt.feature.company.domain.model.Company
+import com.mozgobolt.feature.company.domain.model.CompanyUpdateFields
 import org.jetbrains.exposed.v1.core.JoinType
 import org.jetbrains.exposed.v1.core.and
 import org.jetbrains.exposed.v1.core.eq
@@ -98,6 +99,27 @@ class CompanyRepositoryI : CompanyRepository {
                 where = { (CompaniesTable.id eq companyId) and (CompaniesTable.version eq expectedVersion) },
             ) {
                 it[name] = newName
+                it[version] = expectedVersion + 1L
+            }
+        return updated.takeIf { it > 0 }?.let { findById(companyId) }
+    }
+
+    override suspend fun updateCompany(
+        companyId: Long,
+        fields: CompanyUpdateFields,
+        expectedVersion: Long,
+    ): Company? {
+        val updated =
+            CompaniesTable.update(
+                where = { (CompaniesTable.id eq companyId) and (CompaniesTable.version eq expectedVersion) },
+            ) {
+                it[name] = fields.name
+                it[legalName] = fields.legalName
+                it[registeredSeat] = fields.registeredSeat
+                it[taxNumber] = fields.taxNumber
+                it[registrationNumber] = fields.registrationNumber
+                it[commercialRegisterNumber] = fields.commercialRegisterNumber
+                it[mozgoboltNoticeAttestedAt] = fields.mozgoboltNoticeAttestedAt
                 it[version] = expectedVersion + 1L
             }
         return updated.takeIf { it > 0 }?.let { findById(companyId) }

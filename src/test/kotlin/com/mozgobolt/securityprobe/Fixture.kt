@@ -116,6 +116,7 @@ internal class ProbeAccountFactory(
                 "password" to JsonPrimitive(password),
                 "name" to JsonPrimitive("Security Probe"),
                 "role" to JsonPrimitive(role),
+                "isAtLeast16" to JsonPrimitive(true),
             ),
         ).toString()
 

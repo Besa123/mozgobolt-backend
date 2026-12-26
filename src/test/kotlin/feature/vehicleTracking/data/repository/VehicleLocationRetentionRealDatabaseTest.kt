@@ -295,9 +295,9 @@ class VehicleLocationRetentionRealDatabaseTest {
                 )
             val erasedByQueue = purger.drainUserErasureQueue()
             assertEquals(
-                600,
+                1_250,
                 erasedByQueue,
-                "600 unassigned rows remain after assignment cascade and are erased in chunks",
+                "650 assigned + 600 unassigned rows remain after cascade removal and erase in chunks",
             )
             assertEquals(
                 0L,

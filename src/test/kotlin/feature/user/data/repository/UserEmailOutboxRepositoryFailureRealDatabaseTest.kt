@@ -170,6 +170,11 @@ class UserEmailOutboxRepositoryFailureRealDatabaseTest {
                     )
                 }
             assertTrue(claimedMessages.isEmpty())
+            // Consumed token is discarded during claim; expired token is skipped (not claimed) and left
+            // for the legal-hold-aware UserEmailOutboxRetentionPurger.
+            assertEquals(1, tx.transactional { UserEmailOutboxTable.selectAll().count() })
+            val purged = tx.transactional { outboxRepository.purgeExpired(now.plusSeconds(1)) }
+            assertEquals(1, purged)
             assertEquals(0, tx.transactional { UserEmailOutboxTable.selectAll().count() })
         }
     }

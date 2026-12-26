@@ -6,12 +6,16 @@ package com.mozgobolt.feature.vehicleAssignment.domain
 
 import com.mozgobolt.feature.vehicleAssignment.domain.model.ActiveVehicleAssignment
 import com.mozgobolt.feature.vehicleAssignment.domain.model.VehicleAssignment
+import com.mozgobolt.feature.vehicleAssignment.domain.model.VehicleAssignmentPauseInterval
 import java.time.Instant
 
 /** Read operations for vehicle assignments and their active-shift state. */
 interface VehicleAssignmentQueryRepository {
     /** Returns the database's current UTC time within the caller's active transaction. */
     suspend fun currentDatabaseTime(): Instant
+
+    /** Finds an assignment by its [assignmentId], or `null` if it does not exist. */
+    suspend fun findById(assignmentId: Long): VehicleAssignment? = null
 
     /** Finds the active assignment for a vendor, if one exists. */
     suspend fun findActiveForVendor(vendorUserId: Long): VehicleAssignment?
@@ -42,4 +46,10 @@ interface VehicleAssignmentQueryRepository {
         cutoff: Instant,
         limit: Int,
     ): List<VehicleAssignment>
+
+    /**
+     * Lists pause intervals recorded for [assignmentId] in ascending
+     * [VehicleAssignmentPauseInterval.pausedAt] order.
+     */
+    suspend fun findPauseIntervals(assignmentId: Long): List<VehicleAssignmentPauseInterval> = emptyList()
 }

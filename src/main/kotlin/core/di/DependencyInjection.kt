@@ -56,7 +56,10 @@ import com.mozgobolt.core.resilience.ExternalServiceResiliencePolicies
 import com.mozgobolt.core.utility.ApplicationBackgroundScope
 import com.mozgobolt.feature.company.di.configureCompanyDependencyInjection
 import com.mozgobolt.feature.companyFavorite.di.configureCompanyFavoriteDependencyInjection
+import com.mozgobolt.feature.compliance.di.configureComplianceDependencyInjection
+import com.mozgobolt.feature.compliance.domain.LegalHoldChecker
 import com.mozgobolt.feature.deviceInstallation.di.configureDeviceInstallationDependencyInjection
+import com.mozgobolt.feature.moderation.di.configureModerationDependencyInjection
 import com.mozgobolt.feature.proximityNotification.di.configureProximityNotificationDependencyInjection
 import com.mozgobolt.feature.savedLocation.di.configureSavedLocationDependencyInjection
 import com.mozgobolt.feature.sync.di.configureSyncDependencyInjection
@@ -129,6 +132,8 @@ fun Application.configureDependencyInjection() {
     configureSyncDependencyInjection()
     configureCompanyDependencyInjection()
     configureCompanyFavoriteDependencyInjection()
+    configureComplianceDependencyInjection()
+    configureModerationDependencyInjection()
     configureSavedLocationDependencyInjection()
     configureVehicleDependencyInjection()
     configureVehicleAssignmentDependencyInjection()
@@ -218,6 +223,7 @@ private fun Application.configureSecurityDependencies(
             IdempotencyRetentionPurger(
                 store = resolve<IdempotencyStore>(),
                 backgroundScope = resolve<ApplicationBackgroundScope>(),
+                legalHoldChecker = resolve<LegalHoldChecker>(),
             )
         }
         provide<PasswordValidator> { StandardPasswordValidator(resolve<PasswordBreachChecker>()) }

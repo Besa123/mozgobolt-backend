@@ -6,6 +6,7 @@ package com.mozgobolt.feature.vehicleAssignment.domain
 
 import com.mozgobolt.core.domain.AppResult
 import com.mozgobolt.feature.vehicleAssignment.domain.model.ActiveVehicleAssignment
+import com.mozgobolt.feature.vehicleAssignment.domain.model.DriverActorCapacity
 import com.mozgobolt.feature.vehicleAssignment.domain.model.TelemetrySequenceReservation
 import com.mozgobolt.feature.vehicleAssignment.domain.model.VehicleAssignment
 import com.mozgobolt.feature.vehicleAssignment.domain.model.VehicleAssignmentError
@@ -24,6 +25,8 @@ interface VehicleAssignmentService {
         sessionFamilyId: String,
         shareLocationWithCustomers: Boolean,
         expectedCurrentAssignmentId: Long?,
+        actorCapacity: DriverActorCapacity = DriverActorCapacity.EMPLOYEE,
+        driverContactSharingEnabled: Boolean = false,
     ): AppResult<VehicleAssignment, VehicleAssignmentError>
 
     /** Ends the vendor's active assignment to the specified vehicle. */

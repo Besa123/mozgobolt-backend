@@ -6,7 +6,9 @@ package com.mozgobolt.feature.vehicleTracking.data.repository
 
 import com.mozgobolt.core.skipIfNoDocker
 import com.mozgobolt.feature.user.data.database.UsersTable
+import com.mozgobolt.feature.user.domain.model.ProcessingRestrictionState
 import com.mozgobolt.feature.user.domain.model.UserRole
+import com.mozgobolt.feature.vehicle.data.database.VehiclesTable
 import com.mozgobolt.feature.vehicleAssignment.data.database.VehicleAssignmentsTable
 import com.mozgobolt.feature.vehicleTracking.VehicleTrackingTestHarness
 import com.mozgobolt.feature.vehicleTracking.domain.model.CellId
@@ -25,6 +27,7 @@ import org.jetbrains.exposed.v1.core.statements.StatementType
 import org.jetbrains.exposed.v1.jdbc.insertAndGetId
 import org.jetbrains.exposed.v1.jdbc.select
 import org.jetbrains.exposed.v1.jdbc.transactions.TransactionManager
+import org.jetbrains.exposed.v1.jdbc.update
 import java.time.Duration
 import java.time.Instant
 import java.util.concurrent.atomic.AtomicInteger
@@ -415,6 +418,147 @@ class VehicleLocationStateSnapshotRealDatabaseTest {
                     snapshotRead.cancelAndJoin()
                 }
             }
+        }
+    }
+
+    @Test
+    fun `live-state snapshot excludes quarantined vehicles, archived vehicles, and Art 18 restricted drivers`() {
+        skipIfNoDocker()
+
+        withRealVehicleTrackingDatabase { harness ->
+            val asOf = harness.databaseNow()
+            val startedAt = asOf.minusSeconds(300)
+            val staleAfter = Duration.ofMinutes(5)
+
+            val healthyVehicleId = harness.seedVehicle()
+            val quarantinedVehicleId = harness.seedVehicle()
+            val archivedVehicleId = harness.seedVehicle()
+            val restrictedDriverVehicleId = harness.seedVehicle()
+
+            val restrictedDriverId =
+                harness.tx.transactional {
+                    UsersTable
+                        .insertAndGetId { row ->
+                            row[UsersTable.email] = "restricted-snapshot@example.com"
+                            row[UsersTable.name] = "Restricted Driver"
+                            row[UsersTable.passwordHash] = "unused"
+                            row[UsersTable.role] = UserRole.VENDOR
+                            row[UsersTable.processingRestrictionState] = ProcessingRestrictionState.RESTRICTED_ACCURACY
+                        }.value
+                }
+            val fourthDriverId =
+                harness.tx.transactional {
+                    UsersTable
+                        .insertAndGetId { row ->
+                            row[UsersTable.email] = "archived-snapshot@example.com"
+                            row[UsersTable.name] = "Archived Vehicle Driver"
+                            row[UsersTable.passwordHash] = "unused"
+                            row[UsersTable.role] = UserRole.VENDOR
+                        }.value
+                }
+            val quarantinedDriverId =
+                harness.tx.transactional {
+                    UsersTable
+                        .insertAndGetId { row ->
+                            row[UsersTable.email] = "quarantined-snapshot@example.com"
+                            row[UsersTable.name] = "Quarantined Vehicle Driver"
+                            row[UsersTable.passwordHash] = "unused"
+                            row[UsersTable.role] = UserRole.VENDOR
+                        }.value
+                }
+
+            val healthyAssignment =
+                requireNotNull(
+                    harness.tx.transactional {
+                        harness.assignmentRepository.startAssignment(
+                            vehicleId = healthyVehicleId,
+                            vendorUserId = 1,
+                            startedAt = startedAt,
+                            locationSharingConsentedAt = startedAt,
+                        )
+                    },
+                )
+            val quarantinedAssignment =
+                requireNotNull(
+                    harness.tx.transactional {
+                        harness.assignmentRepository.startAssignment(
+                            vehicleId = quarantinedVehicleId,
+                            vendorUserId = quarantinedDriverId,
+                            startedAt = startedAt,
+                            locationSharingConsentedAt = startedAt,
+                        )
+                    },
+                )
+            val archivedAssignment =
+                requireNotNull(
+                    harness.tx.transactional {
+                        harness.assignmentRepository.startAssignment(
+                            vehicleId = archivedVehicleId,
+                            vendorUserId = fourthDriverId,
+                            startedAt = startedAt,
+                            locationSharingConsentedAt = startedAt,
+                        )
+                    },
+                )
+            val restrictedAssignment =
+                requireNotNull(
+                    harness.tx.transactional {
+                        harness.assignmentRepository.startAssignment(
+                            vehicleId = restrictedDriverVehicleId,
+                            vendorUserId = restrictedDriverId,
+                            startedAt = startedAt,
+                            locationSharingConsentedAt = startedAt,
+                        )
+                    },
+                )
+
+            val healthyPoint =
+                locationUpdate(
+                    vehicleId = healthyVehicleId,
+                    vendorUserId = 1,
+                    assignmentId = healthyAssignment.id,
+                    recordedAt = asOf.minusSeconds(2),
+                )
+            harness.tx.transactional {
+                harness.locationRepository.insertAllForCurrentReferences(
+                    listOf(
+                        healthyPoint,
+                        locationUpdate(
+                            vehicleId = quarantinedVehicleId,
+                            vendorUserId = quarantinedDriverId,
+                            assignmentId = quarantinedAssignment.id,
+                            recordedAt = asOf.minusSeconds(2),
+                        ),
+                        locationUpdate(
+                            vehicleId = archivedVehicleId,
+                            vendorUserId = fourthDriverId,
+                            assignmentId = archivedAssignment.id,
+                            recordedAt = asOf.minusSeconds(2),
+                        ),
+                        locationUpdate(
+                            vehicleId = restrictedDriverVehicleId,
+                            vendorUserId = restrictedDriverId,
+                            assignmentId = restrictedAssignment.id,
+                            recordedAt = asOf.minusSeconds(2),
+                        ),
+                    ),
+                )
+                VehiclesTable.update(where = { VehiclesTable.id eq quarantinedVehicleId }) { row ->
+                    row[VehiclesTable.quarantinedAt] = asOf.minusSeconds(1)
+                    row[VehiclesTable.quarantineReasonCode] = "DSA_ART16"
+                }
+                VehiclesTable.update(where = { VehiclesTable.id eq archivedVehicleId }) { row ->
+                    row[VehiclesTable.archivedAt] = asOf.minusSeconds(1)
+                }
+            }
+
+            val snapshot =
+                harness.tx.transactionalReadOnlySnapshot {
+                    harness.locationRepository.findLiveStateSnapshot(staleAfter)
+                }
+
+            assertEquals(listOf(healthyVehicleId), snapshot.activeAssignments.map { it.vehicleId })
+            assertEquals(listOf(healthyPoint), snapshot.latestLocations)
         }
     }
 

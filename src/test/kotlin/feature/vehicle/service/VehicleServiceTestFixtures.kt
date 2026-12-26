@@ -21,14 +21,20 @@ import com.mozgobolt.feature.company.domain.CompanyRepository
 import com.mozgobolt.feature.company.domain.model.Company
 import com.mozgobolt.feature.company.domain.model.CompanyMembership
 import com.mozgobolt.feature.company.domain.model.CompanyRole
+import com.mozgobolt.feature.compliance.domain.LegalHoldChecker
+import com.mozgobolt.feature.compliance.domain.NoOpLegalHoldChecker
+import com.mozgobolt.feature.compliance.domain.UserRestrictionChecker
 import com.mozgobolt.feature.sync.routing.FakeSyncService
 import com.mozgobolt.feature.user.service.NoopTransactionalRunner
 import com.mozgobolt.feature.vehicle.domain.VehicleRepository
+import com.mozgobolt.feature.vehicle.domain.model.UpdateVehiclePictureWithConsent
 import com.mozgobolt.feature.vehicle.domain.model.Vehicle
 import com.mozgobolt.feature.vehicleAssignment.domain.VehicleAssignmentService
 import com.mozgobolt.feature.vehicleAssignment.domain.model.ActiveVehicleAssignment
+import com.mozgobolt.feature.vehicleAssignment.domain.model.DriverActorCapacity
 import com.mozgobolt.feature.vehicleAssignment.domain.model.VehicleAssignment
 import com.mozgobolt.feature.vehicleAssignment.domain.model.VehicleAssignmentError
+import com.mozgobolt.feature.vehicleTracking.domain.VehicleLocationHub
 import java.nio.file.Files
 import java.nio.file.Path
 import java.time.Instant
@@ -136,6 +142,33 @@ internal class FakeVehicleRepository : VehicleRepository {
         vehiclesById[vehicleId] = updated
         return updated
     }
+
+    override suspend fun updatePictureWithConsent(update: UpdateVehiclePictureWithConsent): Vehicle? {
+        val existing = vehiclesById[update.vehicleId] ?: return null
+        if (update.expectedVersion != null && existing.version != update.expectedVersion) return null
+        val updated =
+            existing.copy(
+                pictureUrl = update.pictureUrl,
+                pictureStorageKey = update.pictureStorageKey,
+                photoConsentAttestedAt = update.photoConsentAttestedAt,
+                photoConsentAttestedByUserId = update.photoConsentAttestedByUserId,
+                version = existing.version + 1L,
+            )
+        vehiclesById[update.vehicleId] = updated
+        return updated
+    }
+
+    fun setQuarantinedAt(
+        vehicleId: Long,
+        quarantinedAt: Instant?,
+    ) {
+        val existing = vehiclesById[vehicleId] ?: return
+        vehiclesById[vehicleId] =
+            existing.copy(
+                quarantinedAt = quarantinedAt,
+                quarantineReasonCode = quarantinedAt?.let { "DSA_ART16" },
+            )
+    }
 }
 
 internal class FakeCompanyMembershipRepository : CompanyMembershipRepository {
@@ -169,8 +202,13 @@ internal class FakeCompanyMembershipRepository : CompanyMembershipRepository {
         cursor: JoinedAtIdKeysetCursor?,
     ) = error("not exercised by this test")
 
-    override suspend fun findUserIdsForCompany(companyId: Long): List<Long> =
-        memberships.filter { it.companyId == companyId }.map(CompanyMembership::userId)
+    override suspend fun findUserIdsForCompany(
+        companyId: Long,
+        role: CompanyRole?,
+    ): List<Long> =
+        memberships
+            .filter { it.companyId == companyId && (role == null || it.role == role) }
+            .map(CompanyMembership::userId)
 
     override suspend fun findCompanySummariesForUser(userId: Long) = error("not exercised by this test")
 
@@ -207,6 +245,9 @@ internal class FakeVehicleAssignmentService : VehicleAssignmentService {
         companyId: Long,
         vehicleId: Long,
         vendorUserId: Long,
+        sharesLocationWithCustomers: Boolean = false,
+        trackingPaused: Boolean = false,
+        driverContactSharingEnabled: Boolean = false,
     ) {
         activeAssignment =
             VehicleAssignment(
@@ -214,6 +255,9 @@ internal class FakeVehicleAssignmentService : VehicleAssignmentService {
                 vehicleId = vehicleId,
                 vendorUserId = vendorUserId,
                 startedAt = Instant.now(),
+                locationSharingConsentedAt = Instant.EPOCH.takeIf { sharesLocationWithCustomers },
+                trackingPaused = trackingPaused,
+                driverContactSharingEnabled = driverContactSharingEnabled,
             )
         activeAssignmentCompanyId = companyId
     }
@@ -228,6 +272,8 @@ internal class FakeVehicleAssignmentService : VehicleAssignmentService {
         sessionFamilyId: String,
         shareLocationWithCustomers: Boolean,
         expectedCurrentAssignmentId: Long?,
+        actorCapacity: DriverActorCapacity,
+        driverContactSharingEnabled: Boolean,
     ) = error("not exercised by this test")
 
     override suspend fun unlink(
@@ -322,7 +368,10 @@ internal data class VehicleServiceFixture(
     val virusScanner: FakeVirusScanner = FakeVirusScanner(),
     val imageStorage: ImageStorage = FakeImageStorage(),
     val mediaDeletionOutboxRepository: MediaDeletionOutboxRepository = FakeMediaDeletionOutboxRepository(),
-    val allowedPictureHosts: Set<String> = setOf("example.com"),
+    val vehicleLocationHub: VehicleLocationHub? = null,
+    val userRestrictionChecker: UserRestrictionChecker = UserRestrictionChecker { false },
+    val clock: java.time.Clock = java.time.Clock.systemUTC(),
+    val legalHoldChecker: LegalHoldChecker = NoOpLegalHoldChecker,
 ) {
     val service =
         VehicleServiceI(
@@ -336,7 +385,10 @@ internal data class VehicleServiceFixture(
             imageStorage = imageStorage,
             tx = NoopTransactionalRunner(),
             mediaDeletionOutboxRepository = mediaDeletionOutboxRepository,
-            allowedPictureHosts = allowedPictureHosts,
+            vehicleLocationHub = vehicleLocationHub,
+            userRestrictionChecker = userRestrictionChecker,
+            clock = clock,
+            legalHoldChecker = legalHoldChecker,
         )
 }
 

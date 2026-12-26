@@ -38,8 +38,10 @@ internal fun CompanyError.toHttpStatusCode() =
         CompanyError.ALREADY_MEMBER -> HttpStatusCode.Conflict
         CompanyError.NOT_A_MEMBER -> HttpStatusCode.Forbidden
         CompanyError.NOT_ADMIN -> HttpStatusCode.Forbidden
+        CompanyError.NOT_COMPANY_ADMIN -> HttpStatusCode.Forbidden
         CompanyError.TARGET_NOT_A_MEMBER -> HttpStatusCode.NotFound
         CompanyError.LAST_ADMIN -> HttpStatusCode.Conflict
         CompanyError.PRECONDITION_FAILED -> HttpStatusCode.PreconditionFailed
         CompanyError.COMPANY_LIMIT_REACHED -> HttpStatusCode.Conflict
+        CompanyError.LEGAL_HOLD_ACTIVE -> HttpStatusCode.Conflict
     }

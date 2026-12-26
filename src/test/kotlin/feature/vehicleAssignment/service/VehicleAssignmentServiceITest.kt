@@ -4,12 +4,14 @@
 
 package com.mozgobolt.feature.vehicleAssignment.service
 
+import com.mozgobolt.core.domain.AppResult
 import com.mozgobolt.core.domain.pagination.IdKeysetCursor
 import com.mozgobolt.core.domain.pagination.JoinedAtIdKeysetCursor
 import com.mozgobolt.feature.company.domain.CompanyMembershipRepository
 import com.mozgobolt.feature.company.domain.CompanyRepository
 import com.mozgobolt.feature.company.domain.model.CompanyMembership
 import com.mozgobolt.feature.company.domain.model.CompanyRole
+import com.mozgobolt.feature.compliance.domain.LegalHoldChecker
 import com.mozgobolt.feature.sync.domain.model.SyncEntityType
 import com.mozgobolt.feature.sync.domain.model.SyncOperation
 import com.mozgobolt.feature.sync.routing.FakeSyncService
@@ -17,17 +19,27 @@ import com.mozgobolt.feature.user.service.NoopTransactionalRunner
 import com.mozgobolt.feature.vehicle.domain.VehicleRepository
 import com.mozgobolt.feature.vehicle.domain.model.Vehicle
 import com.mozgobolt.feature.vehicle.service.FakeVehicleCompanyRepository
+import com.mozgobolt.feature.vehicleAssignment.domain.TrackingNoticeComplianceChecker
 import com.mozgobolt.feature.vehicleAssignment.domain.VehicleAssignmentRepository
 import com.mozgobolt.feature.vehicleAssignment.domain.model.ActiveVehicleAssignment
+import com.mozgobolt.feature.vehicleAssignment.domain.model.DriverActorCapacity
 import com.mozgobolt.feature.vehicleAssignment.domain.model.VehicleAssignment
 import com.mozgobolt.feature.vehicleAssignment.domain.model.VehicleAssignmentError
+import com.mozgobolt.feature.vehicleAssignment.domain.model.VehicleAssignmentPauseInterval
 import com.mozgobolt.feature.vehicleAssignment.link
+import com.mozgobolt.feature.vehicleAssignment.testSessionFamilyId
+import com.mozgobolt.feature.vehicleTracking.domain.ClaimedOutboxBatch
+import com.mozgobolt.feature.vehicleTracking.domain.PendingOutboxTimestamps
+import com.mozgobolt.feature.vehicleTracking.domain.VehicleLocationHistoryOutboxRepository
 import com.mozgobolt.feature.vehicleTracking.domain.VehicleLocationHub
+import com.mozgobolt.feature.vehicleTracking.domain.VehicleLocationRepository
 import com.mozgobolt.feature.vehicleTracking.domain.model.VehicleLiveEvent
+import com.mozgobolt.feature.vehicleTracking.domain.model.VehicleLocationStateSnapshot
 import com.mozgobolt.feature.vehicleTracking.domain.model.VehicleLocationUpdate
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.emptyFlow
 import kotlinx.coroutines.runBlocking
+import java.time.Duration
 import java.time.Instant
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -44,11 +56,19 @@ class VehicleAssignmentServiceITest {
      */
     private class FakeVehicleLocationHub : VehicleLocationHub {
         val markedOffline = mutableListOf<Long>()
+        val resumedAssignments = mutableListOf<Pair<Long, Long>>()
 
         override fun publish(update: VehicleLocationUpdate) = error("not exercised by this test")
 
         override fun markOffline(vehicleId: Long) {
             markedOffline += vehicleId
+        }
+
+        override fun resumeAssignment(
+            vehicleId: Long,
+            assignmentId: Long,
+        ) {
+            resumedAssignments += vehicleId to assignmentId
         }
 
         override fun lastKnownLocation(vehicleId: Long): VehicleLocationUpdate? = null
@@ -82,6 +102,19 @@ class VehicleAssignmentServiceITest {
                     licensePlate = "PLATE-$id",
                     pictureUrl = null,
                     createdAt = Instant.now(),
+                )
+            vehiclesById[id] = vehicle
+            return vehicle
+        }
+
+        fun seedQuarantined(
+            id: Long,
+            companyId: Long,
+        ): Vehicle {
+            val vehicle =
+                seed(id, companyId).copy(
+                    quarantinedAt = Instant.parse("2026-12-26T10:00:00Z"),
+                    quarantineReasonCode = "DSA_ART16",
                 )
             vehiclesById[id] = vehicle
             return vehicle
@@ -205,8 +238,13 @@ class VehicleAssignmentServiceITest {
             cursor: JoinedAtIdKeysetCursor?,
         ) = error("not exercised by this test")
 
-        override suspend fun findUserIdsForCompany(companyId: Long): List<Long> =
-            memberships.filter { it.companyId == companyId }.map(CompanyMembership::userId)
+        override suspend fun findUserIdsForCompany(
+            companyId: Long,
+            role: CompanyRole?,
+        ): List<Long> =
+            memberships
+                .filter { it.companyId == companyId && (role == null || it.role == role) }
+                .map(CompanyMembership::userId)
 
         override suspend fun findCompanySummariesForUser(userId: Long) = error("not exercised by this test")
 
@@ -239,14 +277,26 @@ class VehicleAssignmentServiceITest {
      * `findActiveForVehicle` read (before any insert) can never observe by construction. */
     private class FakeVehicleAssignmentRepository : VehicleAssignmentRepository {
         private val assignments = mutableListOf<VehicleAssignment>()
+        private val pauseIntervals = mutableListOf<VehicleAssignmentPauseInterval>()
         private var nextId = 1L
+        private var nextPauseId = 1L
         var rejectNextStart = false
         var rejectNextEnd = false
         private var phantomWinnerVendorUserId: Long? = null
+        var databaseNow: Instant = Instant.now()
 
         fun loseNextStartToConcurrentWinner(vendorUserId: Long) {
             phantomWinnerVendorUserId = vendorUserId
         }
+
+        fun seedPauseInterval(interval: VehicleAssignmentPauseInterval) {
+            pauseIntervals += interval
+        }
+
+        fun findStoredById(id: Long): VehicleAssignment? = assignments.find { it.id == id }
+
+        override suspend fun findById(assignmentId: Long): VehicleAssignment? =
+            assignments.find { it.id == assignmentId }
 
         override suspend fun findActiveForVendor(vendorUserId: Long): VehicleAssignment? =
             assignments.find { it.vendorUserId == vendorUserId && it.isActive }
@@ -262,7 +312,7 @@ class VehicleAssignmentServiceITest {
         override suspend fun findAllForVendor(vendorUserId: Long): List<VehicleAssignment> =
             assignments.filter { it.vendorUserId == vendorUserId }.sortedBy(VehicleAssignment::id)
 
-        override suspend fun currentDatabaseTime(): Instant = Instant.now()
+        override suspend fun currentDatabaseTime(): Instant = databaseNow
 
         override suspend fun findStaleActiveBefore(
             cutoff: Instant,
@@ -325,6 +375,8 @@ class VehicleAssignmentServiceITest {
             startedAt: Instant,
             locationSharingConsentedAt: Instant?,
             sessionFamilyId: String?,
+            actorCapacity: DriverActorCapacity,
+            isDriverContactSharingEnabled: Boolean,
         ): VehicleAssignment? {
             phantomWinnerVendorUserId?.let { winnerId ->
                 phantomWinnerVendorUserId = null
@@ -336,6 +388,8 @@ class VehicleAssignmentServiceITest {
                         startedAt = startedAt,
                         locationSharingConsentedAt = locationSharingConsentedAt,
                         sessionFamilyId = sessionFamilyId,
+                        actorCapacity = actorCapacity,
+                        driverContactSharingEnabled = isDriverContactSharingEnabled,
                     )
                 return null
             }
@@ -345,19 +399,65 @@ class VehicleAssignmentServiceITest {
                     vendorUserId = vendorUserId,
                     startedAt = startedAt,
                 ) ?: return null
-            val withConsent =
+            val withOptions =
                 assignment.copy(
                     locationSharingConsentedAt = locationSharingConsentedAt,
                     sessionFamilyId = sessionFamilyId,
+                    actorCapacity = actorCapacity,
+                    driverContactSharingEnabled = isDriverContactSharingEnabled,
                 )
             val index = assignments.indexOfFirst { it.id == assignment.id }
-            assignments[index] = withConsent
-            return withConsent
+            assignments[index] = withOptions
+            return withOptions
         }
+
+        override suspend fun pauseActiveAssignment(
+            assignmentId: Long,
+            companyId: Long,
+            pausedAt: Instant,
+        ): VehicleAssignment? {
+            val index = assignments.indexOfFirst { it.id == assignmentId && it.isActive && !it.trackingPaused }
+            if (index < 0) return null
+            val updated = assignments[index].copy(trackingPaused = true, trackingPausedAt = pausedAt)
+            assignments[index] = updated
+            pauseIntervals +=
+                VehicleAssignmentPauseInterval(
+                    id = nextPauseId++,
+                    assignmentId = assignmentId,
+                    companyId = companyId,
+                    pausedAt = pausedAt,
+                    resumedAt = null,
+                )
+            return updated
+        }
+
+        override suspend fun resumeActiveAssignment(
+            assignmentId: Long,
+            resumedAt: Instant,
+        ): VehicleAssignment? {
+            val index = assignments.indexOfFirst { it.id == assignmentId && it.isActive && it.trackingPaused }
+            if (index < 0) return null
+            val updated = assignments[index].copy(trackingPaused = false, trackingPausedAt = null)
+            assignments[index] = updated
+            val pauseIdx = pauseIntervals.indexOfFirst { it.assignmentId == assignmentId && it.resumedAt == null }
+            if (pauseIdx >= 0) {
+                pauseIntervals[pauseIdx] = pauseIntervals[pauseIdx].copy(resumedAt = resumedAt)
+            }
+            return updated
+        }
+
+        override suspend fun findPauseIntervals(assignmentId: Long): List<VehicleAssignmentPauseInterval> =
+            pauseIntervals.filter { it.assignmentId == assignmentId }.sortedBy(VehicleAssignmentPauseInterval::pausedAt)
 
         override suspend fun endAssignment(
             id: Long,
             endedAt: Instant,
+        ): Boolean = endAssignment(id = id, endedAt = endedAt, shiftDurationSeconds = null)
+
+        override suspend fun endAssignment(
+            id: Long,
+            endedAt: Instant,
+            shiftDurationSeconds: Long?,
         ): Boolean {
             if (rejectNextEnd) {
                 rejectNextEnd = false
@@ -365,7 +465,11 @@ class VehicleAssignmentServiceITest {
             }
             val index = assignments.indexOfFirst { it.id == id }
             if (index < 0 || !assignments[index].isActive) return false
-            assignments[index] = assignments[index].copy(endedAt = endedAt)
+            assignments[index] =
+                assignments[index].copy(
+                    endedAt = endedAt,
+                    shiftDurationSeconds = shiftDurationSeconds,
+                )
             return true
         }
 
@@ -396,13 +500,75 @@ class VehicleAssignmentServiceITest {
             }
     }
 
-    private class Fixture {
+    private class RecordingLocationRepository : VehicleLocationRepository {
+        val deletedAssignmentIds = mutableListOf<Long>()
+
+        override suspend fun findLiveStateSnapshot(staleAfter: Duration): VehicleLocationStateSnapshot =
+            error("not exercised by this test")
+
+        override suspend fun insertAll(updates: List<VehicleLocationUpdate>) = error("not exercised")
+
+        override suspend fun insertAllForCurrentReferences(updates: List<VehicleLocationUpdate>): Int =
+            error("not exercised")
+
+        override suspend fun purgeOlderThan(cutoff: Instant): Int = 0
+
+        override suspend fun deleteByAssignmentId(assignmentId: Long): Int {
+            deletedAssignmentIds += assignmentId
+            return 1
+        }
+    }
+
+    private class RecordingHistoryOutboxRepository : VehicleLocationHistoryOutboxRepository {
+        val deletedAssignmentIds = mutableListOf<Long>()
+
+        override suspend fun currentDatabaseTime(): Instant = Instant.EPOCH
+
+        override suspend fun enqueue(updates: List<VehicleLocationUpdate>) = error("not exercised")
+
+        override suspend fun claimBatch(
+            now: Instant,
+            limit: Int,
+        ): ClaimedOutboxBatch = error("not exercised")
+
+        override suspend fun deleteProcessed(ids: Collection<Long>): Int = 0
+
+        override suspend fun scheduleRetry(
+            ids: Collection<Long>,
+            nextAttemptAt: Instant,
+            failureType: String,
+        ): Int = 0
+
+        override suspend fun markFailed(
+            id: Long,
+            failedAt: Instant,
+            failureType: String,
+        ): Boolean = false
+
+        override suspend fun purgeOlderThan(cutoff: Instant): Int = 0
+
+        override suspend fun findOldestPendingTimestamps(): PendingOutboxTimestamps? = null
+
+        override suspend fun deleteByAssignmentId(assignmentId: Long): Int {
+            deletedAssignmentIds += assignmentId
+            return 1
+        }
+    }
+
+    private class Fixture(
+        var trackingNoticeAcknowledged: Boolean = true,
+        val heldUserIds: MutableSet<Long> = mutableSetOf(),
+        val heldCompanyIds: MutableSet<Long> = mutableSetOf(),
+        val heldVehicleIds: MutableSet<Long> = mutableSetOf(),
+    ) {
         val vehicleRepository = FakeVehicleRepository()
         val membershipRepository = FakeCompanyMembershipRepository()
         val companyRepository = FakeAssignmentCompanyRepository()
         val assignmentRepository = FakeVehicleAssignmentRepository()
         val syncService = FakeSyncService()
         val hub = FakeVehicleLocationHub()
+        val locationRepository = RecordingLocationRepository()
+        val outboxRepository = RecordingHistoryOutboxRepository()
         val service =
             VehicleAssignmentServiceI(
                 vehicleAssignmentRepository = assignmentRepository,
@@ -412,12 +578,37 @@ class VehicleAssignmentServiceITest {
                 syncService = syncService,
                 hub = hub,
                 tx = NoopTransactionalRunner(),
+                trackingNoticeChecker = TrackingNoticeComplianceChecker { _, _ -> trackingNoticeAcknowledged },
+                legalHoldChecker =
+                    object : LegalHoldChecker {
+                        override suspend fun hasActiveHoldForUser(userId: Long): Boolean = userId in heldUserIds
+
+                        override suspend fun hasActiveHoldForCompany(companyId: Long): Boolean =
+                            companyId in heldCompanyIds
+
+                        override suspend fun hasActiveHoldForVehicle(vehicleId: Long): Boolean =
+                            vehicleId in heldVehicleIds
+
+                        override suspend fun findActiveHeldUserIds(): Set<Long> = heldUserIds.toSet()
+
+                        override suspend fun findActiveHeldCompanyIds(): Set<Long> = heldCompanyIds.toSet()
+
+                        override suspend fun findActiveHeldVehicleIds(): Set<Long> = heldVehicleIds.toSet()
+
+                        override suspend fun hasAnyActiveHold(): Boolean =
+                            heldUserIds.isNotEmpty() || heldCompanyIds.isNotEmpty() || heldVehicleIds.isNotEmpty()
+                    },
+                vehicleLocationRepository = locationRepository,
+                vehicleLocationHistoryOutboxRepository = outboxRepository,
             )
         private var nextUserId = 1000L
 
-        fun seedVendor(companyId: Long?): Long {
+        fun seedVendor(
+            companyId: Long?,
+            role: CompanyRole = CompanyRole.MEMBER,
+        ): Long {
             val userId = nextUserId++
-            if (companyId != null) membershipRepository.seed(companyId, userId)
+            if (companyId != null) membershipRepository.seed(companyId, userId, role)
             return userId
         }
     }
@@ -740,13 +931,15 @@ class VehicleAssignmentServiceITest {
     }
 
     @Test
-    fun `switching vehicles notifies only members of the old and new companies`() {
+    fun `switching vehicles notifies only company admins and the driver, never peer members`() {
         runBlocking {
             val fx = Fixture()
             val vendorId = fx.seedVendor(companyId = null)
-            val oldCompanyMemberId = fx.seedVendor(companyId = 1)
-            val newCompanyMemberId = fx.seedVendor(companyId = 2)
-            fx.seedVendor(companyId = 3)
+            val oldCompanyAdminId = fx.seedVendor(companyId = 1, role = CompanyRole.ADMIN)
+            val oldCompanyPeerMemberId = fx.seedVendor(companyId = 1, role = CompanyRole.MEMBER)
+            val newCompanyAdminId = fx.seedVendor(companyId = 2, role = CompanyRole.ADMIN)
+            val newCompanyPeerMemberId = fx.seedVendor(companyId = 2, role = CompanyRole.MEMBER)
+            fx.seedVendor(companyId = 3, role = CompanyRole.ADMIN)
             fx.membershipRepository.seed(companyId = 1, userId = vendorId)
             fx.membershipRepository.seed(companyId = 2, userId = vendorId)
             fx.vehicleRepository.seed(id = 10, companyId = 1)
@@ -772,8 +965,10 @@ class VehicleAssignmentServiceITest {
                 fx.syncService.recorded.filter {
                     it.entityType == SyncEntityType.VEHICLE_ASSIGNMENT && it.entityId == replacement.id
                 }
-            assertEquals(setOf(vendorId, oldCompanyMemberId), oldAssignmentChanges.map { it.userId }.toSet())
-            assertEquals(setOf(vendorId, newCompanyMemberId), newAssignmentChanges.map { it.userId }.toSet())
+            assertEquals(setOf(vendorId, oldCompanyAdminId), oldAssignmentChanges.map { it.userId }.toSet())
+            assertEquals(setOf(vendorId, newCompanyAdminId), newAssignmentChanges.map { it.userId }.toSet())
+            assertTrue(oldCompanyPeerMemberId !in oldAssignmentChanges.map { it.userId })
+            assertTrue(newCompanyPeerMemberId !in newAssignmentChanges.map { it.userId })
         }
     }
 
@@ -1215,6 +1410,221 @@ class VehicleAssignmentServiceITest {
             assertNull(ended)
             assertEquals(vehicle.id, fx.assignmentRepository.findActiveForVendor(vendorId)?.vehicleId)
             assertEquals(syncCountBeforeEnd, fx.syncService.recorded.size)
+        }
+    }
+
+    @Test
+    fun `pause and resume update pause intervals, notify hub, and scope sync to admins and driver`() {
+        runBlocking {
+            val fx = Fixture()
+            val vehicle = fx.vehicleRepository.seed(id = 10, companyId = 1)
+            val adminId = fx.seedVendor(companyId = 1, role = CompanyRole.ADMIN)
+            val peerMemberId = fx.seedVendor(companyId = 1, role = CompanyRole.MEMBER)
+            val driverId = fx.seedVendor(companyId = 1, role = CompanyRole.MEMBER)
+            val assignment =
+                fx.service.link(driverId, vehicle.id).fold(onSuccess = { it }, onError = { fail("$it") })
+            fx.syncService.recorded.clear()
+
+            val paused =
+                fx.service.pauseActiveAssignment(driverId).fold(onSuccess = { it }, onError = { fail("$it") })
+            assertTrue(paused.trackingPaused)
+            assertNotNull(paused.trackingPausedAt)
+            assertEquals(listOf(vehicle.id), fx.hub.markedOffline)
+            val pauseIntervals = fx.service.findPauseIntervals(assignment.id)
+            assertEquals(1, pauseIntervals.size)
+            assertNull(pauseIntervals.single().resumedAt)
+            assertEquals(
+                setOf(adminId, driverId),
+                fx.syncService.recorded
+                    .map { it.userId }
+                    .toSet(),
+            )
+            assertTrue(peerMemberId !in fx.syncService.recorded.map { it.userId })
+
+            fx.service.pauseActiveAssignment(driverId).fold(
+                onSuccess = { fail("expected ALREADY_PAUSED") },
+                onError = { assertEquals(VehicleAssignmentError.ALREADY_PAUSED, it) },
+            )
+
+            fx.syncService.recorded.clear()
+            val resumed =
+                fx.service.resumeActiveAssignment(driverId).fold(onSuccess = { it }, onError = { fail("$it") })
+            assertFalse(resumed.trackingPaused)
+            assertNull(resumed.trackingPausedAt)
+            assertEquals(listOf(vehicle.id to assignment.id), fx.hub.resumedAssignments)
+            val resumedInterval = fx.service.findPauseIntervals(assignment.id).single()
+            assertNotNull(resumedInterval.resumedAt)
+            assertEquals(
+                setOf(adminId, driverId),
+                fx.syncService.recorded
+                    .map { it.userId }
+                    .toSet(),
+            )
+
+            fx.service.resumeActiveAssignment(driverId).fold(
+                onSuccess = { fail("expected NOT_PAUSED") },
+                onError = { assertEquals(VehicleAssignmentError.NOT_PAUSED, it) },
+            )
+        }
+    }
+
+    @Test
+    fun `link fails with TRACKING_NOTICE_REQUIRED until acknowledged and persists shift options`() {
+        runBlocking {
+            val fx = Fixture(trackingNoticeAcknowledged = false)
+            val vehicle = fx.vehicleRepository.seed(id = 10, companyId = 1)
+            val vendorId = fx.seedVendor(companyId = 1)
+
+            fx.service
+                .link(
+                    vendorUserId = vendorId,
+                    vehicleId = vehicle.id,
+                    sessionFamilyId = testSessionFamilyId(vendorId),
+                    shareLocationWithCustomers = true,
+                    expectedCurrentAssignmentId = null,
+                ).fold(
+                    onSuccess = { fail("expected TRACKING_NOTICE_REQUIRED") },
+                    onError = { assertEquals(VehicleAssignmentError.TRACKING_NOTICE_REQUIRED, it) },
+                )
+            assertNull(fx.assignmentRepository.findActiveForVendor(vendorId))
+
+            fx.trackingNoticeAcknowledged = true
+            val linked =
+                fx.service
+                    .link(
+                        vendorUserId = vendorId,
+                        vehicleId = vehicle.id,
+                        sessionFamilyId = testSessionFamilyId(vendorId),
+                        shareLocationWithCustomers = true,
+                        expectedCurrentAssignmentId = null,
+                        actorCapacity = DriverActorCapacity.CONTRACTOR_SOLE_PROPRIETOR,
+                        driverContactSharingEnabled = true,
+                    ).fold(onSuccess = { it }, onError = { fail("$it") })
+            assertEquals(DriverActorCapacity.CONTRACTOR_SOLE_PROPRIETOR, linked.actorCapacity)
+            assertTrue(linked.driverContactSharingEnabled)
+        }
+    }
+
+    @Test
+    fun `unlink and endActiveAssignment persist shiftDurationSeconds subtracting pause intervals`() {
+        runBlocking {
+            val fx = Fixture()
+            val start = Instant.parse("2026-12-26T08:00:00Z")
+            fx.assignmentRepository.databaseNow = start
+            val vehicle = fx.vehicleRepository.seed(id = 10, companyId = 1)
+            val adminId = fx.seedVendor(companyId = 1, role = CompanyRole.ADMIN)
+            val driverId = fx.seedVendor(companyId = 1, role = CompanyRole.MEMBER)
+            val firstShift =
+                fx.service.link(driverId, vehicle.id).fold(onSuccess = { it }, onError = { fail("$it") })
+
+            fx.assignmentRepository.seedPauseInterval(
+                VehicleAssignmentPauseInterval(
+                    id = 1L,
+                    assignmentId = firstShift.id,
+                    companyId = 1L,
+                    pausedAt = start.plusSeconds(300),
+                    resumedAt = start.plusSeconds(900),
+                ),
+            )
+            fx.assignmentRepository.seedPauseInterval(
+                VehicleAssignmentPauseInterval(
+                    id = 2L,
+                    assignmentId = firstShift.id,
+                    companyId = 1L,
+                    pausedAt = start.plusSeconds(1_800),
+                    resumedAt = null,
+                ),
+            )
+            fx.assignmentRepository.databaseNow = start.plusSeconds(3_600)
+
+            val unlinkResult = fx.service.unlink(driverId, vehicle.id)
+            assertTrue(unlinkResult is AppResult.Success)
+            // Total 3600s - 600s (closed pause) - 1800s (open pause ended at shift end) = 1200s.
+            assertEquals(1_200L, fx.assignmentRepository.findStoredById(firstShift.id)?.shiftDurationSeconds)
+
+            fx.assignmentRepository.databaseNow = start.plusSeconds(4_000)
+            val secondShift =
+                fx.service.link(driverId, vehicle.id).fold(onSuccess = { it }, onError = { fail("$it") })
+            fx.assignmentRepository.seedPauseInterval(
+                VehicleAssignmentPauseInterval(
+                    id = 3L,
+                    assignmentId = secondShift.id,
+                    companyId = 1L,
+                    pausedAt = start.plusSeconds(4_100),
+                    resumedAt = start.plusSeconds(4_400),
+                ),
+            )
+            fx.assignmentRepository.databaseNow = start.plusSeconds(5_000)
+            val adminEndResult = fx.service.endActiveAssignment(adminId, vehicle.id)
+            assertTrue(adminEndResult is AppResult.Success)
+            assertEquals(700L, fx.assignmentRepository.findStoredById(secondShift.id)?.shiftDurationSeconds)
+        }
+    }
+
+    @Test
+    fun `deleteLocationHistory enforces ownership and legal holds while keeping assignment intact`() {
+        runBlocking {
+            val fx = Fixture()
+            val vehicle = fx.vehicleRepository.seed(id = 10, companyId = 1)
+            val driverId = fx.seedVendor(companyId = 1, role = CompanyRole.MEMBER)
+            val otherDriverId = fx.seedVendor(companyId = 1, role = CompanyRole.MEMBER)
+            val assignment =
+                fx.service.link(driverId, vehicle.id).fold(onSuccess = { it }, onError = { fail("$it") })
+
+            fx.service.deleteLocationHistory(driverId, 99_999L).fold(
+                onSuccess = { fail("expected ASSIGNMENT_NOT_FOUND") },
+                onError = { assertEquals(VehicleAssignmentError.ASSIGNMENT_NOT_FOUND, it) },
+            )
+            fx.service.deleteLocationHistory(otherDriverId, assignment.id).fold(
+                onSuccess = { fail("expected ASSIGNMENT_NOT_FOUND for cross-owner") },
+                onError = { assertEquals(VehicleAssignmentError.ASSIGNMENT_NOT_FOUND, it) },
+            )
+
+            fx.heldUserIds += driverId
+            fx.service.deleteLocationHistory(driverId, assignment.id).fold(
+                onSuccess = { fail("expected LEGAL_HOLD_ACTIVE") },
+                onError = { assertEquals(VehicleAssignmentError.LEGAL_HOLD_ACTIVE, it) },
+            )
+            assertEquals(emptyList(), fx.locationRepository.deletedAssignmentIds)
+
+            fx.heldUserIds.clear()
+            fx.heldVehicleIds += vehicle.id
+            fx.service.deleteLocationHistory(driverId, assignment.id).fold(
+                onSuccess = { fail("expected LEGAL_HOLD_ACTIVE for vehicle hold") },
+                onError = { assertEquals(VehicleAssignmentError.LEGAL_HOLD_ACTIVE, it) },
+            )
+            assertEquals(emptyList(), fx.locationRepository.deletedAssignmentIds)
+
+            fx.heldVehicleIds.clear()
+            fx.heldCompanyIds += 1L
+            fx.service.deleteLocationHistory(driverId, assignment.id).fold(
+                onSuccess = { fail("expected LEGAL_HOLD_ACTIVE for company hold") },
+                onError = { assertEquals(VehicleAssignmentError.LEGAL_HOLD_ACTIVE, it) },
+            )
+            assertEquals(emptyList(), fx.locationRepository.deletedAssignmentIds)
+
+            fx.heldCompanyIds.clear()
+            fx.service.deleteLocationHistory(driverId, assignment.id).fold(
+                onSuccess = {},
+                onError = { fail("expected success, got $it") },
+            )
+            assertEquals(listOf(assignment.id), fx.locationRepository.deletedAssignmentIds)
+            assertEquals(listOf(assignment.id), fx.outboxRepository.deletedAssignmentIds)
+            assertNotNull(fx.assignmentRepository.findStoredById(assignment.id))
+        }
+    }
+
+    @Test
+    fun `linking a quarantined vehicle is rejected as VEHICLE_NOT_FOUND`() {
+        runBlocking {
+            val fx = Fixture()
+            val vendorId = fx.seedVendor(companyId = 1)
+            fx.vehicleRepository.seedQuarantined(id = 42, companyId = 1)
+
+            fx.service.link(vendorUserId = vendorId, vehicleId = 42).fold(
+                onSuccess = { fail("expected VEHICLE_NOT_FOUND") },
+                onError = { assertEquals(VehicleAssignmentError.VEHICLE_NOT_FOUND, it) },
+            )
         }
     }
 }

@@ -36,13 +36,16 @@ import com.mozgobolt.feature.user.domain.UserService
 import com.mozgobolt.feature.user.routing.anyAuthenticatedRole
 import com.mozgobolt.feature.user.routing.requireVerifiedEmail
 import com.mozgobolt.feature.user.routing.vendorOnly
+import com.mozgobolt.feature.vehicle.domain.LiveVehicleQueryService
 import com.mozgobolt.feature.vehicle.domain.VehicleService
-import com.mozgobolt.feature.vehicle.domain.model.PictureUrl
+import com.mozgobolt.feature.vehicle.domain.model.VehicleError
+import com.mozgobolt.feature.vehicle.domain.model.validateVehiclePictureSelfRouteIssue
 import com.mozgobolt.feature.vehicle.routing.dto.request.CreateVehicleRequestDto
 import com.mozgobolt.feature.vehicle.routing.dto.request.UpdateVehicleRequestDto
 import com.mozgobolt.feature.vehicle.routing.dto.request.toDomain
 import com.mozgobolt.feature.vehicle.routing.dto.response.toResponseDto
 import com.mozgobolt.feature.vehicleAssignment.domain.VehicleAssignmentService
+import com.mozgobolt.feature.vehicleTracking.domain.LiveVehicleAliasCodec
 import io.ktor.http.HttpHeaders
 import io.ktor.http.HttpStatusCode
 import io.ktor.server.application.ApplicationCall
@@ -67,25 +70,29 @@ data class VehicleRouteDependencies(
     val idempotencyStore: IdempotencyStore,
     val isUserEmailVerified: suspend (Long) -> Boolean,
     val paginationCursorCodec: PaginationCursorCodec,
-    val allowedPictureHosts: Set<String> = emptySet(),
+    val liveVehicleAliasCodec: LiveVehicleAliasCodec = LiveVehicleAliasCodec.ephemeralFallback(),
+    val liveVehicleQueryService: LiveVehicleQueryService =
+        vehicleService as? LiveVehicleQueryService
+            ?: error("LiveVehicleQueryService dependency is required"),
 )
 
 fun Route.vehicleRoutes(dependencies: VehicleRouteDependencies) {
     val vehicleService = dependencies.vehicleService
+    val liveVehicleQueryService = dependencies.liveVehicleQueryService
     val vehicleAssignmentService = dependencies.vehicleAssignmentService
     val userService = dependencies.userService
     val idempotencyStore = dependencies.idempotencyStore
     val isUserEmailVerified = dependencies.isUserEmailVerified
     val paginationCursorCodec = dependencies.paginationCursorCodec
-    val allowedPictureHosts = dependencies.allowedPictureHosts
+    val liveVehicleAliasCodec = dependencies.liveVehicleAliasCodec
     protectedApi {
         vendorOnly {
             requireVerifiedEmail(
                 isUserEmailVerified = isUserEmailVerified,
                 message = "Verify your email address before managing vehicles",
             ) {
-                registerCreateVehicleRoute(vehicleService, idempotencyStore, allowedPictureHosts)
-                registerUpdateVehicleRoute(vehicleService, allowedPictureHosts)
+                registerCreateVehicleRoute(vehicleService, idempotencyStore)
+                registerUpdateVehicleRoute(vehicleService)
                 registerArchiveVehicleRoute(vehicleService)
                 registerCompanyVehicleListRoute(
                     vehicleService = vehicleService,
@@ -97,15 +104,7 @@ fun Route.vehicleRoutes(dependencies: VehicleRouteDependencies) {
         }
 
         anyAuthenticatedRole {
-            // Deliberately not company/membership-scoped: any authenticated user viewing a vehicle on
-            // the live map can fetch its details and picture.
-            requireVerifiedEmail(
-                isUserEmailVerified = isUserEmailVerified,
-                message = "Verify your email address before viewing vehicles",
-            ) {
-                get("/vehicles/{id}") { handleGetVehicle(vehicleService, vehicleAssignmentService, userService) }
-                get("/vehicles/{id}/picture") { handleGetVehiclePicture(vehicleService) }
-            }
+            registerViewerVehicleRoutes(dependencies)
         }
     }
 
@@ -130,10 +129,33 @@ fun Route.vehicleRoutes(dependencies: VehicleRouteDependencies) {
     }
 }
 
+private fun Route.registerViewerVehicleRoutes(dependencies: VehicleRouteDependencies) {
+    val vehicleService = dependencies.vehicleService
+    val liveVehicleQueryService = dependencies.liveVehicleQueryService
+    val vehicleAssignmentService = dependencies.vehicleAssignmentService
+    val userService = dependencies.userService
+    val isUserEmailVerified = dependencies.isUserEmailVerified
+    val liveVehicleAliasCodec = dependencies.liveVehicleAliasCodec
+    // Numeric vehicle routes are restricted to same-company members; buyers use the rotating
+    // /live-vehicles/{vehicleAlias} endpoints instead.
+    requireVerifiedEmail(
+        isUserEmailVerified = isUserEmailVerified,
+        message = "Verify your email address before viewing vehicles",
+    ) {
+        get("/vehicles/{id}") { handleGetVehicle(vehicleService, vehicleAssignmentService, userService) }
+        get("/vehicles/{id}/picture") { handleGetVehiclePicture(vehicleService) }
+        get("/live-vehicles/{vehicleAlias}") {
+            handleGetLiveVehicle(liveVehicleQueryService, userService, liveVehicleAliasCodec)
+        }
+        get("/live-vehicles/{vehicleAlias}/picture") {
+            handleGetLiveVehiclePicture(liveVehicleQueryService, liveVehicleAliasCodec)
+        }
+    }
+}
+
 private fun Route.registerCreateVehicleRoute(
     vehicleService: VehicleService,
     idempotencyStore: IdempotencyStore,
-    allowedPictureHosts: Set<String>,
 ) {
     validatedPost<CreateVehicleRequestDto>(
         path = "/companies/{id}/vehicles",
@@ -142,15 +164,6 @@ private fun Route.registerCreateVehicleRoute(
     ) { request ->
         val userId = call.currentUserIdOrNull() ?: return@validatedPost call.respondUnauthorized()
         val companyId = call.requirePositiveLongParam("id", INVALID_COMPANY_ID) ?: return@validatedPost
-        val pictureIssue =
-            PictureUrl.validateAllowlistIssue(
-                pictureUrl = request.pictureUrl,
-                allowedHosts = allowedPictureHosts,
-                vehicleId = null,
-            )
-        if (pictureIssue != null) {
-            return@validatedPost call.respondPictureValidationIssue(pictureIssue)
-        }
         val accessCheck = vehicleService.verifyAdminAccess(adminUserId = userId, companyId = companyId)
         if (accessCheck is AppResult.Error) {
             return@validatedPost call.respondVehicleError(accessCheck.errorType)
@@ -189,10 +202,7 @@ private fun Route.registerCreateVehicleRoute(
     }
 }
 
-private fun Route.registerUpdateVehicleRoute(
-    vehicleService: VehicleService,
-    allowedPictureHosts: Set<String>,
-) {
+private fun Route.registerUpdateVehicleRoute(vehicleService: VehicleService) {
     validatedPatch<UpdateVehicleRequestDto>(
         path = "/companies/{companyId}/vehicles/{id}",
         limit = BodyLimit.TINY,
@@ -205,9 +215,8 @@ private fun Route.registerUpdateVehicleRoute(
         val pictureUrlValue = domainUpdate.pictureUrl as? PatchField.Value
         val pictureIssue =
             pictureUrlValue?.let { field ->
-                PictureUrl.validateAllowlistIssue(
+                validateVehiclePictureSelfRouteIssue(
                     pictureUrl = field.value,
-                    allowedHosts = allowedPictureHosts,
                     vehicleId = vehicleId,
                 )
             }
@@ -266,7 +275,7 @@ private fun Route.registerCompanyVehicleListRoute(
         val query = parseIdPaginationQueryOrRespond(paginationCursorCodec, context) ?: return@get
 
         val vehiclesResult =
-            vehicleService.listCompanyVehicles(
+            vehicleService.listCompanyVehiclesWithRole(
                 userId = userId,
                 companyId = companyId,
                 maxPageSize = query.maxPageSize,
@@ -275,14 +284,16 @@ private fun Route.registerCompanyVehicleListRoute(
         vehiclesResult.fold(
             onSuccess = { page ->
                 val response =
-                    page.toPaginatedResponseDto(
+                    page.vehicles.toPaginatedResponseDto(
                         codec = paginationCursorCodec,
                         context = context,
                         payloadOf = { IdKeysetCursor(it.id).toPayload() },
                         mapItem = { vehicle ->
                             vehicle.toCompanyResponseDtoWithDriverInfo(
-                                vehicleAssignmentService,
-                                userService,
+                                vehicleAssignmentService = vehicleAssignmentService,
+                                userService = userService,
+                                viewerUserId = userId,
+                                callerRole = page.callerRole,
                             )
                         },
                     )
@@ -303,10 +314,38 @@ private suspend fun RoutingContext.handleGetVehicle(
 
     vehicleService.findVehicleForViewer(userId, vehicleId).fold(
         onSuccess = { vehicle ->
+            val callerRole = vehicleService.findCallerCompanyRole(userId, vehicle.companyId)
             call.setVersionEtag(vehicle.version)
             call.respond(
                 HttpStatusCode.OK,
-                vehicle.toResponseDtoWithDriverInfo(vehicleAssignmentService, userService),
+                vehicle.toResponseDtoWithDriverInfo(
+                    vehicleAssignmentService = vehicleAssignmentService,
+                    userService = userService,
+                    viewerUserId = userId,
+                    callerRole = callerRole,
+                ),
+            )
+        },
+        onError = { error -> call.respondVehicleError(error) },
+    )
+}
+
+private suspend fun RoutingContext.handleGetLiveVehicle(
+    liveVehicleQueryService: LiveVehicleQueryService,
+    userService: UserService,
+    liveVehicleAliasCodec: LiveVehicleAliasCodec,
+) {
+    call.currentUserIdOrNull() ?: return call.respondUnauthorized()
+    val alias = call.parameters["vehicleAlias"]?.trim().orEmpty()
+    if (!LIVE_VEHICLE_ALIAS_PATTERN.matches(alias)) {
+        return call.respondVehicleError(VehicleError.VEHICLE_NOT_FOUND)
+    }
+
+    liveVehicleQueryService.findLiveVehicleByAlias(alias, liveVehicleAliasCodec).fold(
+        onSuccess = { details ->
+            call.respond(
+                HttpStatusCode.OK,
+                details.toBuyerLiveResponseDtoWithDriverInfo(alias, userService),
             )
         },
         onError = { error -> call.respondVehicleError(error) },

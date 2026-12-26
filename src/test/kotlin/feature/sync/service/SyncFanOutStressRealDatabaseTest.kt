@@ -16,6 +16,7 @@ import com.mozgobolt.feature.company.data.repository.CompanyRepositoryI
 import com.mozgobolt.feature.company.domain.model.CompanyConstraints
 import com.mozgobolt.feature.company.domain.model.CompanyError
 import com.mozgobolt.feature.company.domain.model.CompanyRole
+import com.mozgobolt.feature.company.domain.renameCompany
 import com.mozgobolt.feature.company.service.CompanyServiceI
 import com.mozgobolt.feature.companyFavorite.data.repository.CompanyFavoriteRepositoryI
 import com.mozgobolt.feature.sync.data.database.SyncHintOutboxTable
@@ -252,27 +253,14 @@ class SyncFanOutStressRealDatabaseTest {
                     }
                 }
 
+            val assignmentAudience = setOf(setup.memberUserIds[0], setup.memberUserIds[1], assignedVendorId)
             assertEquals(FANOUT_MEMBER_COUNT * 2, deviceReads.size)
             setup.memberUserIds.forEach { userId ->
-                val readsForUser = deviceReads.filter { it.userId == userId }
-                assertEquals(2, readsForUser.size)
-                val firstDeviceEvents = readsForUser.first().events
-                val secondDeviceEvents = readsForUser.last().events
-                assertEquals(firstDeviceEvents.map(SyncEvent::id), secondDeviceEvents.map(SyncEvent::id))
-                assertEquals(SHARED_MUTATION_COUNT + 2, firstDeviceEvents.size)
-                assertEquals(
-                    mapOf(
-                        SyncEntityType.COMPANY to SHARED_MUTATION_COUNT / 3,
-                        SyncEntityType.VEHICLE to SHARED_MUTATION_COUNT / 3 * 2,
-                        SyncEntityType.VEHICLE_ASSIGNMENT to 2,
-                    ),
-                    firstDeviceEvents.groupingBy { event -> checkNotNull(event.entityType) }.eachCount(),
-                )
-                assertTrue(firstDeviceEvents.all { it.operation == SyncOperation.UPSERT })
-                assertTrue(firstDeviceEvents.all { it.userId == userId })
-                assertEquals(
-                    firstDeviceEvents.last().id,
-                    syncService.changesSince(userId, firstDeviceEvents.last().id, limit = 3).nextCursor,
+                assertMemberDeviceReads(
+                    syncService = syncService,
+                    userId = userId,
+                    readsForUser = deviceReads.filter { it.userId == userId },
+                    seesAssignment = userId in assignmentAudience,
                 )
             }
 
@@ -298,7 +286,8 @@ class SyncFanOutStressRealDatabaseTest {
                             )
                         }
                 }
-            val expectedEventCount = FANOUT_MEMBER_COUNT * (SHARED_MUTATION_COUNT + 2)
+            val expectedEventCount =
+                FANOUT_MEMBER_COUNT * SHARED_MUTATION_COUNT + assignmentAudience.size * 2
             assertEquals(expectedEventCount * deliveryTargets.size, outboxReferences.size)
             assertTrue(
                 outboxReferences.all { reference ->
@@ -386,6 +375,38 @@ class SyncFanOutStressRealDatabaseTest {
                 }
             }
         }
+    }
+
+    private suspend fun assertMemberDeviceReads(
+        syncService: SyncServiceI,
+        userId: Long,
+        readsForUser: List<DeviceCursorRead>,
+        seesAssignment: Boolean,
+    ) {
+        assertEquals(2, readsForUser.size)
+        val firstDeviceEvents = readsForUser.first().events
+        val secondDeviceEvents = readsForUser.last().events
+        assertEquals(firstDeviceEvents.map(SyncEvent::id), secondDeviceEvents.map(SyncEvent::id))
+        val expectedTotal = SHARED_MUTATION_COUNT + if (seesAssignment) 2 else 0
+        assertEquals(expectedTotal, firstDeviceEvents.size)
+        val expectedByType =
+            buildMap {
+                put(SyncEntityType.COMPANY, SHARED_MUTATION_COUNT / 3)
+                put(SyncEntityType.VEHICLE, SHARED_MUTATION_COUNT / 3 * 2)
+                if (seesAssignment) {
+                    put(SyncEntityType.VEHICLE_ASSIGNMENT, 2)
+                }
+            }
+        assertEquals(
+            expectedByType,
+            firstDeviceEvents.groupingBy { event -> checkNotNull(event.entityType) }.eachCount(),
+        )
+        assertTrue(firstDeviceEvents.all { it.operation == SyncOperation.UPSERT })
+        assertTrue(firstDeviceEvents.all { it.userId == userId })
+        assertEquals(
+            firstDeviceEvents.last().id,
+            syncService.changesSince(userId, firstDeviceEvents.last().id, limit = 3).nextCursor,
+        )
     }
 
     private suspend fun pullAllPages(

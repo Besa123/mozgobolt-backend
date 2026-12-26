@@ -21,6 +21,10 @@ import com.mozgobolt.core.modules.AppConfig
 import com.mozgobolt.core.utility.ApplicationBackgroundScope
 import com.mozgobolt.feature.company.data.repository.CompanyMembershipRepositoryI
 import com.mozgobolt.feature.company.domain.CompanyMembershipRepository
+import com.mozgobolt.feature.compliance.domain.ErasureTombstoneRecorder
+import com.mozgobolt.feature.compliance.domain.LegalHoldChecker
+import com.mozgobolt.feature.compliance.domain.NoOpErasureTombstoneRecorder
+import com.mozgobolt.feature.compliance.domain.NoOpLegalHoldChecker
 import com.mozgobolt.feature.deviceInstallation.domain.DeviceInstallationRepository
 import com.mozgobolt.feature.deviceInstallation.domain.FakeDeviceInstallationRepository
 import com.mozgobolt.feature.sync.domain.SyncService
@@ -70,6 +74,8 @@ class UserEmailOutboxDependencyInjectionTest {
                     provide<VehicleAssignmentRepository> { VehicleAssignmentRepositoryI() }
                     provide<VehicleRepository> { VehicleRepositoryI() }
                     provide<SyncService> { FakeSyncService() }
+                    provide<LegalHoldChecker> { NoOpLegalHoldChecker }
+                    provide<ErasureTombstoneRecorder> { NoOpErasureTombstoneRecorder }
                 }
 
                 configureAuthDependencyInjection()

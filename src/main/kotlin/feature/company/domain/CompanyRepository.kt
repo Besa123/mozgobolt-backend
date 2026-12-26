@@ -6,6 +6,7 @@ package com.mozgobolt.feature.company.domain
 
 import com.mozgobolt.feature.company.domain.model.Company
 import com.mozgobolt.feature.company.domain.model.CompanyRole
+import com.mozgobolt.feature.company.domain.model.CompanyUpdateFields
 import java.time.Instant
 
 /** Result of reading a company's invite code together with a caller's membership role in one snapshot. */
@@ -55,6 +56,16 @@ interface CompanyRepository {
         newName: String,
         expectedVersion: Long,
     ): Company?
+
+    /**
+     * Replaces a company's mutable display name and statutory 210/2009. Korm. r. fields when its
+     * version matches [expectedVersion], returning the updated record.
+     */
+    suspend fun updateCompany(
+        companyId: Long,
+        fields: CompanyUpdateFields,
+        expectedVersion: Long,
+    ): Company? = error("updateCompany not implemented")
 
     /** Replaces a company's invite code and returns the updated record, if it exists. */
     suspend fun updateInviteCode(

@@ -15,6 +15,7 @@ import com.mozgobolt.feature.company.data.repository.CompanyMembershipRepository
 import com.mozgobolt.feature.company.data.repository.CompanyRepositoryI
 import com.mozgobolt.feature.company.domain.model.CompanyConstraints
 import com.mozgobolt.feature.company.domain.model.CompanyRole
+import com.mozgobolt.feature.company.domain.renameCompany
 import com.mozgobolt.feature.company.service.CompanyServiceI
 import com.mozgobolt.feature.companyFavorite.data.repository.CompanyFavoriteRepositoryI
 import com.mozgobolt.feature.sync.data.database.SyncHintOutboxTable

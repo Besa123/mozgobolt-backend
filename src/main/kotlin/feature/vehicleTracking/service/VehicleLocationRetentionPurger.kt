@@ -11,6 +11,8 @@ import com.mozgobolt.core.database.drainChunkedBatchesAcrossTransactions
 import com.mozgobolt.core.database.setSystemRlsScopeInCurrentTransaction
 import com.mozgobolt.core.utility.ApplicationBackgroundScope
 import com.mozgobolt.core.utility.functions.runSuspendCatching
+import com.mozgobolt.feature.compliance.domain.LegalHoldChecker
+import com.mozgobolt.feature.compliance.domain.NoOpLegalHoldChecker
 import com.mozgobolt.feature.vehicleTracking.domain.NoOpVehicleLocationPartitionManager
 import com.mozgobolt.feature.vehicleTracking.domain.VehicleLocationHistoryOutboxRepository
 import com.mozgobolt.feature.vehicleTracking.domain.VehicleLocationPartitionManager
@@ -32,19 +34,20 @@ private val logger = KotlinLogging.logger {}
 private val DEFAULT_PURGE_CHECK_INTERVAL = 24.hours
 private val DEFAULT_ERASURE_CHECK_INTERVAL = 1.minutes
 
-// A completed driving session's location history is kept only long enough to be useful for
-// payroll/hours verification — the user's own stated reason for retaining it at all — not as
-// permanent analytics. The 30-day clock starts when a session ends, not when each point was
-// recorded. A separate stale-session reaper ends assignments after 12 hours without accepted
-// telemetry so an abandoned assignment cannot retain history indefinitely.
-internal val LOCATION_RETENTION_PERIOD = 30.days
-internal val PARTITION_RETENTION_PERIOD = 35.days
+// Raw GPS coordinates follow a DPIA-configurable operational TTL (72 hours default after shift
+// end). Long-term employment records rely on Mt. § 134 shift summaries (shiftDurationSeconds on
+// vehicle_assignments) rather than retaining raw telemetry tracks. A separate stale-session reaper
+// ends abandoned assignments after 12 hours without accepted telemetry.
+internal val LOCATION_RETENTION_PERIOD = 72.hours
+internal val PARTITION_RETENTION_GRACE_PERIOD = 7.days
+internal val PARTITION_RETENTION_PERIOD = LOCATION_RETENTION_PERIOD + PARTITION_RETENTION_GRACE_PERIOD
 
 /**
  * Purges expired points from both the history table and its durable staging outbox, drains the
- * asynchronous `user_location_erasure_queue` in bounded chunks, and maintains weekly
- * `vehicle_locations` partitions (pre-creating upcoming partitions and detaching/dropping expired ones).
+ * asynchronous `user_location_erasure_queue` in bounded chunks while honoring legal holds, and
+ * maintains weekly `vehicle_locations` partitions.
  */
+@Suppress("LongParameterList")
 class VehicleLocationRetentionPurger(
     private val repository: VehicleLocationRepository,
     private val outbox: VehicleLocationHistoryOutboxRepository,
@@ -53,10 +56,11 @@ class VehicleLocationRetentionPurger(
     private val checkInterval: Duration = DEFAULT_PURGE_CHECK_INTERVAL,
     private val retentionPeriod: Duration = LOCATION_RETENTION_PERIOD,
     private val partitionManager: VehicleLocationPartitionManager = NoOpVehicleLocationPartitionManager,
-    private val partitionRetentionPeriod: Duration = PARTITION_RETENTION_PERIOD,
+    private val partitionRetentionPeriod: Duration = retentionPeriod + PARTITION_RETENTION_GRACE_PERIOD,
     private val erasureCheckInterval: Duration = DEFAULT_ERASURE_CHECK_INTERVAL,
     private val batchSize: Int = DEFAULT_PURGE_BATCH_SIZE,
     private val maxBatchesPerRun: Int = DEFAULT_MAX_PURGE_BATCHES_PER_TICK,
+    private val legalHoldChecker: LegalHoldChecker = NoOpLegalHoldChecker,
 ) {
     init {
         require(checkInterval.isFinite() && checkInterval > Duration.ZERO) {
@@ -104,11 +108,24 @@ class VehicleLocationRetentionPurger(
                 setSystemRlsScopeInCurrentTransaction()
                 val now = outbox.currentDatabaseTime()
                 val cutoff = now.minus(retentionPeriod.toJavaDuration())
+                val holdExclusions = loadActiveHoldExclusions(legalHoldChecker)
                 InitialPurgeBatch(
                     databaseNow = now,
-                    deletedLocations = repository.purgeOlderThanBatch(cutoff = cutoff, limit = batchSize),
-                    deletedOutbox = outbox.purgeOlderThanBatch(cutoff = cutoff, limit = batchSize),
-                    firstErasureBatch = repository.eraseNextQueuedUserLocationsBatch(batchSize),
+                    deletedLocations =
+                        purgeLocationsBatchInTx(
+                            repository = repository,
+                            cutoff = cutoff,
+                            batchSize = batchSize,
+                            exclusions = holdExclusions,
+                        ),
+                    deletedOutbox =
+                        purgeOutboxBatchInTx(
+                            outbox = outbox,
+                            cutoff = cutoff,
+                            batchSize = batchSize,
+                            exclusions = holdExclusions,
+                        ),
+                    firstErasureBatch = eraseQueueBatchInTx(repository, batchSize, holdExclusions.userIds),
                 )
             }
         val cutoff = initial.databaseNow.minus(retentionPeriod.toJavaDuration())
@@ -117,8 +134,14 @@ class VehicleLocationRetentionPurger(
         if (initial.firstErasureBatch != null) {
             drainRemainingUserErasureBatches()
         }
-        val partitionCutoff = initial.databaseNow.minus(partitionRetentionPeriod.toJavaDuration())
-        partitionManager.dropExpiredPartitions(partitionCutoff)
+        if (legalHoldChecker.hasAnyActiveHold()) {
+            logger.warn {
+                "Deferring vehicle_locations expired partition drop because an active legal hold exists"
+            }
+        } else {
+            val partitionCutoff = initial.databaseNow.minus(partitionRetentionPeriod.toJavaDuration())
+            partitionManager.dropExpiredPartitions(partitionCutoff)
+        }
         return totalLocations + totalOutbox
     }
 
@@ -130,7 +153,8 @@ class VehicleLocationRetentionPurger(
             val batchDeleted =
                 tx.transactional {
                     setSystemRlsScopeInCurrentTransaction()
-                    repository.eraseNextQueuedUserLocationsBatch(batchSize)
+                    val heldUserIds = legalHoldChecker.findActiveHeldUserIds()
+                    eraseQueueBatchInTx(repository, batchSize, heldUserIds)
                 } ?: break
             totalDeleted += batchDeleted
             batches++
@@ -174,7 +198,12 @@ class VehicleLocationRetentionPurger(
         ) {
             tx.transactional {
                 setSystemRlsScopeInCurrentTransaction()
-                repository.purgeOlderThanBatch(cutoff = cutoff, limit = batchSize)
+                purgeLocationsBatchInTx(
+                    repository = repository,
+                    cutoff = cutoff,
+                    batchSize = batchSize,
+                    exclusions = loadActiveHoldExclusions(legalHoldChecker),
+                )
             }
         }
 
@@ -189,7 +218,12 @@ class VehicleLocationRetentionPurger(
         ) {
             tx.transactional {
                 setSystemRlsScopeInCurrentTransaction()
-                outbox.purgeOlderThanBatch(cutoff = cutoff, limit = batchSize)
+                purgeOutboxBatchInTx(
+                    outbox = outbox,
+                    cutoff = cutoff,
+                    batchSize = batchSize,
+                    exclusions = loadActiveHoldExclusions(legalHoldChecker),
+                )
             }
         }
 
@@ -198,7 +232,7 @@ class VehicleLocationRetentionPurger(
         while (batches < maxBatchesPerRun) {
             tx.transactional {
                 setSystemRlsScopeInCurrentTransaction()
-                repository.eraseNextQueuedUserLocationsBatch(batchSize)
+                eraseQueueBatchInTx(repository, batchSize, legalHoldChecker.findActiveHeldUserIds())
             } ?: break
             batches++
         }
@@ -220,3 +254,69 @@ class VehicleLocationRetentionPurger(
         val firstErasureBatch: Int?,
     )
 }
+
+private data class ActiveHoldExclusions(
+    val userIds: Set<Long>,
+    val vehicleIds: Set<Long>,
+    val companyIds: Set<Long>,
+) {
+    val hasNoExclusions: Boolean
+        get() = userIds.isEmpty() && vehicleIds.isEmpty() && companyIds.isEmpty()
+}
+
+private suspend fun loadActiveHoldExclusions(legalHoldChecker: LegalHoldChecker): ActiveHoldExclusions =
+    ActiveHoldExclusions(
+        userIds = legalHoldChecker.findActiveHeldUserIds(),
+        vehicleIds = legalHoldChecker.findActiveHeldVehicleIds(),
+        companyIds = legalHoldChecker.findActiveHeldCompanyIds(),
+    )
+
+private suspend fun purgeLocationsBatchInTx(
+    repository: VehicleLocationRepository,
+    cutoff: Instant,
+    batchSize: Int,
+    exclusions: ActiveHoldExclusions,
+): Int =
+    if (exclusions.hasNoExclusions) {
+        repository.purgeOlderThanBatch(cutoff = cutoff, limit = batchSize)
+    } else {
+        repository.purgeOlderThanBatch(
+            cutoff = cutoff,
+            limit = batchSize,
+            excludeUserIds = exclusions.userIds,
+            excludeVehicleIds = exclusions.vehicleIds,
+            excludeCompanyIds = exclusions.companyIds,
+        )
+    }
+
+private suspend fun purgeOutboxBatchInTx(
+    outbox: VehicleLocationHistoryOutboxRepository,
+    cutoff: Instant,
+    batchSize: Int,
+    exclusions: ActiveHoldExclusions,
+): Int =
+    if (exclusions.hasNoExclusions) {
+        outbox.purgeOlderThanBatch(cutoff = cutoff, limit = batchSize)
+    } else {
+        outbox.purgeOlderThanBatch(
+            cutoff = cutoff,
+            limit = batchSize,
+            excludeUserIds = exclusions.userIds,
+            excludeVehicleIds = exclusions.vehicleIds,
+            excludeCompanyIds = exclusions.companyIds,
+        )
+    }
+
+private suspend fun eraseQueueBatchInTx(
+    repository: VehicleLocationRepository,
+    batchSize: Int,
+    heldUserIds: Set<Long>,
+): Int? =
+    if (heldUserIds.isEmpty()) {
+        repository.eraseNextQueuedUserLocationsBatch(batchSize)
+    } else {
+        repository.eraseNextQueuedUserLocationsBatch(
+            batchLimit = batchSize,
+            excludeUserIds = heldUserIds,
+        )
+    }

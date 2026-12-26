@@ -7,6 +7,8 @@ package com.mozgobolt.feature.proximityNotification.di
 import com.mozgobolt.core.database.TransactionalRunner
 import com.mozgobolt.core.modules.AppConfig
 import com.mozgobolt.core.utility.ApplicationBackgroundScope
+import com.mozgobolt.feature.compliance.domain.LegalHoldChecker
+import com.mozgobolt.feature.compliance.domain.UserRestrictionChecker
 import com.mozgobolt.feature.deviceInstallation.domain.DeviceInstallationService
 import com.mozgobolt.feature.proximityNotification.data.repository.ProximityAlertCandidateRepositoryI
 import com.mozgobolt.feature.proximityNotification.data.repository.ProximityNotificationRepositoryI
@@ -35,6 +37,7 @@ fun Application.configureProximityNotificationDependencyInjection() {
                 backgroundScope = resolve<ApplicationBackgroundScope>(),
                 retentionPeriod =
                     resolve<AppConfig>().retention.proximityNotificationsRetentionDays.days,
+                legalHoldChecker = resolve<LegalHoldChecker>(),
             )
         }
         provide<AsyncProximityAlertDispatcher> {
@@ -46,6 +49,7 @@ fun Application.configureProximityNotificationDependencyInjection() {
                     deviceInstallationService = resolve<DeviceInstallationService>(),
                     tx = resolve<TransactionalRunner>(),
                     metrics = metrics,
+                    userRestrictionChecker = resolve<UserRestrictionChecker>(),
                 )
             AsyncProximityAlertDispatcher(
                 delegate = delegate,

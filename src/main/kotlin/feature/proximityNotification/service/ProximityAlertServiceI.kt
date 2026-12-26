@@ -14,6 +14,7 @@ import com.mozgobolt.core.domain.push.PUSH_DATA_KEY_TYPE
 import com.mozgobolt.core.domain.push.PUSH_DATA_KEY_VEHICLE_ID
 import com.mozgobolt.core.domain.push.PushEventType
 import com.mozgobolt.core.utility.functions.runSuspendCatching
+import com.mozgobolt.feature.compliance.domain.UserRestrictionChecker
 import com.mozgobolt.feature.deviceInstallation.domain.DeviceInstallationService
 import com.mozgobolt.feature.proximityNotification.domain.ProximityAlertCandidateRepository
 import com.mozgobolt.feature.proximityNotification.domain.ProximityAlertService
@@ -80,6 +81,7 @@ class ProximityAlertServiceI(
     private val deviceInstallationService: DeviceInstallationService,
     private val tx: TransactionalRunner,
     private val metrics: VehicleTrackingMetrics = NoOpVehicleTrackingMetrics,
+    private val userRestrictionChecker: UserRestrictionChecker = UserRestrictionChecker { false },
 ) : ProximityAlertService {
     private data class PointCandidatePartitions(
         val point: ProximityAlertPoint,
@@ -110,7 +112,9 @@ class ProximityAlertServiceI(
                 measureProximityPhase(metrics::recordProximityCandidateLookup) {
                     tx.transactional {
                         setTenantCompanyIdInCurrentTransaction(batch.companyId)
-                        candidateRepository.findSavedLocationsForCompany(batch.companyId, boundingBox)
+                        val rawCandidates =
+                            candidateRepository.findSavedLocationsForCompany(batch.companyId, boundingBox)
+                        filterUnrestrictedCandidates(rawCandidates)
                     }
                 }
             if (candidates.isEmpty()) return@runSuspendCatching
@@ -259,6 +263,21 @@ class ProximityAlertServiceI(
                 outside = outside,
             )
         }
+
+    private suspend fun filterUnrestrictedCandidates(candidates: List<UserSavedLocation>): List<UserSavedLocation> {
+        if (candidates.isEmpty()) return emptyList()
+        val restrictedBuyerIds =
+            candidates
+                .map(UserSavedLocation::userId)
+                .distinct()
+                .filter { buyerUserId -> userRestrictionChecker.isProcessingRestricted(buyerUserId) }
+                .toSet()
+        return if (restrictedBuyerIds.isEmpty()) {
+            candidates
+        } else {
+            candidates.filter { candidate -> candidate.userId !in restrictedBuyerIds }
+        }
+    }
 
     private fun logStateChunkFailure(
         batch: ProximityAlertBatch,

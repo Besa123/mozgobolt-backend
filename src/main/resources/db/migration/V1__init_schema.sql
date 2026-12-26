@@ -18,7 +18,19 @@ CREATE TABLE IF NOT EXISTS users (
     whatsapp_number TEXT COLLATE "C" NULL,
     viber_number TEXT COLLATE "C" NULL,
     messenger_username TEXT COLLATE "C" NULL,
+    processing_restriction_state TEXT COLLATE "C" DEFAULT 'NONE' NOT NULL,
+    restricted_at TIMESTAMPTZ NULL,
+    restriction_reason TEXT COLLATE "pg_c_utf8" NULL,
     CONSTRAINT users_role_check CHECK ("role" IN ('BUYER', 'VENDOR')),
+    CONSTRAINT users_processing_restriction_state_check CHECK (
+        processing_restriction_state IN (
+            'NONE',
+            'RESTRICTED_ACCURACY',
+            'RESTRICTED_UNLAWFUL_ALT',
+            'RESTRICTED_LEGAL_CLAIM',
+            'RESTRICTED_OBJECTION_PENDING'
+        )
+    ),
     CONSTRAINT users_failed_login_attempts_nonnegative_check CHECK (failed_login_attempts >= 0),
     CONSTRAINT users_version_positive_check CHECK (version >= 1),
     CONSTRAINT users_email_unique UNIQUE (email),
@@ -29,7 +41,10 @@ CREATE TABLE IF NOT EXISTS users (
     CONSTRAINT users_phone_number_length_check CHECK (char_length(phone_number) <= 20),
     CONSTRAINT users_whatsapp_number_length_check CHECK (char_length(whatsapp_number) <= 20),
     CONSTRAINT users_viber_number_length_check CHECK (char_length(viber_number) <= 20),
-    CONSTRAINT users_messenger_username_length_check CHECK (char_length(messenger_username) <= 50)
+    CONSTRAINT users_messenger_username_length_check CHECK (char_length(messenger_username) <= 50),
+    CONSTRAINT users_processing_restriction_state_length_check
+        CHECK (char_length(processing_restriction_state) <= 40),
+    CONSTRAINT users_restriction_reason_length_check CHECK (char_length(restriction_reason) <= 500)
 );
 CREATE UNIQUE INDEX users_email_lower_unique ON users (lower(email) COLLATE "C");
 ALTER TABLE users SET (
@@ -167,10 +182,22 @@ CREATE TABLE IF NOT EXISTS companies (
     version BIGINT DEFAULT 1 NOT NULL,
     "name" TEXT COLLATE "pg_c_utf8" NOT NULL,
     invite_code TEXT COLLATE "C" NOT NULL,
+    legal_name TEXT COLLATE "pg_c_utf8" NULL,
+    registered_seat TEXT COLLATE "pg_c_utf8" NULL,
+    tax_number TEXT COLLATE "C" NULL,
+    registration_number TEXT COLLATE "C" NULL,
+    commercial_register_number TEXT COLLATE "C" NULL,
+    mozgobolt_notice_attested_at TIMESTAMPTZ NULL,
     CONSTRAINT companies_invite_code_unique UNIQUE (invite_code),
     CONSTRAINT companies_version_positive_check CHECK (version >= 1),
     CONSTRAINT companies_name_length_check CHECK (char_length("name") <= 100),
-    CONSTRAINT companies_invite_code_length_check CHECK (char_length(invite_code) <= 8)
+    CONSTRAINT companies_invite_code_length_check CHECK (char_length(invite_code) <= 8),
+    CONSTRAINT companies_legal_name_length_check CHECK (char_length(legal_name) <= 200),
+    CONSTRAINT companies_registered_seat_length_check CHECK (char_length(registered_seat) <= 300),
+    CONSTRAINT companies_tax_number_length_check CHECK (char_length(tax_number) <= 32),
+    CONSTRAINT companies_registration_number_length_check CHECK (char_length(registration_number) <= 64),
+    CONSTRAINT companies_commercial_register_number_length_check
+        CHECK (char_length(commercial_register_number) <= 64)
 );
 
 CREATE TABLE IF NOT EXISTS company_memberships (
@@ -219,13 +246,21 @@ CREATE TABLE IF NOT EXISTS vehicles (
     license_plate TEXT COLLATE "C" NOT NULL,
     picture_url TEXT COLLATE "C" NULL,
     picture_storage_key TEXT COLLATE "C" NULL,
+    quarantined_at TIMESTAMPTZ NULL,
+    quarantine_reason_code TEXT COLLATE "C" NULL,
+    quarantine_authority_ref TEXT COLLATE "C" NULL,
+    photo_consent_attested_at TIMESTAMPTZ NULL,
+    photo_consent_attested_by_user_id BIGINT NULL,
     CONSTRAINT fk_vehicles_company_id__id FOREIGN KEY (company_id)
         REFERENCES companies(id) ON DELETE CASCADE ON UPDATE RESTRICT,
     CONSTRAINT vehicles_company_id_license_plate_unique UNIQUE (company_id, license_plate),
     CONSTRAINT vehicles_version_positive_check CHECK (version >= 1),
+    CONSTRAINT vehicles_quarantine_pair_check CHECK ((quarantined_at IS NULL) = (quarantine_reason_code IS NULL)),
     CONSTRAINT vehicles_label_length_check CHECK (char_length("label") <= 100),
     CONSTRAINT vehicles_license_plate_length_check CHECK (char_length(license_plate) <= 20),
-    CONSTRAINT vehicles_picture_storage_key_length_check CHECK (char_length(picture_storage_key) <= 128)
+    CONSTRAINT vehicles_picture_storage_key_length_check CHECK (char_length(picture_storage_key) <= 128),
+    CONSTRAINT vehicles_quarantine_reason_code_length_check CHECK (char_length(quarantine_reason_code) <= 64),
+    CONSTRAINT vehicles_quarantine_authority_ref_length_check CHECK (char_length(quarantine_authority_ref) <= 200)
 );
 CREATE INDEX IF NOT EXISTS vehicles_company_id_active_id_idx
     ON vehicles (company_id, id)
@@ -261,6 +296,12 @@ CREATE TABLE IF NOT EXISTS vehicle_assignments (
     last_location_sequence BIGINT DEFAULT 0 NOT NULL,
     last_proximity_sequence BIGINT DEFAULT 0 NOT NULL,
     session_family_id TEXT COLLATE "C" NULL,
+    tracking_paused BOOLEAN DEFAULT FALSE NOT NULL,
+    tracking_paused_at TIMESTAMPTZ NULL,
+    actor_capacity TEXT COLLATE "C" DEFAULT 'EMPLOYEE' NOT NULL,
+    driver_contact_sharing_enabled BOOLEAN DEFAULT FALSE NOT NULL,
+    shift_duration_seconds BIGINT NULL,
+    shift_distance_meters DOUBLE PRECISION NULL,
     CONSTRAINT fk_vehicle_assignments_vehicle_id__id FOREIGN KEY (vehicle_id)
         REFERENCES vehicles(id) ON DELETE CASCADE ON UPDATE RESTRICT,
     CONSTRAINT fk_vehicle_assignments_vendor_user_id__id FOREIGN KEY (vendor_user_id)
@@ -270,7 +311,10 @@ CREATE TABLE IF NOT EXISTS vehicle_assignments (
     CONSTRAINT vehicle_assignments_last_location_sequence_nonnegative_check CHECK (last_location_sequence >= 0),
     CONSTRAINT vehicle_assignments_proximity_sequence_range_check
         CHECK ((last_proximity_sequence >= 0) AND (last_location_sequence >= last_proximity_sequence)),
-    CONSTRAINT vehicle_assignments_session_family_id_length_check CHECK (char_length(session_family_id) <= 36)
+    CONSTRAINT vehicle_assignments_actor_capacity_check
+        CHECK (actor_capacity IN ('EMPLOYEE', 'CONTRACTOR_SOLE_PROPRIETOR')),
+    CONSTRAINT vehicle_assignments_session_family_id_length_check CHECK (char_length(session_family_id) <= 36),
+    CONSTRAINT vehicle_assignments_actor_capacity_length_check CHECK (char_length(actor_capacity) <= 32)
 );
 CREATE INDEX vehicle_assignments_vehicle_id ON vehicle_assignments (vehicle_id);
 CREATE INDEX vehicle_assignments_vendor_user_id ON vehicle_assignments (vendor_user_id);
@@ -304,11 +348,6 @@ CREATE TABLE IF NOT EXISTS vehicle_locations (
     CONSTRAINT pk_vehicle_locations PRIMARY KEY (id, received_at),
     CONSTRAINT fk_vehicle_locations_vehicle_id__id FOREIGN KEY (vehicle_id)
         REFERENCES vehicles(id) ON DELETE CASCADE ON UPDATE RESTRICT,
-    CONSTRAINT fk_vehicle_locations_assignment_id_vehicle_id__id_vehicle_id FOREIGN KEY (assignment_id, vehicle_id)
-        REFERENCES vehicle_assignments(id, vehicle_id) ON DELETE CASCADE ON UPDATE RESTRICT,
-    CONSTRAINT fk_vehicle_locations_assignment_id_vendor_user_id__id_vendor_us
-        FOREIGN KEY (assignment_id, vendor_user_id)
-        REFERENCES vehicle_assignments(id, vendor_user_id) ON DELETE CASCADE ON UPDATE RESTRICT,
     CONSTRAINT vehicle_locations_idempotency_key_unique UNIQUE (idempotency_key, received_at),
     CONSTRAINT vehicle_locations_latitude_range_check CHECK ((latitude >= -90.0) AND (latitude <= 90.0)),
     CONSTRAINT vehicle_locations_longitude_range_check CHECK ((longitude >= -180.0) AND (longitude <= 180.0)),
@@ -897,3 +936,255 @@ CREATE TRIGGER security_audit_log_append_only
 BEFORE UPDATE OR DELETE ON security_audit_log
 FOR EACH ROW
 EXECUTE FUNCTION prevent_security_audit_log_mutation();
+
+-- EU & Hungary Legal Document Versions (GDPR Art. 7, EDPB 5/2020, DSA Art. 14, Ekertv. § 5(1)).
+CREATE TABLE IF NOT EXISTS legal_document_versions (
+    id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    doc_type TEXT COLLATE "C" NOT NULL,
+    "language" TEXT COLLATE "C" NOT NULL,
+    "version" TEXT COLLATE "C" NOT NULL,
+    content_sha256 TEXT COLLATE "C" NOT NULL,
+    content_text TEXT NOT NULL,
+    effective_at TIMESTAMPTZ NOT NULL,
+    CONSTRAINT legal_document_versions_doc_type_check
+        CHECK (doc_type IN ('PRIVACY_NOTICE', 'TERMS_AND_CONDITIONS', 'WORKPLACE_TRACKING_NOTICE')),
+    CONSTRAINT legal_document_versions_doc_type_length_check CHECK (char_length(doc_type) <= 40),
+    CONSTRAINT legal_document_versions_language_length_check CHECK (char_length("language") <= 16),
+    CONSTRAINT legal_document_versions_version_length_check CHECK (char_length("version") <= 32),
+    CONSTRAINT legal_document_versions_content_sha256_length_check CHECK (char_length(content_sha256) <= 64)
+);
+CREATE UNIQUE INDEX legal_document_versions_type_lang_version_uq
+    ON legal_document_versions (doc_type, "language", "version");
+CREATE INDEX legal_document_versions_type_lang_effective_idx
+    ON legal_document_versions (doc_type, "language", effective_at);
+
+CREATE OR REPLACE FUNCTION prevent_legal_document_versions_mutation()
+RETURNS TRIGGER
+LANGUAGE plpgsql
+AS $$
+BEGIN
+    RAISE EXCEPTION
+        USING ERRCODE = '42501',
+              MESSAGE = 'legal_document_versions is append-only; UPDATE and DELETE are forbidden';
+END;
+$$;
+CREATE TRIGGER legal_document_versions_append_only
+BEFORE UPDATE OR DELETE ON legal_document_versions
+FOR EACH ROW
+EXECUTE FUNCTION prevent_legal_document_versions_mutation();
+
+-- Append-only GDPR consent ledger (GDPR Art. 7, EDPB 5/2020).
+CREATE TABLE IF NOT EXISTS consent_records (
+    id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    user_id BIGINT NOT NULL,
+    purpose TEXT COLLATE "C" NOT NULL,
+    "action" TEXT COLLATE "C" NOT NULL,
+    legal_document_version_id BIGINT NOT NULL,
+    ui_surface TEXT COLLATE "C" NOT NULL,
+    "method" TEXT COLLATE "C" NOT NULL,
+    occurred_at TIMESTAMPTZ NOT NULL,
+    expires_at TIMESTAMPTZ NULL,
+    CONSTRAINT fk_consent_records_user_id__id FOREIGN KEY (user_id)
+        REFERENCES users(id) ON DELETE CASCADE ON UPDATE RESTRICT,
+    CONSTRAINT fk_consent_records_legal_document_version_id__id FOREIGN KEY (legal_document_version_id)
+        REFERENCES legal_document_versions(id) ON DELETE RESTRICT ON UPDATE RESTRICT,
+    CONSTRAINT consent_records_purpose_check
+        CHECK (purpose IN ('PROXIMITY_ALERTS', 'OPTIONAL_ANALYTICS', 'DRIVER_PUBLIC_CONTACT', 'LIVE_MAP_SHARING')),
+    CONSTRAINT consent_records_action_check CHECK ("action" IN ('GRANTED', 'WITHDRAWN', 'EXPIRED')),
+    CONSTRAINT consent_records_purpose_length_check CHECK (char_length(purpose) <= 40),
+    CONSTRAINT consent_records_action_length_check CHECK (char_length("action") <= 16),
+    CONSTRAINT consent_records_ui_surface_length_check CHECK (char_length(ui_surface) <= 100),
+    CONSTRAINT consent_records_method_length_check CHECK (char_length("method") <= 50)
+);
+CREATE INDEX consent_records_legal_document_version_id
+    ON consent_records (legal_document_version_id);
+CREATE INDEX consent_records_user_purpose_occurred_idx
+    ON consent_records (user_id, purpose, occurred_at);
+
+CREATE OR REPLACE FUNCTION prevent_consent_records_mutation()
+RETURNS TRIGGER
+LANGUAGE plpgsql
+AS $$
+BEGIN
+    -- Allow FK cascade deletion ONLY during GDPR Art. 17 hard account deletion
+    -- (when the parent users row has already been removed by DELETE FROM users).
+    IF TG_OP = 'DELETE' AND NOT EXISTS (SELECT 1 FROM users WHERE id = OLD.user_id) THEN
+        RETURN OLD;
+    END IF;
+
+    RAISE EXCEPTION
+        USING ERRCODE = '42501',
+              MESSAGE = 'consent_records is append-only; UPDATE and direct DELETE are forbidden';
+END;
+$$;
+CREATE TRIGGER consent_records_append_only
+BEFORE UPDATE OR DELETE ON consent_records
+FOR EACH ROW
+EXECUTE FUNCTION prevent_consent_records_mutation();
+
+-- Workplace tracking notice acknowledgements (Mt. §§ 9(2), 11/A(1), 22(2)a), 24(4)).
+CREATE TABLE IF NOT EXISTS user_policy_acknowledgements (
+    id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    user_id BIGINT NOT NULL,
+    company_id BIGINT NOT NULL,
+    actor_capacity TEXT COLLATE "C" NOT NULL,
+    legal_document_version_id BIGINT NOT NULL,
+    notice_sha256 TEXT COLLATE "C" NOT NULL,
+    acknowledged_at TIMESTAMPTZ NOT NULL,
+    CONSTRAINT fk_user_policy_acknowledgements_user_id__id FOREIGN KEY (user_id)
+        REFERENCES users(id) ON DELETE CASCADE ON UPDATE RESTRICT,
+    CONSTRAINT fk_user_policy_acknowledgements_company_id__id FOREIGN KEY (company_id)
+        REFERENCES companies(id) ON DELETE CASCADE ON UPDATE RESTRICT,
+    CONSTRAINT fk_user_policy_acknowledgements_legal_document_version_id__id FOREIGN KEY (legal_document_version_id)
+        REFERENCES legal_document_versions(id) ON DELETE RESTRICT ON UPDATE RESTRICT,
+    CONSTRAINT user_policy_acknowledgements_actor_capacity_check
+        CHECK (actor_capacity IN ('EMPLOYEE', 'CONTRACTOR_SOLE_PROPRIETOR')),
+    CONSTRAINT user_policy_acknowledgements_actor_capacity_length_check CHECK (char_length(actor_capacity) <= 32),
+    CONSTRAINT user_policy_acknowledgements_notice_sha256_length_check CHECK (char_length(notice_sha256) <= 64)
+);
+CREATE UNIQUE INDEX user_policy_ack_user_company_doc_uq
+    ON user_policy_acknowledgements (user_id, company_id, legal_document_version_id);
+CREATE INDEX user_policy_acknowledgements_company_id
+    ON user_policy_acknowledgements (company_id);
+CREATE INDEX user_policy_acknowledgements_legal_document_version_id
+    ON user_policy_acknowledgements (legal_document_version_id);
+
+CREATE OR REPLACE FUNCTION prevent_user_policy_acknowledgements_mutation()
+RETURNS TRIGGER
+LANGUAGE plpgsql
+AS $$
+BEGIN
+    IF TG_OP = 'DELETE' AND (
+        NOT EXISTS (SELECT 1 FROM users WHERE id = OLD.user_id) OR
+        NOT EXISTS (SELECT 1 FROM companies WHERE id = OLD.company_id)
+    ) THEN
+        RETURN OLD;
+    END IF;
+
+    RAISE EXCEPTION
+        USING ERRCODE = '42501',
+              MESSAGE = 'user_policy_acknowledgements is append-only; UPDATE and direct DELETE are forbidden';
+END;
+$$;
+CREATE TRIGGER user_policy_acknowledgements_append_only
+BEFORE UPDATE OR DELETE ON user_policy_acknowledgements
+FOR EACH ROW
+EXECUTE FUNCTION prevent_user_policy_acknowledgements_mutation();
+
+-- Workplace tracking pause intervals (Mt. §§ 86(3), 11/A, NAIH II.5).
+CREATE TABLE IF NOT EXISTS vehicle_assignment_pause_intervals (
+    id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    assignment_id BIGINT NOT NULL,
+    company_id BIGINT NOT NULL,
+    paused_at TIMESTAMPTZ NOT NULL,
+    resumed_at TIMESTAMPTZ NULL,
+    CONSTRAINT fk_vehicle_assignment_pause_intervals_assignment_id__id FOREIGN KEY (assignment_id)
+        REFERENCES vehicle_assignments(id) ON DELETE CASCADE ON UPDATE RESTRICT,
+    CONSTRAINT fk_vehicle_assignment_pause_intervals_company_id__id FOREIGN KEY (company_id)
+        REFERENCES companies(id) ON DELETE CASCADE ON UPDATE RESTRICT,
+    CONSTRAINT vehicle_assignment_pause_intervals_resumed_after_paused_check
+        CHECK (resumed_at IS NULL OR resumed_at >= paused_at)
+);
+CREATE INDEX vehicle_assignment_pause_intervals_assignment_paused_idx
+    ON vehicle_assignment_pause_intervals (assignment_id, paused_at);
+CREATE INDEX vehicle_assignment_pause_intervals_company_id
+    ON vehicle_assignment_pause_intervals (company_id);
+CREATE UNIQUE INDEX vehicle_assignment_pause_intervals_one_open_uq
+    ON vehicle_assignment_pause_intervals (assignment_id)
+    WHERE resumed_at IS NULL;
+
+-- Statutory legal holds (Infotv. § 61(6)-(7), GDPR Art. 17(3)(e), EDPB 1/2022).
+CREATE TABLE IF NOT EXISTS legal_hold_records (
+    id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    hold_type TEXT COLLATE "C" NOT NULL,
+    subject_user_id BIGINT NULL,
+    company_id BIGINT NULL,
+    vehicle_id BIGINT NULL,
+    reference_id TEXT COLLATE "C" NOT NULL,
+    hold_expires_at TIMESTAMPTZ NULL,
+    created_at TIMESTAMPTZ NOT NULL,
+    released_at TIMESTAMPTZ NULL,
+    CONSTRAINT legal_hold_records_hold_type_check
+        CHECK (hold_type IN ('NAIH_CONTESTED', 'CRIMINAL_OR_COURT_HOLD', 'DSAR_SNAPSHOT_HOLD', 'ART_17_3_E_CLAIM')),
+    CONSTRAINT legal_hold_records_target_check
+        CHECK (subject_user_id IS NOT NULL OR company_id IS NOT NULL OR vehicle_id IS NOT NULL),
+    CONSTRAINT legal_hold_records_hold_type_length_check CHECK (char_length(hold_type) <= 32),
+    CONSTRAINT legal_hold_records_reference_id_length_check CHECK (char_length(reference_id) <= 128)
+);
+CREATE INDEX legal_hold_records_subject_released_idx
+    ON legal_hold_records (subject_user_id, released_at);
+CREATE INDEX legal_hold_records_released_expires_idx
+    ON legal_hold_records (released_at, hold_expires_at);
+CREATE INDEX legal_hold_records_active_subject_idx
+    ON legal_hold_records (subject_user_id, hold_expires_at)
+    WHERE released_at IS NULL AND subject_user_id IS NOT NULL;
+CREATE INDEX legal_hold_records_active_company_idx
+    ON legal_hold_records (company_id, hold_expires_at)
+    WHERE released_at IS NULL AND company_id IS NOT NULL;
+CREATE INDEX legal_hold_records_active_vehicle_idx
+    ON legal_hold_records (vehicle_id, hold_expires_at)
+    WHERE released_at IS NULL AND vehicle_id IS NOT NULL;
+CREATE INDEX legal_hold_records_active_expires_idx
+    ON legal_hold_records (hold_expires_at)
+    WHERE released_at IS NULL;
+
+-- Append-only erasure tombstone ledger (EDPB 4/2019 para 82, zero PII).
+CREATE TABLE IF NOT EXISTS erasure_tombstone_ledger (
+    id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    subject_hmac_id TEXT COLLATE "C" NOT NULL,
+    erased_at TIMESTAMPTZ NOT NULL,
+    CONSTRAINT erasure_tombstone_ledger_subject_hmac_id_length_check CHECK (char_length(subject_hmac_id) <= 64)
+);
+CREATE INDEX erasure_tombstone_ledger_erased_at_idx
+    ON erasure_tombstone_ledger (erased_at);
+
+CREATE OR REPLACE FUNCTION prevent_erasure_tombstone_ledger_mutation()
+RETURNS TRIGGER
+LANGUAGE plpgsql
+AS $$
+BEGIN
+    RAISE EXCEPTION
+        USING ERRCODE = '42501',
+              MESSAGE = 'erasure_tombstone_ledger is append-only; UPDATE and DELETE are forbidden';
+END;
+$$;
+CREATE TRIGGER erasure_tombstone_ledger_append_only
+BEFORE UPDATE OR DELETE ON erasure_tombstone_ledger
+FOR EACH ROW
+EXECUTE FUNCTION prevent_erasure_tombstone_ledger_mutation();
+
+-- DSA Art. 16 & Ekertv. § 13 notice-and-action content report intake ledger.
+CREATE TABLE IF NOT EXISTS content_reports (
+    id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    track TEXT COLLATE "C" NOT NULL,
+    target_type TEXT COLLATE "C" NOT NULL,
+    target_id BIGINT NOT NULL,
+    reason TEXT NOT NULL,
+    exact_location TEXT COLLATE "C" NOT NULL,
+    reporter_name TEXT COLLATE "pg_c_utf8" NULL,
+    reporter_email TEXT COLLATE "C" NULL,
+    good_faith_confirmed BOOLEAN NOT NULL,
+    reporter_identity_secret BOOLEAN DEFAULT FALSE NOT NULL,
+    submitted_by_user_id BIGINT NULL,
+    submitted_at TIMESTAMPTZ NOT NULL,
+    sla_due_at TIMESTAMPTZ NOT NULL,
+    status TEXT COLLATE "C" NOT NULL,
+    CONSTRAINT content_reports_track_check
+        CHECK (track IN ('DSA_ART16', 'EKERTV_13_IP', 'EKERTV_13_MINOR', 'AUTHORITY_ORDER')),
+    CONSTRAINT content_reports_target_type_check
+        CHECK (target_type IN ('VEHICLE', 'VEHICLE_PICTURE', 'COMPANY')),
+    CONSTRAINT content_reports_status_check
+        CHECK (status IN ('OPEN', 'ACTIONED', 'REJECTED', 'RESTORED')),
+    CONSTRAINT content_reports_minor_secret_check
+        CHECK (track <> 'EKERTV_13_MINOR' OR reporter_identity_secret = TRUE),
+    CONSTRAINT content_reports_track_length_check CHECK (char_length(track) <= 32),
+    CONSTRAINT content_reports_target_type_length_check CHECK (char_length(target_type) <= 32),
+    CONSTRAINT content_reports_exact_location_length_check CHECK (char_length(exact_location) <= 500),
+    CONSTRAINT content_reports_reporter_name_length_check CHECK (char_length(reporter_name) <= 120),
+    CONSTRAINT content_reports_reporter_email_length_check CHECK (char_length(reporter_email) <= 254),
+    CONSTRAINT content_reports_status_length_check CHECK (char_length(status) <= 32)
+);
+CREATE INDEX content_reports_status_sla_due_idx
+    ON content_reports (status, sla_due_at);
+CREATE INDEX content_reports_target_idx
+    ON content_reports (target_type, target_id);

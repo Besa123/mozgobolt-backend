@@ -26,6 +26,7 @@ data class UserCreationRequestDto(
     val email: String,
     val name: String,
     val role: String,
+    val isAtLeast16: Boolean = false,
     val phoneNumber: String? = null,
     val whatsappNumber: String? = null,
     val viberNumber: String? = null,
@@ -36,29 +37,7 @@ data class UserCreationRequestDto(
             val allowedRoles = UserRole.entries.joinToString { it.name }
 
             addAll(validateEmailInputIssues(email = email, pointer = "/email"))
-            if (password.isBlank()) {
-                add(
-                    ValidationIssue(
-                        pointer = "/password",
-                        code = ValidationCodes.REQUIRED,
-                        detail = "Password is required",
-                    ),
-                )
-            } else if (password.length > PasswordPolicy.MAX_LENGTH || !PasswordPolicy.isValid(password)) {
-                val code =
-                    if (password.length > PasswordPolicy.MAX_LENGTH) {
-                        ValidationCodes.TOO_LONG
-                    } else {
-                        ValidationCodes.INVALID_FORMAT
-                    }
-                add(
-                    ValidationIssue(
-                        pointer = "/password",
-                        code = code,
-                        detail = "Password must be 15-128 characters and not commonly used",
-                    ),
-                )
-            }
+            addAll(validatePasswordIssues(password))
             if (UserRole.entries.none { it.name == role }) {
                 add(
                     ValidationIssue(
@@ -68,22 +47,63 @@ data class UserCreationRequestDto(
                     ),
                 )
             }
+            if (!isAtLeast16) {
+                add(
+                    ValidationIssue(
+                        pointer = "/isAtLeast16",
+                        code = ValidationCodes.REQUIRED,
+                        detail = "You must be at least 16 years old to register",
+                    ),
+                )
+            }
             addAll(validateDisplayNameIssues(name = name, maxLength = DISPLAY_NAME_MAX_LENGTH, pointer = "/name"))
-            addAll(validatePhoneNumberIssues(phoneNumber = phoneNumber, pointer = "/phoneNumber"))
-            addAll(
-                validateInternationalPhoneNumberIssues(
-                    phoneNumber = whatsappNumber,
-                    pointer = "/whatsappNumber",
-                    fieldName = "WhatsApp number",
-                ),
-            )
-            addAll(
-                validateInternationalPhoneNumberIssues(
-                    phoneNumber = viberNumber,
-                    pointer = "/viberNumber",
-                    fieldName = "Viber number",
-                ),
-            )
-            addAll(validateMessengerUsernameIssues(username = messengerUsername, pointer = "/messengerUsername"))
+            addAll(validateRegistrationContactInfoIssues(this@UserCreationRequestDto))
         }
 }
+
+private fun validatePasswordIssues(password: String): List<ValidationIssue> =
+    buildList {
+        if (password.isBlank()) {
+            add(
+                ValidationIssue(
+                    pointer = "/password",
+                    code = ValidationCodes.REQUIRED,
+                    detail = "Password is required",
+                ),
+            )
+        } else if (password.length > PasswordPolicy.MAX_LENGTH || !PasswordPolicy.isValid(password)) {
+            val code =
+                if (password.length > PasswordPolicy.MAX_LENGTH) {
+                    ValidationCodes.TOO_LONG
+                } else {
+                    ValidationCodes.INVALID_FORMAT
+                }
+            add(
+                ValidationIssue(
+                    pointer = "/password",
+                    code = code,
+                    detail = "Password must be 15-128 characters and not commonly used",
+                ),
+            )
+        }
+    }
+
+private fun validateRegistrationContactInfoIssues(request: UserCreationRequestDto): List<ValidationIssue> =
+    buildList {
+        addAll(validatePhoneNumberIssues(phoneNumber = request.phoneNumber, pointer = "/phoneNumber"))
+        addAll(
+            validateInternationalPhoneNumberIssues(
+                phoneNumber = request.whatsappNumber,
+                pointer = "/whatsappNumber",
+                fieldName = "WhatsApp number",
+            ),
+        )
+        addAll(
+            validateInternationalPhoneNumberIssues(
+                phoneNumber = request.viberNumber,
+                pointer = "/viberNumber",
+                fieldName = "Viber number",
+            ),
+        )
+        addAll(validateMessengerUsernameIssues(username = request.messengerUsername, pointer = "/messengerUsername"))
+    }

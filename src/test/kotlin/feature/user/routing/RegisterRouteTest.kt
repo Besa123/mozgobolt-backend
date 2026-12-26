@@ -73,7 +73,8 @@ class RegisterRouteTest {
             val response =
                 postJson(
                     AuthPaths.REGISTER,
-                    """{"password":"weak","email":"user@example.com","name":"User","role":"BUYER"}""",
+                    """{"password":"weak","email":"user@example.com","name":"User","role":"BUYER",""" +
+                        """"isAtLeast16":true}""",
                 )
 
             assertEquals(HttpStatusCode.BadRequest, response.status)
@@ -136,7 +137,8 @@ class RegisterRouteTest {
             val response =
                 postJson(
                     AuthPaths.REGISTER,
-                    """{"password":"Str0ngPassphrase1","email":"not-an-email","name":"User","role":"BUYER"}""",
+                    """{"password":"Str0ngPassphrase1","email":"not-an-email","name":"User","role":"BUYER",""" +
+                        """"isAtLeast16":true}""",
                 )
 
             assertEquals(HttpStatusCode.BadRequest, response.status)
@@ -244,7 +246,8 @@ class RegisterRouteTest {
             application { installAuthRoutesTestApp(userService) }
             val oversizedName = "a".repeat(2 * 1024)
             val oversizedRequestBody =
-                """{"password":"Str0ngPassphrase1","email":"user@example.com","name":"$oversizedName","role":"BUYER"}"""
+                """{"password":"Str0ngPassphrase1","email":"user@example.com","name":"$oversizedName",""" +
+                    """"role":"BUYER","isAtLeast16":true}"""
 
             val response = postJson(AuthPaths.REGISTER, oversizedRequestBody)
 
@@ -277,14 +280,16 @@ class RegisterRouteTest {
 
             postJson(
                 AuthPaths.REGISTER,
-                """{"password":"Str0ngPassphrase1","email":"first@example.com","name":"User","role":"BUYER"}""",
+                """{"password":"Str0ngPassphrase1","email":"first@example.com","name":"User","role":"BUYER",""" +
+                    """"isAtLeast16":true}""",
             ) {
                 header("Idempotency-Key", "reg-key-1")
             }
             val second =
                 postJson(
                     AuthPaths.REGISTER,
-                    """{"password":"Str0ngPassphrase1","email":"second@example.com","name":"User","role":"BUYER"}""",
+                    """{"password":"Str0ngPassphrase1","email":"second@example.com","name":"User","role":"BUYER",""" +
+                        """"isAtLeast16":true}""",
                 ) {
                     header("Idempotency-Key", "reg-key-1")
                 }
@@ -292,8 +297,35 @@ class RegisterRouteTest {
             assertEquals(HttpStatusCode.UnprocessableEntity, second.status)
         }
 
+    @Test
+    fun `missing or false isAtLeast16 fails validation before calling the service`() =
+        testApplication {
+            configureTestEnvironment()
+            val userService = FakeUserService()
+            application { installAuthRoutesTestApp(userService) }
+
+            val falseAge =
+                postJson(
+                    AuthPaths.REGISTER,
+                    """{"password":"Str0ngPassphrase1","email":"user@example.com","name":"User","role":"BUYER",""" +
+                        """"isAtLeast16":false}""",
+                )
+            val omittedAge =
+                postJson(
+                    AuthPaths.REGISTER,
+                    """{"password":"Str0ngPassphrase1","email":"user@example.com","name":"User","role":"BUYER"}""",
+                )
+
+            assertEquals(HttpStatusCode.BadRequest, falseAge.status)
+            assertEquals("VALIDATION_FAILED", falseAge.errorBody().code)
+            assertEquals(HttpStatusCode.BadRequest, omittedAge.status)
+            assertEquals("VALIDATION_FAILED", omittedAge.errorBody().code)
+            assertEquals(null, userService.lastCreateUserCall)
+        }
+
     private companion object {
         const val VALID_BODY =
-            """{"password":"Str0ngPassphrase1","email":"user@example.com","name":"User","role":"BUYER"}"""
+            """{"password":"Str0ngPassphrase1","email":"user@example.com","name":"User","role":"BUYER",""" +
+                """"isAtLeast16":true}"""
     }
 }

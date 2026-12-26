@@ -18,14 +18,20 @@ import com.mozgobolt.core.domain.security.VirusScanner
 import com.mozgobolt.feature.company.domain.CompanyMembershipRepository
 import com.mozgobolt.feature.company.domain.CompanyRepository
 import com.mozgobolt.feature.company.domain.MembershipCheck
+import com.mozgobolt.feature.company.domain.model.CompanyRole
 import com.mozgobolt.feature.company.domain.requireAdminMembership
+import com.mozgobolt.feature.compliance.domain.LegalHoldChecker
+import com.mozgobolt.feature.compliance.domain.NoOpLegalHoldChecker
+import com.mozgobolt.feature.compliance.domain.UserRestrictionChecker
 import com.mozgobolt.feature.sync.domain.SyncService
 import com.mozgobolt.feature.sync.domain.model.SyncChange
 import com.mozgobolt.feature.sync.domain.model.SyncEntityType
 import com.mozgobolt.feature.sync.domain.model.SyncOperation
+import com.mozgobolt.feature.vehicle.domain.LiveVehicleQueryService
 import com.mozgobolt.feature.vehicle.domain.VehicleRepository
 import com.mozgobolt.feature.vehicle.domain.VehicleService
-import com.mozgobolt.feature.vehicle.domain.model.PictureUrl
+import com.mozgobolt.feature.vehicle.domain.model.CompanyVehiclesPage
+import com.mozgobolt.feature.vehicle.domain.model.LiveVehicleDetails
 import com.mozgobolt.feature.vehicle.domain.model.Vehicle
 import com.mozgobolt.feature.vehicle.domain.model.VehicleError
 import com.mozgobolt.feature.vehicle.domain.model.VehiclePicture
@@ -33,8 +39,10 @@ import com.mozgobolt.feature.vehicle.domain.model.VehiclePictureResult
 import com.mozgobolt.feature.vehicle.domain.model.VehicleUpdate
 import com.mozgobolt.feature.vehicleAssignment.domain.VehicleAssignmentService
 import com.mozgobolt.feature.vehicleAssignment.domain.model.VehicleAssignment
+import com.mozgobolt.feature.vehicleTracking.domain.LiveVehicleAliasCodec
 import com.mozgobolt.feature.vehicleTracking.domain.VehicleLocationHub
 import java.nio.file.Path
+import java.time.Clock
 
 @Suppress("LongParameterList")
 class VehicleServiceI(
@@ -49,8 +57,11 @@ class VehicleServiceI(
     private val tx: TransactionalRunner,
     private val mediaDeletionOutboxRepository: MediaDeletionOutboxRepository,
     private val vehicleLocationHub: VehicleLocationHub? = null,
-    private val allowedPictureHosts: Set<String> = emptySet(),
-) : VehicleService {
+    private val userRestrictionChecker: UserRestrictionChecker = UserRestrictionChecker { false },
+    private val clock: Clock = Clock.systemUTC(),
+    private val legalHoldChecker: LegalHoldChecker = NoOpLegalHoldChecker,
+) : VehicleService,
+    LiveVehicleQueryService {
     private val patchUpdater =
         VehiclePatchUpdater(
             vehicleRepository = vehicleRepository,
@@ -59,7 +70,6 @@ class VehicleServiceI(
             mediaDeletionOutboxRepository = mediaDeletionOutboxRepository,
             tx = tx,
             requireAdminAccess = ::requireAdminAccess,
-            allowedPictureHosts = allowedPictureHosts,
         )
 
     private val pictureHandler =
@@ -76,6 +86,7 @@ class VehicleServiceI(
                 ),
             tx = tx,
             requireAdminAccess = ::requireAdminAccess,
+            clock = clock,
         )
 
     override suspend fun verifyAdminAccess(
@@ -106,13 +117,11 @@ class VehicleServiceI(
         licensePlate: String,
         pictureUrl: String?,
     ): AppResult<Vehicle, VehicleError> {
+        if (pictureUrl != null) {
+            return AppResult.Error(VehicleError.INVALID_IMAGE)
+        }
         val trimmedLabel = label.trim()
         val trimmedPlate = licensePlate.trim()
-        val validatedPictureUrl =
-            pictureUrl?.let { raw ->
-                PictureUrl.parseExternal(raw, allowedPictureHosts)?.value
-                    ?: return AppResult.Error(VehicleError.INVALID_IMAGE)
-            }
 
         return tx.transactional {
             setTenantCompanyIdInCurrentTransaction(companyId)
@@ -125,7 +134,7 @@ class VehicleServiceI(
                     companyId = companyId,
                     label = trimmedLabel,
                     licensePlate = trimmedPlate,
-                    pictureUrl = validatedPictureUrl,
+                    pictureUrl = null,
                 ) ?: return@transactional AppResult.Error(VehicleError.LICENSE_PLATE_TAKEN)
             syncService.recordChanges(
                 SyncChange.forUsers(
@@ -160,22 +169,45 @@ class VehicleServiceI(
         companyId: Long,
         maxPageSize: Int,
         cursor: IdKeysetCursor?,
-    ): AppResult<PageResult<Vehicle>, VehicleError> {
+    ): AppResult<PageResult<Vehicle>, VehicleError> =
+        listCompanyVehiclesWithRole(userId, companyId, maxPageSize, cursor).map { it.vehicles }
+
+    override suspend fun listCompanyVehiclesWithRole(
+        userId: Long,
+        companyId: Long,
+        maxPageSize: Int,
+        cursor: IdKeysetCursor?,
+    ): AppResult<CompanyVehiclesPage, VehicleError> {
         val boundedLimit = maxPageSize.coerceIn(1, MAX_ALLOWED_PAGE_SIZE)
         return tx.transactional {
             setTenantCompanyIdInCurrentTransaction(companyId)
-            membershipRepository.find(companyId, userId)
-                ?: return@transactional AppResult.Error(VehicleError.NOT_A_MEMBER)
+            val membership =
+                membershipRepository.find(companyId, userId)
+                    ?: return@transactional AppResult.Error(VehicleError.NOT_A_MEMBER)
 
-            AppResult.Success(vehicleRepository.findPageByCompany(companyId, boundedLimit, cursor))
+            AppResult.Success(
+                CompanyVehiclesPage(
+                    vehicles = vehicleRepository.findPageByCompany(companyId, boundedLimit, cursor),
+                    callerRole = membership.role,
+                ),
+            )
         }
     }
+
+    override suspend fun findCallerCompanyRole(
+        userId: Long,
+        companyId: Long,
+    ): CompanyRole? =
+        tx.transactional {
+            setTenantCompanyIdInCurrentTransaction(companyId)
+            membershipRepository.find(companyId, userId)?.role
+        }
 
     override suspend fun findVehicle(vehicleId: Long): AppResult<Vehicle, VehicleError> =
         tx.transactional {
             setSystemRlsScopeInCurrentTransaction()
             val vehicle = vehicleRepository.findById(vehicleId)
-            if (vehicle == null || vehicle.archivedAt != null) {
+            if (vehicle == null || !vehicle.isVisible) {
                 AppResult.Error(VehicleError.VEHICLE_NOT_FOUND)
             } else {
                 AppResult.Success(vehicle)
@@ -193,18 +225,65 @@ class VehicleServiceI(
                 return@transactional AppResult.Error(VehicleError.VEHICLE_NOT_FOUND)
             }
             val isCompanyMember = membershipRepository.find(vehicle.companyId, viewerUserId) != null
-            val isPubliclyLive =
-                if (vehicleLocationHub != null) {
-                    vehicleLocationHub.lastKnownLocation(vehicleId)?.sharesLocationWithCustomers == true
-                } else {
-                    vehicleAssignmentService.findActiveForVehicle(vehicleId)?.sharesLocationWithCustomers == true
-                }
-            if (isCompanyMember || isPubliclyLive) {
+            if (isCompanyMember) {
                 AppResult.Success(vehicle)
             } else {
                 AppResult.Error(VehicleError.VEHICLE_NOT_FOUND)
             }
         }
+
+    override suspend fun findLiveVehicleByAlias(
+        alias: String,
+        codec: LiveVehicleAliasCodec,
+    ): AppResult<LiveVehicleDetails, VehicleError> {
+        val vehicleId =
+            vehicleLocationHub?.resolveActiveVehicleIdByAlias(alias, codec)
+                ?: return AppResult.Error(VehicleError.VEHICLE_NOT_FOUND)
+        return tx.transactional {
+            loadLiveVehicleDetails(vehicleId)
+        }
+    }
+
+    override suspend fun getLiveVehiclePictureByAlias(
+        alias: String,
+        codec: LiveVehicleAliasCodec,
+        isNotModified: (Long) -> Boolean,
+    ): AppResult<VehiclePictureResult, VehicleError> =
+        findLiveVehicleByAlias(alias, codec).flatMapSuspend { details ->
+            pictureHandler.readVehiclePicture(
+                vehicle = details.vehicle,
+                vehicleId = details.vehicle.id,
+                isNotModified = isNotModified,
+            )
+        }
+
+    @Suppress("ReturnCount")
+    private suspend fun loadLiveVehicleDetails(vehicleId: Long): AppResult<LiveVehicleDetails, VehicleError> {
+        setSystemRlsScopeInCurrentTransaction()
+        val vehicle = vehicleRepository.findById(vehicleId)
+        if (vehicle == null || !vehicle.isVisible) {
+            return AppResult.Error(VehicleError.VEHICLE_NOT_FOUND)
+        }
+        val assignment =
+            vehicleAssignmentService.findActiveForVehicle(vehicleId)
+                ?: return AppResult.Error(VehicleError.VEHICLE_NOT_FOUND)
+        if (!assignment.sharesLocationWithCustomers || assignment.trackingPaused) {
+            return AppResult.Error(VehicleError.VEHICLE_NOT_FOUND)
+        }
+        if (userRestrictionChecker.isProcessingRestricted(assignment.vendorUserId)) {
+            return AppResult.Error(VehicleError.VEHICLE_NOT_FOUND)
+        }
+        val company =
+            companyRepository.findById(vehicle.companyId)
+                ?: return AppResult.Error(VehicleError.VEHICLE_NOT_FOUND)
+        return AppResult.Success(
+            LiveVehicleDetails(
+                vehicle = vehicle,
+                companyName = company.name,
+                assignment = assignment,
+            ),
+        )
+    }
 
     @Suppress("ReturnCount")
     override suspend fun archiveVehicle(
@@ -253,14 +332,22 @@ class VehicleServiceI(
         check(vehicleRepository.archive(vehicleId)) {
             "Vehicle archive failed after the company row was locked"
         }
-        existing.pictureStorageKey?.let { storageKey ->
-            mediaDeletionOutboxRepository.enqueue(listOf(storageKey))
+        val shouldPreserveMedia =
+            existing.isQuarantined ||
+                legalHoldChecker.hasActiveHoldForVehicle(vehicleId) ||
+                legalHoldChecker.hasActiveHoldForCompany(companyId)
+        if (!shouldPreserveMedia) {
+            existing.pictureStorageKey?.let { storageKey ->
+                mediaDeletionOutboxRepository.enqueue(listOf(storageKey))
+            }
         }
         val memberUserIds = membershipRepository.findUserIdsForCompany(companyId)
+        val adminUserIds = membershipRepository.findUserIdsForCompany(companyId, CompanyRole.ADMIN)
         syncService.recordChanges(
             buildArchiveSyncChanges(
                 vehicleId = vehicleId,
                 memberUserIds = memberUserIds,
+                adminUserIds = adminUserIds,
                 endedAssignment = endedAssignment,
             ),
         )
@@ -270,13 +357,14 @@ class VehicleServiceI(
     private fun buildArchiveSyncChanges(
         vehicleId: Long,
         memberUserIds: List<Long>,
+        adminUserIds: List<Long>,
         endedAssignment: VehicleAssignment?,
     ): List<SyncChange> =
         buildList {
             endedAssignment?.let { assignment ->
                 addAll(
                     SyncChange.forUsers(
-                        userIds = memberUserIds + assignment.vendorUserId,
+                        userIds = (adminUserIds + assignment.vendorUserId).distinct(),
                         entityType = SyncEntityType.VEHICLE_ASSIGNMENT,
                         entityId = assignment.id,
                         operation = SyncOperation.UPSERT,

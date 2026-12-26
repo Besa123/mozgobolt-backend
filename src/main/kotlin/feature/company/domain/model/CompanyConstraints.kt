@@ -26,4 +26,19 @@ object CompanyConstraints {
 
     /** Maximum number of companies a single user can create or belong to. */
     const val MAX_COMPANIES_PER_USER = 20
+
+    /** Maximum character length of a company's registered legal name (`210/2009. Korm. r.`). */
+    const val LEGAL_NAME_MAX_LENGTH = 200
+
+    /** Maximum character length of a company's registered seat address. */
+    const val REGISTERED_SEAT_MAX_LENGTH = 300
+
+    /** Maximum character length of a company's tax number. */
+    const val TAX_NUMBER_MAX_LENGTH = 32
+
+    /** Maximum character length of a company's mozgóbolt registration number. */
+    const val REGISTRATION_NUMBER_MAX_LENGTH = 64
+
+    /** Maximum character length of a company's commercial register number. */
+    const val COMMERCIAL_REGISTER_NUMBER_MAX_LENGTH = 64
 }

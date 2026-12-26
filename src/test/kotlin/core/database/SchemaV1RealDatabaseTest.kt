@@ -814,8 +814,13 @@ class SchemaV1RealDatabaseTest {
             listOf(
                 "companies",
                 "company_memberships",
+                "consent_records",
+                "content_reports",
                 "device_installations",
                 "email_verification_tokens",
+                "erasure_tombstone_ledger",
+                "legal_document_versions",
+                "legal_hold_records",
                 "media_deletion_outbox",
                 "password_reset_tokens",
                 "proximity_notifications",
@@ -824,8 +829,10 @@ class SchemaV1RealDatabaseTest {
                 "sync_events",
                 "sync_hint_outbox",
                 "user_email_outbox",
+                "user_policy_acknowledgements",
                 "user_saved_locations",
                 "users",
+                "vehicle_assignment_pause_intervals",
                 "vehicle_assignments",
                 "vehicle_location_history_outbox",
                 "vehicle_locations",
@@ -851,7 +858,7 @@ class SchemaV1RealDatabaseTest {
         assertEquals(
             expectedIdentityTables,
             actualIdentityTables,
-            "All 18 surrogate-PK tables must use BIGINT GENERATED ALWAYS AS IDENTITY",
+            "All 25 surrogate-PK tables must use BIGINT GENERATED ALWAYS AS IDENTITY",
         )
         val syncEventEntityIdType =
             queryStrings(

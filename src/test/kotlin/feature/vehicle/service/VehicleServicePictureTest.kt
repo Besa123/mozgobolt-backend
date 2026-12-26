@@ -34,8 +34,10 @@ class VehicleServicePictureTest {
     @Test
     fun `an admin upload stores sanitized bytes publishes the serving route and can read the picture back`() {
         runBlocking {
+            val fixedNow = java.time.Instant.parse("2026-12-26T09:00:00Z")
+            val fixedClock = java.time.Clock.fixed(fixedNow, java.time.ZoneOffset.UTC)
             val imageStorage = FakeImageStorage()
-            val fx = VehicleServiceFixture(imageStorage = imageStorage)
+            val fx = VehicleServiceFixture(imageStorage = imageStorage, clock = fixedClock)
             fx.membershipRepository.seed(companyId = 1, userId = 10, role = CompanyRole.ADMIN)
             fx.membershipRepository.seed(companyId = 1, userId = 11, role = CompanyRole.MEMBER)
             val vehicle =
@@ -58,6 +60,8 @@ class VehicleServicePictureTest {
 
             val updated = result.fold(onSuccess = { it }, onError = { fail("expected success but got $it") })
             assertEquals("/api/v1/vehicles/${vehicle.id}/picture", updated.pictureUrl)
+            assertEquals(fixedNow, updated.photoConsentAttestedAt)
+            assertEquals(10L, updated.photoConsentAttestedByUserId)
             val storageKey = requireNotNull(updated.pictureStorageKey)
             assertTrue(storageKey.startsWith("vehicles/${vehicle.id}/"))
             assertContentEquals(byteArrayOf(1), imageStorage.stored[storageKey])
@@ -143,7 +147,7 @@ class VehicleServicePictureTest {
                     update =
                         VehicleUpdate(
                             licensePlate = PatchField.Value(vehicle.licensePlate),
-                            pictureUrl = PatchField.Value("https://example.com/truck.jpg"),
+                            pictureUrl = PatchField.Null,
                         ),
                     expectedVersion = uploaded.version,
                 ).fold(
@@ -626,5 +630,34 @@ class VehicleServicePictureTest {
 
             assertEquals(1, storedKeys.size)
             assertEquals(storedKeys.keys.toList(), outbox.enqueuedKeys)
+        }
+
+    @Test
+    fun `quarantined vehicle rejects picture upload without enqueuing previous key to deletion outbox`() =
+        runBlocking {
+            val outbox = FakeMediaDeletionOutboxRepository()
+            val fx = VehicleServiceFixture(mediaDeletionOutboxRepository = outbox)
+            fx.membershipRepository.seed(companyId = 1, userId = 10, role = CompanyRole.ADMIN)
+            val vehicle =
+                fx.service.createVehicle(10, 1, "Truck", "PLATE-Q").fold(
+                    onSuccess = { it },
+                    onError = { fail("$it") },
+                )
+            val initial =
+                withTempUploadFile(byteArrayOf(1, 2, 3)) { file ->
+                    fx.service.uploadVehiclePicture(10, 1, vehicle.id, file)
+                }.fold(onSuccess = { it }, onError = { fail("$it") })
+            val previousKey = requireNotNull(initial.pictureStorageKey)
+
+            fx.vehicleRepository.setQuarantinedAt(vehicle.id, java.time.Instant.parse("2026-12-26T10:00:00Z"))
+
+            withTempUploadFile(byteArrayOf(4, 5, 6)) { file ->
+                fx.service.uploadVehiclePicture(10, 1, vehicle.id, file)
+            }.fold(
+                onSuccess = { fail("expected VEHICLE_NOT_FOUND") },
+                onError = { assertEquals(VehicleError.VEHICLE_NOT_FOUND, it) },
+            )
+            assertTrue(outbox.enqueuedKeys.isEmpty())
+            assertEquals(previousKey, fx.vehicleRepository.findById(vehicle.id)?.pictureStorageKey)
         }
 }

@@ -20,24 +20,21 @@ import com.mozgobolt.core.modules.plugin.validatedPatch
 import com.mozgobolt.core.modules.plugin.validatedPost
 import com.mozgobolt.core.routing.dto.response.idempotentProblem
 import com.mozgobolt.core.routing.dto.response.respondProblem
-import com.mozgobolt.core.routing.matchesIfNoneMatch
 import com.mozgobolt.core.routing.pagination.parseJoinedAtIdPaginationQueryOrRespond
 import com.mozgobolt.core.routing.pagination.toPaginatedResponseDto
 import com.mozgobolt.core.routing.requireIfMatchVersionOrRespond
-import com.mozgobolt.core.routing.respondNotModifiedWithEtag
 import com.mozgobolt.core.routing.setVersionEtag
 import com.mozgobolt.core.routing.strongVersionEtag
 import com.mozgobolt.core.utility.functions.currentUserIdOrNull
 import com.mozgobolt.core.utility.functions.protectedApi
 import com.mozgobolt.core.utility.functions.requirePositiveLongParam
 import com.mozgobolt.core.utility.functions.respondUnauthorized
+import com.mozgobolt.feature.company.domain.CompanyExportService
 import com.mozgobolt.feature.company.domain.CompanyService
-import com.mozgobolt.feature.company.domain.model.CompanyDetail
-import com.mozgobolt.feature.company.domain.model.CompanyError
-import com.mozgobolt.feature.company.domain.model.CompanyRole
 import com.mozgobolt.feature.company.routing.dto.request.CreateCompanyRequestDto
 import com.mozgobolt.feature.company.routing.dto.request.JoinCompanyRequestDto
-import com.mozgobolt.feature.company.routing.dto.request.RenameCompanyRequestDto
+import com.mozgobolt.feature.company.routing.dto.request.UpdateCompanyRequestDto
+import com.mozgobolt.feature.company.routing.dto.request.toCommand
 import com.mozgobolt.feature.company.routing.dto.response.InviteCodeResponseDto
 import com.mozgobolt.feature.company.routing.dto.response.toMemberResponseDto
 import com.mozgobolt.feature.company.routing.dto.response.toMyCompanyResponseDto
@@ -63,6 +60,7 @@ private const val JOINED_AT_ID_SORT_SPEC = "joinedAt:asc,id:asc"
 
 fun Route.companyRoutes(
     companyService: CompanyService,
+    companyExportService: CompanyExportService,
     idempotencyStore: IdempotencyStore,
     paginationCursorCodec: PaginationCursorCodec,
     isUserEmailVerified: suspend (Long) -> Boolean,
@@ -73,7 +71,12 @@ fun Route.companyRoutes(
                 isUserEmailVerified = isUserEmailVerified,
                 message = "Verify your email address before managing companies",
             ) {
-                registerCompanyCrudRoutes(companyService, idempotencyStore, paginationCursorCodec)
+                registerCompanyReadRoutes(companyService, paginationCursorCodec)
+                registerCompanyExportRoute(companyExportService)
+                registerCompanyCreateRoute(companyService, idempotencyStore)
+                registerCompanyUpdateRoute(companyService)
+                registerInviteCodeRegenerationRoute(companyService, idempotencyStore)
+                registerCompanyDeleteRoute(companyService)
                 registerCompanyMembershipRoutes(companyService, paginationCursorCodec)
             }
         }
@@ -89,18 +92,6 @@ fun Route.companyRoutes(
             }
         }
     }
-}
-
-private fun Route.registerCompanyCrudRoutes(
-    companyService: CompanyService,
-    idempotencyStore: IdempotencyStore,
-    paginationCursorCodec: PaginationCursorCodec,
-) {
-    registerCompanyReadRoutes(companyService, paginationCursorCodec)
-    registerCompanyCreateRoute(companyService, idempotencyStore)
-    registerCompanyRenameRoute(companyService)
-    registerInviteCodeRegenerationRoute(companyService, idempotencyStore)
-    registerCompanyDeleteRoute(companyService)
 }
 
 private fun Route.registerCompanyReadRoutes(
@@ -162,6 +153,18 @@ private fun Route.registerCompanyReadRoutes(
     }
 }
 
+private fun Route.registerCompanyExportRoute(companyExportService: CompanyExportService) {
+    get("/companies/{id}/export") {
+        val adminUserId = call.currentUserIdOrNull() ?: return@get call.respondUnauthorized()
+        val companyId = call.requirePositiveLongParam("id", INVALID_COMPANY_ID) ?: return@get
+
+        companyExportService.exportCompanyData(adminUserId = adminUserId, companyId = companyId).fold(
+            onSuccess = { export -> call.respond(HttpStatusCode.OK, export.toResponseDto()) },
+            onError = { error -> call.respondProblem(status = error.toHttpStatusCode(), code = error.name) },
+        )
+    }
+}
+
 private fun Route.registerCompanyCreateRoute(
     companyService: CompanyService,
     idempotencyStore: IdempotencyStore,
@@ -216,20 +219,21 @@ private fun Route.registerCompanyJoinRoute(
     }
 }
 
-private fun Route.registerCompanyRenameRoute(companyService: CompanyService) {
-    validatedPatch<RenameCompanyRequestDto>(COMPANY_BY_ID_PATH, BodyLimit.TINY, RequestTimeout.STANDARD) { request ->
+private fun Route.registerCompanyUpdateRoute(companyService: CompanyService) {
+    validatedPatch<UpdateCompanyRequestDto>(COMPANY_BY_ID_PATH, BodyLimit.TINY, RequestTimeout.STANDARD) { request ->
         val userId = call.currentUserIdOrNull() ?: return@validatedPatch call.respondUnauthorized()
         val companyId = call.requirePositiveLongParam("id", INVALID_COMPANY_ID) ?: return@validatedPatch
         val expectedVersion = call.requireIfMatchVersionOrRespond() ?: return@validatedPatch
 
-        val renameResult =
-            companyService.renameCompany(
-                adminUserId = userId,
-                companyId = companyId,
-                newName = request.name,
-                expectedVersion = expectedVersion,
+        val updateResult =
+            companyService.updateCompany(
+                request.toCommand(
+                    adminUserId = userId,
+                    companyId = companyId,
+                    expectedVersion = expectedVersion,
+                ),
             )
-        renameResult.fold(
+        updateResult.fold(
             onSuccess = { company ->
                 call.setVersionEtag(company.version)
                 call.respond(HttpStatusCode.OK, company.toResponseDto())

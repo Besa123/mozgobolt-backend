@@ -8,6 +8,7 @@ import com.mozgobolt.core.database.timestamptz
 import com.mozgobolt.core.domain.validation.DISPLAY_NAME_MAX_LENGTH
 import com.mozgobolt.core.domain.validation.MESSENGER_USERNAME_MAX_LENGTH
 import com.mozgobolt.core.domain.validation.PHONE_NUMBER_MAX_LENGTH
+import com.mozgobolt.feature.user.domain.model.ProcessingRestrictionState
 import com.mozgobolt.feature.user.domain.model.UserRole
 import org.jetbrains.exposed.v1.core.dao.id.EntityID
 import org.jetbrains.exposed.v1.core.dao.id.LongIdTable
@@ -32,11 +33,19 @@ data object UsersTable : LongIdTable("users") {
     val failedLoginAttempts = integer("failed_login_attempts").default(0)
     val lockedUntil = timestamptz("locked_until").nullable()
     val isEmailVerified = bool("is_email_verified").default(false)
+    val processingRestrictionState =
+        enumerationByName<ProcessingRestrictionState>("processing_restriction_state", 40)
+            .default(ProcessingRestrictionState.NONE)
+    val restrictedAt = timestamptz("restricted_at").nullable()
+    val restrictionReason = varchar("restriction_reason", 500).nullable()
     val version = long("version").default(1L)
 
     init {
         check("users_role_check") {
             role inList UserRole.entries
+        }
+        check("users_processing_restriction_state_check") {
+            processingRestrictionState inList ProcessingRestrictionState.entries
         }
         check("users_failed_login_attempts_nonnegative_check") {
             failedLoginAttempts greaterEq 0
@@ -65,6 +74,9 @@ class UserEntity(
     var failedLoginAttempts by UsersTable.failedLoginAttempts
     var lockedUntil by UsersTable.lockedUntil
     var isEmailVerified by UsersTable.isEmailVerified
+    var processingRestrictionState by UsersTable.processingRestrictionState
+    var restrictedAt by UsersTable.restrictedAt
+    var restrictionReason by UsersTable.restrictionReason
     var version by UsersTable.version
 
     companion object : LongEntityClass<UserEntity>(UsersTable)

@@ -41,6 +41,18 @@ interface VehicleLocationRepository {
     ): Int = purgeOlderThan(cutoff)
 
     /**
+     * Deletes up to [limit] expired rows while excluding any locations belonging to [excludeUserIds],
+     * [excludeVehicleIds], or vehicles owned by [excludeCompanyIds] (used to honor active legal holds).
+     */
+    suspend fun purgeOlderThanBatch(
+        cutoff: Instant,
+        limit: Int,
+        excludeUserIds: Set<Long>,
+        excludeVehicleIds: Set<Long> = emptySet(),
+        excludeCompanyIds: Set<Long> = emptySet(),
+    ): Int = purgeOlderThanBatch(cutoff = cutoff, limit = limit)
+
+    /**
      * Deletes every row whose driving session ended before [cutoff], plus (defensively) any row
      * with no `assignmentId` at all — shouldn't occur given ingestion's own guarantee that a
      * point is never accepted without an active assignment, but falls back to the row's own
@@ -56,6 +68,18 @@ interface VehicleLocationRepository {
      * rows remain. Returns the number of deleted rows, or `null` when the queue is empty.
      */
     suspend fun eraseNextQueuedUserLocationsBatch(batchLimit: Int = 1_000): Int? = null
+
+    /**
+     * Deletes up to [batchLimit] `vehicle_locations` rows for the next queued deleted user not in
+     * [excludeUserIds]. Returns the number of deleted rows, or `null` when no eligible entry exists.
+     */
+    suspend fun eraseNextQueuedUserLocationsBatch(
+        batchLimit: Int,
+        excludeUserIds: Set<Long>,
+    ): Int? = eraseNextQueuedUserLocationsBatch(batchLimit)
+
+    /** Deletes all raw location rows recorded for [assignmentId] and returns the total removed. */
+    suspend fun deleteByAssignmentId(assignmentId: Long): Int = 0
 
     /** Returns the subset of [keys] that already exist in persisted location history. */
     suspend fun findExistingIdempotencyKeys(keys: Set<UUID>): Set<UUID> = emptySet()

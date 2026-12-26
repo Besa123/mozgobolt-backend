@@ -10,6 +10,7 @@ import com.mozgobolt.core.utility.ApplicationBackgroundScope
 import com.mozgobolt.core.utility.defaultPerHostJitter
 import com.mozgobolt.core.utility.functions.runSuspendCatching
 import com.mozgobolt.feature.company.domain.CompanyMembershipRepository
+import com.mozgobolt.feature.company.domain.model.CompanyRole
 import com.mozgobolt.feature.sync.domain.SyncService
 import com.mozgobolt.feature.sync.domain.model.SyncChange
 import com.mozgobolt.feature.sync.domain.model.SyncEntityType
@@ -132,22 +133,30 @@ class VehicleAssignmentStaleSessionReaper(
                 }
                 val companyIdsByVehicleId =
                     vehicleRepository.findCompanyIdsByVehicleIds(staleAssignments.map { it.vehicleId }.toSet())
-                val memberUserIdsByCompanyId =
-                    membershipRepository.findUserIdsForCompanies(companyIdsByVehicleId.values.toSet())
+                val adminUserIdsByCompanyId =
+                    membershipRepository.findUserIdsForCompanies(
+                        companyIds = companyIdsByVehicleId.values.toSet(),
+                        role = CompanyRole.ADMIN,
+                    )
                 val endedAt = vehicleAssignmentRepository.currentDatabaseTime()
                 val endedAssignments = mutableListOf<VehicleAssignment>()
                 val syncChanges = mutableListOf<SyncChange>()
                 for (assignment in staleAssignments) {
-                    if (!vehicleAssignmentRepository.endAssignment(assignment.id, endedAt)) continue
-                    endedAssignments += assignment.copy(endedAt = endedAt)
+                    val pauseIntervals = vehicleAssignmentRepository.findPauseIntervals(assignment.id)
+                    val shiftDurationSeconds =
+                        computeShiftDurationSeconds(assignment.startedAt, endedAt, pauseIntervals)
+                    if (!vehicleAssignmentRepository.endAssignment(assignment.id, endedAt, shiftDurationSeconds)) {
+                        continue
+                    }
+                    endedAssignments += assignment.copy(endedAt = endedAt, shiftDurationSeconds = shiftDurationSeconds)
 
-                    val memberUserIds =
+                    val adminUserIds =
                         companyIdsByVehicleId[assignment.vehicleId]
-                            ?.let(memberUserIdsByCompanyId::get)
+                            ?.let(adminUserIdsByCompanyId::get)
                             .orEmpty()
                     syncChanges +=
                         SyncChange.forUsers(
-                            userIds = memberUserIds + assignment.vendorUserId,
+                            userIds = (listOf(assignment.vendorUserId) + adminUserIds).distinct(),
                             entityType = SyncEntityType.VEHICLE_ASSIGNMENT,
                             entityId = assignment.id,
                             operation = SyncOperation.UPSERT,

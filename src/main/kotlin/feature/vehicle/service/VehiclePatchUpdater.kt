@@ -36,7 +36,6 @@ internal class VehiclePatchUpdater(
     private val mediaDeletionOutboxRepository: MediaDeletionOutboxRepository,
     private val tx: TransactionalRunner,
     private val requireAdminAccess: suspend (adminUserId: Long, companyId: Long) -> VehicleError?,
-    private val allowedPictureHosts: Set<String> = emptySet(),
 ) {
     suspend fun update(
         adminUserId: Long,
@@ -49,7 +48,7 @@ internal class VehiclePatchUpdater(
             validatePatchLicensePlate(update.licensePlate)
                 ?: return AppResult.Error(VehicleError.INVALID_LICENSE_PLATE)
         val validatedPictureUrl =
-            validatePatchPictureUrl(update.pictureUrl, vehicleId, allowedPictureHosts)
+            validatePatchPictureUrl(update.pictureUrl, vehicleId)
                 ?: return AppResult.Error(VehicleError.INVALID_IMAGE)
 
         val (result, _) =
@@ -82,7 +81,7 @@ internal class VehiclePatchUpdater(
             vehicleRepository.findByIdForUpdate(vehicleId)
                 ?: return AppResult.Error(VehicleError.VEHICLE_NOT_FOUND)
 
-        return if (existing.companyId == companyId && existing.archivedAt == null) {
+        return if (existing.companyId == companyId && existing.isVisible) {
             AppResult.Success(existing)
         } else {
             AppResult.Error(VehicleError.VEHICLE_NOT_FOUND)
@@ -208,7 +207,6 @@ private fun Vehicle.resolvePictureUpdate(pictureUrl: PatchField<String>): Pictur
 private fun validatePatchPictureUrl(
     pictureUrl: PatchField<String>,
     vehicleId: Long,
-    allowedPictureHosts: Set<String>,
 ): PatchField<String>? =
     when (pictureUrl) {
         PatchField.Omitted -> {
@@ -220,7 +218,7 @@ private fun validatePatchPictureUrl(
         }
 
         is PatchField.Value -> {
-            val parsed = PictureUrl.parseForVehicle(pictureUrl.value, vehicleId, allowedPictureHosts)
+            val parsed = PictureUrl.parseSelfRoute(pictureUrl.value, vehicleId)
             parsed?.let { PatchField.Value(it.value) }
         }
     }

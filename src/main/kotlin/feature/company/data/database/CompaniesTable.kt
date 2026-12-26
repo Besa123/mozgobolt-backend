@@ -18,6 +18,14 @@ data object CompaniesTable : LongIdTable("companies") {
     val inviteCode = varchar("invite_code", CompanyConstraints.INVITE_CODE_LENGTH).uniqueIndex()
     val createdAt = timestamptz("created_at")
     val version = long("version").default(1L)
+    val legalName = varchar("legal_name", CompanyConstraints.LEGAL_NAME_MAX_LENGTH).nullable()
+    val registeredSeat = varchar("registered_seat", CompanyConstraints.REGISTERED_SEAT_MAX_LENGTH).nullable()
+    val taxNumber = varchar("tax_number", CompanyConstraints.TAX_NUMBER_MAX_LENGTH).nullable()
+    val registrationNumber =
+        varchar("registration_number", CompanyConstraints.REGISTRATION_NUMBER_MAX_LENGTH).nullable()
+    val commercialRegisterNumber =
+        varchar("commercial_register_number", CompanyConstraints.COMMERCIAL_REGISTER_NUMBER_MAX_LENGTH).nullable()
+    val mozgoboltNoticeAttestedAt = timestamptz("mozgobolt_notice_attested_at").nullable()
 
     init {
         check("companies_version_positive_check") {
@@ -33,6 +41,12 @@ class CompanyEntity(
     var inviteCode by CompaniesTable.inviteCode
     var createdAt by CompaniesTable.createdAt
     var version by CompaniesTable.version
+    var legalName by CompaniesTable.legalName
+    var registeredSeat by CompaniesTable.registeredSeat
+    var taxNumber by CompaniesTable.taxNumber
+    var registrationNumber by CompaniesTable.registrationNumber
+    var commercialRegisterNumber by CompaniesTable.commercialRegisterNumber
+    var mozgoboltNoticeAttestedAt by CompaniesTable.mozgoboltNoticeAttestedAt
 
     companion object : LongEntityClass<CompanyEntity>(CompaniesTable)
 }

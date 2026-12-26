@@ -6,6 +6,7 @@ package com.mozgobolt.feature.vehicle.domain
 
 import com.mozgobolt.core.domain.pagination.IdKeysetCursor
 import com.mozgobolt.core.domain.pagination.PageResult
+import com.mozgobolt.feature.vehicle.domain.model.UpdateVehiclePictureWithConsent
 import com.mozgobolt.feature.vehicle.domain.model.Vehicle
 
 /** Persistence operations for vehicle records and their archival state. */
@@ -105,4 +106,16 @@ interface VehicleRepository {
         pictureStorageKey: String? = null,
         expectedVersion: Long? = null,
     ): Vehicle?
+
+    /**
+     * Updates the uploaded vehicle picture along with the Ptk. § 2:48 consent attestation metadata
+     * when [UpdateVehiclePictureWithConsent.expectedVersion] (if supplied) matches.
+     */
+    suspend fun updatePictureWithConsent(update: UpdateVehiclePictureWithConsent): Vehicle? =
+        updatePictureUrl(
+            vehicleId = update.vehicleId,
+            pictureUrl = update.pictureUrl,
+            pictureStorageKey = update.pictureStorageKey,
+            expectedVersion = update.expectedVersion,
+        )
 }

@@ -44,6 +44,12 @@ private val SENSITIVE_KEYS =
         "xcsrftoken",
         "latitude",
         "longitude",
+        "licenseplate",
+        "vehicleid",
+        "assignmentid",
+        "companyid",
+        "installationid",
+        "coordinates",
     )
 private val AUTH_HEADER_TOKEN_REGEX = Regex("""(?i)\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]+""")
 private val JWT_REGEX = Regex("""\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]*)?""")
@@ -75,7 +81,7 @@ fun Application.configureSentry() {
 }
 
 internal fun scrubSentryEvent(event: SentryEvent): SentryEvent {
-    scrubMdcContext(event)
+    scrubAllContexts(event)
     scrubRequestAndUser(event)
     scrubMessageAndExceptions(event)
     scrubExtrasAndTags(event)
@@ -103,19 +109,18 @@ internal fun scrubSentryBreadcrumb(breadcrumb: Breadcrumb): Breadcrumb {
     return breadcrumb
 }
 
-private fun scrubMdcContext(event: SentryEvent) {
-    val mdc = event.contexts["MDC"] as? Map<*, *> ?: return
-    val cleaned = HashMap<String, Any?>(mdc.size)
-    mdc.forEach { (rawKey, rawValue) ->
-        val key = rawKey?.toString()
-        if (key != null && !key.isSensitiveKey()) {
-            cleaned[key] = scrubValue(rawValue)
+private fun scrubAllContexts(event: SentryEvent) {
+    for (contextKey in event.contexts.keys().toList()) {
+        val contextValue = event.contexts[contextKey]
+        when {
+            contextKey.isSensitiveKey() -> event.contexts.remove(contextKey)
+            contextValue is Map<*, *> -> event.contexts[contextKey] = scrubMap(contextValue)
         }
     }
-    event.contexts["MDC"] = cleaned
 }
 
 private fun scrubRequestAndUser(event: SentryEvent) {
+    event.serverName = null
     event.request?.let { request ->
         request.headers = null
         request.cookies = null
@@ -130,6 +135,7 @@ private fun scrubRequestAndUser(event: SentryEvent) {
             }
     }
     event.user?.let { user ->
+        user.id = null
         user.email = null
         user.ipAddress = null
         user.username = null

@@ -6,6 +6,8 @@ package com.mozgobolt.core.data.idempotency
 
 import com.mozgobolt.core.utility.ApplicationBackgroundScope
 import com.mozgobolt.core.utility.functions.runSuspendCatching
+import com.mozgobolt.feature.compliance.domain.LegalHoldChecker
+import com.mozgobolt.feature.compliance.domain.NoOpLegalHoldChecker
 import io.github.oshai.kotlinlogging.KotlinLogging
 import kotlinx.coroutines.CoroutineName
 import kotlinx.coroutines.Job
@@ -22,6 +24,7 @@ class IdempotencyRetentionPurger(
     private val store: IdempotencyStore,
     private val backgroundScope: ApplicationBackgroundScope,
     private val checkInterval: Duration = DEFAULT_PURGE_CHECK_INTERVAL,
+    private val legalHoldChecker: LegalHoldChecker = NoOpLegalHoldChecker,
 ) {
     init {
         require(checkInterval.isFinite() && checkInterval > Duration.ZERO) {
@@ -55,5 +58,11 @@ class IdempotencyRetentionPurger(
         job = null
     }
 
-    suspend fun purge(): Int = store.purgeExpiredRecords()
+    suspend fun purge(): Int {
+        if (legalHoldChecker.hasAnyActiveHold()) {
+            logger.warn { "Deferring idempotency_keys retention purge because an active legal hold exists" }
+            return 0
+        }
+        return store.purgeExpiredRecords()
+    }
 }

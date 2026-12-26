@@ -10,6 +10,7 @@ import com.mozgobolt.core.modules.plugin.exemptFromRequestTimeout
 import com.mozgobolt.core.routing.API_V1_PREFIX
 import com.mozgobolt.core.utility.ApplicationBackgroundScope
 import com.mozgobolt.core.utility.IdleSharedFlowSweeper
+import com.mozgobolt.feature.compliance.domain.UserRestrictionChecker
 import com.mozgobolt.feature.deviceInstallation.domain.DeviceInstallationService
 import com.mozgobolt.feature.vehicle.domain.VehicleRepository
 import com.mozgobolt.feature.vehicleAssignment.domain.VehicleAssignmentService
@@ -72,6 +73,7 @@ fun Application.configureVehiclePingDependencyInjection() {
                 cellIndexer = H3CellIndexer(resolution = PING_LOCATION_RESOLUTION),
                 tx = resolve<TransactionalRunner>(),
                 vehicleLocationHub = resolve<VehicleLocationHub>(),
+                userRestrictionChecker = resolve<UserRestrictionChecker>(),
             )
         }
     }

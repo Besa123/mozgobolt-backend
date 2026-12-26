@@ -35,6 +35,7 @@ import org.jetbrains.exposed.v1.core.inList
 import org.jetbrains.exposed.v1.core.less
 import org.jetbrains.exposed.v1.core.lessEq
 import org.jetbrains.exposed.v1.core.lowerCase
+import org.jetbrains.exposed.v1.core.notInList
 import org.jetbrains.exposed.v1.core.plus
 import org.jetbrains.exposed.v1.core.vendors.ForUpdateOption
 import org.jetbrains.exposed.v1.jdbc.deleteWhere
@@ -63,6 +64,7 @@ private val USER_COLUMNS =
         UsersTable.failedLoginAttempts,
         UsersTable.lockedUntil,
         UsersTable.isEmailVerified,
+        UsersTable.processingRestrictionState,
         UsersTable.version,
     )
 
@@ -139,6 +141,20 @@ class UserRepositoryI : UserRepository {
             databaseNow = databaseNow,
             oneTimeTokenRetentionCutoff = oneTimeTokenRetentionCutoff,
             limit = limit,
+            excludeUserIds = emptySet(),
+        )
+
+    override suspend fun purgeExpiredAuthenticationTokensBatch(
+        databaseNow: Instant,
+        oneTimeTokenRetentionCutoff: Instant,
+        limit: Int,
+        excludeUserIds: Set<Long>,
+    ): Int =
+        purgeExpiredAuthenticationTokensInChunks(
+            databaseNow = databaseNow,
+            oneTimeTokenRetentionCutoff = oneTimeTokenRetentionCutoff,
+            limit = limit,
+            excludeUserIds = excludeUserIds,
         )
 
     override suspend fun purgeExpiredAuthenticationTokens(
@@ -457,16 +473,30 @@ private fun purgeExpiredAuthenticationTokensInChunks(
     databaseNow: Instant,
     oneTimeTokenRetentionCutoff: Instant,
     limit: Int,
+    excludeUserIds: Set<Long>,
 ): Int {
     require(limit > 0) { "Authentication token purge limit must be positive, got $limit" }
     val targets =
         listOf<Pair<LongIdTable, () -> Op<Boolean>>>(
-            RefreshTokensTable to { RefreshTokensTable.familyExpiresAt lessEq databaseNow },
+            RefreshTokensTable to {
+                val base = RefreshTokensTable.familyExpiresAt lessEq databaseNow
+                if (excludeUserIds.isEmpty()) base else base and (RefreshTokensTable.userId notInList excludeUserIds)
+            },
             EmailVerificationTokensTable to {
-                EmailVerificationTokensTable.expiresAt less oneTimeTokenRetentionCutoff
+                val base = EmailVerificationTokensTable.expiresAt less oneTimeTokenRetentionCutoff
+                if (excludeUserIds.isEmpty()) {
+                    base
+                } else {
+                    base and (EmailVerificationTokensTable.userId notInList excludeUserIds)
+                }
             },
             PasswordResetTokensTable to {
-                PasswordResetTokensTable.expiresAt less oneTimeTokenRetentionCutoff
+                val base = PasswordResetTokensTable.expiresAt less oneTimeTokenRetentionCutoff
+                if (excludeUserIds.isEmpty()) {
+                    base
+                } else {
+                    base and (PasswordResetTokensTable.userId notInList excludeUserIds)
+                }
             },
         )
     var totalDeleted = 0

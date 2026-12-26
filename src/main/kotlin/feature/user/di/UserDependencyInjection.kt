@@ -4,11 +4,7 @@
 
 package com.mozgobolt.feature.user.di
 
-import com.mozgobolt.core.data.audit.ExposedSecurityAuditLog
-import com.mozgobolt.core.data.idempotency.deleteIdempotencyKeysForPrincipalInCurrentTransaction
-import com.mozgobolt.core.data.idempotency.userPrincipalScope
 import com.mozgobolt.core.database.TransactionalRunner
-import com.mozgobolt.core.domain.audit.SecurityAuditLog
 import com.mozgobolt.core.domain.email.EmailService
 import com.mozgobolt.core.domain.security.AccessTokenSessionValidator
 import com.mozgobolt.core.modules.AppConfig
@@ -17,33 +13,26 @@ import com.mozgobolt.core.modules.appEnvironment
 import com.mozgobolt.core.modules.metrics.PrometheusMetrics
 import com.mozgobolt.core.modules.parsedEmailOutboxPreviousKeys
 import com.mozgobolt.core.utility.ApplicationBackgroundScope
-import com.mozgobolt.feature.company.domain.CompanyMembershipRepository
-import com.mozgobolt.feature.deviceInstallation.domain.DeviceInstallationRepository
-import com.mozgobolt.feature.sync.domain.SyncService
+import com.mozgobolt.feature.compliance.domain.LegalHoldChecker
+import com.mozgobolt.feature.compliance.domain.UserRestrictionChecker
 import com.mozgobolt.feature.user.data.repository.UserEmailOutboxRepositoryI
+import com.mozgobolt.feature.user.data.repository.UserPrivacyRestrictionRepositoryI
 import com.mozgobolt.feature.user.data.repository.UserRepositoryI
 import com.mozgobolt.feature.user.data.security.UserEmailTokenCipherI
 import com.mozgobolt.feature.user.domain.AuthJourneyMetrics
 import com.mozgobolt.feature.user.domain.EmailTokenCipher
 import com.mozgobolt.feature.user.domain.NoOpAuthJourneyMetrics
-import com.mozgobolt.feature.user.domain.PreparedAccountOperations
 import com.mozgobolt.feature.user.domain.UserEmailOutboxRepository
+import com.mozgobolt.feature.user.domain.UserPrivacyRestrictionRepository
 import com.mozgobolt.feature.user.domain.UserRepository
 import com.mozgobolt.feature.user.domain.UserService
-import com.mozgobolt.feature.user.domain.UserSessionService
 import com.mozgobolt.feature.user.routing.AuthJourneyMetricsPlugin
 import com.mozgobolt.feature.user.service.AccessTokenSessionValidatorI
-import com.mozgobolt.feature.user.service.AccountDeletionSyncChangePlannerI
 import com.mozgobolt.feature.user.service.MicrometerAuthJourneyMetrics
-import com.mozgobolt.feature.user.service.PreparedAccountOperationsI
 import com.mozgobolt.feature.user.service.SessionRevocationBus
 import com.mozgobolt.feature.user.service.UserEmailOutboxWorker
 import com.mozgobolt.feature.user.service.UserSecurityDataRetentionPurger
 import com.mozgobolt.feature.user.service.UserServiceI
-import com.mozgobolt.feature.user.service.UserSessionServiceI
-import com.mozgobolt.feature.vehicle.domain.VehicleRepository
-import com.mozgobolt.feature.vehicleAssignment.domain.VehicleAssignmentRepository
-import com.mozgobolt.feature.vehicleAssignment.domain.VehicleAssignmentSessionTerminator
 import io.github.oshai.kotlinlogging.KotlinLogging
 import io.ktor.server.application.Application
 import io.ktor.server.application.install
@@ -75,6 +64,14 @@ fun Application.configureAuthJourneyMetrics() {
 
 private fun DependencyRegistry.registerSessionValidatorDependencies() {
     provide<UserRepository> { UserRepositoryI() }
+    provide<UserPrivacyRestrictionRepository> { UserPrivacyRestrictionRepositoryI() }
+    provide<UserRestrictionChecker> {
+        val restrictionRepository = resolve<UserPrivacyRestrictionRepository>()
+        val tx = resolve<TransactionalRunner>()
+        UserRestrictionChecker { userId ->
+            tx.transactional { restrictionRepository.isProcessingRestricted(userId) }
+        }
+    }
     provide<SessionRevocationBus> { SessionRevocationBus(resolve()) }
     provide<AccessTokenSessionValidator> {
         AccessTokenSessionValidatorI(
@@ -142,66 +139,7 @@ private fun DependencyRegistry.registerOutboxWorkers() {
             emailOutboxRepository = resolve<UserEmailOutboxRepository>(),
             tx = resolve<TransactionalRunner>(),
             backgroundScope = resolve<ApplicationBackgroundScope>(),
-        )
-    }
-}
-
-private fun DependencyRegistry.registerAccountServices() {
-    provide<SecurityAuditLog> { ExposedSecurityAuditLog() }
-    provide<PreparedAccountOperations> {
-        PreparedAccountOperationsI(
-            userRepository = resolve<UserRepository>(),
-            passwordService = resolve(),
-            tokenManager = resolve(),
-            passwordValidator = resolve(),
-            emailValidator = resolve(),
-            emailOutboxRepository = resolve(),
-            appConfig = resolve<AppConfig>(),
-            tx = resolve<TransactionalRunner>(),
-            revocationBus = resolve<SessionRevocationBus>(),
-            deviceInstallationRepository = resolve<DeviceInstallationRepository>(),
-            syncService = resolve<SyncService>(),
-            auditLog = resolve<SecurityAuditLog>(),
-            vehicleAssignmentSessionTerminator = resolve<VehicleAssignmentSessionTerminator>(),
-        )
-    }
-    provide<UserSessionService> {
-        val accountDeletionSyncChangePlanner =
-            AccountDeletionSyncChangePlannerI(
-                membershipRepository = resolve<CompanyMembershipRepository>(),
-                vehicleAssignmentRepository = resolve<VehicleAssignmentRepository>(),
-                vehicleRepository = resolve<VehicleRepository>(),
-            )
-        UserSessionServiceI(
-            userRepository = resolve<UserRepository>(),
-            passwordService = resolve(),
-            vehicleAssignmentSessionTerminator = resolve<VehicleAssignmentSessionTerminator>(),
-            accountDeletionSyncChangePlanner = accountDeletionSyncChangePlanner::plan,
-            syncService = resolve(),
-            tx = resolve<TransactionalRunner>(),
-            revocationBus = resolve<SessionRevocationBus>(),
-            idempotencyEraser = { userId ->
-                deleteIdempotencyKeysForPrincipalInCurrentTransaction(userPrincipalScope(userId))
-            },
-            auditLog = resolve<SecurityAuditLog>(),
-            deviceInstallationRepository = resolve<DeviceInstallationRepository>(),
-        )
-    }
-    provide<UserService> {
-        UserServiceI(
-            userRepository = resolve<UserRepository>(),
-            passwordService = resolve(),
-            tokenManager = resolve(),
-            passwordValidator = resolve(),
-            emailValidator = resolve(),
-            emailOutboxRepository = resolve(),
-            appConfig = resolve<AppConfig>(),
-            syncService = resolve<SyncService>(),
-            tx = resolve<TransactionalRunner>(),
-            revocationBus = resolve<SessionRevocationBus>(),
-            auditLog = resolve<SecurityAuditLog>(),
-            vehicleAssignmentSessionTerminator = resolve<VehicleAssignmentSessionTerminator>(),
-            preparedAccountOperations = resolve(),
+            legalHoldChecker = resolve<LegalHoldChecker>(),
         )
     }
 }

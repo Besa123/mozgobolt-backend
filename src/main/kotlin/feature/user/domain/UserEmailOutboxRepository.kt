@@ -34,6 +34,16 @@ interface UserEmailOutboxRepository {
         limit: Int = 1_000,
     ): Int = purgeExpired(now)
 
+    /**
+     * Removes up to [limit] expired outbox records while excluding [excludeUserIds] under active
+     * legal holds.
+     */
+    suspend fun purgeExpiredBatch(
+        now: Instant,
+        limit: Int,
+        excludeUserIds: Set<Long>,
+    ): Int = purgeExpiredBatch(now = now, limit = limit)
+
     /** Removes expired outbox records and returns the number removed. */
     suspend fun purgeExpired(now: Instant): Int
 

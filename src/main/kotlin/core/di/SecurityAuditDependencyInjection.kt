@@ -11,6 +11,7 @@ import com.mozgobolt.core.domain.audit.SecurityAuditLogPartitionManager
 import com.mozgobolt.core.modules.AppConfig
 import com.mozgobolt.core.modules.RuntimeExecutionDispatchers
 import com.mozgobolt.core.utility.ApplicationBackgroundScope
+import com.mozgobolt.feature.compliance.domain.LegalHoldChecker
 import io.ktor.server.application.Application
 import io.ktor.server.plugins.di.dependencies
 import io.ktor.server.plugins.di.provide
@@ -31,6 +32,7 @@ internal fun Application.configureSecurityAuditDependencyInjection(appConfig: Ap
                 tx = resolve<TransactionalRunner>(),
                 backgroundScope = resolve<ApplicationBackgroundScope>(),
                 retentionPeriod = appConfig.retention.securityAuditLogRetentionDays.days,
+                legalHoldChecker = resolve<LegalHoldChecker>(),
             )
         }
     }

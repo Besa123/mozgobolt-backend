@@ -39,6 +39,7 @@ import com.mozgobolt.feature.user.service.AccountDeletionSyncChangePlannerI
 import com.mozgobolt.feature.user.service.UserSessionServiceI
 import com.mozgobolt.feature.vehicle.data.repository.VehicleRepositoryI
 import com.mozgobolt.feature.vehicle.domain.model.Vehicle
+import com.mozgobolt.feature.vehicle.domain.model.VehicleError
 import com.mozgobolt.feature.vehicle.service.VehicleServiceI
 import com.mozgobolt.feature.vehicleAssignment.data.repository.VehicleAssignmentRepositoryI
 import com.mozgobolt.feature.vehicleAssignment.service.VehicleAssignmentServiceI
@@ -46,6 +47,7 @@ import com.mozgobolt.feature.vehiclePing.data.repository.VehiclePingRepositoryI
 import com.mozgobolt.feature.vehiclePing.domain.VehiclePingHub
 import com.mozgobolt.feature.vehiclePing.domain.model.VehiclePingNotification
 import com.mozgobolt.feature.vehiclePing.service.VehiclePingServiceI
+import com.mozgobolt.feature.vehicleTracking.domain.LiveVehicleAliasCodec
 import com.mozgobolt.feature.vehicleTracking.domain.model.CellId
 import com.mozgobolt.feature.vehicleTracking.domain.model.VehicleLocationUpdate
 import com.mozgobolt.feature.vehicleTracking.service.H3CellIndexer
@@ -367,9 +369,18 @@ class TenantRlsRealDatabaseTest {
             ),
         )
 
-        // Buyer cross-company lookup via System scope succeeds under NOBYPASSRLS.
-        val viewerLookup = vehicleService.findVehicleForViewer(seeded.companyAUserId, createdVehicle.id)
-        assertIs<AppResult.Success<Vehicle>>(viewerLookup)
+        // Numeric vehicle lookups are restricted to same-company members; non-members get 404.
+        val crossCompanyLookup = vehicleService.findVehicleForViewer(seeded.companyAUserId, createdVehicle.id)
+        assertEquals(AppResult.Error(VehicleError.VEHICLE_NOT_FOUND), crossCompanyLookup)
+        val memberLookup = vehicleService.findVehicleForViewer(seeded.outsiderUserId, createdVehicle.id)
+        assertIs<AppResult.Success<Vehicle>>(memberLookup)
+        val alias =
+            LiveVehicleAliasCodec.ephemeralFallback().let { codec ->
+                val encoded = codec.encode(createdVehicle.id, link.id, now)
+                assertEquals(createdVehicle.id, hub.resolveActiveVehicleIdByAlias(encoded, codec))
+                encoded
+            }
+        assertEquals(16, alias.length)
 
         val myCompanies = companyService.listCompaniesForUser(seeded.outsiderUserId, 20, null)
         val myCompaniesPage = assertIs<AppResult.Success<PageResult<CompanyMembershipSummary>>>(myCompanies).data

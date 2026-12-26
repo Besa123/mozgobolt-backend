@@ -5,8 +5,11 @@
 package com.mozgobolt.feature.user.routing.dto.request
 
 import com.mozgobolt.core.domain.validation.EMAIL_MAX_LENGTH
+import com.mozgobolt.core.domain.validation.ValidationCodes
+import kotlinx.serialization.json.Json
 import java.util.UUID
 import kotlin.test.Test
+import kotlin.test.assertEquals
 import kotlin.test.assertTrue
 
 class UserCreationRequestDtoTest {
@@ -18,6 +21,7 @@ class UserCreationRequestDtoTest {
                 email = "user@example.com",
                 name = "Jane Doe",
                 role = "BUYER",
+                isAtLeast16 = true,
             )
 
         assertTrue(request.validate().isEmpty())
@@ -26,7 +30,13 @@ class UserCreationRequestDtoTest {
     @Test
     fun `a blank email is rejected`() {
         val request =
-            UserCreationRequestDto(password = "Str0ngPassphrase1", email = "", name = "Jane Doe", role = "BUYER")
+            UserCreationRequestDto(
+                password = "Str0ngPassphrase1",
+                email = "",
+                name = "Jane Doe",
+                role = "BUYER",
+                isAtLeast16 = true,
+            )
 
         assertTrue(request.validate().isNotEmpty())
     }
@@ -34,7 +44,13 @@ class UserCreationRequestDtoTest {
     @Test
     fun `a blank password is rejected`() {
         val request =
-            UserCreationRequestDto(password = "", email = "user@example.com", name = "Jane Doe", role = "BUYER")
+            UserCreationRequestDto(
+                password = "",
+                email = "user@example.com",
+                name = "Jane Doe",
+                role = "BUYER",
+                isAtLeast16 = true,
+            )
 
         assertTrue(request.validate().isNotEmpty())
     }
@@ -42,7 +58,13 @@ class UserCreationRequestDtoTest {
     @Test
     fun `a whitespace-only email is rejected`() {
         val request =
-            UserCreationRequestDto(password = "Str0ngPassphrase1", email = "   ", name = "Jane Doe", role = "BUYER")
+            UserCreationRequestDto(
+                password = "Str0ngPassphrase1",
+                email = "   ",
+                name = "Jane Doe",
+                role = "BUYER",
+                isAtLeast16 = true,
+            )
 
         assertTrue(request.validate().isNotEmpty())
     }
@@ -50,7 +72,13 @@ class UserCreationRequestDtoTest {
     @Test
     fun `a whitespace-only password is rejected`() {
         val request =
-            UserCreationRequestDto(password = "   ", email = "user@example.com", name = "Jane Doe", role = "BUYER")
+            UserCreationRequestDto(
+                password = "   ",
+                email = "user@example.com",
+                name = "Jane Doe",
+                role = "BUYER",
+                isAtLeast16 = true,
+            )
 
         assertTrue(request.validate().isNotEmpty())
     }
@@ -63,6 +91,7 @@ class UserCreationRequestDtoTest {
                 email = "user@example.com",
                 name = "",
                 role = "BUYER",
+                isAtLeast16 = true,
             )
 
         assertTrue(request.validate().isNotEmpty())
@@ -76,6 +105,7 @@ class UserCreationRequestDtoTest {
                 email = "user@example.com",
                 name = "a".repeat(101),
                 role = "BUYER",
+                isAtLeast16 = true,
             )
 
         assertTrue(request.validate().isNotEmpty())
@@ -89,6 +119,7 @@ class UserCreationRequestDtoTest {
                 email = "user@example.com",
                 name = "a".repeat(100),
                 role = "BUYER",
+                isAtLeast16 = true,
             )
 
         assertTrue(request.validate().isEmpty())
@@ -102,6 +133,7 @@ class UserCreationRequestDtoTest {
                 email = "user@example.com",
                 name = " Jane Doe",
                 role = "BUYER",
+                isAtLeast16 = true,
             )
 
         assertTrue(request.validate().isNotEmpty())
@@ -115,6 +147,7 @@ class UserCreationRequestDtoTest {
                 email = "user@example.com",
                 name = "Jane Doe ",
                 role = "BUYER",
+                isAtLeast16 = true,
             )
 
         assertTrue(request.validate().isNotEmpty())
@@ -128,6 +161,7 @@ class UserCreationRequestDtoTest {
                 email = "user@example.com",
                 name = "<script>Jane</script>",
                 role = "BUYER",
+                isAtLeast16 = true,
             )
 
         assertTrue(request.validate().isNotEmpty())
@@ -141,6 +175,7 @@ class UserCreationRequestDtoTest {
                 email = "user@example.com",
                 name = "Jane & Bob",
                 role = "BUYER",
+                isAtLeast16 = true,
             )
 
         assertTrue(request.validate().isNotEmpty())
@@ -161,6 +196,7 @@ class UserCreationRequestDtoTest {
                 email = "user@example.com",
                 name = "Jane Doe",
                 role = "BUYER",
+                isAtLeast16 = true,
                 phoneNumber = null,
             )
 
@@ -175,6 +211,7 @@ class UserCreationRequestDtoTest {
                 email = "user@example.com",
                 name = "Jane Doe",
                 role = "BUYER",
+                isAtLeast16 = true,
                 phoneNumber = "+36 20 123 4567",
             )
 
@@ -189,6 +226,7 @@ class UserCreationRequestDtoTest {
                 email = "user@example.com",
                 name = "Jane Doe",
                 role = "BUYER",
+                isAtLeast16 = true,
                 phoneNumber = "",
             )
 
@@ -203,6 +241,7 @@ class UserCreationRequestDtoTest {
                 email = "user@example.com",
                 name = "Jane Doe",
                 role = "BUYER",
+                isAtLeast16 = true,
                 phoneNumber = "call-me-maybe",
             )
 
@@ -217,6 +256,7 @@ class UserCreationRequestDtoTest {
                 email = "user@example.com",
                 name = "Jane Doe",
                 role = "BUYER",
+                isAtLeast16 = true,
             )
 
         assertTrue(request.validate().any { it.contains("15-128") })
@@ -230,6 +270,7 @@ class UserCreationRequestDtoTest {
                 email = "user@example.com",
                 name = "Jane Doe",
                 role = "BUYER",
+                isAtLeast16 = true,
             )
 
         assertTrue(request.validate().any { it.contains("commonly used") })
@@ -243,6 +284,7 @@ class UserCreationRequestDtoTest {
                 email = "user@example.com",
                 name = "Jane Doe",
                 role = "BUYER",
+                isAtLeast16 = true,
             )
 
         assertTrue(request.validate().any { it.contains("15-128") })
@@ -256,9 +298,35 @@ class UserCreationRequestDtoTest {
                 email = "user@example.com",
                 name = "Jane Doe",
                 role = "ADMIN",
+                isAtLeast16 = true,
             )
 
         assertTrue(request.validate().isNotEmpty())
+    }
+
+    @Test
+    fun `isAtLeast16 false and omitted isAtLeast16 are rejected`() {
+        val falseRequest =
+            UserCreationRequestDto(
+                password = "Str0ngPassphrase1",
+                email = "user@example.com",
+                name = "Jane Doe",
+                role = "BUYER",
+                isAtLeast16 = false,
+            )
+        val falseIssues = falseRequest.validateIssues()
+        assertEquals(1, falseIssues.size)
+        assertEquals("/isAtLeast16", falseIssues.single().pointer)
+        assertEquals(ValidationCodes.REQUIRED, falseIssues.single().code)
+
+        val omittedRequest =
+            Json.decodeFromString<UserCreationRequestDto>(
+                """{"password":"Str0ngPassphrase1","email":"user@example.com","name":"Jane Doe","role":"BUYER"}""",
+            )
+        val omittedIssues = omittedRequest.validateIssues()
+        assertEquals(1, omittedIssues.size)
+        assertEquals("/isAtLeast16", omittedIssues.single().pointer)
+        assertEquals(ValidationCodes.REQUIRED, omittedIssues.single().code)
     }
 
     @Test
@@ -270,6 +338,7 @@ class UserCreationRequestDtoTest {
                 email = "user\u0000@example.com",
                 name = "Jane Doe",
                 role = "BUYER",
+                isAtLeast16 = true,
             )
         val overMaxEmail =
             UserCreationRequestDto(
@@ -277,6 +346,7 @@ class UserCreationRequestDtoTest {
                 email = "${"a".repeat(EMAIL_MAX_LENGTH)}@example.com",
                 name = "Jane Doe",
                 role = "BUYER",
+                isAtLeast16 = true,
             )
 
         assertTrue(nulEmail.validate().isNotEmpty())

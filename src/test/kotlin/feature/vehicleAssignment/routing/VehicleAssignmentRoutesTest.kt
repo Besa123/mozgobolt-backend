@@ -11,13 +11,16 @@ import com.mozgobolt.core.routing.apiV1
 import com.mozgobolt.core.routing.dto.response.ProblemDetails
 import com.mozgobolt.core.testAccessTokenFor
 import com.mozgobolt.feature.vehicleAssignment.domain.VehicleAssignmentService
+import com.mozgobolt.feature.vehicleAssignment.domain.VehicleShiftPauseService
 import com.mozgobolt.feature.vehicleAssignment.domain.model.ActiveVehicleAssignment
+import com.mozgobolt.feature.vehicleAssignment.domain.model.DriverActorCapacity
 import com.mozgobolt.feature.vehicleAssignment.domain.model.VehicleAssignment
 import com.mozgobolt.feature.vehicleAssignment.domain.model.VehicleAssignmentError
 import com.mozgobolt.feature.vehicleAssignment.routing.dto.response.ActiveVehicleAssignmentResponseDto
 import com.mozgobolt.feature.vehicleAssignment.routing.dto.response.CurrentVendorAssignmentResponseDto
 import com.mozgobolt.feature.vehicleAssignment.routing.dto.response.VehicleAssignmentResponseDto
 import io.ktor.client.request.bearerAuth
+import io.ktor.client.request.delete
 import io.ktor.client.request.get
 import io.ktor.client.request.header
 import io.ktor.client.request.post
@@ -34,19 +37,49 @@ import kotlin.test.Test
 import kotlin.test.assertEquals
 
 class VehicleAssignmentRoutesTest {
-    private class FakeVehicleAssignmentService : VehicleAssignmentService {
+    private class FakeVehicleAssignmentService :
+        VehicleAssignmentService,
+        VehicleShiftPauseService {
         var linkResult: AppResult<VehicleAssignment, VehicleAssignmentError> =
             AppResult.Success(
                 VehicleAssignment(id = 1L, vehicleId = 10L, vendorUserId = 42L, startedAt = Instant.EPOCH),
             )
         var unlinkResult: AppResult<Unit, VehicleAssignmentError> = AppResult.Success(Unit)
         var endActiveAssignmentResult: AppResult<Unit, VehicleAssignmentError> = AppResult.Success(Unit)
+        var pauseResult: AppResult<VehicleAssignment, VehicleAssignmentError> =
+            AppResult.Success(
+                VehicleAssignment(
+                    id = 1L,
+                    vehicleId = 10L,
+                    vendorUserId = 42L,
+                    startedAt = Instant.EPOCH,
+                    trackingPaused = true,
+                    trackingPausedAt = Instant.parse("2026-12-25T10:15:00Z"),
+                ),
+            )
+        var deleteLocationHistoryResult: AppResult<Unit, VehicleAssignmentError> = AppResult.Success(Unit)
+        var resumeResult: AppResult<VehicleAssignment, VehicleAssignmentError> =
+            AppResult.Success(
+                VehicleAssignment(
+                    id = 1L,
+                    vehicleId = 10L,
+                    vendorUserId = 42L,
+                    startedAt = Instant.EPOCH,
+                    trackingPaused = false,
+                    trackingPausedAt = null,
+                ),
+            )
         val linkCalls = mutableListOf<Pair<Long, Long>>()
         val linkSessionFamilyIds = mutableListOf<String>()
         val locationSharingChoices = mutableListOf<Boolean>()
         val expectedCurrentAssignmentIds = mutableListOf<Long?>()
+        val actorCapacities = mutableListOf<DriverActorCapacity>()
+        val driverContactSharingChoices = mutableListOf<Boolean>()
         val unlinkCalls = mutableListOf<Pair<Long, Long>>()
         val endActiveAssignmentCalls = mutableListOf<Pair<Long, Long>>()
+        val pauseCalls = mutableListOf<Long>()
+        val resumeCalls = mutableListOf<Long>()
+        val deleteLocationHistoryCalls = mutableListOf<Pair<Long, Long>>()
         var activeAssignment: ActiveVehicleAssignment? = null
         var activeSessionFamilyId = "test-family"
         val activeAssignmentLookups = mutableListOf<Long>()
@@ -57,9 +90,13 @@ class VehicleAssignmentRoutesTest {
             sessionFamilyId: String,
             shareLocationWithCustomers: Boolean,
             expectedCurrentAssignmentId: Long?,
+            actorCapacity: DriverActorCapacity,
+            driverContactSharingEnabled: Boolean,
         ): AppResult<VehicleAssignment, VehicleAssignmentError> {
             locationSharingChoices += shareLocationWithCustomers
             expectedCurrentAssignmentIds += expectedCurrentAssignmentId
+            actorCapacities += actorCapacity
+            driverContactSharingChoices += driverContactSharingEnabled
             linkCalls += vendorUserId to vehicleId
             linkSessionFamilyIds += sessionFamilyId
             return when (val result = linkResult) {
@@ -67,6 +104,8 @@ class VehicleAssignmentRoutesTest {
                     AppResult.Success(
                         result.data.copy(
                             locationSharingConsentedAt = Instant.EPOCH.takeIf { shareLocationWithCustomers },
+                            actorCapacity = actorCapacity,
+                            driverContactSharingEnabled = driverContactSharingEnabled,
                         ),
                     )
                 }
@@ -75,6 +114,20 @@ class VehicleAssignmentRoutesTest {
                     result
                 }
             }
+        }
+
+        override suspend fun pauseActiveAssignment(
+            vendorUserId: Long,
+        ): AppResult<VehicleAssignment, VehicleAssignmentError> {
+            pauseCalls += vendorUserId
+            return pauseResult
+        }
+
+        override suspend fun resumeActiveAssignment(
+            vendorUserId: Long,
+        ): AppResult<VehicleAssignment, VehicleAssignmentError> {
+            resumeCalls += vendorUserId
+            return resumeResult
         }
 
         override suspend fun unlink(
@@ -119,6 +172,14 @@ class VehicleAssignmentRoutesTest {
 
         override suspend fun findActiveForVehicle(vehicleId: Long): VehicleAssignment? =
             error("not exercised by this test")
+
+        override suspend fun deleteLocationHistory(
+            vendorUserId: Long,
+            assignmentId: Long,
+        ): AppResult<Unit, VehicleAssignmentError> {
+            deleteLocationHistoryCalls += vendorUserId to assignmentId
+            return deleteLocationHistoryResult
+        }
     }
 
     @Test
@@ -448,5 +509,191 @@ class VehicleAssignmentRoutesTest {
             assertEquals(emptyList(), service.linkCalls)
             assertEquals(emptyList(), service.unlinkCalls)
             assertEquals(emptyList(), service.endActiveAssignmentCalls)
+        }
+
+    @Test
+    fun `pause and resume routes update state, enforce vendor role and verified email, and map errors`() =
+        testApplication {
+            configureTestEnvironment()
+            val service = FakeVehicleAssignmentService()
+            application {
+                installTestModules()
+                routing { apiV1 { vehicleAssignmentRoutes(service, isUserEmailVerified = { true }) } }
+            }
+            val vendorToken = testAccessTokenFor(userId = 42, role = "VENDOR")
+            val buyerToken = testAccessTokenFor(userId = 99, role = "BUYER")
+
+            val pauseOk = client.post("/api/v1/vehicles/assignments/me/pause") { bearerAuth(vendorToken) }
+            assertEquals(HttpStatusCode.OK, pauseOk.status)
+            val pausedDto = Json.decodeFromString<VehicleAssignmentResponseDto>(pauseOk.bodyAsText())
+            assertEquals(true, pausedDto.trackingPaused)
+            assertEquals("2026-12-25T10:15:00Z", pausedDto.trackingPausedAt)
+
+            val resumeOk = client.post("/api/v1/vehicles/assignments/me/resume") { bearerAuth(vendorToken) }
+            assertEquals(HttpStatusCode.OK, resumeOk.status)
+            val resumedDto = Json.decodeFromString<VehicleAssignmentResponseDto>(resumeOk.bodyAsText())
+            assertEquals(false, resumedDto.trackingPaused)
+            assertEquals(null, resumedDto.trackingPausedAt)
+
+            service.pauseResult = AppResult.Error(VehicleAssignmentError.ALREADY_PAUSED)
+            val alreadyPaused = client.post("/api/v1/vehicles/assignments/me/pause") { bearerAuth(vendorToken) }
+            assertEquals(HttpStatusCode.Conflict, alreadyPaused.status)
+            assertEquals("ALREADY_PAUSED", Json.decodeFromString<ProblemDetails>(alreadyPaused.bodyAsText()).code)
+
+            service.resumeResult = AppResult.Error(VehicleAssignmentError.NOT_PAUSED)
+            val notPaused = client.post("/api/v1/vehicles/assignments/me/resume") { bearerAuth(vendorToken) }
+            assertEquals(HttpStatusCode.Conflict, notPaused.status)
+            assertEquals("NOT_PAUSED", Json.decodeFromString<ProblemDetails>(notPaused.bodyAsText()).code)
+
+            assertEquals(
+                HttpStatusCode.Forbidden,
+                client.post("/api/v1/vehicles/assignments/me/pause") { bearerAuth(buyerToken) }.status,
+            )
+            assertEquals(
+                HttpStatusCode.Forbidden,
+                client.post("/api/v1/vehicles/assignments/me/resume") { bearerAuth(buyerToken) }.status,
+            )
+            assertEquals(listOf(42L, 42L), service.pauseCalls)
+            assertEquals(listOf(42L, 42L), service.resumeCalls)
+        }
+
+    @Test
+    fun `link maps TRACKING_NOTICE_REQUIRED to 428 and validates actorCapacity and contact sharing`() =
+        testApplication {
+            configureTestEnvironment()
+            val service = FakeVehicleAssignmentService()
+            application {
+                installTestModules()
+                routing { apiV1 { vehicleAssignmentRoutes(service, isUserEmailVerified = { true }) } }
+            }
+            val token = testAccessTokenFor(userId = 42, role = "VENDOR")
+
+            val invalidCapacity =
+                client.post("/api/v1/vehicles/10/link") {
+                    bearerAuth(token)
+                    header(HttpHeaders.ContentType, ContentType.Application.Json.toString())
+                    setBody(
+                        """{"shareLocationWithCustomers":true,"expectedCurrentAssignmentId":null,""" +
+                            """"actorCapacity":"INVALID"}""",
+                    )
+                }
+            assertEquals(HttpStatusCode.BadRequest, invalidCapacity.status)
+            assertEquals(emptyList(), service.linkCalls)
+
+            service.linkResult = AppResult.Error(VehicleAssignmentError.TRACKING_NOTICE_REQUIRED)
+            val noticeRequired =
+                client.post("/api/v1/vehicles/10/link") {
+                    bearerAuth(token)
+                    header(HttpHeaders.ContentType, ContentType.Application.Json.toString())
+                    setBody(
+                        """{"shareLocationWithCustomers":true,"expectedCurrentAssignmentId":null,""" +
+                            """"driverContactSharingEnabled":true,"actorCapacity":"CONTRACTOR_SOLE_PROPRIETOR"}""",
+                    )
+                }
+            assertEquals(HttpStatusCode.PreconditionRequired, noticeRequired.status)
+            assertEquals(
+                "TRACKING_NOTICE_REQUIRED",
+                Json.decodeFromString<ProblemDetails>(noticeRequired.bodyAsText()).code,
+            )
+            assertEquals(listOf(DriverActorCapacity.CONTRACTOR_SOLE_PROPRIETOR), service.actorCapacities)
+            assertEquals(listOf(true), service.driverContactSharingChoices)
+        }
+
+    @Test
+    fun `current assignment includes pause status fields`() =
+        testApplication {
+            configureTestEnvironment()
+            val pausedAt = Instant.parse("2026-12-25T10:15:00Z")
+            val service =
+                FakeVehicleAssignmentService().apply {
+                    activeAssignment =
+                        ActiveVehicleAssignment(
+                            id = 12,
+                            vehicleId = 34,
+                            companyId = 56,
+                            vehicleLabel = "Bakery Van",
+                            licensePlate = "ABC-123",
+                            canSubmitTelemetry = true,
+                            trackingPaused = true,
+                            trackingPausedAt = pausedAt,
+                        )
+                }
+            application {
+                installTestModules()
+                routing { apiV1 { vehicleAssignmentRoutes(service, isUserEmailVerified = { true }) } }
+            }
+
+            val response =
+                client.get("/api/v1/vehicles/assignments/me") {
+                    bearerAuth(testAccessTokenFor(userId = 42, role = "VENDOR"))
+                }
+            assertEquals(HttpStatusCode.OK, response.status)
+            val dto =
+                Json.decodeFromString<CurrentVendorAssignmentResponseDto>(response.bodyAsText()).activeAssignment
+            assertEquals(true, dto?.trackingPaused)
+            assertEquals(pausedAt.toString(), dto?.trackingPausedAt)
+        }
+
+    @Test
+    fun `delete location history handles 204, 404, 409 LEGAL_HOLD_ACTIVE, 400, 401, and 403`() =
+        testApplication {
+            configureTestEnvironment()
+            val service = FakeVehicleAssignmentService()
+            application {
+                installTestModules()
+                routing { apiV1 { vehicleAssignmentRoutes(service, isUserEmailVerified = { true }) } }
+            }
+            val vendorToken = testAccessTokenFor(userId = 42, role = "VENDOR")
+            val buyerToken = testAccessTokenFor(userId = 42, role = "BUYER")
+
+            assertEquals(
+                HttpStatusCode.Unauthorized,
+                client.delete("/api/v1/vehicles/assignments/99/location-history").status,
+            )
+            assertEquals(
+                HttpStatusCode.Forbidden,
+                client
+                    .delete("/api/v1/vehicles/assignments/99/location-history") {
+                        bearerAuth(buyerToken)
+                    }.status,
+            )
+            assertEquals(
+                HttpStatusCode.BadRequest,
+                client
+                    .delete("/api/v1/vehicles/assignments/0/location-history") {
+                        bearerAuth(vendorToken)
+                    }.status,
+            )
+
+            assertEquals(
+                HttpStatusCode.NoContent,
+                client
+                    .delete("/api/v1/vehicles/assignments/99/location-history") {
+                        bearerAuth(vendorToken)
+                    }.status,
+            )
+            assertEquals(listOf(42L to 99L), service.deleteLocationHistoryCalls)
+
+            service.deleteLocationHistoryResult = AppResult.Error(VehicleAssignmentError.ASSIGNMENT_NOT_FOUND)
+            val notFound =
+                client.delete("/api/v1/vehicles/assignments/99/location-history") {
+                    bearerAuth(vendorToken)
+                }
+            assertEquals(HttpStatusCode.NotFound, notFound.status)
+            assertEquals(
+                "ASSIGNMENT_NOT_FOUND",
+                Json.decodeFromString<ProblemDetails>(notFound.bodyAsText()).code,
+            )
+
+            service.deleteLocationHistoryResult = AppResult.Error(VehicleAssignmentError.LEGAL_HOLD_ACTIVE)
+            val conflict =
+                client.delete("/api/v1/vehicles/assignments/99/location-history") {
+                    bearerAuth(vendorToken)
+                }
+            assertEquals(HttpStatusCode.Conflict, conflict.status)
+            assertEquals(
+                "LEGAL_HOLD_ACTIVE",
+                Json.decodeFromString<ProblemDetails>(conflict.bodyAsText()).code,
+            )
         }
 }

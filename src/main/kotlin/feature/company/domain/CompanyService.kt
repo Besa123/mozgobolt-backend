@@ -8,11 +8,13 @@ import com.mozgobolt.core.domain.AppResult
 import com.mozgobolt.core.domain.pagination.DEFAULT_MAX_PAGE_SIZE
 import com.mozgobolt.core.domain.pagination.JoinedAtIdKeysetCursor
 import com.mozgobolt.core.domain.pagination.PageResult
+import com.mozgobolt.core.domain.patch.PatchField
 import com.mozgobolt.feature.company.domain.model.Company
 import com.mozgobolt.feature.company.domain.model.CompanyDetail
 import com.mozgobolt.feature.company.domain.model.CompanyError
 import com.mozgobolt.feature.company.domain.model.CompanyMemberSummary
 import com.mozgobolt.feature.company.domain.model.CompanyMembershipSummary
+import com.mozgobolt.feature.company.domain.model.UpdateCompanyCommand
 
 /** Verifies administrative membership in a company before replayable or mutating routes execute. */
 interface CompanyAdminAccessChecker {
@@ -43,13 +45,8 @@ interface CompanyService : CompanyAdminAccessChecker {
         inviteCode: String,
     ): AppResult<Company, CompanyError>
 
-    /** Renames a company when the caller is an admin and [expectedVersion] matches. */
-    suspend fun renameCompany(
-        adminUserId: Long,
-        companyId: Long,
-        newName: String,
-        expectedVersion: Long,
-    ): AppResult<Company, CompanyError>
+    /** Partially updates a company's display name and statutory 210/2009. Korm. r. metadata. */
+    suspend fun updateCompany(command: UpdateCompanyCommand): AppResult<Company, CompanyError>
 
     /** Deletes a company when the caller has sufficient administrative access. */
     suspend fun deleteCompany(
@@ -113,3 +110,19 @@ interface CompanyService : CompanyAdminAccessChecker {
         companyId: Long,
     ): AppResult<Unit, CompanyError>
 }
+
+/** Renames a company when the caller is an admin and [expectedVersion] matches. */
+suspend fun CompanyService.renameCompany(
+    adminUserId: Long,
+    companyId: Long,
+    newName: String,
+    expectedVersion: Long,
+): AppResult<Company, CompanyError> =
+    updateCompany(
+        UpdateCompanyCommand(
+            adminUserId = adminUserId,
+            companyId = companyId,
+            name = PatchField.Value(newName),
+            expectedVersion = expectedVersion,
+        ),
+    )

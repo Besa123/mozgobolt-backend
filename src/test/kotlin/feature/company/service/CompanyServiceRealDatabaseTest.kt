@@ -14,6 +14,7 @@ import com.mozgobolt.feature.company.domain.model.Company
 import com.mozgobolt.feature.company.domain.model.CompanyConstraints
 import com.mozgobolt.feature.company.domain.model.CompanyError
 import com.mozgobolt.feature.company.domain.model.CompanyRole
+import com.mozgobolt.feature.company.domain.renameCompany
 import com.mozgobolt.feature.company.withRealCompanyDatabase
 import com.mozgobolt.feature.companyFavorite.data.repository.CompanyFavoriteRepositoryI
 import com.mozgobolt.feature.proximityNotification.data.repository.ProximityNotificationRepositoryI

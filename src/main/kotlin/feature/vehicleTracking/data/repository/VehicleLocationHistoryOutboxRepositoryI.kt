@@ -10,6 +10,7 @@ import com.mozgobolt.core.database.deleteChunkedBatchByLongId
 import com.mozgobolt.core.database.drainChunkedDeletes
 import com.mozgobolt.core.observability.currentCorrelationId
 import com.mozgobolt.core.utility.functions.runSyncCatching
+import com.mozgobolt.feature.vehicle.data.database.VehiclesTable
 import com.mozgobolt.feature.vehicleAssignment.data.database.VehicleAssignmentsTable
 import com.mozgobolt.feature.vehicleTracking.data.database.VehicleLocationHistoryOutboxTable
 import com.mozgobolt.feature.vehicleTracking.domain.ClaimedOutboxBatch
@@ -19,6 +20,7 @@ import com.mozgobolt.feature.vehicleTracking.domain.VehicleLocationHistoryOutbox
 import com.mozgobolt.feature.vehicleTracking.domain.model.CellId
 import com.mozgobolt.feature.vehicleTracking.domain.model.VehicleLocationUpdate
 import io.github.oshai.kotlinlogging.KotlinLogging
+import org.jetbrains.exposed.v1.core.Op
 import org.jetbrains.exposed.v1.core.ResultRow
 import org.jetbrains.exposed.v1.core.SortOrder
 import org.jetbrains.exposed.v1.core.and
@@ -30,6 +32,8 @@ import org.jetbrains.exposed.v1.core.isNull
 import org.jetbrains.exposed.v1.core.less
 import org.jetbrains.exposed.v1.core.lessEq
 import org.jetbrains.exposed.v1.core.min
+import org.jetbrains.exposed.v1.core.notInList
+import org.jetbrains.exposed.v1.core.notInSubQuery
 import org.jetbrains.exposed.v1.core.plus
 import org.jetbrains.exposed.v1.core.vendors.ForUpdateOption
 import org.jetbrains.exposed.v1.jdbc.batchInsert
@@ -199,6 +203,14 @@ class VehicleLocationHistoryOutboxRepositoryI : VehicleLocationHistoryOutboxRepo
     override suspend fun purgeOlderThanBatch(
         cutoff: Instant,
         limit: Int,
+    ): Int = purgeOlderThanBatch(cutoff = cutoff, limit = limit, excludeUserIds = emptySet())
+
+    override suspend fun purgeOlderThanBatch(
+        cutoff: Instant,
+        limit: Int,
+        excludeUserIds: Set<Long>,
+        excludeVehicleIds: Set<Long>,
+        excludeCompanyIds: Set<Long>,
     ): Int {
         val staleAssignments =
             VehicleAssignmentsTable
@@ -209,13 +221,38 @@ class VehicleLocationHistoryOutboxRepositoryI : VehicleLocationHistoryOutboxRepo
                 }
 
         return deleteChunkedBatchByLongId(table = VehicleLocationHistoryOutboxTable, batchLimit = limit) {
-            VehicleLocationHistoryOutboxTable.assignmentId inSubQuery staleAssignments
+            var condition: Op<Boolean> = VehicleLocationHistoryOutboxTable.assignmentId inSubQuery staleAssignments
+            if (excludeUserIds.isNotEmpty()) {
+                condition = condition and (VehicleLocationHistoryOutboxTable.vendorUserId notInList excludeUserIds)
+            }
+            if (excludeVehicleIds.isNotEmpty()) {
+                condition = condition and (VehicleLocationHistoryOutboxTable.vehicleId notInList excludeVehicleIds)
+            }
+            if (excludeCompanyIds.isNotEmpty()) {
+                val heldCompanyVehicles =
+                    VehiclesTable
+                        .select(VehiclesTable.id)
+                        .where { VehiclesTable.companyId inList excludeCompanyIds }
+                condition =
+                    condition and (VehicleLocationHistoryOutboxTable.vehicleId notInSubQuery heldCompanyVehicles)
+            }
+            condition
         }
     }
 
     override suspend fun purgeOlderThan(cutoff: Instant): Int =
         drainChunkedDeletes(DEFAULT_PURGE_BATCH_SIZE) {
             purgeOlderThanBatch(cutoff = cutoff, limit = DEFAULT_PURGE_BATCH_SIZE)
+        }
+
+    override suspend fun deleteByAssignmentId(assignmentId: Long): Int =
+        drainChunkedDeletes(DEFAULT_PURGE_BATCH_SIZE) {
+            deleteChunkedBatchByLongId(
+                table = VehicleLocationHistoryOutboxTable,
+                batchLimit = DEFAULT_PURGE_BATCH_SIZE,
+            ) {
+                VehicleLocationHistoryOutboxTable.assignmentId eq assignmentId
+            }
         }
 
     override suspend fun findOldestPendingTimestamps(): PendingOutboxTimestamps? {

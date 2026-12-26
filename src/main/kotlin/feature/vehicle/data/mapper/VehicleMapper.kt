@@ -20,6 +20,11 @@ fun VehicleEntity.toVehicle() =
         archivedAt = archivedAt,
         pictureStorageKey = pictureStorageKey,
         version = version,
+        quarantinedAt = quarantinedAt,
+        quarantineReasonCode = quarantineReasonCode,
+        quarantineAuthorityRef = quarantineAuthorityRef,
+        photoConsentAttestedAt = photoConsentAttestedAt,
+        photoConsentAttestedByUserId = photoConsentAttestedByUserId,
     )
 
 fun ResultRow.toVehicle() =
@@ -33,4 +38,9 @@ fun ResultRow.toVehicle() =
         archivedAt = this[VehiclesTable.archivedAt],
         pictureStorageKey = this[VehiclesTable.pictureStorageKey],
         version = this[VehiclesTable.version],
+        quarantinedAt = this[VehiclesTable.quarantinedAt],
+        quarantineReasonCode = this[VehiclesTable.quarantineReasonCode],
+        quarantineAuthorityRef = this[VehiclesTable.quarantineAuthorityRef],
+        photoConsentAttestedAt = this[VehiclesTable.photoConsentAttestedAt],
+        photoConsentAttestedByUserId = this[VehiclesTable.photoConsentAttestedByUserId],
     )

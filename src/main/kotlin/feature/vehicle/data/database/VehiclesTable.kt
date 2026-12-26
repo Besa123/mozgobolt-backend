@@ -32,6 +32,13 @@ data object VehiclesTable : LongIdTable("vehicles") {
     val createdAt = timestamptz("created_at")
     val archivedAt = timestamptz("archived_at").nullable()
     val version = long("version").default(1L)
+    val quarantinedAt = timestamptz("quarantined_at").nullable()
+    val quarantineReasonCode =
+        varchar("quarantine_reason_code", VehicleConstraints.QUARANTINE_REASON_CODE_MAX_LENGTH).nullable()
+    val quarantineAuthorityRef =
+        varchar("quarantine_authority_ref", VehicleConstraints.QUARANTINE_AUTHORITY_REF_MAX_LENGTH).nullable()
+    val photoConsentAttestedAt = timestamptz("photo_consent_attested_at").nullable()
+    val photoConsentAttestedByUserId = long("photo_consent_attested_by_user_id").nullable()
 
     init {
         uniqueIndex(companyId, licensePlate)
@@ -59,6 +66,11 @@ class VehicleEntity(
     var createdAt by VehiclesTable.createdAt
     var archivedAt by VehiclesTable.archivedAt
     var version by VehiclesTable.version
+    var quarantinedAt by VehiclesTable.quarantinedAt
+    var quarantineReasonCode by VehiclesTable.quarantineReasonCode
+    var quarantineAuthorityRef by VehiclesTable.quarantineAuthorityRef
+    var photoConsentAttestedAt by VehiclesTable.photoConsentAttestedAt
+    var photoConsentAttestedByUserId by VehiclesTable.photoConsentAttestedByUserId
 
     companion object : LongEntityClass<VehicleEntity>(VehiclesTable)
 }

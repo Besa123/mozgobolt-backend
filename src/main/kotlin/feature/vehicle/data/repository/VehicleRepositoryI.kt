@@ -10,6 +10,7 @@ import com.mozgobolt.core.domain.pagination.pageResultFromOversized
 import com.mozgobolt.feature.vehicle.data.database.VehiclesTable
 import com.mozgobolt.feature.vehicle.data.mapper.toVehicle
 import com.mozgobolt.feature.vehicle.domain.VehicleRepository
+import com.mozgobolt.feature.vehicle.domain.model.UpdateVehiclePictureWithConsent
 import com.mozgobolt.feature.vehicle.domain.model.Vehicle
 import org.jetbrains.exposed.v1.core.SortOrder
 import org.jetbrains.exposed.v1.core.and
@@ -37,6 +38,11 @@ private val VEHICLE_COLUMNS =
         VehiclesTable.createdAt,
         VehiclesTable.archivedAt,
         VehiclesTable.version,
+        VehiclesTable.quarantinedAt,
+        VehiclesTable.quarantineReasonCode,
+        VehiclesTable.quarantineAuthorityRef,
+        VehiclesTable.photoConsentAttestedAt,
+        VehiclesTable.photoConsentAttestedByUserId,
     )
 
 class VehicleRepositoryI : VehicleRepository {
@@ -193,5 +199,26 @@ class VehicleRepositoryI : VehicleRepository {
                 it[VehiclesTable.version] = VehiclesTable.version + 1L
             }
         return updated.takeIf { it > 0 }?.let { findById(vehicleId) }
+    }
+
+    override suspend fun updatePictureWithConsent(update: UpdateVehiclePictureWithConsent): Vehicle? {
+        val updated =
+            VehiclesTable.update(
+                where = {
+                    val byId = VehiclesTable.id eq update.vehicleId
+                    if (update.expectedVersion != null) {
+                        byId and (VehiclesTable.version eq update.expectedVersion)
+                    } else {
+                        byId
+                    }
+                },
+            ) {
+                it[VehiclesTable.pictureUrl] = update.pictureUrl
+                it[VehiclesTable.pictureStorageKey] = update.pictureStorageKey
+                it[VehiclesTable.photoConsentAttestedAt] = update.photoConsentAttestedAt
+                it[VehiclesTable.photoConsentAttestedByUserId] = update.photoConsentAttestedByUserId
+                it[VehiclesTable.version] = VehiclesTable.version + 1L
+            }
+        return updated.takeIf { it > 0 }?.let { findById(update.vehicleId) }
     }
 }

@@ -430,4 +430,5 @@ private fun TelemetryError.toHttpStatusCode() =
     when (this) {
         TelemetryError.NOT_LINKED_TO_VEHICLE -> HttpStatusCode.Conflict
         TelemetryError.SHIFT_OWNED_BY_ANOTHER_SESSION -> HttpStatusCode.Conflict
+        TelemetryError.PROCESSING_RESTRICTED -> HttpStatusCode.Forbidden
     }

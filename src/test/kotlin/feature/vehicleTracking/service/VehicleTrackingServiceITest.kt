@@ -6,16 +6,20 @@ package com.mozgobolt.feature.vehicleTracking.service
 
 import com.mozgobolt.core.domain.AppResult
 import com.mozgobolt.core.domain.pagination.IdKeysetCursor
+import com.mozgobolt.feature.compliance.domain.UserRestrictionChecker
 import com.mozgobolt.feature.proximityNotification.domain.ProximityAlertService
 import com.mozgobolt.feature.proximityNotification.domain.model.ProximityAlertBatch
 import com.mozgobolt.feature.user.service.NoopTransactionalRunner
 import com.mozgobolt.feature.vehicle.domain.VehicleRepository
 import com.mozgobolt.feature.vehicle.domain.model.Vehicle
 import com.mozgobolt.feature.vehicleAssignment.domain.VehicleAssignmentService
+import com.mozgobolt.feature.vehicleAssignment.domain.VehicleShiftPauseService
 import com.mozgobolt.feature.vehicleAssignment.domain.model.ActiveVehicleAssignment
+import com.mozgobolt.feature.vehicleAssignment.domain.model.DriverActorCapacity
 import com.mozgobolt.feature.vehicleAssignment.domain.model.TelemetrySequenceReservation
 import com.mozgobolt.feature.vehicleAssignment.domain.model.VehicleAssignment
 import com.mozgobolt.feature.vehicleAssignment.domain.model.VehicleAssignmentError
+import com.mozgobolt.feature.vehicleAssignment.domain.model.VehicleAssignmentPauseInterval
 import com.mozgobolt.feature.vehicleTracking.domain.ClaimedOutboxBatch
 import com.mozgobolt.feature.vehicleTracking.domain.NoOpVehicleTrackingMetrics
 import com.mozgobolt.feature.vehicleTracking.domain.PendingOutboxTimestamps
@@ -69,6 +73,28 @@ class VehicleTrackingServiceITest {
                 onSuccess = { fail("expected NOT_LINKED_TO_VEHICLE but got success") },
                 onError = { assertEquals(TelemetryError.NOT_LINKED_TO_VEHICLE, it) },
             )
+            assertTrue(hub.published.isEmpty())
+            assertTrue(outbox.enqueued.isEmpty())
+        }
+    }
+
+    @Test
+    fun `a vendor with an active GDPR Art 18 processing restriction is rejected before touching hub or outbox`() {
+        runBlocking {
+            val hub = FakeVehicleLocationHub()
+            val outbox = FakeVehicleLocationHistoryOutboxRepository()
+            val service =
+                newService(
+                    activeAssignment = activeAssignment(vehicleId = 7),
+                    hub = hub,
+                    outbox = outbox,
+                    userRestrictionChecker = UserRestrictionChecker { userId -> userId == 1L },
+                )
+            val (lat, lon) = budapest
+
+            val result = service.ingestTelemetry(vendorUserId = 1L, points = listOf(point(lat, lon, Instant.now())))
+
+            assertEquals(AppResult.Error(TelemetryError.PROCESSING_RESTRICTED), result)
             assertTrue(hub.published.isEmpty())
             assertTrue(outbox.enqueued.isEmpty())
         }
@@ -793,6 +819,84 @@ class VehicleTrackingServiceITest {
         }
     }
 
+    @Test
+    fun `telemetry is dropped when assignment is trackingPaused`() =
+        runBlocking {
+            val now = Instant.now()
+            val hub = FakeVehicleLocationHub()
+            val outbox = FakeVehicleLocationHistoryOutboxRepository()
+            val pausedAssignment =
+                activeAssignment(vehicleId = 7, startedAt = now.minusSeconds(120)).copy(
+                    trackingPaused = true,
+                    trackingPausedAt = now.minusSeconds(30),
+                )
+            val service = newService(activeAssignment = pausedAssignment, hub = hub, outbox = outbox)
+
+            val result =
+                service.ingestTelemetry(
+                    vendorUserId = 1,
+                    points = listOf(point(47.4979, 19.0402, now.minusSeconds(5))),
+                )
+
+            result.fold(onSuccess = {}, onError = { fail("expected empty accepted batch, not $it") })
+            assertEquals(emptyList(), outbox.enqueued)
+            assertEquals(emptyList(), hub.published)
+        }
+
+    @Test
+    fun `telemetry inside closed or open pause intervals or after endedAt is dropped`() =
+        runBlocking {
+            val now = Instant.now()
+            val startedAt = now.minusSeconds(300)
+            val pausedAt = now.minusSeconds(200)
+            val resumedAt = now.minusSeconds(100)
+            val endedAt = now.minusSeconds(10)
+            val hub = FakeVehicleLocationHub()
+            val outbox = FakeVehicleLocationHistoryOutboxRepository()
+            val assignment =
+                activeAssignment(vehicleId = 7, startedAt = startedAt).copy(endedAt = endedAt)
+            val pauseIntervals =
+                listOf(
+                    VehicleAssignmentPauseInterval(
+                        id = 1L,
+                        assignmentId = assignment.id,
+                        companyId = 1L,
+                        pausedAt = pausedAt,
+                        resumedAt = resumedAt,
+                    ),
+                )
+            val service =
+                newService(
+                    activeAssignment = assignment,
+                    hub = hub,
+                    outbox = outbox,
+                    pauseIntervals = pauseIntervals,
+                )
+
+            val beforePause = point(47.4979, 19.0402, pausedAt.minusSeconds(1))
+            val atPauseStart = point(47.4980, 19.0403, pausedAt)
+            val duringPause = point(47.4981, 19.0404, pausedAt.plusSeconds(30))
+            val atPauseEnd = point(47.4982, 19.0405, resumedAt)
+            val afterResume = point(47.4983, 19.0406, resumedAt.plusSeconds(1))
+            val afterEnd = point(47.4984, 19.0407, endedAt.plusSeconds(1))
+
+            val result =
+                service.ingestTelemetry(
+                    vendorUserId = 1,
+                    points = listOf(beforePause, atPauseStart, duringPause, atPauseEnd, afterResume, afterEnd),
+                )
+
+            result.fold(onSuccess = {}, onError = { fail("expected success but got $it") })
+            assertEquals(
+                listOf(beforePause.recordedAt, afterResume.recordedAt),
+                outbox.enqueued.map(VehicleLocationUpdate::recordedAt),
+            )
+            assertEquals(
+                listOf(beforePause.recordedAt, afterResume.recordedAt),
+                hub.published.map(VehicleLocationUpdate::recordedAt),
+            )
+        }
+
     private fun activeAssignment(
         vehicleId: Long,
         startedAt: Instant = Instant.now(),
@@ -813,8 +917,15 @@ class VehicleTrackingServiceITest {
         recordTelemetryResult: Boolean = true,
         metrics: VehicleTrackingMetrics = NoOpVehicleTrackingMetrics,
         locationRepository: VehicleLocationRepository? = null,
+        pauseIntervals: List<VehicleAssignmentPauseInterval> = emptyList(),
+        userRestrictionChecker: UserRestrictionChecker = UserRestrictionChecker { false },
     ) = VehicleTrackingServiceI(
-        vehicleAssignmentService = FakeVehicleAssignmentService(activeAssignment, recordTelemetryResult),
+        vehicleAssignmentService =
+            FakeVehicleAssignmentService(
+                activeAssignment = activeAssignment,
+                recordTelemetryResult = recordTelemetryResult,
+                pauseIntervals = pauseIntervals,
+            ),
         vehicleRepository = vehicleRepository,
         cellIndexer = H3CellIndexer(),
         hub = hub,
@@ -823,6 +934,7 @@ class VehicleTrackingServiceITest {
         tx = NoopTransactionalRunner(),
         metrics = metrics,
         locationRepository = locationRepository,
+        userRestrictionChecker = userRestrictionChecker,
     )
 }
 
@@ -924,8 +1036,21 @@ private class FakeProximityAlertService : ProximityAlertService {
 private class FakeVehicleAssignmentService(
     private val activeAssignment: VehicleAssignment?,
     private val recordTelemetryResult: Boolean,
-) : VehicleAssignmentService {
+    private val pauseIntervals: List<VehicleAssignmentPauseInterval> = emptyList(),
+) : VehicleAssignmentService,
+    VehicleShiftPauseService {
     private var nextLocationSequence = 1L
+
+    override suspend fun pauseActiveAssignment(
+        vendorUserId: Long,
+    ): AppResult<VehicleAssignment, VehicleAssignmentError> = error("not exercised by this test")
+
+    override suspend fun resumeActiveAssignment(
+        vendorUserId: Long,
+    ): AppResult<VehicleAssignment, VehicleAssignmentError> = error("not exercised by this test")
+
+    override suspend fun findPauseIntervals(assignmentId: Long): List<VehicleAssignmentPauseInterval> =
+        pauseIntervals.filter { it.assignmentId == assignmentId }
 
     override suspend fun link(
         vendorUserId: Long,
@@ -933,6 +1058,8 @@ private class FakeVehicleAssignmentService(
         sessionFamilyId: String,
         shareLocationWithCustomers: Boolean,
         expectedCurrentAssignmentId: Long?,
+        actorCapacity: DriverActorCapacity,
+        driverContactSharingEnabled: Boolean,
     ): AppResult<VehicleAssignment, VehicleAssignmentError> = error("not exercised by this test")
 
     override suspend fun unlink(

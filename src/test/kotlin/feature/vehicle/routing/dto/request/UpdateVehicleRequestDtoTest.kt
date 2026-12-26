@@ -32,20 +32,26 @@ class UpdateVehicleRequestDtoTest {
     }
 
     @Test
-    fun `present pictureUrl decodes as Value and validates URL`() {
-        val valid =
+    fun `present pictureUrl accepts only own picture self-route syntax and rejects external URLs`() {
+        val validSelfRoute =
+            Json.decodeFromString<UpdateVehicleRequestDto>(
+                """{"pictureUrl":"/api/v1/vehicles/42/picture"}""",
+            )
+        assertEquals(PatchField.Omitted, validSelfRoute.licensePlate)
+        assertEquals(PatchField.Value("/api/v1/vehicles/42/picture"), validSelfRoute.pictureUrl)
+        assertTrue(validSelfRoute.validateIssues().isEmpty())
+
+        val externalHttps =
             Json.decodeFromString<UpdateVehicleRequestDto>(
                 """{"pictureUrl":"https://cdn.example.com/vehicle.jpg"}""",
             )
-        assertEquals(PatchField.Omitted, valid.licensePlate)
-        assertEquals(PatchField.Value("https://cdn.example.com/vehicle.jpg"), valid.pictureUrl)
-        assertTrue(valid.validateIssues().isEmpty())
+        assertEquals(false, externalHttps.validateIssues().isEmpty())
 
-        val invalid =
+        val externalHttp =
             Json.decodeFromString<UpdateVehicleRequestDto>(
                 """{"pictureUrl":"http://cdn.example.com/vehicle.jpg"}""",
             )
-        assertEquals(false, invalid.validateIssues().isEmpty())
+        assertEquals(false, externalHttp.validateIssues().isEmpty())
     }
 
     @Test

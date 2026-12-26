@@ -9,8 +9,8 @@ import com.mozgobolt.core.domain.validation.ValidatedRequest
 import com.mozgobolt.core.domain.validation.ValidationCodes
 import com.mozgobolt.core.domain.validation.ValidationIssue
 import com.mozgobolt.core.domain.validation.validateDisplayNameIssues
-import com.mozgobolt.feature.vehicle.domain.model.PictureUrl
 import com.mozgobolt.feature.vehicle.domain.model.VehicleConstraints
+import com.mozgobolt.feature.vehicle.domain.model.validateVehiclePictureUploadOnlyIssues
 import kotlinx.serialization.Serializable
 
 @Serializable
@@ -30,7 +30,7 @@ data class CreateVehicleRequestDto(
                 ),
             )
             addAll(validateLicensePlateIssues(licensePlate))
-            addAll(PictureUrl.validateSyntaxIssues(pictureUrl = pictureUrl, allowSelfRoute = false))
+            addAll(validateVehiclePictureUploadOnlyIssues(pictureUrl = pictureUrl, allowSelfRoute = false))
         }
 }
 

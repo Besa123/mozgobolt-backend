@@ -4,14 +4,27 @@
 
 package com.mozgobolt.feature.vehicle.service
 
+import com.mozgobolt.core.data.media.FakeMediaDeletionOutboxRepository
+import com.mozgobolt.core.domain.AppResult
 import com.mozgobolt.core.domain.patch.PatchField
 import com.mozgobolt.feature.company.domain.model.CompanyRole
+import com.mozgobolt.feature.compliance.domain.UserRestrictionChecker
 import com.mozgobolt.feature.sync.domain.model.SyncEntityType
 import com.mozgobolt.feature.vehicle.domain.model.VehicleError
+import com.mozgobolt.feature.vehicle.domain.model.VehiclePictureResult
 import com.mozgobolt.feature.vehicle.domain.model.VehicleUpdate
+import com.mozgobolt.feature.vehicleTracking.domain.LiveVehicleAliasCodec
+import com.mozgobolt.feature.vehicleTracking.domain.model.VehicleLocationUpdate
+import com.mozgobolt.feature.vehicleTracking.service.H3CellIndexer
+import com.mozgobolt.feature.vehicleTracking.service.InMemoryVehicleLocationHub
 import kotlinx.coroutines.runBlocking
+import java.time.Clock
+import java.time.Instant
+import java.time.ZoneOffset
 import kotlin.test.Test
+import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
+import kotlin.test.assertIs
 import kotlin.test.assertTrue
 import kotlin.test.fail
 
@@ -209,12 +222,12 @@ class VehicleServiceITest {
     // --- updateVehicle() ---
 
     @Test
-    fun `an admin can update a vehicle's plate and picture`() {
+    fun `an admin can update a vehicle's plate and clear its picture`() {
         runBlocking {
             val fx = VehicleServiceFixture()
             fx.membershipRepository.seed(companyId = 1, userId = 10, role = CompanyRole.ADMIN)
             fx.membershipRepository.seed(companyId = 1, userId = 11, role = CompanyRole.MEMBER)
-            val vehicle =
+            val created =
                 fx.service
                     .createVehicle(
                         10,
@@ -222,6 +235,10 @@ class VehicleServiceITest {
                         "Truck",
                         "OLD-PLATE",
                     ).fold(onSuccess = { it }, onError = { fail("$it") })
+            val vehicle =
+                withTempUploadFile(byteArrayOf(1, 2, 3)) { file ->
+                    fx.service.uploadVehiclePicture(10, 1, created.id, file)
+                }.fold(onSuccess = { it }, onError = { fail("$it") })
             fx.syncService.recorded.clear()
 
             val result =
@@ -232,14 +249,14 @@ class VehicleServiceITest {
                     update =
                         VehicleUpdate(
                             licensePlate = PatchField.Value("NEW-PLATE"),
-                            pictureUrl = PatchField.Value("https://example.com/truck.png"),
+                            pictureUrl = PatchField.Null,
                         ),
                     expectedVersion = vehicle.version,
                 )
 
             val updated = result.fold(onSuccess = { it }, onError = { fail("expected success but got $it") })
             assertEquals("NEW-PLATE", updated.licensePlate)
-            assertEquals("https://example.com/truck.png", updated.pictureUrl)
+            assertEquals(null, updated.pictureUrl)
             assertEquals(vehicle.version + 1L, updated.version)
             assertTrue(
                 fx.syncService.recorded.any { it.entityType == SyncEntityType.VEHICLE && it.entityId == vehicle.id },
@@ -377,18 +394,40 @@ class VehicleServiceITest {
                     adminUserId = 10,
                     companyId = 1,
                     vehicleId = vehicle.id,
-                    update =
-                        VehicleUpdate(
-                            licensePlate = PatchField.Value("SAME-PLATE"),
-                            pictureUrl = PatchField.Value("https://example.com/new.png"),
-                        ),
+                    update = VehicleUpdate(licensePlate = PatchField.Value("SAME-PLATE")),
                     expectedVersion = vehicle.version,
                 )
 
             result.fold(
-                onSuccess = { assertEquals("https://example.com/new.png", it.pictureUrl) },
+                onSuccess = { assertEquals("SAME-PLATE", it.licensePlate) },
                 onError = { fail("expected success but got $it") },
             )
+        }
+    }
+
+    @Test
+    fun `external pictureUrl is rejected on createVehicle and updateVehicle`() {
+        runBlocking {
+            val fx = VehicleServiceFixture()
+            fx.membershipRepository.seed(companyId = 1, userId = 10, role = CompanyRole.ADMIN)
+
+            val createResult =
+                fx.service.createVehicle(10, 1, "Truck", "EXT-1", "https://example.com/truck.png")
+            assertEquals(AppResult.Error(VehicleError.INVALID_IMAGE), createResult)
+
+            val vehicle =
+                fx.service
+                    .createVehicle(10, 1, "Truck", "EXT-2")
+                    .fold(onSuccess = { it }, onError = { fail("$it") })
+            val patchResult =
+                fx.service.updateVehicle(
+                    adminUserId = 10,
+                    companyId = 1,
+                    vehicleId = vehicle.id,
+                    update = VehicleUpdate(pictureUrl = PatchField.Value("https://example.com/new.png")),
+                    expectedVersion = vehicle.version,
+                )
+            assertEquals(AppResult.Error(VehicleError.INVALID_IMAGE), patchResult)
         }
     }
 
@@ -397,10 +436,14 @@ class VehicleServiceITest {
         runBlocking {
             val fx = VehicleServiceFixture()
             fx.membershipRepository.seed(companyId = 1, userId = 10, role = CompanyRole.ADMIN)
-            val vehicle =
+            val created =
                 fx.service
-                    .createVehicle(10, 1, "Truck", "KEEP-PLATE", "https://example.com/old.png")
+                    .createVehicle(10, 1, "Truck", "KEEP-PLATE")
                     .fold(onSuccess = { it }, onError = { fail("$it") })
+            val vehicle =
+                withTempUploadFile(byteArrayOf(1, 2, 3)) { file ->
+                    fx.service.uploadVehiclePicture(10, 1, created.id, file)
+                }.fold(onSuccess = { it }, onError = { fail("$it") })
             fx.syncService.recorded.clear()
 
             val noOp =
@@ -415,18 +458,20 @@ class VehicleServiceITest {
             assertEquals(vehicle, noOp)
             assertTrue(fx.syncService.recorded.isEmpty())
 
-            val updatedPicture =
+            val preservedSelfRoute =
                 fx.service
                     .updateVehicle(
                         adminUserId = 10,
                         companyId = 1,
                         vehicleId = vehicle.id,
-                        update = VehicleUpdate(pictureUrl = PatchField.Value("https://example.com/new.png")),
+                        update =
+                            VehicleUpdate(
+                                pictureUrl = PatchField.Value("/api/v1/vehicles/${vehicle.id}/picture"),
+                            ),
                         expectedVersion = noOp.version,
                     ).fold(onSuccess = { it }, onError = { fail("$it") })
-            assertEquals("KEEP-PLATE", updatedPicture.licensePlate)
-            assertEquals("https://example.com/new.png", updatedPicture.pictureUrl)
-            assertEquals(2L, updatedPicture.version)
+            assertEquals("/api/v1/vehicles/${vehicle.id}/picture", preservedSelfRoute.pictureUrl)
+            assertEquals(noOp.version, preservedSelfRoute.version)
 
             val clearedPicture =
                 fx.service
@@ -435,11 +480,11 @@ class VehicleServiceITest {
                         companyId = 1,
                         vehicleId = vehicle.id,
                         update = VehicleUpdate(pictureUrl = PatchField.Null),
-                        expectedVersion = updatedPicture.version,
+                        expectedVersion = preservedSelfRoute.version,
                     ).fold(onSuccess = { it }, onError = { fail("$it") })
             assertEquals("KEEP-PLATE", clearedPicture.licensePlate)
             assertEquals(null, clearedPicture.pictureUrl)
-            assertEquals(3L, clearedPicture.version)
+            assertEquals(preservedSelfRoute.version + 1L, clearedPicture.version)
         }
     }
 
@@ -510,6 +555,229 @@ class VehicleServiceITest {
             result.fold(onSuccess = { fail("expected VEHICLE_NOT_FOUND but got success") }, onError = {
                 assertEquals(VehicleError.VEHICLE_NOT_FOUND, it)
             })
+        }
+    }
+
+    @Test
+    fun `findVehicleForViewer restricts numeric lookup strictly to same-company members even when live`() {
+        runBlocking {
+            val now = Instant.now()
+            val hub = InMemoryVehicleLocationHub(H3CellIndexer())
+            val fx = VehicleServiceFixture(vehicleLocationHub = hub)
+            fx.membershipRepository.seed(companyId = 1, userId = 10, role = CompanyRole.MEMBER)
+            fx.membershipRepository.seed(companyId = 2, userId = 20, role = CompanyRole.MEMBER)
+            val vehicle = fx.vehicleRepository.create(1, "Truck", "PLATE-1", null)!!
+            fx.vehicleAssignmentService.seedActiveAssignment(
+                companyId = 1,
+                vehicleId = vehicle.id,
+                vendorUserId = 10,
+                sharesLocationWithCustomers = true,
+            )
+            hub.publish(
+                VehicleLocationUpdate(
+                    vehicleId = vehicle.id,
+                    vendorUserId = 10L,
+                    latitude = 47.4979,
+                    longitude = 19.0402,
+                    recordedAt = now,
+                    receivedAt = now,
+                    cellId = H3CellIndexer().cellFor(47.4979, 19.0402),
+                    assignmentId = 1L,
+                    sharesLocationWithCustomers = true,
+                ),
+            )
+
+            assertIs<AppResult.Success<*>>(fx.service.findVehicleForViewer(viewerUserId = 10L, vehicleId = vehicle.id))
+            assertEquals(
+                AppResult.Error(VehicleError.VEHICLE_NOT_FOUND),
+                fx.service.findVehicleForViewer(viewerUserId = 20L, vehicleId = vehicle.id),
+            )
+            assertEquals(
+                AppResult.Error(VehicleError.VEHICLE_NOT_FOUND),
+                fx.service.findVehicleForViewer(viewerUserId = 999L, vehicleId = vehicle.id),
+            )
+        }
+    }
+
+    @Test
+    fun `findLiveVehicleByAlias and getLiveVehiclePictureByAlias resolve live unpaused vehicles across 900s windows`() {
+        runBlocking {
+            val fixedNow = Instant.parse("2026-12-25T10:15:00Z")
+            val hub = InMemoryVehicleLocationHub(H3CellIndexer(), clock = Clock.fixed(fixedNow, ZoneOffset.UTC))
+            val imageStorage = FakeImageStorage()
+            val fx = VehicleServiceFixture(vehicleLocationHub = hub, imageStorage = imageStorage)
+            fx.membershipRepository.seed(companyId = 1, userId = 10, role = CompanyRole.ADMIN)
+            val created = fx.vehicleRepository.create(1, "Live Van", "SECRET-PLATE", null)!!
+            val pictureBytes = byteArrayOf(1, 2, 3)
+            val uploaded =
+                withTempUploadFile(pictureBytes) { file ->
+                    fx.service.uploadVehiclePicture(10L, 1L, created.id, file)
+                }.fold(onSuccess = { it }, onError = { fail("$it") })
+            fx.vehicleAssignmentService.seedActiveAssignment(
+                companyId = 1,
+                vehicleId = uploaded.id,
+                vendorUserId = 10L,
+                sharesLocationWithCustomers = true,
+                trackingPaused = false,
+            )
+            hub.publish(
+                VehicleLocationUpdate(
+                    vehicleId = uploaded.id,
+                    vendorUserId = 10L,
+                    latitude = 47.4979,
+                    longitude = 19.0402,
+                    recordedAt = fixedNow,
+                    receivedAt = fixedNow,
+                    cellId = H3CellIndexer().cellFor(47.4979, 19.0402),
+                    assignmentId = 1L,
+                    sharesLocationWithCustomers = true,
+                ),
+            )
+            val codec = LiveVehicleAliasCodec.ephemeralFallback()
+            val currentAlias = codec.encode(uploaded.id, 1L, fixedNow)
+            val previousAlias = codec.encode(uploaded.id, 1L, fixedNow.minusSeconds(900))
+
+            val live =
+                fx.service.findLiveVehicleByAlias(currentAlias, codec).fold(
+                    onSuccess = { it },
+                    onError = { fail("expected live vehicle: $it") },
+                )
+            assertEquals("Company 1", live.companyName)
+            assertEquals(uploaded.id, live.vehicle.id)
+            assertIs<AppResult.Success<*>>(fx.service.findLiveVehicleByAlias(previousAlias, codec))
+
+            val pic =
+                fx.service.getLiveVehiclePictureByAlias(currentAlias, codec).fold(
+                    onSuccess = { it as VehiclePictureResult.Content },
+                    onError = { fail("expected live picture: $it") },
+                )
+            assertContentEquals(byteArrayOf(1), pic.picture.bytes)
+
+            // Paused assignment rejects alias lookup even if hub entry were present
+            fx.vehicleAssignmentService.seedActiveAssignment(
+                companyId = 1,
+                vehicleId = uploaded.id,
+                vendorUserId = 10L,
+                sharesLocationWithCustomers = true,
+                trackingPaused = true,
+            )
+            assertEquals(
+                AppResult.Error(VehicleError.VEHICLE_NOT_FOUND),
+                fx.service.findLiveVehicleByAlias(currentAlias, codec),
+            )
+            assertEquals(
+                AppResult.Error(VehicleError.VEHICLE_NOT_FOUND),
+                fx.service.getLiveVehiclePictureByAlias(currentAlias, codec),
+            )
+        }
+    }
+
+    @Test
+    fun `findLiveVehicleByAlias returns VEHICLE_NOT_FOUND when active driver has GDPR Art 18 restriction`() {
+        runBlocking {
+            val fixedNow = Instant.parse("2026-12-25T10:15:00Z")
+            val hub = InMemoryVehicleLocationHub(H3CellIndexer(), clock = Clock.fixed(fixedNow, ZoneOffset.UTC))
+            val fx =
+                VehicleServiceFixture(
+                    vehicleLocationHub = hub,
+                    userRestrictionChecker = UserRestrictionChecker { userId -> userId == 10L },
+                )
+            fx.membershipRepository.seed(companyId = 1, userId = 10, role = CompanyRole.ADMIN)
+            val created = fx.vehicleRepository.create(1, "Restricted Van", "RES-001", null)!!
+            fx.vehicleAssignmentService.seedActiveAssignment(
+                companyId = 1,
+                vehicleId = created.id,
+                vendorUserId = 10L,
+                sharesLocationWithCustomers = true,
+                trackingPaused = false,
+            )
+            hub.publish(
+                VehicleLocationUpdate(
+                    vehicleId = created.id,
+                    vendorUserId = 10L,
+                    latitude = 47.4979,
+                    longitude = 19.0402,
+                    recordedAt = fixedNow,
+                    receivedAt = fixedNow,
+                    cellId = H3CellIndexer().cellFor(47.4979, 19.0402),
+                    assignmentId = 1L,
+                    sharesLocationWithCustomers = true,
+                ),
+            )
+            val codec = LiveVehicleAliasCodec.ephemeralFallback()
+            val alias = codec.encode(created.id, 1L, fixedNow)
+
+            assertEquals(
+                AppResult.Error(VehicleError.VEHICLE_NOT_FOUND),
+                fx.service.findLiveVehicleByAlias(alias, codec),
+            )
+        }
+    }
+
+    @Test
+    fun `quarantined vehicle hides live alias and picture without enqueuing S3 deletion and restores cleanly`() {
+        runBlocking {
+            val fixedNow = Instant.parse("2026-12-25T10:15:00Z")
+            val hub = InMemoryVehicleLocationHub(H3CellIndexer(), clock = Clock.fixed(fixedNow, ZoneOffset.UTC))
+            val outbox = FakeMediaDeletionOutboxRepository()
+            val fx = VehicleServiceFixture(vehicleLocationHub = hub, mediaDeletionOutboxRepository = outbox)
+            fx.membershipRepository.seed(companyId = 1, userId = 10, role = CompanyRole.ADMIN)
+            val created = fx.vehicleRepository.create(1, "Quarantined Van", "QRN-001", null)!!
+            val uploaded =
+                withTempUploadFile(byteArrayOf(4, 5, 6)) { file ->
+                    fx.service.uploadVehiclePicture(10L, 1L, created.id, file)
+                }.fold(onSuccess = { it }, onError = { fail("$it") })
+            fx.vehicleAssignmentService.seedActiveAssignment(
+                companyId = 1,
+                vehicleId = uploaded.id,
+                vendorUserId = 10L,
+                sharesLocationWithCustomers = true,
+                trackingPaused = false,
+            )
+            hub.publish(
+                VehicleLocationUpdate(
+                    vehicleId = uploaded.id,
+                    vendorUserId = 10L,
+                    latitude = 47.4979,
+                    longitude = 19.0402,
+                    recordedAt = fixedNow,
+                    receivedAt = fixedNow,
+                    cellId = H3CellIndexer().cellFor(47.4979, 19.0402),
+                    assignmentId = 1L,
+                    sharesLocationWithCustomers = true,
+                ),
+            )
+            val codec = LiveVehicleAliasCodec.ephemeralFallback()
+            val alias = codec.encode(uploaded.id, 1L, fixedNow)
+
+            fx.vehicleRepository.setQuarantinedAt(uploaded.id, fixedNow)
+
+            assertEquals(
+                AppResult.Error(VehicleError.VEHICLE_NOT_FOUND),
+                fx.service.findLiveVehicleByAlias(alias, codec),
+            )
+            assertEquals(
+                AppResult.Error(VehicleError.VEHICLE_NOT_FOUND),
+                fx.service.getLiveVehiclePictureByAlias(alias, codec),
+            )
+            assertEquals(
+                AppResult.Error(VehicleError.VEHICLE_NOT_FOUND),
+                fx.service.getVehiclePictureForViewer(10L, uploaded.id),
+            )
+            assertEquals(
+                AppResult.Error(VehicleError.VEHICLE_NOT_FOUND),
+                fx.service.findVehicle(uploaded.id),
+            )
+            assertTrue(
+                outbox.enqueuedKeys.isEmpty(),
+                "Quarantining must NOT enqueue S3 deletion so bytes remain restorable",
+            )
+
+            // Restoring makes the vehicle and picture immediately available again.
+            fx.vehicleRepository.setQuarantinedAt(uploaded.id, null)
+            assertIs<AppResult.Success<*>>(fx.service.findLiveVehicleByAlias(alias, codec))
+            assertIs<AppResult.Success<*>>(fx.service.getLiveVehiclePictureByAlias(alias, codec))
+            assertIs<AppResult.Success<*>>(fx.service.getVehiclePictureForViewer(10L, uploaded.id))
         }
     }
 }

@@ -6,6 +6,7 @@ package com.mozgobolt.feature.user.service
 
 import com.mozgobolt.core.database.setSystemRlsScopeInCurrentTransaction
 import com.mozgobolt.feature.company.domain.CompanyMembershipRepository
+import com.mozgobolt.feature.company.domain.model.CompanyRole
 import com.mozgobolt.feature.sync.domain.model.SyncChange
 import com.mozgobolt.feature.sync.domain.model.SyncEntityType
 import com.mozgobolt.feature.sync.domain.model.SyncOperation
@@ -29,6 +30,11 @@ internal class AccountDeletionSyncChangePlannerI(
         val affectedCompanyIds =
             memberships.map { it.companyId }.toSet() + companyIdsByVehicleId.values
         val memberUserIdsByCompanyId = membershipRepository.findUserIdsForCompanies(affectedCompanyIds)
+        val adminUserIdsByCompanyId =
+            membershipRepository.findUserIdsForCompanies(
+                companyIds = companyIdsByVehicleId.values.toSet(),
+                role = CompanyRole.ADMIN,
+            )
 
         return buildList {
             for (assignment in assignments) {
@@ -36,7 +42,7 @@ internal class AccountDeletionSyncChangePlannerI(
                 val companyId = companyIdsByVehicleId[assignment.vehicleId] ?: continue
                 addAll(
                     changesForOtherMembers(
-                        memberUserIds = memberUserIdsByCompanyId.getValue(companyId),
+                        memberUserIds = adminUserIdsByCompanyId[companyId].orEmpty(),
                         deletedUserId = userId,
                         entityType = SyncEntityType.VEHICLE_ASSIGNMENT,
                         entityId = assignment.id,

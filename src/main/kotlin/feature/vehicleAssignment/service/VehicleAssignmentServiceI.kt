@@ -12,23 +12,28 @@ import com.mozgobolt.feature.company.domain.CompanyMembershipRepository
 import com.mozgobolt.feature.company.domain.CompanyRepository
 import com.mozgobolt.feature.company.domain.MembershipCheck
 import com.mozgobolt.feature.company.domain.requireAdminMembership
+import com.mozgobolt.feature.compliance.domain.LegalHoldChecker
+import com.mozgobolt.feature.compliance.domain.NoOpLegalHoldChecker
 import com.mozgobolt.feature.sync.domain.SyncService
-import com.mozgobolt.feature.sync.domain.model.SyncChange
-import com.mozgobolt.feature.sync.domain.model.SyncEntityType
-import com.mozgobolt.feature.sync.domain.model.SyncOperation
 import com.mozgobolt.feature.vehicle.domain.VehicleRepository
-import com.mozgobolt.feature.vehicle.domain.model.Vehicle
+import com.mozgobolt.feature.vehicleAssignment.domain.TrackingNoticeComplianceChecker
 import com.mozgobolt.feature.vehicleAssignment.domain.VehicleAssignmentRepository
 import com.mozgobolt.feature.vehicleAssignment.domain.VehicleAssignmentService
 import com.mozgobolt.feature.vehicleAssignment.domain.VehicleAssignmentSessionTerminator
 import com.mozgobolt.feature.vehicleAssignment.domain.VehicleAssignmentTelemetryPort
+import com.mozgobolt.feature.vehicleAssignment.domain.VehicleShiftPauseService
 import com.mozgobolt.feature.vehicleAssignment.domain.model.ActiveVehicleAssignment
+import com.mozgobolt.feature.vehicleAssignment.domain.model.DriverActorCapacity
 import com.mozgobolt.feature.vehicleAssignment.domain.model.TelemetrySequenceReservation
 import com.mozgobolt.feature.vehicleAssignment.domain.model.VehicleAssignment
 import com.mozgobolt.feature.vehicleAssignment.domain.model.VehicleAssignmentError
+import com.mozgobolt.feature.vehicleAssignment.domain.model.VehicleAssignmentPauseInterval
+import com.mozgobolt.feature.vehicleTracking.domain.VehicleLocationHistoryOutboxRepository
 import com.mozgobolt.feature.vehicleTracking.domain.VehicleLocationHub
+import com.mozgobolt.feature.vehicleTracking.domain.VehicleLocationRepository
 import java.time.Instant
 
+@Suppress("LongParameterList")
 class VehicleAssignmentServiceI(
     private val vehicleAssignmentRepository: VehicleAssignmentRepository,
     private val companyRepository: CompanyRepository,
@@ -37,9 +42,15 @@ class VehicleAssignmentServiceI(
     private val syncService: SyncService,
     private val hub: VehicleLocationHub,
     private val tx: TransactionalRunner,
+    private val trackingNoticeChecker: TrackingNoticeComplianceChecker =
+        TrackingNoticeComplianceChecker { _, _ -> true },
+    private val legalHoldChecker: LegalHoldChecker = NoOpLegalHoldChecker,
+    private val vehicleLocationRepository: VehicleLocationRepository? = null,
+    private val vehicleLocationHistoryOutboxRepository: VehicleLocationHistoryOutboxRepository? = null,
 ) : VehicleAssignmentService,
     VehicleAssignmentSessionTerminator,
-    VehicleAssignmentTelemetryPort {
+    VehicleAssignmentTelemetryPort,
+    VehicleShiftPauseService {
     private val assignmentLinker =
         VehicleAssignmentLinker(
             assignmentRepository = vehicleAssignmentRepository,
@@ -48,6 +59,15 @@ class VehicleAssignmentServiceI(
             membershipRepository = membershipRepository,
             syncService = syncService,
             tx = tx,
+            trackingNoticeChecker = trackingNoticeChecker,
+        )
+
+    private val sessionSupport =
+        VehicleAssignmentSessionSupport(
+            vehicleAssignmentRepository = vehicleAssignmentRepository,
+            companyRepository = companyRepository,
+            vehicleRepository = vehicleRepository,
+            membershipRepository = membershipRepository,
         )
 
     override suspend fun link(
@@ -56,19 +76,109 @@ class VehicleAssignmentServiceI(
         sessionFamilyId: String,
         shareLocationWithCustomers: Boolean,
         expectedCurrentAssignmentId: Long?,
+        actorCapacity: DriverActorCapacity,
+        driverContactSharingEnabled: Boolean,
     ): AppResult<VehicleAssignment, VehicleAssignmentError> {
         val result =
             assignmentLinker.link(
                 vendorUserId = vendorUserId,
                 vehicleId = vehicleId,
                 sessionFamilyId = sessionFamilyId,
-                shareLocationWithCustomers = shareLocationWithCustomers,
                 expectedCurrentAssignmentId = expectedCurrentAssignmentId,
+                options =
+                    LinkShiftOptions(
+                        shareLocationWithCustomers = shareLocationWithCustomers,
+                        actorCapacity = actorCapacity,
+                        isDriverContactSharingEnabled = driverContactSharingEnabled,
+                    ),
             )
         if (result.result is AppResult.Success) {
             result.endedPreviousAssignment?.let { notifyEndedAssignments(listOf(it)) }
         }
         return result.result
+    }
+
+    override suspend fun pauseActiveAssignment(
+        vendorUserId: Long,
+    ): AppResult<VehicleAssignment, VehicleAssignmentError> {
+        val (result, pausedAssignment) =
+            tx.transactional {
+                val (vehicle, active) =
+                    sessionSupport.stableAssignmentAndVehicleForEnd(vendorUserId, sessionFamilyId = null)
+                        ?: return@transactional AppResult.Error(VehicleAssignmentError.NO_ACTIVE_ASSIGNMENT) to null
+                if (active.trackingPaused) {
+                    return@transactional AppResult.Error(VehicleAssignmentError.ALREADY_PAUSED) to null
+                }
+
+                val now = vehicleAssignmentRepository.currentDatabaseTime()
+                val paused =
+                    vehicleAssignmentRepository.pauseActiveAssignment(
+                        assignmentId = active.id,
+                        companyId = vehicle.companyId,
+                        pausedAt = now,
+                    ) ?: return@transactional AppResult.Error(VehicleAssignmentError.ALREADY_PAUSED) to null
+                syncService.recordChanges(sessionSupport.assignmentSyncChanges(vehicle.companyId, paused))
+                AppResult.Success(paused) to paused
+            }
+        pausedAssignment?.let { hub.markOffline(it.vehicleId, it.id) }
+        return result
+    }
+
+    override suspend fun resumeActiveAssignment(
+        vendorUserId: Long,
+    ): AppResult<VehicleAssignment, VehicleAssignmentError> {
+        val (result, resumedAssignment) =
+            tx.transactional {
+                val (vehicle, active) =
+                    sessionSupport.stableAssignmentAndVehicleForEnd(vendorUserId, sessionFamilyId = null)
+                        ?: return@transactional AppResult.Error(VehicleAssignmentError.NO_ACTIVE_ASSIGNMENT) to null
+                if (!active.trackingPaused) {
+                    return@transactional AppResult.Error(VehicleAssignmentError.NOT_PAUSED) to null
+                }
+
+                val now = vehicleAssignmentRepository.currentDatabaseTime()
+                val resumed =
+                    vehicleAssignmentRepository.resumeActiveAssignment(
+                        assignmentId = active.id,
+                        resumedAt = now,
+                    ) ?: return@transactional AppResult.Error(VehicleAssignmentError.NOT_PAUSED) to null
+                syncService.recordChanges(sessionSupport.assignmentSyncChanges(vehicle.companyId, resumed))
+                AppResult.Success(resumed) to resumed
+            }
+        resumedAssignment?.let { hub.resumeAssignment(it.vehicleId, it.id) }
+        return result
+    }
+
+    override suspend fun findPauseIntervals(assignmentId: Long): List<VehicleAssignmentPauseInterval> =
+        tx.transactional { vehicleAssignmentRepository.findPauseIntervals(assignmentId) }
+
+    @Suppress("ReturnCount")
+    override suspend fun deleteLocationHistory(
+        vendorUserId: Long,
+        assignmentId: Long,
+    ): AppResult<Unit, VehicleAssignmentError> =
+        tx.transactional {
+            setSystemRlsScopeInCurrentTransaction()
+            val assignment = vehicleAssignmentRepository.findById(assignmentId)
+            if (assignment == null || assignment.vendorUserId != vendorUserId) {
+                return@transactional AppResult.Error(VehicleAssignmentError.ASSIGNMENT_NOT_FOUND)
+            }
+            if (hasActiveLegalHoldForHistory(vendorUserId, assignment)) {
+                return@transactional AppResult.Error(VehicleAssignmentError.LEGAL_HOLD_ACTIVE)
+            }
+            vehicleLocationRepository?.deleteByAssignmentId(assignmentId)
+            vehicleLocationHistoryOutboxRepository?.deleteByAssignmentId(assignmentId)
+            AppResult.Success(Unit)
+        }
+
+    private suspend fun hasActiveLegalHoldForHistory(
+        vendorUserId: Long,
+        assignment: VehicleAssignment,
+    ): Boolean {
+        if (legalHoldChecker.hasActiveHoldForUser(vendorUserId)) return true
+        if (legalHoldChecker.hasActiveHoldForVehicle(assignment.vehicleId)) return true
+        val vehicle = vehicleRepository.findById(assignment.vehicleId)
+        return vehicle != null && legalHoldChecker.hasActiveHoldForCompany(vehicle.companyId)
     }
 
     override suspend fun unlink(
@@ -78,44 +188,19 @@ class VehicleAssignmentServiceI(
         val (result, endedAssignment) =
             tx.transactional {
                 val (vehicle, active) =
-                    loadUnlinkTarget(vendorUserId, vehicleId)
+                    sessionSupport.loadUnlinkTarget(vendorUserId, vehicleId)
                         ?: return@transactional AppResult.Error(VehicleAssignmentError.NOT_LINKED) to null
 
                 val endedAt = vehicleAssignmentRepository.currentDatabaseTime()
                 val endedAssignment =
-                    endAssignmentIfActive(active, endedAt)
+                    sessionSupport.endAssignmentIfActive(active, endedAt)
                         ?: return@transactional AppResult.Error(VehicleAssignmentError.NOT_LINKED) to null
-                syncService.recordChanges(assignmentSyncChanges(vehicle.companyId, endedAssignment))
+                syncService.recordChanges(sessionSupport.assignmentSyncChanges(vehicle.companyId, endedAssignment))
 
                 AppResult.Success(Unit) to endedAssignment
             }
         endedAssignment?.let { notifyEndedAssignments(listOf(it)) }
         return result
-    }
-
-    private suspend fun loadUnlinkTarget(
-        vendorUserId: Long,
-        vehicleId: Long,
-    ): Pair<Vehicle, VehicleAssignment>? {
-        val initial =
-            vehicleAssignmentRepository
-                .findActiveForVendor(vendorUserId)
-                ?.takeIf { it.vehicleId == vehicleId }
-                ?: return null
-        setSystemRlsScopeInCurrentTransaction()
-        val initialVehicle = vehicleRepository.findById(initial.vehicleId) ?: return null
-        setTenantCompanyIdInCurrentTransaction(initialVehicle.companyId)
-        val active =
-            companyRepository.findByIdForUpdate(initialVehicle.companyId)?.let {
-                vehicleAssignmentRepository.findActiveForVendor(vendorUserId)?.takeIf { it.id == initial.id }
-            }
-        val vehicle =
-            active?.let { currentActive ->
-                vehicleRepository
-                    .findByIdForUpdate(currentActive.vehicleId)
-                    ?.takeIf { it.companyId == initialVehicle.companyId }
-            }
-        return vehicle?.let { it to checkNotNull(active) }
     }
 
     @Suppress("ReturnCount")
@@ -161,9 +246,9 @@ class VehicleAssignmentServiceI(
 
                 val endedAt = vehicleAssignmentRepository.currentDatabaseTime()
                 val endedAssignment =
-                    endAssignmentIfActive(active, endedAt)
+                    sessionSupport.endAssignmentIfActive(active, endedAt)
                         ?: return@transactional AppResult.Error(VehicleAssignmentError.NO_ACTIVE_ASSIGNMENT) to null
-                syncService.recordChanges(assignmentSyncChanges(vehicle.companyId, endedAssignment))
+                syncService.recordChanges(sessionSupport.assignmentSyncChanges(vehicle.companyId, endedAssignment))
 
                 AppResult.Success(Unit) to endedAssignment
             }
@@ -188,7 +273,7 @@ class VehicleAssignmentServiceI(
             val current = vehicleAssignmentRepository.findActiveForVendor(vendorUserId)
             if (current?.id != active.id) return@transactional null
 
-            endAssignmentIfActive(active, vehicleAssignmentRepository.currentDatabaseTime())
+            sessionSupport.endAssignmentIfActive(active, vehicleAssignmentRepository.currentDatabaseTime())
         }
 
     override suspend fun endAllActiveAssignmentsForCompany(companyId: Long): List<VehicleAssignment> =
@@ -217,7 +302,7 @@ class VehicleAssignmentServiceI(
         if (vehicle == null || vehicle.companyId != companyId) return null
         val active = vehicleAssignmentRepository.findActiveForVehicle(vehicle.id)
         if (active == null || active.id != candidate.id) return null
-        return endAssignmentIfActive(active, endedAt)
+        return sessionSupport.endAssignmentIfActive(active, endedAt)
     }
 
     override suspend fun findAllForCompany(companyId: Long): List<VehicleAssignment> =
@@ -236,14 +321,6 @@ class VehicleAssignmentServiceI(
         assignments.distinctBy(VehicleAssignment::id).forEach { assignment ->
             hub.markOffline(assignment.vehicleId, assignment.id)
         }
-    }
-
-    private suspend fun endAssignmentIfActive(
-        assignment: VehicleAssignment,
-        endedAt: Instant,
-    ): VehicleAssignment? {
-        if (!vehicleAssignmentRepository.endAssignment(assignment.id, endedAt)) return null
-        return assignment.copy(endedAt = endedAt)
     }
 
     override suspend fun findActiveForVendor(vendorUserId: Long): VehicleAssignment? =
@@ -325,71 +402,13 @@ class VehicleAssignmentServiceI(
     ): VehicleAssignment? =
         tx.transactional {
             val (vehicle, active) =
-                stableAssignmentAndVehicleForEnd(vendorUserId, sessionFamilyId)
+                sessionSupport.stableAssignmentAndVehicleForEnd(vendorUserId, sessionFamilyId)
                     ?: return@transactional null
 
             val endedAt = vehicleAssignmentRepository.currentDatabaseTime()
-            if (!vehicleAssignmentRepository.endAssignment(active.id, endedAt)) return@transactional null
+            val ended = sessionSupport.endAssignmentIfActive(active, endedAt) ?: return@transactional null
 
-            syncService.recordChanges(assignmentSyncChanges(vehicle.companyId, active))
-            active.copy(endedAt = endedAt)
+            syncService.recordChanges(sessionSupport.assignmentSyncChanges(vehicle.companyId, ended))
+            ended
         }
-
-    private suspend fun stableAssignmentAndVehicleForEnd(
-        vendorUserId: Long,
-        sessionFamilyId: String?,
-    ): Pair<Vehicle, VehicleAssignment>? {
-        val initial =
-            vehicleAssignmentRepository
-                .findActiveForVendor(vendorUserId)
-                ?.takeIf { !isSessionMismatch(sessionFamilyId, it.sessionFamilyId) }
-                ?: return null
-        setSystemRlsScopeInCurrentTransaction()
-        val initialVehicle = vehicleRepository.findById(initial.vehicleId) ?: return null
-        setTenantCompanyIdInCurrentTransaction(initialVehicle.companyId)
-        val vehicle =
-            companyRepository.findByIdForUpdate(initialVehicle.companyId)?.let {
-                vehicleRepository
-                    .findByIdForUpdate(initial.vehicleId)
-                    ?.takeIf { it.companyId == initialVehicle.companyId }
-            }
-        val active =
-            vehicle?.let { currentVehicle ->
-                vehicleAssignmentRepository.findActiveForVendor(vendorUserId)?.takeIf { candidate ->
-                    matchesExpectedAssignment(
-                        candidate = candidate,
-                        initial = initial,
-                        vehicle = currentVehicle,
-                        sessionFamilyId = sessionFamilyId,
-                    )
-                }
-            }
-        return active?.let { checkNotNull(vehicle) to it }
-    }
-
-    private fun matchesExpectedAssignment(
-        candidate: VehicleAssignment,
-        initial: VehicleAssignment,
-        vehicle: Vehicle,
-        sessionFamilyId: String?,
-    ): Boolean =
-        candidate.id == initial.id &&
-            candidate.vehicleId == vehicle.id &&
-            !isSessionMismatch(sessionFamilyId, candidate.sessionFamilyId)
-
-    private fun isSessionMismatch(
-        expectedSessionFamilyId: String?,
-        actualSessionFamilyId: String?,
-    ): Boolean = expectedSessionFamilyId != null && actualSessionFamilyId != expectedSessionFamilyId
-
-    private suspend fun assignmentSyncChanges(
-        companyId: Long,
-        assignment: VehicleAssignment,
-    ): List<SyncChange> =
-        SyncChange.forUsers(
-            userIds = membershipRepository.findUserIdsForCompany(companyId) + assignment.vendorUserId,
-            entityType = SyncEntityType.VEHICLE_ASSIGNMENT,
-            entityId = assignment.id,
-            operation = SyncOperation.UPSERT,
-        )
 }

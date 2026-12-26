@@ -5,6 +5,9 @@
 package com.mozgobolt.feature.user.routing.dto.response
 
 import com.mozgobolt.feature.user.domain.model.CurrentUserProfile
+import com.mozgobolt.feature.user.domain.model.ProcessingRestrictionState
+import kotlinx.serialization.EncodeDefault
+import kotlinx.serialization.ExperimentalSerializationApi
 import kotlinx.serialization.Serializable
 
 @Serializable
@@ -15,6 +18,9 @@ data class CurrentUserResponseDto(
     val role: String,
     val emailVerified: Boolean,
     val contactInfo: ContactInfoResponseDto,
+    @OptIn(ExperimentalSerializationApi::class)
+    @EncodeDefault(EncodeDefault.Mode.ALWAYS)
+    val processingRestrictionState: String = ProcessingRestrictionState.NONE.name,
 )
 
 fun CurrentUserProfile.toCurrentUserResponseDto() =
@@ -25,4 +31,5 @@ fun CurrentUserProfile.toCurrentUserResponseDto() =
         role = role.name,
         emailVerified = emailVerified,
         contactInfo = contactInfo.toResponseDto(),
+        processingRestrictionState = processingRestrictionState.name,
     )

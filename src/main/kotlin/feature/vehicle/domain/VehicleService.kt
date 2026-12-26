@@ -8,6 +8,8 @@ import com.mozgobolt.core.domain.AppResult
 import com.mozgobolt.core.domain.pagination.DEFAULT_MAX_PAGE_SIZE
 import com.mozgobolt.core.domain.pagination.IdKeysetCursor
 import com.mozgobolt.core.domain.pagination.PageResult
+import com.mozgobolt.feature.company.domain.model.CompanyRole
+import com.mozgobolt.feature.vehicle.domain.model.CompanyVehiclesPage
 import com.mozgobolt.feature.vehicle.domain.model.Vehicle
 import com.mozgobolt.feature.vehicle.domain.model.VehicleError
 import com.mozgobolt.feature.vehicle.domain.model.VehiclePicture
@@ -61,6 +63,23 @@ interface VehicleService {
         cursor: IdKeysetCursor? = null,
     ): AppResult<PageResult<Vehicle>, VehicleError>
 
+    /** Lists a keyset-paginated slice of company vehicles alongside the caller's [CompanyRole]. */
+    suspend fun listCompanyVehiclesWithRole(
+        userId: Long,
+        companyId: Long,
+        maxPageSize: Int = DEFAULT_MAX_PAGE_SIZE,
+        cursor: IdKeysetCursor? = null,
+    ): AppResult<CompanyVehiclesPage, VehicleError> =
+        listCompanyVehicles(userId, companyId, maxPageSize, cursor).map { page ->
+            CompanyVehiclesPage(vehicles = page, callerRole = CompanyRole.ADMIN)
+        }
+
+    /** Returns the caller's role in [companyId], or `null` when not a member. */
+    suspend fun findCallerCompanyRole(
+        userId: Long,
+        companyId: Long,
+    ): CompanyRole? = CompanyRole.ADMIN
+
     /**
      * Unlike [listCompanyVehicles], deliberately not membership-gated — any authenticated user
      * (buyer or vendor) can look up a vehicle they see on the public live map, not just this
@@ -70,8 +89,8 @@ interface VehicleService {
     suspend fun findVehicle(vehicleId: Long): AppResult<Vehicle, VehicleError>
 
     /**
-     * Viewer-scoped lookup: company members can always view their own company's non-archived
-     * vehicles; non-members can only view vehicles currently sharing their location publicly.
+     * Viewer-scoped lookup strictly restricted to same-company members; non-members and buyers
+     * receive [VehicleError.VEHICLE_NOT_FOUND].
      */
     suspend fun findVehicleForViewer(
         viewerUserId: Long,

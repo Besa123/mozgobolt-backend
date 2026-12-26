@@ -10,6 +10,8 @@ import com.mozgobolt.core.database.TransactionalRunner
 import com.mozgobolt.core.database.drainChunkedBatchesAcrossTransactions
 import com.mozgobolt.core.utility.ApplicationBackgroundScope
 import com.mozgobolt.core.utility.functions.runSuspendCatching
+import com.mozgobolt.feature.compliance.domain.LegalHoldChecker
+import com.mozgobolt.feature.compliance.domain.NoOpLegalHoldChecker
 import com.mozgobolt.feature.sync.domain.SyncRepository
 import io.github.oshai.kotlinlogging.KotlinLogging
 import kotlinx.coroutines.CoroutineName
@@ -37,6 +39,7 @@ class SyncEventRetentionPurger(
     private val retentionPeriod: Duration = DEFAULT_SYNC_EVENT_RETENTION_DAYS.days,
     private val batchSize: Int = DEFAULT_PURGE_BATCH_SIZE,
     private val maxBatchesPerRun: Int = DEFAULT_MAX_PURGE_BATCHES_PER_TICK,
+    private val legalHoldChecker: LegalHoldChecker = NoOpLegalHoldChecker,
 ) {
     init {
         require(checkInterval.isFinite() && checkInterval > Duration.ZERO) {
@@ -80,7 +83,16 @@ class SyncEventRetentionPurger(
         ) {
             tx.transactional {
                 val cutoff = repository.currentDatabaseTime().minus(retentionPeriod.toJavaDuration())
-                repository.purgeOlderThan(cutoff = cutoff, limit = batchSize)
+                val heldUserIds = legalHoldChecker.findActiveHeldUserIds()
+                if (heldUserIds.isEmpty()) {
+                    repository.purgeOlderThan(cutoff = cutoff, limit = batchSize)
+                } else {
+                    repository.purgeOlderThan(
+                        cutoff = cutoff,
+                        limit = batchSize,
+                        excludeUserIds = heldUserIds,
+                    )
+                }
             }
         }
 }

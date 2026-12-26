@@ -200,6 +200,7 @@ class UserServiceI(
                     role = user.role,
                     emailVerified = user.isEmailVerified,
                     contactInfo = user.toUserContactInfo(),
+                    processingRestrictionState = user.processingRestrictionState,
                     version = user.version,
                 )
             }

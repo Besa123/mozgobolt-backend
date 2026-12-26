@@ -14,7 +14,9 @@ Keep root and `docs/` lean. Put new docs only in the bucket that matches their p
 | [runbooks/](runbooks/) | Active operational runbooks & infrastructure checklists |
 | [threat-model-and-sdr.md](threat-model-and-sdr.md) | Threat model & Security Design Review (SDR) |
 | [data-retention-and-erasure-matrix.md](data-retention-and-erasure-matrix.md) | Retention TTLs, GDPR erasure paths, and table ownership |
+| [legal/README.md](legal/README.md) | Starter EU & Hungarian legal page templates (Impresszum, Privacy, Workplace GPS, ÁSZF) & internal DPO registers |
 | [backend-engineering-playbook.md](backend-engineering-playbook.md) | P0/P1 hardening backlog & adoption log |
+| [frontend-agent-backend-guide.md](frontend-agent-backend-guide.md) | Agent-to-agent backend API, protocol, SSE, push & invariant guide for frontend codebases |
 
 ## Runbooks (`docs/runbooks/`)
 
