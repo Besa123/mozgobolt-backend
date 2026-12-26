@@ -11,8 +11,10 @@ import com.mozgobolt.core.database.drainChunkedBatchesAcrossTransactions
 import com.mozgobolt.core.database.setSystemRlsScopeInCurrentTransaction
 import com.mozgobolt.core.utility.ApplicationBackgroundScope
 import com.mozgobolt.core.utility.functions.runSuspendCatching
+import com.mozgobolt.feature.compliance.domain.ActiveLegalHoldState
 import com.mozgobolt.feature.compliance.domain.LegalHoldChecker
 import com.mozgobolt.feature.compliance.domain.NoOpLegalHoldChecker
+import com.mozgobolt.feature.compliance.domain.ScopedLegalHolds
 import com.mozgobolt.feature.vehicleTracking.domain.NoOpVehicleLocationPartitionManager
 import com.mozgobolt.feature.vehicleTracking.domain.VehicleLocationHistoryOutboxRepository
 import com.mozgobolt.feature.vehicleTracking.domain.VehicleLocationPartitionManager
@@ -107,7 +109,7 @@ class VehicleLocationRetentionPurger(
                 setSystemRlsScopeInCurrentTransaction()
                 val now = outbox.currentDatabaseTime()
                 val cutoff = now.minus(retentionPeriod.toJavaDuration())
-                val holdExclusions = loadActiveHoldExclusions(legalHoldChecker)
+                val holdExclusions = legalHoldChecker.findActiveHoldScope()
                 InitialPurgeBatch(
                     databaseNow = now,
                     deletedLocations =
@@ -133,14 +135,7 @@ class VehicleLocationRetentionPurger(
         if (initial.firstErasureBatch != null) {
             drainRemainingUserErasureBatches()
         }
-        if (legalHoldChecker.hasAnyActiveHold()) {
-            logger.warn {
-                "Deferring vehicle_locations expired partition drop because an active legal hold exists"
-            }
-        } else {
-            val partitionCutoff = initial.databaseNow.minus(partitionRetentionPeriod.toJavaDuration())
-            partitionManager.dropExpiredPartitions(partitionCutoff)
-        }
+        dropExpiredPartitionsIfAllowed(initial.databaseNow)
         return totalLocations + totalOutbox
     }
 
@@ -201,7 +196,7 @@ class VehicleLocationRetentionPurger(
                     repository = repository,
                     cutoff = cutoff,
                     batchSize = batchSize,
-                    exclusions = loadActiveHoldExclusions(legalHoldChecker),
+                    exclusions = legalHoldChecker.findActiveHoldScope(),
                 )
             }
         }
@@ -221,10 +216,32 @@ class VehicleLocationRetentionPurger(
                     outbox = outbox,
                     cutoff = cutoff,
                     batchSize = batchSize,
-                    exclusions = loadActiveHoldExclusions(legalHoldChecker),
+                    exclusions = legalHoldChecker.findActiveHoldScope(),
                 )
             }
         }
+
+    private suspend fun dropExpiredPartitionsIfAllowed(databaseNow: Instant) {
+        val holdScope =
+            when (val holdState = legalHoldChecker.findActiveHoldState()) {
+                ActiveLegalHoldState.Global -> {
+                    logger.warn {
+                        "Deferring vehicle_locations expired partition drop because a global active legal hold exists"
+                    }
+                    return
+                }
+
+                is ActiveLegalHoldState.Scoped -> {
+                    holdState.holds
+                }
+            }
+        val partitionCutoff = databaseNow.minus(partitionRetentionPeriod.toJavaDuration())
+        if (holdScope.isEmpty) {
+            partitionManager.dropExpiredPartitions(partitionCutoff)
+        } else {
+            partitionManager.dropExpiredPartitions(partitionCutoff, holdScope)
+        }
+    }
 
     private suspend fun drainRemainingUserErasureBatches() {
         var batches = 1
@@ -254,29 +271,13 @@ class VehicleLocationRetentionPurger(
     )
 }
 
-private data class ActiveHoldExclusions(
-    val userIds: Set<Long>,
-    val vehicleIds: Set<Long>,
-    val companyIds: Set<Long>,
-) {
-    val hasNoExclusions: Boolean
-        get() = userIds.isEmpty() && vehicleIds.isEmpty() && companyIds.isEmpty()
-}
-
-private suspend fun loadActiveHoldExclusions(legalHoldChecker: LegalHoldChecker): ActiveHoldExclusions =
-    ActiveHoldExclusions(
-        userIds = legalHoldChecker.findActiveHeldUserIds(),
-        vehicleIds = legalHoldChecker.findActiveHeldVehicleIds(),
-        companyIds = legalHoldChecker.findActiveHeldCompanyIds(),
-    )
-
 private suspend fun purgeLocationsBatchInTx(
     repository: VehicleLocationRepository,
     cutoff: Instant,
     batchSize: Int,
-    exclusions: ActiveHoldExclusions,
+    exclusions: ScopedLegalHolds,
 ): Int =
-    if (exclusions.hasNoExclusions) {
+    if (exclusions.isEmpty) {
         repository.purgeOlderThanBatch(cutoff = cutoff, limit = batchSize)
     } else {
         repository.purgeOlderThanBatch(
@@ -292,9 +293,9 @@ private suspend fun purgeOutboxBatchInTx(
     outbox: VehicleLocationHistoryOutboxRepository,
     cutoff: Instant,
     batchSize: Int,
-    exclusions: ActiveHoldExclusions,
+    exclusions: ScopedLegalHolds,
 ): Int =
-    if (exclusions.hasNoExclusions) {
+    if (exclusions.isEmpty) {
         outbox.purgeOlderThanBatch(cutoff = cutoff, limit = batchSize)
     } else {
         outbox.purgeOlderThanBatch(

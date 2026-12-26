@@ -352,6 +352,11 @@ class VehicleAssignmentServiceI(
     override suspend fun findActiveForVehicle(vehicleId: Long): VehicleAssignment? =
         tx.transactional { vehicleAssignmentRepository.findActiveForVehicle(vehicleId) }
 
+    override suspend fun findActiveForVehicles(vehicleIds: Collection<Long>): Map<Long, VehicleAssignment> {
+        if (vehicleIds.isEmpty()) return emptyMap()
+        return tx.transactional { vehicleAssignmentRepository.findActiveForVehicles(vehicleIds) }
+    }
+
     override suspend fun recordTelemetryReceived(
         assignmentId: Long,
         vendorUserId: Long,

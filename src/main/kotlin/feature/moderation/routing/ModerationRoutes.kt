@@ -13,7 +13,7 @@ import com.mozgobolt.core.modules.plugin.RequestTimeout
 import com.mozgobolt.core.modules.plugin.validatedPost
 import com.mozgobolt.core.routing.dto.response.idempotentProblem
 import com.mozgobolt.core.utility.functions.currentUserIdOrNull
-import com.mozgobolt.core.utility.functions.publicRateLimitedApi
+import com.mozgobolt.core.utility.functions.optionalAuthRateLimitedApi
 import com.mozgobolt.feature.moderation.domain.ModerationService
 import com.mozgobolt.feature.moderation.domain.model.ModerationTargetType
 import com.mozgobolt.feature.moderation.domain.model.ModerationTrack
@@ -30,7 +30,7 @@ fun Route.moderationRoutes(
     moderationService: ModerationService,
     idempotencyStore: IdempotencyStore,
 ) {
-    publicRateLimitedApi(limitName = AUTH_LIMIT) {
+    optionalAuthRateLimitedApi(limitName = AUTH_LIMIT) {
         validatedPost<SubmitContentReportRequestDto>(
             path = MODERATION_REPORTS_PATH,
             limit = BodyLimit.TINY,

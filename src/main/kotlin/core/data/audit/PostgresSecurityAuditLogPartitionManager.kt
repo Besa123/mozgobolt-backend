@@ -5,6 +5,7 @@
 package com.mozgobolt.core.data.audit
 
 import com.mozgobolt.core.domain.audit.SecurityAuditLogPartitionManager
+import com.mozgobolt.feature.compliance.domain.ScopedLegalHolds
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -40,6 +41,18 @@ class PostgresSecurityAuditLogPartitionManager(
             SecurityAuditLogPartitionMaintenance.dropExpiredPartitions(
                 dataSource = dataSource,
                 retentionCutoff = retentionCutoff,
+            )
+        }
+
+    override suspend fun dropExpiredPartitions(
+        retentionCutoff: Instant,
+        holdScope: ScopedLegalHolds,
+    ): List<String> =
+        withContext(ioDispatcher) {
+            SecurityAuditLogPartitionMaintenance.dropExpiredPartitions(
+                dataSource = dataSource,
+                retentionCutoff = retentionCutoff,
+                holdScope = holdScope,
             )
         }
 

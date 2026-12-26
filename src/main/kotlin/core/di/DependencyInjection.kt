@@ -60,6 +60,7 @@ import com.mozgobolt.feature.compliance.di.configureComplianceDependencyInjectio
 import com.mozgobolt.feature.compliance.domain.LegalHoldChecker
 import com.mozgobolt.feature.deviceInstallation.di.configureDeviceInstallationDependencyInjection
 import com.mozgobolt.feature.moderation.di.configureModerationDependencyInjection
+import com.mozgobolt.feature.proximityNotification.di.ASYNC_PROXIMITY_ALERT_DISPATCHER_ATTRIBUTE
 import com.mozgobolt.feature.proximityNotification.di.configureProximityNotificationDependencyInjection
 import com.mozgobolt.feature.savedLocation.di.configureSavedLocationDependencyInjection
 import com.mozgobolt.feature.sync.di.configureSyncDependencyInjection
@@ -291,8 +292,13 @@ private fun Application.configureApplicationShutdown(
 ) {
     monitor.subscribe(ApplicationStopping) {
         attributes.getOrNull(APP_LIFECYCLE_ATTRIBUTE)?.markDraining()
+        val proximityDispatcher = attributes.getOrNull(ASYNC_PROXIMITY_ALERT_DISPATCHER_ATTRIBUTE)
         runBlocking {
-            val stopped = withTimeoutOrNull(BACKGROUND_SHUTDOWN_TIMEOUT) { backgroundScope.cancelAndJoin() }
+            val stopped =
+                withTimeoutOrNull(BACKGROUND_SHUTDOWN_TIMEOUT) {
+                    proximityDispatcher?.drainAndStop()
+                    backgroundScope.cancelAndJoin()
+                }
             if (stopped == null) logger.error { "Background workers did not stop before the shutdown timeout" }
         }
     }

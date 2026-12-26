@@ -7,6 +7,7 @@ package com.mozgobolt.feature.vehicleTracking.data.repository
 import com.mozgobolt.core.database.DEFAULT_PURGE_BATCH_SIZE
 import com.mozgobolt.core.database.PostgresDatabaseClock
 import com.mozgobolt.core.database.drainChunkedDeletes
+import com.mozgobolt.core.utility.functions.runSyncCatching
 import com.mozgobolt.feature.user.data.database.UsersTable
 import com.mozgobolt.feature.user.domain.model.ProcessingRestrictionState
 import com.mozgobolt.feature.vehicle.data.database.VehiclesTable
@@ -202,19 +203,6 @@ class VehicleLocationRepositoryI : VehicleLocationRepository {
             }
     }
 
-    private fun mergeLatestLocations(
-        persistedLocations: List<VehicleLocationUpdate>,
-        stagedLocations: List<VehicleLocationUpdate>,
-    ): List<VehicleLocationUpdate> =
-        (persistedLocations + stagedLocations)
-            .groupBy { checkNotNull(it.assignmentId) }
-            .values
-            .map { assignmentLocations ->
-                assignmentLocations.maxWith(
-                    compareBy<VehicleLocationUpdate> { it.recordedAt }.thenBy { it.locationSequence },
-                )
-            }.sortedBy(VehicleLocationUpdate::vehicleId)
-
     override suspend fun findExistingIdempotencyKeys(keys: Set<UUID>): Set<UUID> {
         if (keys.isEmpty()) return emptySet()
         val keyStrings = keys.map(UUID::toString)
@@ -229,43 +217,12 @@ class VehicleLocationRepositoryI : VehicleLocationRepository {
 
     override suspend fun findLatestForAssignment(assignmentId: Long): VehicleLocationUpdate? {
         val cutoff = PostgresDatabaseClock.now().minus(IDEMPOTENCY_KEY_PRUNING_WINDOW)
-        return VehicleLocationsTable
-            .select(
-                VehicleLocationsTable.vehicleId,
-                VehicleLocationsTable.vendorUserId,
-                VehicleLocationsTable.assignmentId,
-                VehicleLocationsTable.latitude,
-                VehicleLocationsTable.longitude,
-                VehicleLocationsTable.recordedAt,
-                VehicleLocationsTable.receivedAt,
-                VehicleLocationsTable.locationSequence,
-                VehicleLocationsTable.cellId,
-                VehicleLocationsTable.idempotencyKey,
-            ).where {
-                (VehicleLocationsTable.receivedAt greaterEq cutoff) and
-                    (VehicleLocationsTable.assignmentId eq assignmentId)
-            }.orderBy(
-                VehicleLocationsTable.recordedAt to SortOrder.DESC,
-                VehicleLocationsTable.locationSequence to SortOrder.DESC,
-                VehicleLocationsTable.id to SortOrder.DESC,
-            ).limit(1)
-            .singleOrNull()
-            ?.let { row ->
-                val vendorUserId = row[VehicleLocationsTable.vendorUserId] ?: return@let null
-                VehicleLocationUpdate(
-                    vehicleId = row[VehicleLocationsTable.vehicleId],
-                    vendorUserId = vendorUserId,
-                    latitude = row[VehicleLocationsTable.latitude].toDouble(),
-                    longitude = row[VehicleLocationsTable.longitude].toDouble(),
-                    recordedAt = row[VehicleLocationsTable.recordedAt],
-                    cellId = CellId(row[VehicleLocationsTable.cellId]),
-                    sharesLocationWithCustomers = false,
-                    assignmentId = assignmentId,
-                    idempotencyKey = UUID.fromString(row[VehicleLocationsTable.idempotencyKey]),
-                    locationSequence = row[VehicleLocationsTable.locationSequence],
-                    receivedAt = row[VehicleLocationsTable.receivedAt],
-                )
-            }
+        val persistedLatest = findLatestPersistedForAssignment(assignmentId, cutoff)
+        val outboxLatest = findLatestOutboxForAssignment(assignmentId, cutoff)
+        return listOfNotNull(persistedLatest, outboxLatest)
+            .maxWithOrNull(
+                compareBy<VehicleLocationUpdate> { it.recordedAt }.thenBy { it.locationSequence },
+            )
     }
 
     override suspend fun insertAll(updates: List<VehicleLocationUpdate>) {
@@ -498,3 +455,102 @@ private fun ResultRow.toOutboxLiveLocationUpdate(
         receivedAt = this[VehicleLocationHistoryOutboxTable.receivedAt],
     )
 }
+
+private fun mergeLatestLocations(
+    persistedLocations: List<VehicleLocationUpdate>,
+    stagedLocations: List<VehicleLocationUpdate>,
+): List<VehicleLocationUpdate> =
+    (persistedLocations + stagedLocations)
+        .groupBy { checkNotNull(it.assignmentId) }
+        .values
+        .map { assignmentLocations ->
+            assignmentLocations.maxWith(
+                compareBy<VehicleLocationUpdate> { it.recordedAt }.thenBy { it.locationSequence },
+            )
+        }.sortedBy(VehicleLocationUpdate::vehicleId)
+
+private fun findLatestPersistedForAssignment(
+    assignmentId: Long,
+    cutoff: Instant,
+): VehicleLocationUpdate? =
+    VehicleLocationsTable
+        .select(
+            VehicleLocationsTable.vehicleId,
+            VehicleLocationsTable.vendorUserId,
+            VehicleLocationsTable.assignmentId,
+            VehicleLocationsTable.latitude,
+            VehicleLocationsTable.longitude,
+            VehicleLocationsTable.recordedAt,
+            VehicleLocationsTable.receivedAt,
+            VehicleLocationsTable.locationSequence,
+            VehicleLocationsTable.cellId,
+            VehicleLocationsTable.idempotencyKey,
+        ).where {
+            (VehicleLocationsTable.receivedAt greaterEq cutoff) and
+                (VehicleLocationsTable.assignmentId eq assignmentId)
+        }.orderBy(
+            VehicleLocationsTable.recordedAt to SortOrder.DESC,
+            VehicleLocationsTable.locationSequence to SortOrder.DESC,
+            VehicleLocationsTable.id to SortOrder.DESC,
+        ).limit(1)
+        .singleOrNull()
+        ?.let { row ->
+            val vendorUserId = row[VehicleLocationsTable.vendorUserId] ?: return@let null
+            VehicleLocationUpdate(
+                vehicleId = row[VehicleLocationsTable.vehicleId],
+                vendorUserId = vendorUserId,
+                latitude = row[VehicleLocationsTable.latitude].toDouble(),
+                longitude = row[VehicleLocationsTable.longitude].toDouble(),
+                recordedAt = row[VehicleLocationsTable.recordedAt],
+                cellId = CellId(row[VehicleLocationsTable.cellId]),
+                sharesLocationWithCustomers = false,
+                assignmentId = assignmentId,
+                idempotencyKey = parseUuidOrSentinel(row[VehicleLocationsTable.idempotencyKey]),
+                locationSequence = row[VehicleLocationsTable.locationSequence],
+                receivedAt = row[VehicleLocationsTable.receivedAt],
+            )
+        }
+
+private fun findLatestOutboxForAssignment(
+    assignmentId: Long,
+    cutoff: Instant,
+): VehicleLocationUpdate? =
+    VehicleLocationHistoryOutboxTable
+        .select(
+            VehicleLocationHistoryOutboxTable.vehicleId,
+            VehicleLocationHistoryOutboxTable.vendorUserId,
+            VehicleLocationHistoryOutboxTable.assignmentId,
+            VehicleLocationHistoryOutboxTable.latitude,
+            VehicleLocationHistoryOutboxTable.longitude,
+            VehicleLocationHistoryOutboxTable.recordedAt,
+            VehicleLocationHistoryOutboxTable.receivedAt,
+            VehicleLocationHistoryOutboxTable.locationSequence,
+            VehicleLocationHistoryOutboxTable.cellId,
+            VehicleLocationHistoryOutboxTable.idempotencyKey,
+        ).where {
+            // Intentionally omit failedAt.isNull() so stalled/failed outbox rows still anchor plausibility.
+            (VehicleLocationHistoryOutboxTable.receivedAt greaterEq cutoff) and
+                (VehicleLocationHistoryOutboxTable.assignmentId eq assignmentId)
+        }.orderBy(
+            VehicleLocationHistoryOutboxTable.recordedAt to SortOrder.DESC,
+            VehicleLocationHistoryOutboxTable.locationSequence to SortOrder.DESC,
+            VehicleLocationHistoryOutboxTable.id to SortOrder.DESC,
+        ).limit(1)
+        .singleOrNull()
+        ?.let { row ->
+            VehicleLocationUpdate(
+                vehicleId = row[VehicleLocationHistoryOutboxTable.vehicleId],
+                vendorUserId = row[VehicleLocationHistoryOutboxTable.vendorUserId],
+                latitude = row[VehicleLocationHistoryOutboxTable.latitude].toDouble(),
+                longitude = row[VehicleLocationHistoryOutboxTable.longitude].toDouble(),
+                recordedAt = row[VehicleLocationHistoryOutboxTable.recordedAt],
+                cellId = CellId(row[VehicleLocationHistoryOutboxTable.cellId]),
+                sharesLocationWithCustomers = false,
+                assignmentId = assignmentId,
+                idempotencyKey = parseUuidOrSentinel(row[VehicleLocationHistoryOutboxTable.idempotencyKey]),
+                locationSequence = row[VehicleLocationHistoryOutboxTable.locationSequence],
+                receivedAt = row[VehicleLocationHistoryOutboxTable.receivedAt],
+            )
+        }
+
+private fun parseUuidOrSentinel(raw: String): UUID = runSyncCatching { UUID.fromString(raw) }.getOrElse { UUID(0L, 0L) }

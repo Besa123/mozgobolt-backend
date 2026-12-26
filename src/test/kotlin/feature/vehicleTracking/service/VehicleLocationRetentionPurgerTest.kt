@@ -7,7 +7,9 @@ package com.mozgobolt.feature.vehicleTracking.service
 import com.mozgobolt.core.database.TransactionOutcome
 import com.mozgobolt.core.database.TransactionalRunner
 import com.mozgobolt.core.utility.ApplicationBackgroundScope
+import com.mozgobolt.feature.compliance.domain.ActiveLegalHoldState
 import com.mozgobolt.feature.compliance.domain.LegalHoldChecker
+import com.mozgobolt.feature.compliance.domain.ScopedLegalHolds
 import com.mozgobolt.feature.vehicleTracking.domain.ClaimedOutboxBatch
 import com.mozgobolt.feature.vehicleTracking.domain.PendingOutboxTimestamps
 import com.mozgobolt.feature.vehicleTracking.domain.VehicleLocationHistoryOutboxRepository
@@ -449,6 +451,151 @@ class VehicleLocationRetentionPurgerTest {
                 assertEquals(listOf(heldCompanies), repository.excludedCompaniesOnPurge)
                 assertEquals(listOf(heldVehicles), outbox.excludedVehiclesOnPurge)
                 assertEquals(listOf(heldCompanies), outbox.excludedCompaniesOnPurge)
+            } finally {
+                backgroundScope.cancel()
+            }
+        }
+
+    @Test
+    fun `scoped holds forward ScopedLegalHolds to partitionManager instead of deferring all partition drops`() =
+        runBlocking {
+            val repository = FakeVehicleLocationRepository()
+            val databaseTime = Instant.parse("2026-03-15T12:00:00Z")
+            val outbox = FakeHistoryOutbox(databaseTime)
+            val scopedDropCalls = mutableListOf<Pair<Instant, ScopedLegalHolds>>()
+            val unscopedDropCalls = mutableListOf<Instant>()
+            val partitionManager =
+                object : VehicleLocationPartitionManager {
+                    override suspend fun ensurePartitions(anchor: Instant?): Int = 0
+
+                    override suspend fun dropExpiredPartitions(retentionCutoff: Instant): List<String> {
+                        unscopedDropCalls += retentionCutoff
+                        return emptyList()
+                    }
+
+                    override suspend fun dropExpiredPartitions(
+                        retentionCutoff: Instant,
+                        holdScope: ScopedLegalHolds,
+                    ): List<String> {
+                        scopedDropCalls += retentionCutoff to holdScope
+                        return listOf("vehicle_locations_p_20260105")
+                    }
+                }
+            val expectedScope =
+                ScopedLegalHolds(
+                    userIds = setOf(11L),
+                    companyIds = setOf(22L),
+                    vehicleIds = setOf(33L),
+                )
+            val legalHoldChecker =
+                object : LegalHoldChecker {
+                    override suspend fun hasActiveHoldForUser(userId: Long): Boolean = userId in expectedScope.userIds
+
+                    override suspend fun findActiveHeldUserIds(): Set<Long> = expectedScope.userIds
+
+                    override suspend fun findActiveHeldCompanyIds(): Set<Long> = expectedScope.companyIds
+
+                    override suspend fun findActiveHeldVehicleIds(): Set<Long> = expectedScope.vehicleIds
+
+                    override suspend fun hasAnyActiveHold(): Boolean = true
+
+                    override suspend fun hasGlobalActiveHold(): Boolean = false
+                }
+            val backgroundScope = ApplicationBackgroundScope()
+            val purger =
+                VehicleLocationRetentionPurger(
+                    repository = repository,
+                    outbox = outbox,
+                    tx = CountingTransactionalRunner(),
+                    backgroundScope = backgroundScope,
+                    partitionManager = partitionManager,
+                    legalHoldChecker = legalHoldChecker,
+                )
+
+            try {
+                purger.purge()
+                val expectedCutoff = databaseTime.minus(PARTITION_RETENTION_PERIOD.toJavaDuration())
+                assertEquals(emptyList(), unscopedDropCalls)
+                assertEquals(listOf(expectedCutoff to expectedScope), scopedDropCalls)
+            } finally {
+                backgroundScope.cancel()
+            }
+        }
+
+    @Test
+    fun `partition drop reads a single ActiveLegalHoldState snapshot without calling hasGlobalActiveHold`() =
+        runBlocking {
+            val repository = FakeVehicleLocationRepository()
+            val databaseTime = Instant.parse("2026-03-15T12:00:00Z")
+            val outbox = FakeHistoryOutbox(databaseTime)
+            val scopedDropCalls = mutableListOf<Pair<Instant, ScopedLegalHolds>>()
+            val partitionManager =
+                object : VehicleLocationPartitionManager {
+                    override suspend fun ensurePartitions(anchor: Instant?): Int = 0
+
+                    override suspend fun dropExpiredPartitions(retentionCutoff: Instant): List<String> = emptyList()
+
+                    override suspend fun dropExpiredPartitions(
+                        retentionCutoff: Instant,
+                        holdScope: ScopedLegalHolds,
+                    ): List<String> {
+                        scopedDropCalls += retentionCutoff to holdScope
+                        return listOf("vehicle_locations_p_20260105")
+                    }
+                }
+            var stateCalls = 0
+            var globalCalls = 0
+            var scopeCalls = 0
+            var nextState: ActiveLegalHoldState = ActiveLegalHoldState.Global
+            val legalHoldChecker =
+                object : LegalHoldChecker {
+                    override suspend fun hasActiveHoldForUser(userId: Long): Boolean = false
+
+                    override suspend fun findActiveHeldUserIds(): Set<Long> = emptySet()
+
+                    override suspend fun findActiveHoldScope(): ScopedLegalHolds {
+                        scopeCalls++
+                        return ScopedLegalHolds()
+                    }
+
+                    override suspend fun hasAnyActiveHold(): Boolean = true
+
+                    override suspend fun hasGlobalActiveHold(): Boolean {
+                        globalCalls++
+                        return false
+                    }
+
+                    override suspend fun findActiveHoldState(): ActiveLegalHoldState {
+                        stateCalls++
+                        return nextState
+                    }
+                }
+            val backgroundScope = ApplicationBackgroundScope()
+            val purger =
+                VehicleLocationRetentionPurger(
+                    repository = repository,
+                    outbox = outbox,
+                    tx = CountingTransactionalRunner(),
+                    backgroundScope = backgroundScope,
+                    partitionManager = partitionManager,
+                    legalHoldChecker = legalHoldChecker,
+                )
+
+            try {
+                purger.purge()
+                assertEquals(1, stateCalls)
+                assertEquals(0, globalCalls)
+                assertEquals(1, scopeCalls)
+                assertEquals(emptyList(), scopedDropCalls)
+
+                val snapshotScope = ScopedLegalHolds(userIds = setOf(15L), vehicleIds = setOf(25L))
+                nextState = ActiveLegalHoldState.Scoped(snapshotScope)
+                purger.purge()
+                val expectedCutoff = databaseTime.minus(PARTITION_RETENTION_PERIOD.toJavaDuration())
+                assertEquals(2, stateCalls)
+                assertEquals(0, globalCalls)
+                assertEquals(2, scopeCalls)
+                assertEquals(listOf(expectedCutoff to snapshotScope), scopedDropCalls)
             } finally {
                 backgroundScope.cancel()
             }

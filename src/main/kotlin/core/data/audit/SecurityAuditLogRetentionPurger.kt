@@ -9,6 +9,7 @@ import com.mozgobolt.core.database.TransactionalRunner
 import com.mozgobolt.core.domain.audit.SecurityAuditLogPartitionManager
 import com.mozgobolt.core.utility.ApplicationBackgroundScope
 import com.mozgobolt.core.utility.functions.runSuspendCatching
+import com.mozgobolt.feature.compliance.domain.ActiveLegalHoldState
 import com.mozgobolt.feature.compliance.domain.LegalHoldChecker
 import com.mozgobolt.feature.compliance.domain.NoOpLegalHoldChecker
 import io.github.oshai.kotlinlogging.KotlinLogging
@@ -17,6 +18,7 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import java.time.Instant
 import kotlin.time.Duration
 import kotlin.time.Duration.Companion.days
 import kotlin.time.Duration.Companion.hours
@@ -37,6 +39,7 @@ class SecurityAuditLogRetentionPurger(
     private val checkInterval: Duration = DEFAULT_AUDIT_PARTITION_CHECK_INTERVAL,
     private val retentionPeriod: Duration = DEFAULT_SECURITY_AUDIT_LOG_RETENTION_DAYS.days,
     private val legalHoldChecker: LegalHoldChecker = NoOpLegalHoldChecker,
+    private val nowProvider: () -> Instant = PostgresDatabaseClock::now,
 ) {
     init {
         require(checkInterval.isFinite() && checkInterval > Duration.ZERO) {
@@ -78,15 +81,31 @@ class SecurityAuditLogRetentionPurger(
     suspend fun ensurePartitions(): Int = partitionManager.ensurePartitions()
 
     suspend fun purge(): List<String> {
-        if (legalHoldChecker.hasAnyActiveHold()) {
-            logger.warn {
-                "Deferring security_audit_log expired partition drop because an active legal hold exists"
+        val (holdState, databaseNow) =
+            tx.transactional {
+                val state = legalHoldChecker.findActiveHoldState()
+                val now = if (state is ActiveLegalHoldState.Scoped) nowProvider() else Instant.EPOCH
+                state to now
             }
-            return emptyList()
-        }
-        val databaseNow = tx.transactional { PostgresDatabaseClock.now() }
+        val holdScope =
+            when (holdState) {
+                ActiveLegalHoldState.Global -> {
+                    logger.warn {
+                        "Deferring security_audit_log expired partition drop because a global active legal hold exists"
+                    }
+                    return emptyList()
+                }
+
+                is ActiveLegalHoldState.Scoped -> {
+                    holdState.holds
+                }
+            }
         val cutoff = databaseNow.minus(retentionPeriod.toJavaDuration())
-        return partitionManager.dropExpiredPartitions(cutoff)
+        return if (holdScope.isEmpty) {
+            partitionManager.dropExpiredPartitions(cutoff)
+        } else {
+            partitionManager.dropExpiredPartitions(cutoff, holdScope)
+        }
     }
 
     private suspend fun ensurePartitionsSafely() {

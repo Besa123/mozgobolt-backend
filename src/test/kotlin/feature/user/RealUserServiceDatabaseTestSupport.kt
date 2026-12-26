@@ -193,7 +193,21 @@ open class RealUserServiceDatabaseTestSupport {
         assertNotEquals(signIn.refreshToken, rotated.refreshToken)
 
         service.refreshToken(signIn.refreshToken).fold(
+            onSuccess = { fail("expected the replayed refresh token to be rejected") },
+            onError = { assertEquals(RefreshError.REFRESH_ALREADY_ROTATED, it) },
+        )
+
+        val rotatedAgain =
+            service
+                .refreshToken(rotated.refreshToken)
+                .fold(onSuccess = { it }, onError = { fail("successor refresh failed: $it") })
+
+        service.refreshToken(signIn.refreshToken).fold(
             onSuccess = { fail("expected the reused refresh token to be rejected") },
+            onError = { assertEquals(RefreshError.TOKEN_REUSE_DETECTED, it) },
+        )
+        service.refreshToken(rotatedAgain.refreshToken).fold(
+            onSuccess = { fail("expected the family to be wiped after reuse") },
             onError = { assertEquals(RefreshError.TOKEN_REUSE_DETECTED, it) },
         )
     }

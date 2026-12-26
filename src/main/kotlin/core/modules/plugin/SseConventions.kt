@@ -50,10 +50,37 @@ import io.ktor.server.response.respond as respondServerContent
 const val MAX_CONCURRENT_SSE_PER_USER = 6
 const val MAX_CONCURRENT_SSE_PER_IP = 24
 const val MAX_CONCURRENT_SSE_TOTAL = 10_000
-private const val DEFAULT_SOURCE_IP_KEY = "unknown"
+internal const val DEFAULT_SOURCE_IP_KEY = "unknown"
+private const val SSE_LEASE_STORE_RETRY_AFTER_SECONDS = "5"
 internal val DEFAULT_SSE_LEASE_TTL = 90.seconds
 internal val DEFAULT_SSE_LEASE_RENEWAL_INTERVAL = 30.seconds
 internal const val MAX_CONSECUTIVE_SSE_LEASE_RENEWAL_FAILURES = 3
+
+/** Outcome of attempting to acquire a cluster-wide SSE connection lease. */
+sealed interface SseLeaseAcquireResult {
+    /** Lease was granted and is active until renewed or released. */
+    data object Acquired : SseLeaseAcquireResult
+
+    /** Per-user or per-IP lease quota is currently exhausted. */
+    data object LimitExceeded : SseLeaseAcquireResult
+
+    /** Lease store was unreachable, timed out, or failed before confirming quota. */
+    data object StoreUnavailable : SseLeaseAcquireResult
+}
+
+/** Outcome of attempting to acquire a local + optional cluster-wide SSE connection lease. */
+sealed interface SseConnectionLeaseAttempt {
+    /** Local and optional cluster-wide connection lease acquired. */
+    data class Acquired(
+        val handle: SseConnectionLeaseHandle,
+    ) : SseConnectionLeaseAttempt
+
+    /** Local or cluster-wide SSE connection quota is currently exhausted. */
+    data object LimitExceeded : SseConnectionLeaseAttempt
+
+    /** Cluster-wide lease store is unavailable; no local-only fallback was granted. */
+    data object StoreUnavailable : SseConnectionLeaseAttempt
+}
 
 /** Request parameters for acquiring a cluster-wide SSE connection lease. */
 data class SseLeaseRequest(
@@ -68,7 +95,7 @@ data class SseLeaseRequest(
 /** Cluster-wide atomic lease store for concurrent SSE streams across application replicas. */
 interface SseConnectionLeaseStore {
     /** Attempts to acquire a bounded TTL lease for [request]. */
-    suspend fun tryAcquire(request: SseLeaseRequest): Boolean
+    suspend fun tryAcquire(request: SseLeaseRequest): SseLeaseAcquireResult
 
     /** Refreshes the TTL on an active [leaseId]; returns `false` if the lease no longer exists. */
     suspend fun renew(
@@ -143,38 +170,52 @@ class SseConnectionLimiter(
         }
     }
 
-    suspend fun tryAcquireLease(
+    suspend fun acquireLease(
         userId: Long,
         sourceIpKey: String = DEFAULT_SOURCE_IP_KEY,
-    ): SseConnectionLeaseHandle? {
-        if (!tryAcquire(userId, sourceIpKey)) return null
-        val store = leaseStore
+    ): SseConnectionLeaseAttempt {
+        if (!tryAcquire(userId, sourceIpKey)) return SseConnectionLeaseAttempt.LimitExceeded
         val leaseId = UUID.randomUUID().toString()
-        if (store != null) {
-            val request =
-                SseLeaseRequest(
-                    leaseId = leaseId,
-                    userId = userId,
-                    sourceIpKey = sourceIpKey,
-                    maxPerUser = maxPerUser,
-                    maxPerIp = maxPerIp,
-                    ttl = leaseTtl,
+        val store =
+            leaseStore
+                ?: return SseConnectionLeaseAttempt.Acquired(
+                    SseConnectionLeaseHandle(leaseId = leaseId, userId = userId, sourceIpKey = sourceIpKey),
                 )
-            val wasClusterLeaseAcquired = tryAcquireClusterLease(store, request)
-            if (!wasClusterLeaseAcquired) {
+        val request =
+            SseLeaseRequest(
+                leaseId = leaseId,
+                userId = userId,
+                sourceIpKey = sourceIpKey,
+                maxPerUser = maxPerUser,
+                maxPerIp = maxPerIp,
+                ttl = leaseTtl,
+            )
+        return when (tryAcquireClusterLease(store, request)) {
+            SseLeaseAcquireResult.Acquired -> {
+                SseConnectionLeaseAttempt.Acquired(
+                    SseConnectionLeaseHandle(leaseId = leaseId, userId = userId, sourceIpKey = sourceIpKey),
+                )
+            }
+
+            SseLeaseAcquireResult.LimitExceeded -> {
                 release(userId, sourceIpKey)
-                return null
+                SseConnectionLeaseAttempt.LimitExceeded
+            }
+
+            SseLeaseAcquireResult.StoreUnavailable -> {
+                release(userId, sourceIpKey)
+                SseConnectionLeaseAttempt.StoreUnavailable
             }
         }
-        return SseConnectionLeaseHandle(leaseId = leaseId, userId = userId, sourceIpKey = sourceIpKey)
     }
 
     private suspend fun tryAcquireClusterLease(
         store: SseConnectionLeaseStore,
         request: SseLeaseRequest,
-    ): Boolean =
+    ): SseLeaseAcquireResult =
         try {
-            runSuspendCatching { store.tryAcquire(request) }.getOrElse { false }
+            runSuspendCatching { store.tryAcquire(request) }
+                .getOrElse { SseLeaseAcquireResult.StoreUnavailable }
         } catch (cancellation: CancellationException) {
             release(request.userId, request.sourceIpKey)
             releaseClusterLeaseBestEffort(store, request)
@@ -460,7 +501,8 @@ fun Route.configureSseResponseHeaders() {
 
 /**
  * Enforces [limiter] before an SSE route upgrades the HTTP response to `200 OK`, returning
- * `429 TOO_MANY_SSE_CONNECTIONS` when the user or global connection cap is exceeded.
+ * `429 TOO_MANY_SSE_CONNECTIONS` when the user or global connection cap is exceeded, or
+ * `503 SSE_LEASE_STORE_UNAVAILABLE` with `Retry-After: 5` when the cluster lease store fails.
  */
 @Suppress("DEPRECATION")
 fun Route.enforceSseConnectionLimit(limiter: SseConnectionLimiter) {
@@ -484,18 +526,36 @@ private suspend fun acquireLeaseOrRespondProblem(
     limiter: SseConnectionLimiter,
 ): SseConnectionLeaseHandle? {
     val userId = call.currentUserIdOrNull()
-    val lease =
-        userId?.let { id ->
-            limiter.tryAcquireLease(userId = id, sourceIpKey = call.sourceIpRateLimitKey())
+    val attempt =
+        if (userId == null) {
+            SseConnectionLeaseAttempt.LimitExceeded
+        } else {
+            limiter.acquireLease(userId = userId, sourceIpKey = call.sourceIpRateLimitKey())
         }
-    if (lease == null) {
-        call.respondProblem(
-            status = HttpStatusCode.TooManyRequests,
-            code = "TOO_MANY_SSE_CONNECTIONS",
-            detail = "Too many active live streams",
-        )
+    return when (attempt) {
+        is SseConnectionLeaseAttempt.Acquired -> {
+            attempt.handle
+        }
+
+        SseConnectionLeaseAttempt.LimitExceeded -> {
+            call.respondProblem(
+                status = HttpStatusCode.TooManyRequests,
+                code = "TOO_MANY_SSE_CONNECTIONS",
+                detail = "Too many active live streams",
+            )
+            null
+        }
+
+        SseConnectionLeaseAttempt.StoreUnavailable -> {
+            call.response.header(HttpHeaders.RetryAfter, SSE_LEASE_STORE_RETRY_AFTER_SECONDS)
+            call.respondProblem(
+                status = HttpStatusCode.ServiceUnavailable,
+                code = "SSE_LEASE_STORE_UNAVAILABLE",
+                detail = "Live stream capacity check is temporarily unavailable",
+            )
+            null
+        }
     }
-    return lease
 }
 
 /**

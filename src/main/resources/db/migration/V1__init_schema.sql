@@ -61,11 +61,16 @@ CREATE TABLE IF NOT EXISTS refresh_tokens (
     expires_at TIMESTAMPTZ NOT NULL,
     family_expires_at TIMESTAMPTZ NOT NULL,
     is_revoked BOOLEAN DEFAULT FALSE NOT NULL,
+    rotated_at TIMESTAMPTZ NULL,
+    rotated_to_token_id BIGINT NULL,
     token TEXT COLLATE "C" NOT NULL,
     family_id TEXT COLLATE "C" NOT NULL,
     CONSTRAINT fk_refresh_tokens_user_id__id FOREIGN KEY (user_id)
         REFERENCES users(id) ON DELETE CASCADE ON UPDATE RESTRICT,
+    CONSTRAINT fk_refresh_tokens_rotated_to_token_id__id FOREIGN KEY (rotated_to_token_id)
+        REFERENCES refresh_tokens(id) ON DELETE SET NULL ON UPDATE RESTRICT,
     CONSTRAINT refresh_tokens_family_expires_at_check CHECK (family_expires_at >= expires_at),
+    CONSTRAINT refresh_tokens_rotated_to_check CHECK (rotated_to_token_id IS NULL OR rotated_at IS NOT NULL),
     CONSTRAINT refresh_tokens_token_unique UNIQUE (token),
     CONSTRAINT refresh_tokens_token_length_check CHECK (char_length(token) <= 64),
     CONSTRAINT refresh_tokens_family_id_length_check CHECK (char_length(family_id) <= 36)
@@ -76,6 +81,9 @@ CREATE INDEX refresh_tokens_family_expires_at ON refresh_tokens (family_expires_
 CREATE INDEX IF NOT EXISTS refresh_tokens_active_user_family_idx
     ON refresh_tokens (user_id, family_id)
     WHERE is_revoked = FALSE;
+CREATE INDEX IF NOT EXISTS refresh_tokens_rotated_to_token_id_idx
+    ON refresh_tokens (rotated_to_token_id)
+    WHERE rotated_to_token_id IS NOT NULL;
 
 CREATE TABLE IF NOT EXISTS email_verification_tokens (
     id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
@@ -265,6 +273,9 @@ CREATE TABLE IF NOT EXISTS vehicles (
 CREATE INDEX IF NOT EXISTS vehicles_company_id_active_id_idx
     ON vehicles (company_id, id)
     WHERE archived_at IS NULL;
+CREATE INDEX vehicles_photo_consent_attested_by_user_idx
+    ON vehicles (photo_consent_attested_by_user_id)
+    WHERE photo_consent_attested_by_user_id IS NOT NULL;
 ALTER TABLE vehicles ENABLE ROW LEVEL SECURITY;
 ALTER TABLE vehicles FORCE ROW LEVEL SECURITY;
 CREATE POLICY vehicles_tenant_isolation ON vehicles
@@ -427,6 +438,8 @@ CREATE INDEX vehicle_location_history_outbox_vendor_user_id_idx ON vehicle_locat
 CREATE INDEX vehicle_location_history_outbox_due_id_idx
     ON vehicle_location_history_outbox (next_attempt_at, id)
     WHERE vehicle_location_history_outbox.failed_at IS NULL;
+CREATE INDEX vehicle_location_history_outbox_assignment_recorded_seq_idx
+    ON vehicle_location_history_outbox (assignment_id, recorded_at DESC, location_sequence DESC, id DESC);
 ALTER TABLE vehicle_location_history_outbox SET (
     fillfactor = 80,
     autovacuum_vacuum_scale_factor = 0.05,
@@ -1188,3 +1201,6 @@ CREATE INDEX content_reports_status_sla_due_idx
     ON content_reports (status, sla_due_at);
 CREATE INDEX content_reports_target_idx
     ON content_reports (target_type, target_id);
+CREATE INDEX content_reports_submitted_by_user_idx
+    ON content_reports (submitted_by_user_id)
+    WHERE submitted_by_user_id IS NOT NULL;

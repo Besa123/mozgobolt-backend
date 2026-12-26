@@ -27,6 +27,8 @@ import com.mozgobolt.feature.compliance.domain.NoOpErasureTombstoneRecorder
 import com.mozgobolt.feature.compliance.domain.NoOpLegalHoldChecker
 import com.mozgobolt.feature.deviceInstallation.domain.DeviceInstallationRepository
 import com.mozgobolt.feature.deviceInstallation.domain.FakeDeviceInstallationRepository
+import com.mozgobolt.feature.moderation.data.repository.ModerationRepositoryI
+import com.mozgobolt.feature.moderation.domain.ModerationRepository
 import com.mozgobolt.feature.sync.domain.SyncService
 import com.mozgobolt.feature.sync.routing.FakeSyncService
 import com.mozgobolt.feature.user.data.repository.UserEmailOutboxRepositoryI
@@ -73,6 +75,7 @@ class UserEmailOutboxDependencyInjectionTest {
                     provide<DeviceInstallationRepository> { FakeDeviceInstallationRepository() }
                     provide<VehicleAssignmentRepository> { VehicleAssignmentRepositoryI() }
                     provide<VehicleRepository> { VehicleRepositoryI() }
+                    provide<ModerationRepository> { ModerationRepositoryI() }
                     provide<SyncService> { FakeSyncService() }
                     provide<LegalHoldChecker> { NoOpLegalHoldChecker }
                     provide<ErasureTombstoneRecorder> { NoOpErasureTombstoneRecorder }

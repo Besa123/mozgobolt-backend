@@ -12,8 +12,24 @@ import com.mozgobolt.feature.vehicleAssignment.domain.model.VehicleAssignment
 import com.mozgobolt.feature.vehicleAssignment.domain.model.VehicleAssignmentError
 import java.time.Instant
 
+/** Batch lookup contract for active vehicle assignments across a page of vehicles. */
+interface VehicleAssignmentBatchQueryService {
+    /** Returns the active assignment for a vehicle, if one exists. */
+    suspend fun findActiveForVehicle(vehicleId: Long): VehicleAssignment?
+
+    /** Returns active assignments for the requested [vehicleIds], keyed by vehicle ID. */
+    suspend fun findActiveForVehicles(vehicleIds: Collection<Long>): Map<Long, VehicleAssignment> {
+        if (vehicleIds.isEmpty()) return emptyMap()
+        val result = LinkedHashMap<Long, VehicleAssignment>(vehicleIds.size)
+        for (vehicleId in vehicleIds.distinct()) {
+            findActiveForVehicle(vehicleId)?.let { assignment -> result[vehicleId] = assignment }
+        }
+        return result
+    }
+}
+
 /** Use cases for linking vendors to vehicles and ending active shifts. */
-interface VehicleAssignmentService {
+interface VehicleAssignmentService : VehicleAssignmentBatchQueryService {
     /**
      * Links a vendor to a vehicle, replacing an active assignment only when its ID matches
      * [expectedCurrentAssignmentId]. Null means the caller expects no active assignment. Linking to
@@ -94,9 +110,6 @@ interface VehicleAssignmentService {
         vendorUserId: Long,
         sessionFamilyId: String? = null,
     ): ActiveVehicleAssignment?
-
-    /** Returns the active assignment for a vehicle, if one exists. */
-    suspend fun findActiveForVehicle(vehicleId: Long): VehicleAssignment?
 
     /** Records when telemetry was received and reports whether it was accepted. */
     suspend fun recordTelemetryReceived(

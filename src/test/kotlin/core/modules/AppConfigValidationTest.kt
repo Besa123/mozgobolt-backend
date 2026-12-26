@@ -74,6 +74,7 @@ class AppConfigValidationTest {
         idleInTransactionTimeoutMs: Int = 30_000,
         transactionTimeoutMs: Int = 60_000,
         retention: AppConfig.Retention = AppConfig.Retention(),
+        legal: AppConfig.Legal = validProdLegal(),
     ): AppConfig =
         AppConfig(
             baseUrl = baseUrl,
@@ -124,6 +125,24 @@ class AppConfigValidationTest {
             redis = AppConfig.Redis(url = redisUrl),
             metrics = metrics,
             retention = retention,
+            legal = legal,
+        )
+
+    private fun validProdLegal(): AppConfig.Legal =
+        AppConfig.Legal(
+            providerName = "Example Marketplace Kft.",
+            seatAddress = "1051 Budapest, Sample utca 1.",
+            contactEmail = "legal@example.com",
+            registrationCourt = "Fővárosi Törvényszék Cégbírósága",
+            registrationNumber = "01-09-000000",
+            taxNumber = "12345678-2-41",
+            hostingProviderName = "EEA Cloud Host",
+            hostingProviderAddress = "Frankfurt am Main, Germany",
+            hostingProviderEmail = "abuse@host.example.com",
+            dsaAuthorityContactEmail = "dsa-authority@example.com",
+            dsaUserContactEmail = "dsa-support@example.com",
+            dsaUserContactUrl = "https://example.com/dsa-contact",
+            dsaAcceptedLanguages = "hu,en",
         )
 
     @Test
@@ -898,5 +917,99 @@ class AppConfigValidationTest {
         assertEquals(true, "RETENTION_DEVICE_INSTALLATION_IDLE_DAYS" in hoconText)
         assertEquals(true, "LEGAL_PROVIDER_NAME" in hoconText)
         assertEquals(true, "LEGAL_DSA_USER_CONTACT_EMAIL" in hoconText)
+    }
+
+    @Test
+    fun `staging and production reject blank TODO placeholder invalid email dot-invalid and non-https legal fields`() {
+        val baseLegal = validProdLegal()
+        val textMutators: List<(AppConfig.Legal, String) -> AppConfig.Legal> =
+            listOf(
+                { legal, v -> legal.copy(providerName = v) },
+                { legal, v -> legal.copy(seatAddress = v) },
+                { legal, v -> legal.copy(contactEmail = v) },
+                { legal, v -> legal.copy(registrationCourt = v) },
+                { legal, v -> legal.copy(registrationNumber = v) },
+                { legal, v -> legal.copy(taxNumber = v) },
+                { legal, v -> legal.copy(hostingProviderName = v) },
+                { legal, v -> legal.copy(hostingProviderAddress = v) },
+                { legal, v -> legal.copy(hostingProviderEmail = v) },
+                { legal, v -> legal.copy(dsaAuthorityContactEmail = v) },
+                { legal, v -> legal.copy(dsaUserContactEmail = v) },
+                { legal, v -> legal.copy(dsaUserContactUrl = v) },
+                { legal, v -> legal.copy(dsaAcceptedLanguages = v) },
+            )
+        val emailMutators: List<(AppConfig.Legal, String) -> AppConfig.Legal> =
+            listOf(
+                { legal, v -> legal.copy(contactEmail = v) },
+                { legal, v -> legal.copy(hostingProviderEmail = v) },
+                { legal, v -> legal.copy(dsaAuthorityContactEmail = v) },
+                { legal, v -> legal.copy(dsaUserContactEmail = v) },
+            )
+
+        listOf("staging", "production").forEach { env ->
+            assertLegalFieldsRejectedInEnvironment(
+                env = env,
+                baseLegal = baseLegal,
+                textMutators = textMutators,
+                emailMutators = emailMutators,
+            )
+        }
+    }
+
+    private fun assertLegalFieldsRejectedInEnvironment(
+        env: String,
+        baseLegal: AppConfig.Legal,
+        textMutators: List<(AppConfig.Legal, String) -> AppConfig.Legal>,
+        emailMutators: List<(AppConfig.Legal, String) -> AppConfig.Legal>,
+    ) {
+        validProdConfig(legal = baseLegal).validateForEnvironment(env)
+        val badTextValues = listOf("", "   ", "TODO(legal/product): sample", "todo(pending)", "TODO: fill in")
+        textMutators.forEach { mutate ->
+            badTextValues.forEach { badValue ->
+                assertFailsWith<IllegalArgumentException> {
+                    validProdConfig(legal = mutate(baseLegal, badValue)).validateForEnvironment(env)
+                }
+            }
+        }
+        emailMutators.forEach { mutate ->
+            listOf(
+                "not-an-email",
+                "contact@example.invalid",
+                "contact@example.invalid.",
+                "contact@INVALID",
+            ).forEach { badEmail ->
+                assertFailsWith<IllegalArgumentException> {
+                    validProdConfig(legal = mutate(baseLegal, badEmail)).validateForEnvironment(env)
+                }
+            }
+        }
+
+        listOf(
+            "http://example.com/dsa-contact",
+            "https://example.invalid/dsa-contact",
+            "https://example.invalid./dsa-contact",
+            "https://sub.EXAMPLE.INVALID/dsa-contact",
+            "https://example.com/dsa-contact?ref=1",
+            "https://user@example.com/dsa-contact",
+            "https://example.com/dsa-contact#top",
+            "not-a-url",
+        ).forEach { badUrl ->
+            assertFailsWith<IllegalArgumentException> {
+                validProdConfig(legal = baseLegal.copy(dsaUserContactUrl = badUrl))
+                    .validateForEnvironment(env)
+            }
+        }
+
+        assertFailsWith<IllegalArgumentException> {
+            validProdConfig(legal = baseLegal.copy(dsaAcceptedLanguages = " , , "))
+                .validateForEnvironment(env)
+        }
+    }
+
+    @Test
+    fun `local and test environments allow default TODO legal placeholders`() {
+        listOf("local", "test").forEach { env ->
+            validProdConfig(legal = AppConfig.Legal()).validateForEnvironment(env)
+        }
     }
 }

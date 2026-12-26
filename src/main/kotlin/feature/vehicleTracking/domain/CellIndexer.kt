@@ -5,6 +5,7 @@
 package com.mozgobolt.feature.vehicleTracking.domain
 
 import com.mozgobolt.feature.vehicleTracking.domain.model.CellId
+import com.mozgobolt.feature.vehicleTracking.domain.model.GeoBounds
 import com.mozgobolt.feature.vehicleTracking.domain.model.GeoPoint
 
 /**
@@ -40,3 +41,20 @@ interface CellIndexer {
      */
     fun centerOf(cellId: CellId): GeoPoint
 }
+
+/**
+ * Snaps ([latitude], [longitude]) to the canonical center of its containing cell, normalizing
+ * `-0.0` to `+0.0` and clamping to [GeoBounds] so keys and echoed areas remain valid.
+ */
+fun CellIndexer.snapToCellCenter(
+    latitude: Double,
+    longitude: Double,
+): GeoPoint {
+    val center = centerOf(cellFor(latitude, longitude))
+    return GeoPoint(
+        latitude = normalizeZero(center.latitude.coerceIn(GeoBounds.MIN_LATITUDE, GeoBounds.MAX_LATITUDE)),
+        longitude = normalizeZero(center.longitude.coerceIn(GeoBounds.MIN_LONGITUDE, GeoBounds.MAX_LONGITUDE)),
+    )
+}
+
+private fun normalizeZero(value: Double): Double = if (value == 0.0) 0.0 else value

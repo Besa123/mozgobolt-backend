@@ -221,4 +221,11 @@ class VehicleRepositoryI : VehicleRepository {
             }
         return updated.takeIf { it > 0 }?.let { findById(update.vehicleId) }
     }
+
+    override suspend fun clearPhotoConsentAttestedBy(userId: Long): Int =
+        VehiclesTable.update(
+            where = { VehiclesTable.photoConsentAttestedByUserId eq userId },
+        ) {
+            it[VehiclesTable.photoConsentAttestedByUserId] = null
+        }
 }

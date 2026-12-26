@@ -13,6 +13,7 @@ import com.mozgobolt.feature.deviceInstallation.domain.model.DevicePlatform
 import com.mozgobolt.feature.sync.domain.model.SyncEntityType
 import com.mozgobolt.feature.sync.domain.model.SyncOperation
 import com.mozgobolt.feature.user.data.database.EmailVerificationTokensTable
+import com.mozgobolt.feature.user.data.database.RefreshTokensTable
 import com.mozgobolt.feature.user.data.repository.UserRepositoryI
 import com.mozgobolt.feature.user.domain.UserRepository
 import com.mozgobolt.feature.user.domain.model.LoginError
@@ -107,20 +108,21 @@ class AuthFlowIntegrationTest : RealUserServiceDatabaseTestSupport() {
     }
 
     @Test
-    fun `concurrent refresh reuse revokes the rotated token family`() {
+    fun `concurrent refresh within grace window returns REFRESH_ALREADY_ROTATED and preserves successor`() {
         skipIfNoDocker()
 
         withRealDatabase { harness, _ ->
+            val password = UUID.randomUUID().toString()
             harness.service
                 .createUser(
-                    password = "Str0ngPassphrase1",
+                    password = password,
                     email = "refresh-race@example.com",
                     name = "Refresh Race",
                     role = UserRole.BUYER,
                 ).fold(onSuccess = {}, onError = { fail("registration failed: $it") })
             val original =
                 harness.service
-                    .signInUser("Str0ngPassphrase1", "refresh-race@example.com")
+                    .signInUser(password, "refresh-race@example.com")
                     .fold(onSuccess = { it }, onError = { fail("initial sign-in failed: $it") })
 
             val results =
@@ -134,7 +136,7 @@ class AuthFlowIntegrationTest : RealUserServiceDatabaseTestSupport() {
             assertEquals(1, results.count { it is AppResult.Success })
             assertEquals(
                 1,
-                results.count { it is AppResult.Error && it.errorType == RefreshError.TOKEN_REUSE_DETECTED },
+                results.count { it is AppResult.Error && it.errorType == RefreshError.REFRESH_ALREADY_ROTATED },
             )
             val rotatedToken =
                 results
@@ -143,10 +145,133 @@ class AuthFlowIntegrationTest : RealUserServiceDatabaseTestSupport() {
                         onSuccess = { it.refreshToken },
                         onError = { fail("expected one successful rotation: $it") },
                     )
+            val successorRotated =
+                harness.service.refreshToken(rotatedToken).fold(
+                    onSuccess = { it },
+                    onError = { fail("successor token must remain valid after concurrent grace rejection: $it") },
+                )
+            assertFalse(successorRotated.refreshToken.isBlank())
+        }
+    }
+
+    @Test
+    fun `replaying rotated refresh token after 5s grace triggers TOKEN_REUSE_DETECTED and wipes family`() {
+        skipIfNoDocker()
+
+        withRealDatabase { harness, _ ->
+            val password = UUID.randomUUID().toString()
+            harness.service
+                .createUser(
+                    password = password,
+                    email = "refresh-grace-expired@example.com",
+                    name = "Grace Expired",
+                    role = UserRole.BUYER,
+                ).fold(onSuccess = {}, onError = { fail("registration failed: $it") })
+            val original =
+                harness.service
+                    .signInUser(password, "refresh-grace-expired@example.com")
+                    .fold(onSuccess = { it }, onError = { fail("sign-in failed: $it") })
+            val rotated =
+                harness.service
+                    .refreshToken(original.refreshToken)
+                    .fold(onSuccess = { it }, onError = { fail("refresh failed: $it") })
+
+            val originalHash = harness.tokenManager.hashTokenForStorage(original.refreshToken)
+            harness.tx.transactional {
+                val sixSecondsAgo = harness.userRepository.currentDatabaseTime().minusSeconds(6)
+                RefreshTokensTable.update({ RefreshTokensTable.token eq originalHash }) {
+                    it[RefreshTokensTable.rotatedAt] = sixSecondsAgo
+                }
+            }
+
             assertEquals(
                 RefreshError.TOKEN_REUSE_DETECTED,
-                harness.service.refreshToken(rotatedToken).fold(
-                    onSuccess = { fail("reuse must revoke the entire family, including the rotated token") },
+                harness.service.refreshToken(original.refreshToken).fold(
+                    onSuccess = { fail("replay after 5s grace must be rejected") },
+                    onError = { it },
+                ),
+            )
+            assertEquals(
+                RefreshError.TOKEN_REUSE_DETECTED,
+                harness.service.refreshToken(rotated.refreshToken).fold(
+                    onSuccess = { fail("post-grace replay must wipe the successor token too") },
+                    onError = { it },
+                ),
+            )
+        }
+    }
+
+    @Test
+    fun `replaying rotated refresh token after successor rotated wipes family immediately within 5s`() {
+        skipIfNoDocker()
+
+        withRealDatabase { harness, _ ->
+            val password = UUID.randomUUID().toString()
+            harness.service
+                .createUser(
+                    password = password,
+                    email = "refresh-successor-rotated@example.com",
+                    name = "Successor Rotated",
+                    role = UserRole.BUYER,
+                ).fold(onSuccess = {}, onError = { fail("registration failed: $it") })
+            val first =
+                harness.service
+                    .signInUser(password, "refresh-successor-rotated@example.com")
+                    .fold(onSuccess = { it }, onError = { fail("sign-in failed: $it") })
+            val second =
+                harness.service
+                    .refreshToken(first.refreshToken)
+                    .fold(onSuccess = { it }, onError = { fail("first refresh failed: $it") })
+            val third =
+                harness.service
+                    .refreshToken(second.refreshToken)
+                    .fold(onSuccess = { it }, onError = { fail("second refresh failed: $it") })
+
+            assertEquals(
+                RefreshError.TOKEN_REUSE_DETECTED,
+                harness.service.refreshToken(first.refreshToken).fold(
+                    onSuccess = { fail("replay after successor rotation must fail even within 5s") },
+                    onError = { it },
+                ),
+            )
+            assertEquals(
+                RefreshError.TOKEN_REUSE_DETECTED,
+                harness.service.refreshToken(third.refreshToken).fold(
+                    onSuccess = { fail("entire family including latest token must be wiped") },
+                    onError = { it },
+                ),
+            )
+        }
+    }
+
+    @Test
+    fun `replaying logged-out refresh token with null rotated_at wipes family immediately`() {
+        skipIfNoDocker()
+
+        withRealDatabase { harness, _ ->
+            val password = UUID.randomUUID().toString()
+            harness.service
+                .createUser(
+                    password = password,
+                    email = "refresh-after-logout@example.com",
+                    name = "After Logout",
+                    role = UserRole.BUYER,
+                ).fold(onSuccess = {}, onError = { fail("registration failed: $it") })
+            val session =
+                harness.service
+                    .signInUser(password, "refresh-after-logout@example.com")
+                    .fold(onSuccess = { it }, onError = { fail("sign-in failed: $it") })
+            val jwt = JWT.decode(session.accessToken)
+            val userId = jwt.getClaim(AuthConstants.CLAIM_USER_ID).asLong() ?: fail("missing userId")
+            val familyId =
+                jwt.getClaim(AuthConstants.CLAIM_TOKEN_FAMILY_ID).asString() ?: fail("missing familyId")
+
+            harness.sessionService.logoutUser(userId = userId, familyId = familyId)
+
+            assertEquals(
+                RefreshError.TOKEN_REUSE_DETECTED,
+                harness.service.refreshToken(session.refreshToken).fold(
+                    onSuccess = { fail("logged-out token must not enter rotation grace window") },
                     onError = { it },
                 ),
             )

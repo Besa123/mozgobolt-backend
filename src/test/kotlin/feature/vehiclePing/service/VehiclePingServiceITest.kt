@@ -138,6 +138,8 @@ class VehiclePingServiceITest {
             pictureStorageKey: String?,
             expectedVersion: Long?,
         ) = error("not exercised by this test")
+
+        override suspend fun clearPhotoConsentAttestedBy(userId: Long) = error("not exercised by this test")
     }
 
     /** Only [findActiveForVehicle] is exercised by [VehiclePingServiceI] — every other method

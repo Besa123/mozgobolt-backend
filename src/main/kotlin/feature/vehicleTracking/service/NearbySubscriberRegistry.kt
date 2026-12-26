@@ -4,15 +4,18 @@
 
 package com.mozgobolt.feature.vehicleTracking.service
 
+import com.mozgobolt.feature.vehicleTracking.domain.CellIndexer
 import com.mozgobolt.feature.vehicleTracking.domain.NearbyLocationFeed
 import com.mozgobolt.feature.vehicleTracking.domain.SphericalPoint
 import com.mozgobolt.feature.vehicleTracking.domain.SphericalRadius
 import com.mozgobolt.feature.vehicleTracking.domain.VehicleTrackingMetrics
 import com.mozgobolt.feature.vehicleTracking.domain.model.CellId
+import com.mozgobolt.feature.vehicleTracking.domain.model.GeoPoint
 import com.mozgobolt.feature.vehicleTracking.domain.model.VehicleLiveChange
 import com.mozgobolt.feature.vehicleTracking.domain.model.VehicleLiveEvent
 import com.mozgobolt.feature.vehicleTracking.domain.model.VehicleLiveEventBatch
 import com.mozgobolt.feature.vehicleTracking.domain.model.VehicleLocationUpdate
+import com.mozgobolt.feature.vehicleTracking.domain.snapToCellCenter
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.onCompletion
@@ -25,6 +28,7 @@ internal const val MAX_SUBSCRIBER_GROUPS = 4_096
  */
 internal class NearbySubscriberRegistry(
     private val stateLock: Any,
+    private val cellIndexer: CellIndexer,
     private val metrics: VehicleTrackingMetrics,
     private val maxSubscriberGroups: Int = MAX_SUBSCRIBER_GROUPS,
 ) {
@@ -87,13 +91,14 @@ internal class NearbySubscriberRegistry(
      * It must remain a cheap in-memory query.
      */
     fun openLocked(
-        snapshotProvider: () -> List<VehicleLocationUpdate>,
+        snapshotProvider: (GeoPoint) -> List<VehicleLocationUpdate>,
         latitude: Double,
         longitude: Double,
         radiusKm: Double,
-        cells: Set<CellId>,
+        cells: Set<CellId>? = null,
     ): NearbyLocationFeed {
-        val query = NearbyQuery(latitude, longitude, radiusKm)
+        val center = cellIndexer.snapToCellCenter(latitude, longitude)
+        val query = NearbyQuery(center.latitude, center.longitude, radiusKm)
         val existingGroup = groupsByQuery[query]
         if (existingGroup == null && groupsByQuery.size >= maxSubscriberGroups) {
             return NearbyLocationFeed(
@@ -105,7 +110,11 @@ internal class NearbySubscriberRegistry(
         }
         val group =
             existingGroup
-                ?: createGroup(query = query, cells = cells, snapshot = snapshotProvider())
+                ?: createGroup(
+                    query = query,
+                    cells = cells ?: cellIndexer.cellsWithin(center.latitude, center.longitude, radiusKm),
+                    snapshot = snapshotProvider(center),
+                )
         val snapshot = group.snapshot()
         val subscriber = Subscriber(group)
         group.subscribers.add(subscriber)

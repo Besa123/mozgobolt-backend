@@ -7,6 +7,7 @@ package com.mozgobolt.feature.vehicleTracking.data.repository
 import com.mozgobolt.core.skipIfNoDocker
 import com.mozgobolt.feature.vehicle.data.repository.VehicleRepositoryI
 import com.mozgobolt.feature.vehicleAssignment.data.database.VehicleAssignmentsTable
+import com.mozgobolt.feature.vehicleTracking.data.database.VehicleLocationHistoryOutboxTable
 import com.mozgobolt.feature.vehicleTracking.data.database.VehicleLocationsTable
 import com.mozgobolt.feature.vehicleTracking.domain.model.CellId
 import com.mozgobolt.feature.vehicleTracking.domain.model.GeoBounds
@@ -17,6 +18,7 @@ import org.jetbrains.exposed.v1.core.eq
 import org.jetbrains.exposed.v1.jdbc.deleteWhere
 import org.jetbrains.exposed.v1.jdbc.insert
 import org.jetbrains.exposed.v1.jdbc.selectAll
+import org.jetbrains.exposed.v1.jdbc.update
 import java.math.BigDecimal
 import java.sql.SQLException
 import java.time.Instant
@@ -24,6 +26,7 @@ import java.util.UUID
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFails
+import kotlin.test.assertNotNull
 import kotlin.test.assertTrue
 
 class VehicleLocationRepositoryRealDatabaseTest {
@@ -354,6 +357,99 @@ class VehicleLocationRepositoryRealDatabaseTest {
 
             assertEquals(1, skipped)
             assertEquals(0L, harness.countLocations())
+        }
+    }
+
+    @Test
+    fun `findLatestForAssignment merges newer vehicle_location_history_outbox rows including failed ones`() {
+        skipIfNoDocker()
+
+        withRealVehicleTrackingDatabase { harness ->
+            val now = Instant.now()
+            val vehicleId = harness.seedVehicle()
+            val assignmentId = harness.seedActiveAssignment(vehicleId = vehicleId, startedAt = now.minusSeconds(300))
+            val persistedRecordedAt = now.minusSeconds(120)
+            val outboxRecordedAt = now.minusSeconds(10)
+
+            harness.ensurePartitionFor(persistedRecordedAt)
+            harness.tx.transactional {
+                harness.locationRepository.insertAll(
+                    listOf(
+                        locationUpdate(
+                            vehicleId = vehicleId,
+                            latitude = 47.4979,
+                            longitude = 19.0402,
+                            recordedAt = persistedRecordedAt,
+                            assignmentId = assignmentId,
+                        ).copy(receivedAt = persistedRecordedAt, locationSequence = 1L),
+                    ),
+                )
+                harness.historyOutboxRepository.enqueue(
+                    listOf(
+                        locationUpdate(
+                            vehicleId = vehicleId,
+                            latitude = 46.2530,
+                            longitude = 20.1414,
+                            recordedAt = outboxRecordedAt,
+                            assignmentId = assignmentId,
+                        ).copy(receivedAt = outboxRecordedAt, locationSequence = 2L),
+                    ),
+                )
+                VehicleLocationHistoryOutboxTable.update(
+                    where = { VehicleLocationHistoryOutboxTable.assignmentId eq assignmentId },
+                ) {
+                    it[failedAt] = now.minusSeconds(5)
+                    it[lastFailureType] = "STALLED_OUTBOX_TEST"
+                }
+            }
+
+            val latest =
+                assertNotNull(
+                    harness.tx.transactional {
+                        harness.locationRepository.findLatestForAssignment(assignmentId)
+                    },
+                )
+            assertEquals(2L, latest.locationSequence)
+            assertEquals(46.2530, latest.latitude)
+            assertEquals(20.1414, latest.longitude)
+
+            // Equal recordedAt tie-breaks by higher locationSequence across persisted and outbox tables.
+            val tieRecordedAt = now.minusSeconds(5)
+            harness.ensurePartitionFor(tieRecordedAt)
+            harness.tx.transactional {
+                harness.locationRepository.insertAll(
+                    listOf(
+                        locationUpdate(
+                            vehicleId = vehicleId,
+                            latitude = 47.4979,
+                            longitude = 19.0402,
+                            recordedAt = tieRecordedAt,
+                            assignmentId = assignmentId,
+                        ).copy(receivedAt = tieRecordedAt, locationSequence = 3L),
+                    ),
+                )
+                harness.historyOutboxRepository.enqueue(
+                    listOf(
+                        locationUpdate(
+                            vehicleId = vehicleId,
+                            latitude = 47.5316,
+                            longitude = 21.6273,
+                            recordedAt = tieRecordedAt,
+                            assignmentId = assignmentId,
+                        ).copy(receivedAt = tieRecordedAt, locationSequence = 4L),
+                    ),
+                )
+            }
+
+            val tieWinner =
+                assertNotNull(
+                    harness.tx.transactional {
+                        harness.locationRepository.findLatestForAssignment(assignmentId)
+                    },
+                )
+            assertEquals(4L, tieWinner.locationSequence)
+            assertEquals(47.5316, tieWinner.latitude)
+            assertEquals(21.6273, tieWinner.longitude)
         }
     }
 

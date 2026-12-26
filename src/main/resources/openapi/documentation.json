@@ -2,7 +2,7 @@
   "openapi": "3.1.0",
   "info": {
     "title": "MozgoBolt API",
-    "description": "Backend API for MozgoBolt â€” real-time GPS tracking for mobile vendors (e.g. moving food trucks/bakeries) so buyers can see nearby vendor vehicles on a live map, ping a vehicle they're interested in, and get notified when a favorited company's vehicle enters an area they've saved.\n\nDomain model: a vendor's first company creation makes them its admin; other vendors join via invite code. A company owns vehicles; a vendor links themself to a vehicle for a driving session (an active `VehicleAssignment`) and unlinks at the end of it. An active shift is bound to the authenticated login session that started it, so a second login for the same account cannot submit GPS or start another shift until the active one is explicitly ended. Telemetry is tied to that active assignment, never directly to the vendor. A buyer favorites companies (not individual vehicles) and can save named locations to be notified about.\n\nErrors: All HTTP 4xx/5xx responses use RFC 9457 Problem Details with media type `application/problem+json; charset=UTF-8` and JSON body `{type,title,status,detail?,instance?,code,errors?}`. `code` is the stable machine-readable identifier to switch on; `type` is `urn:mozgobolt:problem:<code>` with the code lowercased and `_` replaced by `-`. `errors[]` is an array of `{pointer,code,detail}` using RFC 6901 JSON pointers and appears only on field-validation failures (`400 VALIDATION_FAILED`). `detail`, `instance` and `errors` are omitted when absent/empty. Unexpected server errors use the locked `InternalServerErrorProblem` shape (exactly type, title, status, detail, instance, code; no errors, no internal details). The same ProblemDetails body is used for cached idempotent error replays and for SSE `error` event data.\n\nHTTP semantics: Strict JSON deserialization rejects unknown object properties (`400 INVALID_BODY`); malformed or missing bodies are `400 MALFORMED_REQUEST`/`INVALID_BODY`. PATCH accepts `application/json` and `application/merge-patch+json`. An unsupported request media type returns `415 UNSUPPORTED_MEDIA_TYPE` with `Accept-Post` (application/json, or multipart/form-data for vehicle picture upload) or `Accept-Patch` (application/json, application/merge-patch+json). An unacceptable `Accept` returns `406 NOT_ACCEPTABLE`. An unsupported method on an existing path returns `405 METHOD_NOT_ALLOWED` with an `Allow` header (see components.responses.MethodNotAllowed). Unsafe methods carrying `Early-Data: 1` (TLS 1.3 0-RTT) return `425 TOO_EARLY`. Oversize request bodies return `413`; server-side timeouts return `504 REQUEST_TIMEOUT`; a rate-limit store outage returns `503 RATE_LIMIT_STORE_UNAVAILABLE` with `Retry-After: 5`.\n\nIdempotency: Retry-sensitive POSTs accept `Idempotency-Key` (1-64 chars from `[A-Za-z0-9_-]`). `POST /api/v1/companies`, `POST /api/v1/companies/{id}/vehicles`, `POST /api/v1/saved-locations` and `POST /api/v1/vehicles/{id}/ping` require it; other idempotent POSTs deduplicate only when it is supplied. Keys are scoped by authenticated principal, HTTP method, route template and key, with 24-hour completed-result retention and stored status, headers and body. Replays return the stored response with `X-Idempotency-Replayed: true`; in-flight reuse returns `409 REQUEST_IN_PROGRESS` with `Retry-After: 1`; reuse with a different payload returns `422 IDEMPOTENCY_KEY_REUSED_WITH_DIFFERENT_PAYLOAD`; a missing key on a required POST is `400 MISSING_IDEMPOTENCY_KEY`; blank, malformed or duplicated keys are `400 INVALID_IDEMPOTENCY_KEY`.\n\nConditional requests: Mutable resources expose strong quoted version ETags (\"v<n>\"). The three PATCH routes require `If-Match` (missing => `428 PRECONDITION_REQUIRED`; malformed or stale => `412 PRECONDITION_FAILED`). `GET /api/v1/auth/me` and `GET /api/v1/companies/{id}` honour `If-None-Match` (strong, weak or `*`; match => `304 Not Modified`). `GET /api/v1/vehicles/{id}` emits an `ETag` but does not evaluate `If-None-Match` (no 304) because its driver fields are derived per request. `GET /api/v1/vehicles/{id}/picture` emits a strong `ETag` and `Cache-Control: private, no-cache`, supports `If-None-Match` => `304 Not Modified`, and attaches `Content-Disposition: attachment; filename=vehicle-<id>.jpg`.\n\nPagination and sync: The five list endpoints return `{data, nextPageToken}` (nextPageToken absent/null on the last page) with opaque, AEAD-sealed, endpoint/principal/scope-bound keyset tokens. `maxPageSize` defaults to 50 (effective max 100) and tokens expire after 60 minutes. Invalid maxPageSize => `400 INVALID_PAGINATION_PARAM`; blank or malformed token => `400 INVALID_PAGE_TOKEN`; expired token => `400 EXPIRED_PAGE_TOKEN`. `GET /api/v1/sync` returns `{events,nextCursor,hasMore}`; invalid, negative or duplicate `since` => `400 INVALID_SYNC_CURSOR`; invalid, non-positive or duplicate `limit` => `400 INVALID_SYNC_LIMIT`.\n\nRate limits: a global 150 requests/minute keyed by trusted client/source IP; public authentication endpoints use `AUTH_LIMIT` (5 requests/minute per source IP); authenticated API endpoints, including protected auth endpoints and sync, use `API_LIMIT` (60 requests/minute keyed by authenticated user ID with source-IP fallback); vehicle picture upload uses `UPLOAD_LIMIT` (10 requests/minute keyed by authenticated user ID across source IPs, with source-IP fallback only when no principal exists). Limiter responses are `429 RATE_LIMITED` with delta-seconds `Retry-After` and RFC 9651 `RateLimit` / `RateLimit-Policy` headers (also legacy `X-RateLimit-Limit`, `X-RateLimit-Remaining`, `X-RateLimit-Reset`); these headers are exposed in CORS and `RateLimit`/`RateLimit-Policy` are also sent on successful responses of rate-limited routes. Domain 429s retain their specific codes, such as `ACCOUNT_LOCKED`, `COOLDOWN_ACTIVE` and `TOO_MANY_SSE_CONNECTIONS`, and do not carry Retry-After unless stated.\n\nThree endpoints are Server-Sent Events (SSE) streams, not typical request/response â€” `GET /api/v1/vehicle-tracking/live`, `GET /api/v1/vehicle-tracking/pings/live`, and `GET /api/v1/sync/live`. Each `200 text/event-stream` response sets one combined `Cache-Control: no-store, private, no-cache, no-transform`, `X-Accel-Buffering: no`, and `Connection: keep-alive` on HTTP/1.x. Streams send a heartbeat comment every 30 seconds, open with a `retry:` field jittered to 3000â€“6000 ms (on a retry-only event for pings/sync, and on the initial `snapshot` event for vehicle locations), and emit a no-data `reconnect` event 60â€“75 seconds before access-token expiry or when resubscription is required. Invalid vehicle-tracking query params return HTTP 400 ProblemDetails (code: INVALID_REQUEST) without opening a stream. `/api/v1/sync/live` validates the optional `X-Device-Id` header before upgrade (`400 INVALID_DEVICE_ID`). HTTP-level errors before upgrade are ProblemDetails. More than 6 concurrent streams per user or 10,000 total returns `429 TOO_MANY_SSE_CONNECTIONS`; session checks are repeated while streaming.\n\nInfrastructure: `GET /metrics` is only registered when metrics are enabled (otherwise the path returns 404 ProblemDetails) and requires `Authorization: Bearer <METRICS_AUTH_TOKEN>` in production or whenever the token is configured; `401` carries `WWW-Authenticate: Bearer realm=\"metrics\"`. `GET /.well-known/security.txt` serves the RFC 9116 policy. Swagger UI and `/openapi.json` are not part of this API contract.",
+    "description": "Backend API for MozgoBolt â€” real-time GPS tracking for mobile vendors (e.g. moving food trucks/bakeries) so buyers can see nearby vendor vehicles on a live map, ping a vehicle they're interested in, and get notified when a favorited company's vehicle enters an area they've saved.\n\nDomain model: a vendor's first company creation makes them its admin; other vendors join via invite code. A company owns vehicles; a vendor links themself to a vehicle for a driving session (an active `VehicleAssignment`) and unlinks at the end of it. An active shift is bound to the authenticated login session that started it, so a second login for the same account cannot submit GPS or start another shift until the active one is explicitly ended. Telemetry is tied to that active assignment, never directly to the vendor. A buyer favorites companies (not individual vehicles) and can save named locations to be notified about.\n\nErrors: All HTTP 4xx/5xx responses use RFC 9457 Problem Details with media type `application/problem+json; charset=UTF-8` and JSON body `{type,title,status,detail?,instance?,code,errors?}`. `code` is the stable machine-readable identifier to switch on; `type` is `urn:mozgobolt:problem:<code>` with the code lowercased and `_` replaced by `-`. `errors[]` is an array of `{pointer,code,detail}` using RFC 6901 JSON pointers and appears only on field-validation failures (`400 VALIDATION_FAILED`). `detail`, `instance` and `errors` are omitted when absent/empty. Unexpected server errors use the locked `InternalServerErrorProblem` shape (exactly type, title, status, detail, instance, code; no errors, no internal details). The same ProblemDetails body is used for cached idempotent error replays and for SSE `error` event data.\n\nHTTP semantics: Strict JSON deserialization rejects unknown object properties (`400 INVALID_BODY`); malformed or missing bodies are `400 MALFORMED_REQUEST`/`INVALID_BODY`. PATCH accepts `application/json` and `application/merge-patch+json`. An unsupported request media type returns `415 UNSUPPORTED_MEDIA_TYPE` with `Accept-Post` (application/json, or multipart/form-data for vehicle picture upload) or `Accept-Patch` (application/json, application/merge-patch+json). An unacceptable `Accept` returns `406 NOT_ACCEPTABLE`. An unsupported method on an existing path returns `405 METHOD_NOT_ALLOWED` with an `Allow` header (see components.responses.MethodNotAllowed). Unsafe methods carrying `Early-Data: 1` (TLS 1.3 0-RTT) return `425 TOO_EARLY`. Oversize request bodies return `413`; server-side timeouts return `504 REQUEST_TIMEOUT`; a rate-limit store outage returns `503 RATE_LIMIT_STORE_UNAVAILABLE` with `Retry-After: 5`.\n\nIdempotency: Retry-sensitive POSTs accept `Idempotency-Key` (1-64 chars from `[A-Za-z0-9_-]`). `POST /api/v1/companies`, `POST /api/v1/companies/{id}/vehicles`, `POST /api/v1/saved-locations` and `POST /api/v1/vehicles/{id}/ping` require it; other idempotent POSTs deduplicate only when it is supplied. Keys are scoped by authenticated principal, HTTP method, route template and key, with 24-hour completed-result retention and stored status, headers and body. Replays return the stored response with `X-Idempotency-Replayed: true`; in-flight reuse returns `409 REQUEST_IN_PROGRESS` with `Retry-After: 1`; reuse with a different payload returns `422 IDEMPOTENCY_KEY_REUSED_WITH_DIFFERENT_PAYLOAD`; a missing key on a required POST is `400 MISSING_IDEMPOTENCY_KEY`; blank, malformed or duplicated keys are `400 INVALID_IDEMPOTENCY_KEY`.\n\nConditional requests: Mutable resources expose strong quoted version ETags (\"v<n>\"). The three PATCH routes require `If-Match` (missing => `428 PRECONDITION_REQUIRED`; malformed or stale => `412 PRECONDITION_FAILED`). `GET /api/v1/auth/me` and `GET /api/v1/companies/{id}` honour `If-None-Match` (strong, weak or `*`; match => `304 Not Modified`). `GET /api/v1/vehicles/{id}` emits an `ETag` but does not evaluate `If-None-Match` (no 304) because its driver fields are derived per request. `GET /api/v1/vehicles/{id}/picture` emits a strong `ETag` and `Cache-Control: private, no-cache`, supports `If-None-Match` => `304 Not Modified`, and attaches `Content-Disposition: attachment; filename=vehicle-<id>.jpg`.\n\nPagination and sync: The five list endpoints return `{data, nextPageToken}` (nextPageToken absent/null on the last page) with opaque, AEAD-sealed, endpoint/principal/scope-bound keyset tokens. `maxPageSize` defaults to 50 (effective max 100) and tokens expire after 60 minutes. Invalid maxPageSize => `400 INVALID_PAGINATION_PARAM`; blank or malformed token => `400 INVALID_PAGE_TOKEN`; expired token => `400 EXPIRED_PAGE_TOKEN`. `GET /api/v1/sync` returns `{events,nextCursor,hasMore}`; invalid, negative or duplicate `since` => `400 INVALID_SYNC_CURSOR`; invalid, non-positive or duplicate `limit` => `400 INVALID_SYNC_LIMIT`.\n\nRate limits: a global 150 requests/minute keyed by trusted client/source IP; public authentication endpoints use `AUTH_LIMIT` (5 requests/minute per source IP); authenticated API endpoints, including protected auth endpoints and sync, use `API_LIMIT` (60 requests/minute keyed by authenticated user ID with source-IP fallback); vehicle picture upload uses `UPLOAD_LIMIT` (10 requests/minute keyed by authenticated user ID across source IPs, with source-IP fallback only when no principal exists). Limiter responses are `429 RATE_LIMITED` with delta-seconds `Retry-After` and RFC 9651 `RateLimit` / `RateLimit-Policy` headers (also legacy `X-RateLimit-Limit`, `X-RateLimit-Remaining`, `X-RateLimit-Reset`); these headers are exposed in CORS and `RateLimit`/`RateLimit-Policy` are also sent on successful responses of rate-limited routes. Domain 429s retain their specific codes, such as `ACCOUNT_LOCKED`, `COOLDOWN_ACTIVE` and `TOO_MANY_SSE_CONNECTIONS`, and do not carry Retry-After unless stated.\n\nThree endpoints are Server-Sent Events (SSE) streams, not typical request/response â€” `GET /api/v1/vehicle-tracking/live`, `GET /api/v1/vehicle-tracking/pings/live`, and `GET /api/v1/sync/live`. Each `200 text/event-stream` response sets one combined `Cache-Control: no-store, private, no-cache, no-transform`, `X-Accel-Buffering: no`, and `Connection: keep-alive` on HTTP/1.x. Streams send a heartbeat comment every 30 seconds, open with a `retry:` field jittered to 3000â€“6000 ms (on a retry-only event for pings/sync, and on the initial `snapshot` event for vehicle locations), and emit a no-data `reconnect` event 60â€“75 seconds before access-token expiry or when resubscription is required. Invalid vehicle-tracking query params return HTTP 400 ProblemDetails (code: INVALID_REQUEST) without opening a stream. `/api/v1/sync/live` validates the optional `X-Device-Id` header before upgrade (`400 INVALID_DEVICE_ID`). HTTP-level errors before upgrade are ProblemDetails. More than 6 concurrent streams per user or 10,000 total returns `429 TOO_MANY_SSE_CONNECTIONS`; if the cluster-wide SSE lease store is unavailable, connection upgrade fails closed with `503 SSE_LEASE_STORE_UNAVAILABLE` and `Retry-After: 5`; session checks are repeated while streaming.\n\nInfrastructure: `GET /metrics` is only registered when metrics are enabled (otherwise the path returns 404 ProblemDetails) and requires `Authorization: Bearer <METRICS_AUTH_TOKEN>` in production or whenever the token is configured; `401` carries `WWW-Authenticate: Bearer realm=\"metrics\"`. `GET /.well-known/security.txt` serves the RFC 9116 policy. Swagger UI and `/openapi.json` are not part of this API contract.",
     "version": "1.0.0"
   },
   "servers": [
@@ -746,7 +746,7 @@
           },
           "area": {
             "type": "object",
-            "description": "Present on the initial snapshot only. The center is the one supplied by the caller; radiusKm is the effective distance tier. Membership uses the same three-decimal public coordinates as the returned pins.",
+            "description": "Present on the initial snapshot only. latitude and longitude are snapped to the center of the H3 resolution-7 cell containing the caller's coordinates; radiusKm is the effective distance tier (5, 10, or 15). Membership uses the same three-decimal public coordinates as the returned pins.",
             "properties": {
               "latitude": {
                 "type": "number",
@@ -1866,6 +1866,66 @@
         ],
         "additionalProperties": false
       },
+      "ExportedDeviceInstallation": {
+        "type": "object",
+        "description": "Exported device installation record (ACCESS scope only; omits installationIdHash).",
+        "properties": {
+          "id": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "installationId": {
+            "type": "string"
+          },
+          "platform": {
+            "type": "string",
+            "enum": [
+              "ANDROID",
+              "IOS"
+            ]
+          },
+          "createdAt": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "updatedAt": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "registrationVersion": {
+            "type": "integer",
+            "format": "int64"
+          }
+        },
+        "required": [
+          "id",
+          "installationId",
+          "platform",
+          "createdAt",
+          "updatedAt",
+          "registrationVersion"
+        ],
+        "additionalProperties": false
+      },
+      "ExportedVehiclePing": {
+        "type": "object",
+        "description": "Exported buyer vehicle ping timestamp record (ACCESS scope only).",
+        "properties": {
+          "vehicleId": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "sentAt": {
+            "type": "string",
+            "format": "date-time"
+          }
+        },
+        "required": [
+          "vehicleId",
+          "sentAt"
+        ],
+        "additionalProperties": false
+      },
       "ExportRetentionWindows": {
         "type": "object",
         "properties": {
@@ -2007,6 +2067,26 @@
             ],
             "items": {
               "$ref": "#/components/schemas/UserPolicyAcknowledgement"
+            }
+          },
+          "deviceInstallations": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "description": "Present on scope=access (omitting installationIdHash); null or omitted on scope=portability.",
+            "items": {
+              "$ref": "#/components/schemas/ExportedDeviceInstallation"
+            }
+          },
+          "vehiclePings": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "description": "Present on scope=access; null or omitted on scope=portability.",
+            "items": {
+              "$ref": "#/components/schemas/ExportedVehiclePing"
             }
           },
           "metadata": {
@@ -2500,6 +2580,32 @@
           "application/problem+json": {
             "schema": {
               "$ref": "#/components/schemas/ProblemDetails"
+            }
+          }
+        }
+      },
+      "SseLeaseStoreUnavailable": {
+        "description": "Cluster-wide SSE lease store is temporarily unavailable (code SSE_LEASE_STORE_UNAVAILABLE). Retry after Retry-After (5s) with exponential backoff and jitter.",
+        "headers": {
+          "Retry-After": {
+            "description": "Delta-seconds (5) to wait before retrying the SSE connection.",
+            "schema": {
+              "type": "integer",
+              "minimum": 1
+            }
+          }
+        },
+        "content": {
+          "application/problem+json": {
+            "schema": {
+              "$ref": "#/components/schemas/ProblemDetails"
+            },
+            "example": {
+              "type": "urn:mozgobolt:problem:sse-lease-store-unavailable",
+              "title": "Service Unavailable",
+              "status": 503,
+              "detail": "Live stream capacity check is temporarily unavailable",
+              "code": "SSE_LEASE_STORE_UNAVAILABLE"
             }
           }
         }
@@ -3218,7 +3324,7 @@
     "/api/v1/auth/refresh": {
       "post": {
         "summary": "Refresh an access token",
-        "description": "Rotates the refresh token family. Reusing an already-rotated (stale) refresh token invalidates the whole family, forcing re-login on every device — see ADR 0004.",
+        "description": "Rotates the refresh token family. A concurrent duplicate refresh within the active rotation grace window returns `409 REFRESH_ALREADY_ROTATED` with `Retry-After: 1` without revoking the session family or clearing the `__Host-refresh_token` cookie. Reusing an already-rotated (stale) refresh token outside the grace window invalidates the whole family (`401 TOKEN_REUSE_DETECTED`), forcing re-login on every device — see ADR 0004.",
         "tags": [
           "Auth"
         ],
@@ -3306,6 +3412,32 @@
           },
           "406": {
             "$ref": "#/components/responses/NotAcceptable"
+          },
+          "409": {
+            "description": "Refresh token was already rotated concurrently; retry with the replacement token (`REFRESH_ALREADY_ROTATED`). Does not revoke the session family or clear the `__Host-refresh_token` cookie.",
+            "headers": {
+              "Retry-After": {
+                "description": "Delta-seconds (`1`) to wait before retrying with the replacement refresh token.",
+                "schema": {
+                  "type": "integer",
+                  "minimum": 1
+                }
+              }
+            },
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                },
+                "example": {
+                  "type": "urn:mozgobolt:problem:refresh-already-rotated",
+                  "title": "Conflict",
+                  "status": 409,
+                  "detail": "Refresh token was already rotated concurrently; retry with the replacement token",
+                  "code": "REFRESH_ALREADY_ROTATED"
+                }
+              }
+            }
           },
           "415": {
             "$ref": "#/components/responses/UnsupportedMediaType"
@@ -3905,12 +4037,17 @@
     "/api/v1/auth/delete-account": {
       "post": {
         "summary": "Delete my account",
-        "description": "Deletes the authenticated account after verifying the current password. Deletion is rejected when the caller is the last administrator of a company.",
+        "description": "Deletes the authenticated account after verifying the current password. Deletion is rejected when the caller is the last administrator of a company or has an active legal hold. Clears the `__Host-refresh_token` cookie (`Max-Age=0`) on `204` when `X-Auth-Transport: cookie` or the `__Host-refresh_token` cookie is used.",
         "tags": [
           "Auth",
           "Users"
         ],
         "operationId": "deleteAccount",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/XAuthTransport"
+          }
+        ],
         "requestBody": {
           "required": true,
           "content": {
@@ -3933,7 +4070,7 @@
         },
         "responses": {
           "204": {
-            "description": "Account deleted"
+            "description": "Account deleted (empty body). Clears the `__Host-refresh_token` cookie when cookie transport or the cookie is used."
           },
           "400": {
             "description": "Missing or invalid request body",
@@ -8693,7 +8830,7 @@
     "/api/v1/vehicle-tracking/live": {
       "get": {
         "summary": "Live vehicle positions (SSE)",
-        "description": "Server-Sent Events stream. Buyer-only and verified-BUYER email required. Only `scope=nearby` is supported (the default); there is no nationwide `scope=all` mode. `lat` ([-90,90]) and `lon` ([-180,180]) are required; `radiusKm` defaults to 5 and must be greater than 0 and no more than 15. The search uses the supplied center and the effective straight-line distance tier (5, 10, or 15 km, rounded up).\n\nResponse headers: `Content-Type: text/event-stream`, a single combined `Cache-Control: no-store, private, no-cache, no-transform`, `X-Accel-Buffering: no`, and `Connection: keep-alive` on HTTP/1.x. The initial snapshot carries a jittered `retry:` of 3000â€“6000 ms; heartbeat comments are sent every 30 seconds.\n\nOn connect, sends one `snapshot` event and then `updates` events. Both use the `VehicleLocationBatch` shape; snapshots additionally include `area` with the supplied center and effective radius. Example using the shared fields: `{\"positions\":[{\"vehicleAlias\":\"a1b2c3d4e5f60708\",\"latitude\":47.498,\"longitude\":19.04,\"recordedAt\":\"<ISO-8601 instant>\"}],\"offlineVehicleAliases\":[]}`. Initialize/replace visible state from `snapshot.positions`; for each `updates` event, upsert `positions` and remove every alias in `offlineVehicleAliases`. No separate `location` or `offline` SSE events are sent. Only vehicle assignments with customer-sharing consent are included. Intermediate positions may be coalesced to the final state for each vehicle. A position is removed when it leaves the effective circle, has no GPS fix recent enough to be live (five-minute limit), its shift ends, or customer sharing stops. Use `recordedAt` to show update age while the pin is visible. Event types:\n- `snapshot`: data is `VehicleLocationBatch` â€” the current nearby positions with an empty `offlineVehicleAliases` list; also carries the initial `retry`.\n- `updates`: data is `VehicleLocationBatch` â€” new positions and/or offline vehicle aliases.\n- `reconnect`: no data â€” sent 60â€“75 seconds before token expiry or when a slow subscriber exceeds the 512-distinct-vehicle pending-state capacity; reopen the stream and apply the fresh snapshot (refresh the token first if expired).\n\nErrors before upgrade are ProblemDetails: 400 for invalid search parameters, 401 for a missing/invalid access token, 403 for a non-buyer or unverified buyer. Opening more than 6 concurrent streams per user, 24 per source IP, or 10,000 total returns `429 TOO_MANY_SSE_CONNECTIONS`; the global/API rate limits can also return `429 RATE_LIMITED` with Retry-After.",
+        "description": "Server-Sent Events stream. Buyer-only and verified-BUYER email required. Only `scope=nearby` is supported (the default); there is no nationwide `scope=all` mode. `lat` ([-90,90]) and `lon` ([-180,180]) are required; `radiusKm` defaults to 5 and must be greater than 0 and no more than 15. The search snaps the supplied center to the H3 resolution-7 cell center and uses the effective straight-line distance tier (5, 10, or 15 km, rounded up).\n\nResponse headers: `Content-Type: text/event-stream`, a single combined `Cache-Control: no-store, private, no-cache, no-transform`, `X-Accel-Buffering: no`, and `Connection: keep-alive` on HTTP/1.x. The initial snapshot carries a jittered `retry:` of 3000â€“6000 ms; heartbeat comments are sent every 30 seconds.\n\nOn connect, sends one `snapshot` event and then `updates` events. Both use the `VehicleLocationBatch` shape; snapshots additionally include `area` (`{latitude, longitude, radiusKm}`) where `latitude` and `longitude` are snapped to the H3 resolution-7 cell center and `radiusKm` is the effective tier. Example using the shared fields: `{\"positions\":[{\"vehicleAlias\":\"a1b2c3d4e5f60708\",\"latitude\":47.498,\"longitude\":19.04,\"recordedAt\":\"<ISO-8601 instant>\"}],\"offlineVehicleAliases\":[]}`. Initialize/replace visible state from `snapshot.positions`; for each `updates` event, upsert `positions` and remove every alias in `offlineVehicleAliases`. No separate `location` or `offline` SSE events are sent. Only vehicle assignments with customer-sharing consent are included. Intermediate positions may be coalesced to the final state for each vehicle. A position is removed when it leaves the effective circle, has no GPS fix recent enough to be live (five-minute limit), its shift ends, or customer sharing stops. Use `recordedAt` to show update age while the pin is visible. Event types:\n- `snapshot`: data is `VehicleLocationBatch` â€” the current nearby positions with an empty `offlineVehicleAliases` list; also carries the initial `retry`.\n- `updates`: data is `VehicleLocationBatch` â€” new positions and/or offline vehicle aliases.\n- `reconnect`: no data â€” sent 60â€“75 seconds before token expiry or when a slow subscriber exceeds the 512-distinct-vehicle pending-state capacity; reopen the stream and apply the fresh snapshot (refresh the token first if expired).\n\nErrors before upgrade are ProblemDetails: 400 for invalid search parameters, 401 for a missing/invalid access token, 403 for a non-buyer or unverified buyer. Opening more than 6 concurrent streams per user, 24 per source IP, or 10,000 total returns `429 TOO_MANY_SSE_CONNECTIONS`; the global/API rate limits can also return `429 RATE_LIMITED` with Retry-After; a cluster SSE lease store outage returns `503 SSE_LEASE_STORE_UNAVAILABLE` with `Retry-After: 5`.",
         "tags": [
           "Vehicle Tracking"
         ],
@@ -8864,6 +9001,9 @@
           },
           "500": {
             "$ref": "#/components/responses/InternalServerError"
+          },
+          "503": {
+            "$ref": "#/components/responses/SseLeaseStoreUnavailable"
           }
         }
       }
@@ -9105,7 +9245,7 @@
     "/api/v1/vehicle-tracking/pings/live": {
       "get": {
         "summary": "Live pings for the driving vendor (SSE)",
-        "description": "Server-Sent Events stream. Vendor-only. Response headers: `Content-Type: text/event-stream`, a single combined `Cache-Control: no-store, private, no-cache, no-transform`, `X-Accel-Buffering: no`, and `Connection: keep-alive` on HTTP/1.x. Opens with a retry-only event whose jittered `retry:` is 3000â€“6000 ms; heartbeat comments every 30 seconds.\n\nEvents:\n- `ping`: data is `VehiclePingNotification` `{vehicleId,sentAt,latitude,longitude}`; latitude/longitude are privacy-coarsened to an H3 cell center. Delivered to the vendor for whichever vehicle the session is currently driving.\n- `reconnect`: no data â€” sent 60â€“75 seconds before token expiry; reconnect with a fresh token.\n\nA ping while the vendor isn't connected here is still delivered via push notification separately â€” this stream is the real-time-while-open complement, not the only delivery path. Errors before upgrade are ProblemDetails: 401 for a missing/invalid access token, 403 for a non-vendor. More than 6 concurrent streams per user or 10,000 total returns `429 TOO_MANY_SSE_CONNECTIONS`; the global/API rate limits can also return `429 RATE_LIMITED` with Retry-After.",
+        "description": "Server-Sent Events stream. Vendor-only. Response headers: `Content-Type: text/event-stream`, a single combined `Cache-Control: no-store, private, no-cache, no-transform`, `X-Accel-Buffering: no`, and `Connection: keep-alive` on HTTP/1.x. Opens with a retry-only event whose jittered `retry:` is 3000â€“6000 ms; heartbeat comments every 30 seconds.\n\nEvents:\n- `ping`: data is `VehiclePingNotification` `{vehicleId,sentAt,latitude,longitude}`; latitude/longitude are privacy-coarsened to an H3 cell center. Delivered to the vendor for whichever vehicle the session is currently driving.\n- `reconnect`: no data â€” sent 60â€“75 seconds before token expiry; reconnect with a fresh token.\n\nA ping while the vendor isn't connected here is still delivered via push notification separately â€” this stream is the real-time-while-open complement, not the only delivery path. Errors before upgrade are ProblemDetails: 401 for a missing/invalid access token, 403 for a non-vendor. More than 6 concurrent streams per user or 10,000 total returns `429 TOO_MANY_SSE_CONNECTIONS`; the global/API rate limits can also return `429 RATE_LIMITED` with Retry-After; a cluster SSE lease store outage returns `503 SSE_LEASE_STORE_UNAVAILABLE` with `Retry-After: 5`.",
         "tags": [
           "Vehicle Pings"
         ],
@@ -9218,6 +9358,9 @@
           },
           "500": {
             "$ref": "#/components/responses/InternalServerError"
+          },
+          "503": {
+            "$ref": "#/components/responses/SseLeaseStoreUnavailable"
           }
         }
       }
@@ -10057,7 +10200,7 @@
     "/api/v1/sync/live": {
       "get": {
         "summary": "Live sync hint stream (SSE)",
-        "description": "Server-Sent Events stream. Any authenticated user. Response headers: `Content-Type: text/event-stream`, a single combined `Cache-Control: no-store, private, no-cache, no-transform`, `X-Accel-Buffering: no`, and `Connection: keep-alive` on HTTP/1.x. Opens with a retry-only event whose jittered `retry:` is 3000â€“6000 ms; heartbeat comments every 30 seconds. The optional `X-Device-Id` request header identifies this device (max 300 chars, no ISO control chars; blank = absent); an invalid value returns `400 INVALID_DEVICE_ID` ProblemDetails before upgrade.\n\nEvents:\n- `changed`: SSE `id` and `data` are the same durable sync event id (decimal string), delivered as a hint to re-pull via `GET /api/v1/sync` â€” never the changed data itself. A hint is suppressed when its recorded origin device ID matches the connecting device's X-Device-Id; most current mutations do not supply an origin device ID, so clients must still deduplicate by cursor/event ID.\n- `reconnect`: no data â€” sent 60â€“75 seconds before token expiry; reconnect with a fresh token.\n\nBacked by Postgres LISTEN/NOTIFY, so this works across multiple backend instances without needing Redis. Errors before upgrade are ProblemDetails: 400 INVALID_DEVICE_ID, 401 for a missing/invalid access token. More than 6 concurrent streams per user or 10,000 total returns `429 TOO_MANY_SSE_CONNECTIONS`; the API/global rate limits can also return `429 RATE_LIMITED` with Retry-After.",
+        "description": "Server-Sent Events stream. Any authenticated user. Response headers: `Content-Type: text/event-stream`, a single combined `Cache-Control: no-store, private, no-cache, no-transform`, `X-Accel-Buffering: no`, and `Connection: keep-alive` on HTTP/1.x. Opens with a retry-only event whose jittered `retry:` is 3000â€“6000 ms; heartbeat comments every 30 seconds. The optional `X-Device-Id` request header identifies this device (max 300 chars, no ISO control chars; blank = absent); an invalid value returns `400 INVALID_DEVICE_ID` ProblemDetails before upgrade.\n\nEvents:\n- `changed`: SSE `id` and `data` are the same durable sync event id (decimal string), delivered as a hint to re-pull via `GET /api/v1/sync` â€” never the changed data itself. A hint is suppressed when its recorded origin device ID matches the connecting device's X-Device-Id; most current mutations do not supply an origin device ID, so clients must still deduplicate by cursor/event ID.\n- `reconnect`: no data â€” sent 60â€“75 seconds before token expiry; reconnect with a fresh token.\n\nBacked by Postgres LISTEN/NOTIFY, so this works across multiple backend instances without needing Redis. Errors before upgrade are ProblemDetails: 400 INVALID_DEVICE_ID, 401 for a missing/invalid access token. More than 6 concurrent streams per user or 10,000 total returns `429 TOO_MANY_SSE_CONNECTIONS`; the API/global rate limits can also return `429 RATE_LIMITED` with Retry-After; a cluster SSE lease store outage returns `503 SSE_LEASE_STORE_UNAVAILABLE` with `Retry-After: 5`.",
         "tags": [
           "Sync"
         ],
@@ -10164,6 +10307,9 @@
           },
           "500": {
             "$ref": "#/components/responses/InternalServerError"
+          },
+          "503": {
+            "$ref": "#/components/responses/SseLeaseStoreUnavailable"
           }
         },
         "parameters": [
@@ -10825,7 +10971,7 @@
     "/api/v1/privacy/export": {
       "get": {
         "summary": "Export authenticated user's personal data (GDPR Art. 15 / Art. 20)",
-        "description": "Exports exclusively the authenticated caller's own personal data. `scope=access` (default) returns the full GDPR Art. 15 package including processing metadata, retention windows, processors, and enum legend (`EDPB 1/2022 Ex. 27`). `scope=portability` returns strictly machine-readable GDPR Art. 20 provided/observed user data without `metadata`, `companyMemberships`, or `policyAcknowledgements`. Accessible even if email is unverified or processing is restricted. Rate limit: API_LIMIT 60/min.",
+        "description": "Exports exclusively the authenticated caller's own personal data. `scope=access` (default) returns the full GDPR Art. 15 package including `deviceInstallations` (omitting `installationIdHash`), `vehiclePings`, processing metadata, retention windows, processors, and enum legend (`EDPB 1/2022 Ex. 27`). `scope=portability` returns strictly machine-readable GDPR Art. 20 provided/observed user data without `metadata`, `companyMemberships`, `policyAcknowledgements`, `deviceInstallations`, or `vehiclePings` (`null`/omitted). Accessible even if email is unverified or processing is restricted. Rate limit: API_LIMIT 60/min.",
         "tags": [
           "Compliance"
         ],
@@ -11077,11 +11223,17 @@
     "/api/v1/moderation/reports": {
       "post": {
         "summary": "Submit a DSA Art. 16 / Ekertv. § 13 content report",
-        "description": "Public notice-and-action intake endpoint (`DSA Art. 16`, `Ekertv. §§ 12-13`). Supports optional anonymous reporting (`EDPB 3/2025 § 31`); strips reporter PII automatically when `isCsamReport` is `true` (`DSA Art. 16(2)(c)`); enforces `isReporterIdentitySecret = true` for `EKERTV_13_MINOR` (`Ekertv. § 13(14)(d)`); computes track SLA automatically (`12h` IP, `24h` minor/authority, `72h` general DSA). Supports optional `Idempotency-Key`. Rate limit: AUTH_LIMIT 5/min per source IP.",
+        "description": "Notice-and-action intake endpoint (`DSA Art. 16`, `Ekertv. §§ 12-13`). Supports optional Bearer authentication (attributes `submittedByUserId` when a valid access token is presented, while invalid/expired/revoked tokens degrade to anonymous) as well as anonymous reporting (`EDPB 3/2025 § 31`); strips reporter PII and `submittedByUserId` automatically when `isCsamReport` is `true` (`DSA Art. 16(2)(c)`); enforces `isReporterIdentitySecret = true` for `EKERTV_13_MINOR` (`Ekertv. § 13(14)(d)`); computes track SLA automatically (`12h` IP, `24h` minor/authority, `72h` general DSA). Supports optional `Idempotency-Key`. Rate limit: AUTH_LIMIT 5/min per source IP.",
         "tags": [
           "Moderation"
         ],
         "operationId": "submitContentReport",
+        "security": [
+          {},
+          {
+            "bearerAuth": []
+          }
+        ],
         "parameters": [
           {
             "$ref": "#/components/parameters/IdempotencyKeyOptional"

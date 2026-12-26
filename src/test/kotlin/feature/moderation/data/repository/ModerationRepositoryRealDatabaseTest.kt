@@ -12,9 +12,12 @@ import com.mozgobolt.feature.moderation.domain.model.ModerationTargetType
 import com.mozgobolt.feature.moderation.domain.model.ModerationTrack
 import com.mozgobolt.feature.moderation.domain.model.SubmitContentReportCommand
 import com.mozgobolt.feature.moderation.service.ModerationServiceI
+import com.mozgobolt.feature.user.data.repository.UserRepositoryI
+import com.mozgobolt.feature.user.domain.model.UserRole
 import java.time.Clock
 import java.time.Instant
 import java.time.ZoneOffset
+import java.util.UUID
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertNull
@@ -78,6 +81,114 @@ class ModerationRepositoryRealDatabaseTest {
             assertNull(csamPersisted.reporterName)
             assertNull(csamPersisted.reporterEmail)
             assertEquals(fixedNow.plusSeconds(72 * 3600), csamPersisted.slaDueAt)
+        }
+    }
+
+    @Test
+    fun `anonymizeReportsSubmittedBy clears PII strictly by submittedByUserId without matching reporterEmail`() {
+        skipIfNoDocker()
+
+        withRealDatabase { _, tx ->
+            val fixedNow = Instant.parse("2026-12-26T10:00:00Z")
+            val repository = ModerationRepositoryI()
+            val userRepo = UserRepositoryI()
+            val service =
+                ModerationServiceI(
+                    moderationRepository = repository,
+                    emailValidator = StandardEmailValidator(),
+                    tx = tx,
+                    clock = Clock.fixed(fixedNow, ZoneOffset.UTC),
+                )
+
+            val (userAId, userBId) =
+                tx.transactional {
+                    val userA =
+                        checkNotNull(
+                            userRepo.createUser(
+                                email = "reportera@example.com",
+                                password = "hash-${UUID.randomUUID()}",
+                                name = "Reporter A",
+                                role = UserRole.BUYER,
+                            ),
+                        )
+                    val userB =
+                        checkNotNull(
+                            userRepo.createUser(
+                                email = "reporterb@example.com",
+                                password = "hash-${UUID.randomUUID()}",
+                                name = "Reporter B",
+                                role = UserRole.BUYER,
+                            ),
+                        )
+                    userA.id to userB.id
+                }
+
+            val ownReport =
+                service
+                    .submitReport(
+                        SubmitContentReportCommand(
+                            track = ModerationTrack.DSA_ART16,
+                            targetType = ModerationTargetType.VEHICLE,
+                            targetId = 10L,
+                            reason = "Report by user A",
+                            exactLocation = "/api/v1/vehicles/10",
+                            reporterName = "Reporter A",
+                            reporterEmail = "reportera@example.com",
+                            isGoodFaithConfirmed = true,
+                            submittedByUserId = userAId,
+                        ),
+                    ).fold(onSuccess = { it }, onError = { fail("unexpected error: $it") })
+
+            val anonymousSameEmailReport =
+                service
+                    .submitReport(
+                        SubmitContentReportCommand(
+                            track = ModerationTrack.DSA_ART16,
+                            targetType = ModerationTargetType.VEHICLE,
+                            targetId = 11L,
+                            reason = "Anonymous report reusing email",
+                            exactLocation = "/api/v1/vehicles/11",
+                            reporterName = "Anonymous A",
+                            reporterEmail = "reportera@example.com",
+                            isGoodFaithConfirmed = true,
+                            submittedByUserId = null,
+                        ),
+                    ).fold(onSuccess = { it }, onError = { fail("unexpected error: $it") })
+
+            val otherUserReport =
+                service
+                    .submitReport(
+                        SubmitContentReportCommand(
+                            track = ModerationTrack.DSA_ART16,
+                            targetType = ModerationTargetType.VEHICLE,
+                            targetId = 12L,
+                            reason = "Report by user B",
+                            exactLocation = "/api/v1/vehicles/12",
+                            reporterName = "Reporter B",
+                            reporterEmail = "reporterb@example.com",
+                            isGoodFaithConfirmed = true,
+                            submittedByUserId = userBId,
+                        ),
+                    ).fold(onSuccess = { it }, onError = { fail("unexpected error: $it") })
+
+            val anonymizedCount = tx.transactional { repository.anonymizeReportsSubmittedBy(userAId) }
+            assertEquals(1, anonymizedCount)
+
+            val ownAfter = requireNotNull(tx.transactional { repository.findById(ownReport.id) })
+            assertNull(ownAfter.submittedByUserId)
+            assertNull(ownAfter.reporterName)
+            assertNull(ownAfter.reporterEmail)
+            assertEquals(ownReport.reason, ownAfter.reason)
+
+            val anonAfter = requireNotNull(tx.transactional { repository.findById(anonymousSameEmailReport.id) })
+            assertNull(anonAfter.submittedByUserId)
+            assertEquals("Anonymous A", anonAfter.reporterName)
+            assertEquals("reportera@example.com", anonAfter.reporterEmail)
+
+            val otherAfter = requireNotNull(tx.transactional { repository.findById(otherUserReport.id) })
+            assertEquals(userBId, otherAfter.submittedByUserId)
+            assertEquals("Reporter B", otherAfter.reporterName)
+            assertEquals("reporterb@example.com", otherAfter.reporterEmail)
         }
     }
 }

@@ -26,6 +26,7 @@ import com.mozgobolt.feature.vehicleAssignment.service.VehicleAssignmentServiceI
 import com.mozgobolt.feature.vehicleAssignment.service.VehicleAssignmentStaleSessionReaper
 import com.mozgobolt.feature.vehicleTracking.NoOpVehicleLocationHub
 import com.mozgobolt.feature.vehicleTracking.data.database.VehicleLocationHistoryOutboxTable
+import com.mozgobolt.feature.vehicleTracking.data.database.VehicleLocationsTable
 import com.mozgobolt.feature.vehicleTracking.data.repository.VehicleLocationHistoryOutboxRepositoryI
 import com.mozgobolt.feature.vehicleTracking.data.repository.VehicleLocationRepositoryI
 import com.mozgobolt.feature.vehicleTracking.domain.VehicleLocationHistoryOutboxRepository
@@ -556,6 +557,121 @@ class VehicleTrackingServiceRealDatabaseTest {
                         .single()[VehicleAssignmentsTable.lastLocationSequence]
                 }
             assertEquals(5L, finalSeq, "duplicate concurrent retry must not burn sequence numbers")
+        }
+    }
+
+    @Test
+    fun `fresh instance with empty hub rejects implausible jump using outbox-only point`() {
+        skipIfNoDocker()
+
+        withRealDatabase { _, tx ->
+            val companyRepository = CompanyRepositoryI()
+            val membershipRepository = CompanyMembershipRepositoryI()
+            val vehicleRepository = VehicleRepositoryI()
+            val assignmentRepository = VehicleAssignmentRepositoryI()
+            val vehicleId =
+                tx.transactional {
+                    val company =
+                        companyRepository.create(
+                            name = "Outbox jump guard company",
+                            inviteCode = SecureTokenGenerator.generate(CompanyConstraints.INVITE_CODE_BYTE_LENGTH),
+                        )
+                    membershipRepository.addIfAbsent(company.id, 1, CompanyRole.ADMIN)
+                    checkNotNull(vehicleRepository.create(company.id, "Jump guard van", "OUTBOX-JUMP")).id
+                }
+            val sessionFamilyId = UUID.randomUUID().toString()
+            val startedAt = Instant.now().minusSeconds(120)
+            tx.transactional {
+                assignmentRepository.startAssignment(
+                    vehicleId = vehicleId,
+                    vendorUserId = 1,
+                    startedAt = startedAt,
+                    locationSharingConsentedAt = null,
+                    sessionFamilyId = sessionFamilyId,
+                ) ?: error("failed to seed active assignment")
+            }
+            val assignmentService =
+                VehicleAssignmentServiceI(
+                    vehicleAssignmentRepository = assignmentRepository,
+                    companyRepository = companyRepository,
+                    vehicleRepository = vehicleRepository,
+                    membershipRepository = membershipRepository,
+                    syncService = FakeSyncService(),
+                    hub = NoOpVehicleLocationHub(),
+                    tx = tx,
+                )
+            val outbox = VehicleLocationHistoryOutboxRepositoryI()
+            val locationRepository = VehicleLocationRepositoryI()
+            val cellIndexer = H3CellIndexer()
+            val instanceA =
+                VehicleTrackingServiceI(
+                    vehicleAssignmentService = assignmentService,
+                    vehicleRepository = vehicleRepository,
+                    cellIndexer = cellIndexer,
+                    hub = InMemoryVehicleLocationHub(cellIndexer),
+                    outbox = outbox,
+                    proximityAlertService = RecordingProximityAlertService(),
+                    tx = tx,
+                    locationRepository = locationRepository,
+                    vehicleAssignmentTelemetry = assignmentService,
+                )
+            val budapestTime = Instant.now().minusSeconds(30)
+            instanceA
+                .ingestTelemetry(
+                    vendorUserId = 1,
+                    sessionFamilyId = sessionFamilyId,
+                    points =
+                        listOf(
+                            TelemetryPoint(
+                                latitude = 47.4979,
+                                longitude = 19.0402,
+                                recordedAt = budapestTime,
+                            ),
+                        ),
+                ).fold(
+                    onSuccess = {},
+                    onError = { fail("expected initial point to stage in outbox, got $it") },
+                )
+            assertEquals(0L, tx.transactional { VehicleLocationsTable.selectAll().count() })
+            assertEquals(1L, tx.transactional { VehicleLocationHistoryOutboxTable.selectAll().count() })
+
+            // Fresh/restarted instance with an empty hub must still load the outbox-only Budapest point.
+            val freshInstance =
+                VehicleTrackingServiceI(
+                    vehicleAssignmentService = assignmentService,
+                    vehicleRepository = vehicleRepository,
+                    cellIndexer = cellIndexer,
+                    hub = InMemoryVehicleLocationHub(cellIndexer),
+                    outbox = outbox,
+                    proximityAlertService = RecordingProximityAlertService(),
+                    tx = tx,
+                    locationRepository = locationRepository,
+                    vehicleAssignmentTelemetry = assignmentService,
+                )
+            val teleportPlan =
+                freshInstance
+                    .prepareTelemetry(
+                        vendorUserId = 1,
+                        sessionFamilyId = sessionFamilyId,
+                        points =
+                            listOf(
+                                TelemetryPoint(
+                                    latitude = 47.5316,
+                                    longitude = 21.6273,
+                                    recordedAt = budapestTime.plusSeconds(10),
+                                ),
+                            ),
+                    ).fold(
+                        onSuccess = { it },
+                        onError = { fail("expected prepareTelemetry success with empty plan, got $it") },
+                    )
+
+            assertTrue(
+                teleportPlan.updates.isEmpty(),
+                "fresh instance must reject >200 km/h jump anchored by outbox-only point",
+            )
+            assertTrue(teleportPlan.liveUpdates.isEmpty())
+            assertEquals(1L, tx.transactional { VehicleLocationHistoryOutboxTable.selectAll().count() })
         }
     }
 

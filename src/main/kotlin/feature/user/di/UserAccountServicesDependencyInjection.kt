@@ -14,6 +14,7 @@ import com.mozgobolt.feature.company.domain.CompanyMembershipRepository
 import com.mozgobolt.feature.compliance.domain.ErasureTombstoneRecorder
 import com.mozgobolt.feature.compliance.domain.LegalHoldChecker
 import com.mozgobolt.feature.deviceInstallation.domain.DeviceInstallationRepository
+import com.mozgobolt.feature.moderation.domain.ModerationRepository
 import com.mozgobolt.feature.sync.domain.SyncService
 import com.mozgobolt.feature.user.domain.PreparedAccountOperations
 import com.mozgobolt.feature.user.domain.UserRepository
@@ -58,11 +59,13 @@ private fun DependencyRegistry.registerPreparedAccountOperations() {
 
 private fun DependencyRegistry.registerUserSessionService() {
     provide<UserSessionService> {
+        val vehicleRepository = resolve<VehicleRepository>()
+        val moderationRepository = resolve<ModerationRepository>()
         val accountDeletionSyncChangePlanner =
             AccountDeletionSyncChangePlannerI(
                 membershipRepository = resolve<CompanyMembershipRepository>(),
                 vehicleAssignmentRepository = resolve<VehicleAssignmentRepository>(),
-                vehicleRepository = resolve<VehicleRepository>(),
+                vehicleRepository = vehicleRepository,
             )
         UserSessionServiceI(
             userRepository = resolve<UserRepository>(),
@@ -79,6 +82,12 @@ private fun DependencyRegistry.registerUserSessionService() {
             deviceInstallationRepository = resolve<DeviceInstallationRepository>(),
             legalHoldChecker = resolve<LegalHoldChecker>(),
             erasureTombstoneRecorder = resolve<ErasureTombstoneRecorder>(),
+            vehiclePhotoConsentEraser = { userId ->
+                vehicleRepository.clearPhotoConsentAttestedBy(userId)
+            },
+            moderationReportEraser = { userId ->
+                moderationRepository.anonymizeReportsSubmittedBy(userId)
+            },
         )
     }
 }

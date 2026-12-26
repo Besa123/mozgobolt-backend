@@ -63,14 +63,14 @@ internal object PartitionMaintenanceSupport {
         dataSource: DataSource,
         spec: PartitionMaintenanceSpec,
         retentionCutoff: Instant,
+        shouldDropPartition: (Connection, String) -> Boolean = { _, _ -> true },
     ): List<String> =
         withLockRetry {
             withAutoCommitConnection(dataSource) { connection ->
-                val expiredPartitions = listExpiredPartitions(connection, spec, retentionCutoff)
-                expiredPartitions.forEach { partition ->
-                    detachAndDropPartition(connection, spec, partition)
-                }
-                expiredPartitions.map(ExpiredPartition::name)
+                listExpiredPartitions(connection, spec, retentionCutoff)
+                    .mapNotNull { partition ->
+                        dropPartitionIfAllowed(connection, spec, partition, shouldDropPartition)
+                    }
             }
         }
 
@@ -136,7 +136,7 @@ internal object PartitionMaintenanceSupport {
     }
 
     @Suppress("SqlInjection")
-    private fun detachAndDropPartition(
+    internal fun detachAndDropPartition(
         connection: Connection,
         spec: PartitionMaintenanceSpec,
         partition: ExpiredPartition,

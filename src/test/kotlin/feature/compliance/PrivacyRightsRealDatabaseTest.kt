@@ -25,6 +25,8 @@ import com.mozgobolt.feature.compliance.domain.model.LegalDocumentType
 import com.mozgobolt.feature.compliance.domain.model.PersonalDataExport
 import com.mozgobolt.feature.compliance.domain.model.PrivacyExportScope
 import com.mozgobolt.feature.compliance.service.PrivacyRightsServiceI
+import com.mozgobolt.feature.deviceInstallation.data.repository.DeviceInstallationRepositoryI
+import com.mozgobolt.feature.deviceInstallation.domain.model.DevicePlatform
 import com.mozgobolt.feature.savedLocation.data.repository.SavedLocationRepositoryI
 import com.mozgobolt.feature.sync.routing.FakeSyncService
 import com.mozgobolt.feature.user.data.repository.UserPrivacyRestrictionRepositoryI
@@ -34,6 +36,7 @@ import com.mozgobolt.feature.user.domain.model.UserRole
 import com.mozgobolt.feature.vehicle.data.repository.VehicleRepositoryI
 import com.mozgobolt.feature.vehicleAssignment.data.repository.VehicleAssignmentRepositoryI
 import com.mozgobolt.feature.vehicleAssignment.domain.model.DriverActorCapacity
+import com.mozgobolt.feature.vehiclePing.data.repository.VehiclePingRepositoryI
 import org.jetbrains.exposed.v1.core.statements.StatementType
 import org.jetbrains.exposed.v1.jdbc.insert
 import org.jetbrains.exposed.v1.jdbc.transactions.TransactionManager
@@ -64,9 +67,14 @@ class PrivacyRightsRealDatabaseTest {
             val savedLocationRepo = SavedLocationRepositoryI()
             val favoriteRepo = CompanyFavoriteRepositoryI()
             val complianceRepo = ComplianceRepositoryI()
+            val deviceRepo = DeviceInstallationRepositoryI(installationHashKey = UUID.randomUUID().toString())
+            val pingRepo = VehiclePingRepositoryI()
 
             val subjectPasswordHash = "bcrypt-secret-${UUID.randomUUID()}"
             val otherPasswordHash = "bcrypt-other-${UUID.randomUUID()}"
+            val subjectInstallOne = "subject-device-one-${UUID.randomUUID()}"
+            val subjectInstallTwo = "subject-device-two-${UUID.randomUUID()}"
+            val otherInstall = "other-secret-device-${UUID.randomUUID()}"
 
             val (subjectId, otherId, companyId) =
                 tx.transactional {
@@ -176,6 +184,12 @@ class PrivacyRightsRealDatabaseTest {
                             acknowledgedAt = now,
                         ),
                     )
+                    deviceRepo.register(subject.id, subjectInstallOne, DevicePlatform.ANDROID, now)
+                    deviceRepo.register(subject.id, subjectInstallTwo, DevicePlatform.IOS, now.plusSeconds(10))
+                    deviceRepo.register(other.id, otherInstall, DevicePlatform.ANDROID, now.plusSeconds(20))
+                    pingRepo.recordLatest(otherVehicle.id, subject.id, now.plusSeconds(5))
+                    pingRepo.recordLatest(subjectVehicle.id, subject.id, now.plusSeconds(15))
+                    pingRepo.recordLatest(otherVehicle.id, other.id, now.plusSeconds(25))
                     Triple(subject.id, other.id, company.id)
                 }
 
@@ -220,10 +234,31 @@ class PrivacyRightsRealDatabaseTest {
             assertEquals(1, accessResult.vehicleAssignments.size)
             assertEquals(listOf(subjectId), accessResult.consents.map { it.userId })
             assertEquals(listOf(subjectId), accessResult.policyAcknowledgements?.map { it.userId })
+            assertEquals(
+                listOf(subjectInstallOne, subjectInstallTwo),
+                accessResult.deviceInstallations?.map { it.installationId },
+            )
+            assertEquals(
+                accessResult.deviceInstallations?.map { it.id }?.sorted(),
+                accessResult.deviceInstallations?.map { it.id },
+            )
+            assertEquals(2, accessResult.vehiclePings?.size)
+            assertEquals(
+                accessResult.vehiclePings?.map { it.sentAt }?.sorted(),
+                accessResult.vehiclePings?.map { it.sentAt },
+            )
             assertTrue(otherId != subjectId)
             assertTrue(subjectPasswordHash !in accessResult.toString())
             assertTrue(otherPasswordHash !in accessResult.toString())
             assertTrue("Other Secret Home" !in accessResult.toString())
+            assertTrue(otherInstall !in accessResult.toString())
+
+            val portabilityResult =
+                assertIs<AppResult.Success<PersonalDataExport>>(
+                    service.exportPersonalData(subjectId, PrivacyExportScope.PORTABILITY),
+                ).data
+            assertNull(portabilityResult.deviceInstallations)
+            assertNull(portabilityResult.vehiclePings)
 
             // Lift back to NONE
             service.liftRestriction(subjectId)

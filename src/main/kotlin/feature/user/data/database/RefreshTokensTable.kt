@@ -9,6 +9,9 @@ import org.jetbrains.exposed.v1.core.ReferenceOption
 import org.jetbrains.exposed.v1.core.dao.id.EntityID
 import org.jetbrains.exposed.v1.core.dao.id.LongIdTable
 import org.jetbrains.exposed.v1.core.greaterEq
+import org.jetbrains.exposed.v1.core.isNotNull
+import org.jetbrains.exposed.v1.core.isNull
+import org.jetbrains.exposed.v1.core.or
 import org.jetbrains.exposed.v1.dao.LongEntity
 import org.jetbrains.exposed.v1.dao.LongEntityClass
 
@@ -26,10 +29,21 @@ object RefreshTokensTable : LongIdTable("refresh_tokens") {
     val createdAt = timestamptz("created_at")
     val expiresAt = timestamptz("expires_at")
     val familyExpiresAt = timestamptz("family_expires_at").index()
+    val rotatedAt = timestamptz("rotated_at").nullable()
+    val rotatedToTokenId =
+        long("rotated_to_token_id")
+            .references(
+                id,
+                onDelete = ReferenceOption.SET_NULL,
+                onUpdate = ReferenceOption.RESTRICT,
+            ).nullable()
 
     init {
         check("refresh_tokens_family_expires_at_check") {
             familyExpiresAt greaterEq expiresAt
+        }
+        check("refresh_tokens_rotated_to_check") {
+            rotatedToTokenId.isNull() or rotatedAt.isNotNull()
         }
     }
 }
@@ -44,6 +58,8 @@ class RefreshTokenEntity(
     var createdAt by RefreshTokensTable.createdAt
     var expiresAt by RefreshTokensTable.expiresAt
     var familyExpiresAt by RefreshTokensTable.familyExpiresAt
+    var rotatedAt by RefreshTokensTable.rotatedAt
+    var rotatedToTokenId by RefreshTokensTable.rotatedToTokenId
 
     companion object : LongEntityClass<RefreshTokenEntity>(RefreshTokensTable)
 }

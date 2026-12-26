@@ -15,10 +15,13 @@ import kotlinx.coroutines.CoroutineName
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.launch
-import java.util.concurrent.atomic.AtomicBoolean
+import kotlinx.coroutines.withTimeoutOrNull
+import kotlin.time.Duration
+import kotlin.time.Duration.Companion.seconds
 
 private val logger = KotlinLogging.logger {}
 private const val DEFAULT_QUEUE_CAPACITY = 256
+private val DEFAULT_DRAIN_TIMEOUT = 5.seconds
 
 /**
  * Decouples [ProximityAlertService.evaluateBatch] from telemetry HTTP requests via a bounded
@@ -36,34 +39,74 @@ class AsyncProximityAlertDispatcher(
     }
 
     private val queue = Channel<ProximityAlertBatch>(capacity = queueCapacity)
-    private val started = AtomicBoolean(false)
-
-    @Volatile
+    private val lifecycleLock = Any()
+    private var isStopped = false
     private var workerJob: Job? = null
 
     /** Starts the background consumer coroutine if it has not already been started. */
     fun start() {
-        if (!started.compareAndSet(false, true)) return
-        workerJob =
-            backgroundScope.launch(CoroutineName("async-proximity-alert-dispatcher")) {
-                for (batch in queue) {
-                    runSuspendCatching {
-                        delegate.evaluateBatch(batch)
-                    }.onError { error ->
-                        logger.warn(error) {
-                            "Async proximity alert evaluation failed for " +
-                                "vehicle=${batch.vehicleId} assignment=${batch.assignmentId}"
-                        }
-                    }
+        synchronized(lifecycleLock) {
+            if (isStopped || workerJob != null) return
+            workerJob =
+                backgroundScope.launch(CoroutineName("async-proximity-alert-dispatcher")) {
+                    consumeQueue()
+                }
+        }
+    }
+
+    private suspend fun consumeQueue() {
+        for (batch in queue) {
+            runSuspendCatching {
+                delegate.evaluateBatch(batch)
+            }.onError { error ->
+                logger.warn(error) {
+                    "Async proximity alert evaluation failed for " +
+                        "vehicle=${batch.vehicleId} assignment=${batch.assignmentId}"
                 }
             }
+        }
+    }
+
+    /**
+     * Closes the queue so new batches fail closed, awaits up to [timeout] for already-queued
+     * batches to finish, and cancels the worker only if it does not complete in time.
+     */
+    @Suppress("RedundantSuspendModifier") // Detekt K1 misses suspend resolution on withTimeoutOrNull/join.
+    suspend fun drainAndStop(timeout: Duration = DEFAULT_DRAIN_TIMEOUT) {
+        require(!timeout.isNegative()) { "timeout must be non-negative" }
+        val jobToJoin =
+            synchronized(lifecycleLock) {
+                isStopped = true
+                queue.close()
+                workerJob
+            }
+        if (jobToJoin != null) {
+            val completed = withTimeoutOrNull(timeout.inWholeMilliseconds) { jobToJoin.join() }
+            if (completed == null) {
+                logger.warn {
+                    "Async proximity alert dispatcher did not drain within $timeout; cancelling worker"
+                }
+                jobToJoin.cancel()
+            }
+        }
+        synchronized(lifecycleLock) {
+            if (workerJob === jobToJoin) {
+                workerJob = null
+            }
+        }
     }
 
     /** Stops accepting new batches and cancels the background consumer coroutine. */
     fun stop() {
-        queue.close()
-        workerJob?.cancel()
-        workerJob = null
+        val jobToCancel =
+            synchronized(lifecycleLock) {
+                isStopped = true
+                queue.close()
+                val job = workerJob
+                workerJob = null
+                job
+            }
+        jobToCancel?.cancel()
     }
 
     override suspend fun evaluateBatch(batch: ProximityAlertBatch) {
@@ -71,9 +114,10 @@ class AsyncProximityAlertDispatcher(
         val result = queue.trySend(batch)
         if (result.isFailure) {
             metrics.recordProximityAlertDropped()
+            val reason = if (result.isClosed) "closed" else "full"
             logger.warn {
                 "Dropped proximity alert batch vehicle=${batch.vehicleId} " +
-                    "assignment=${batch.assignmentId} because async queue (capacity=$queueCapacity) is full"
+                    "assignment=${batch.assignmentId} because async queue (capacity=$queueCapacity) is $reason"
             }
         }
     }

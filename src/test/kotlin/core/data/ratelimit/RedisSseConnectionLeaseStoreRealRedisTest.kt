@@ -6,6 +6,7 @@ package com.mozgobolt.core.data.ratelimit
 
 import com.mozgobolt.core.data.redis.REDIS_COMPATIBLE_SERVERS
 import com.mozgobolt.core.data.redis.withRedisCompatibleServer
+import com.mozgobolt.core.modules.plugin.SseLeaseAcquireResult
 import com.mozgobolt.core.modules.plugin.SseLeaseRequest
 import com.mozgobolt.core.skipIfNoDocker
 import kotlinx.coroutines.Dispatchers
@@ -36,7 +37,8 @@ class RedisSseConnectionLeaseStoreRealRedisTest {
             }
 
             val unstarted = RedisSseConnectionLeaseStore("redis://127.0.0.1:6379", "ns", secret)
-            assertFalse(
+            assertEquals(
+                SseLeaseAcquireResult.StoreUnavailable,
                 unstarted.tryAcquire(
                     SseLeaseRequest(
                         leaseId = "lease-1",
@@ -88,10 +90,20 @@ class RedisSseConnectionLeaseStoreRealRedisTest {
                                     }
                                 }.awaitAll()
                         }
-                    assertEquals(2, results.count { it }, "maxPerUser=2 must cap concurrent acquires")
+                    assertEquals(
+                        2,
+                        results.count { it == SseLeaseAcquireResult.Acquired },
+                        "maxPerUser=2 must cap concurrent acquires",
+                    )
+                    assertEquals(
+                        10,
+                        results.count { it == SseLeaseAcquireResult.LimitExceeded },
+                        "remaining concurrent acquires must report LimitExceeded",
+                    )
 
                     // Different user from same IP can acquire only 1 more slot (maxPerIp=3).
-                    assertTrue(
+                    assertEquals(
+                        SseLeaseAcquireResult.Acquired,
                         storeB.tryAcquire(
                             SseLeaseRequest(
                                 leaseId = "lease-u2-1",
@@ -103,7 +115,8 @@ class RedisSseConnectionLeaseStoreRealRedisTest {
                             ),
                         ),
                     )
-                    assertFalse(
+                    assertEquals(
+                        SseLeaseAcquireResult.LimitExceeded,
                         storeA.tryAcquire(
                             SseLeaseRequest(
                                 leaseId = "lease-u2-2",
@@ -114,7 +127,7 @@ class RedisSseConnectionLeaseStoreRealRedisTest {
                                 ttl = 30.seconds,
                             ),
                         ),
-                        "maxPerIp=3 must block 4th lease on same IP",
+                        "maxPerIp=3 must block 4th lease on same IP with LimitExceeded",
                     )
 
                     // Renew succeeds for active lease and fails for unknown lease.
@@ -123,7 +136,8 @@ class RedisSseConnectionLeaseStoreRealRedisTest {
 
                     // Release frees the slot immediately.
                     storeB.release("lease-u2-1", 99L, ip)
-                    assertTrue(
+                    assertEquals(
+                        SseLeaseAcquireResult.Acquired,
                         storeA.tryAcquire(
                             SseLeaseRequest(
                                 leaseId = "lease-u2-3",
@@ -139,7 +153,8 @@ class RedisSseConnectionLeaseStoreRealRedisTest {
                     // Short TTL lease expires automatically without explicit release.
                     delay(350.milliseconds)
                     assertFalse(storeA.renew("lease-u2-3", 99L, ip, 5.seconds))
-                    assertTrue(
+                    assertEquals(
+                        SseLeaseAcquireResult.Acquired,
                         storeB.tryAcquire(
                             SseLeaseRequest(
                                 leaseId = "lease-u2-4",
@@ -165,6 +180,22 @@ class RedisSseConnectionLeaseStoreRealRedisTest {
                     assertTrue(keys.isNotEmpty())
                     assertTrue(keys.all(expectedKeyPattern::matches), "Unexpected raw Redis keys: $keys")
                     assertFalse(keys.any { key -> ip in key }, "Redis keys must not contain raw source IP")
+
+                    // Stopping the Redis backend must surface StoreUnavailable rather than LimitExceeded.
+                    container.stop()
+                    assertEquals(
+                        SseLeaseAcquireResult.StoreUnavailable,
+                        storeA.tryAcquire(
+                            SseLeaseRequest(
+                                leaseId = "lease-outage",
+                                userId = 100L,
+                                sourceIpKey = ip,
+                                maxPerUser = 2,
+                                maxPerIp = 3,
+                                ttl = 5.seconds,
+                            ),
+                        ),
+                    )
                 } finally {
                     storeA.stop()
                     storeB.stop()

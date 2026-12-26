@@ -51,10 +51,14 @@ import com.mozgobolt.feature.vehicleAssignment.domain.model.VehicleAssignment
 import io.github.oshai.kotlinlogging.KotlinLogging
 import java.time.Instant
 import java.time.temporal.ChronoUnit
+import kotlin.time.Duration
+import kotlin.time.Duration.Companion.seconds
+import kotlin.time.toJavaDuration
 
 private val logger = KotlinLogging.logger {}
 internal const val VERIFICATION_RESEND_COOLDOWN_SECONDS = 60L
 internal const val PASSWORD_RESET_REQUEST_COOLDOWN_SECONDS = 60L
+internal val REFRESH_ROTATION_GRACE_PERIOD: Duration = 5.seconds
 
 private fun User.toUserContactInfo(): UserContactInfo =
     UserContactInfo(
@@ -190,6 +194,14 @@ class UserServiceI(
             }
         }
 
+    override suspend fun findContactInfosByIds(userIds: Collection<Long>): Map<Long, DriverContactInfo> {
+        val distinctIds = userIds.toSet()
+        if (distinctIds.isEmpty()) return emptyMap()
+        return tx.transactional {
+            userRepository.findContactInfosByIds(distinctIds)
+        }
+    }
+
     override suspend fun findCurrentUser(userId: Long): CurrentUserProfile? =
         tx.transactional {
             userRepository.findUserById(userId)?.let { user ->
@@ -240,7 +252,7 @@ class UserServiceI(
                     }
 
                     is TokenValidationResult.AlreadyRevoked -> {
-                        handleAlreadyRevokedRefreshToken(user, result.familyId)
+                        handleAlreadyRevokedRefreshToken(user, result)
                     }
 
                     is TokenValidationResult.NotFound -> {
@@ -269,12 +281,18 @@ class UserServiceI(
                 familyExpiresAt = familyExpiresAt,
             )
 
-        userRepository.saveRefreshToken(
-            userId = user.id,
-            token = tokenManager.hashTokenForStorage(refreshToken.token),
-            familyId = valid.familyId,
-            tokenExpiresAt = refreshToken.expiresAt,
-            familyExpiresAt = familyExpiresAt,
+        val newTokenId =
+            userRepository.saveRefreshToken(
+                userId = user.id,
+                token = tokenManager.hashTokenForStorage(refreshToken.token),
+                familyId = valid.familyId,
+                tokenExpiresAt = refreshToken.expiresAt,
+                familyExpiresAt = familyExpiresAt,
+            )
+        userRepository.markRefreshTokenRotated(
+            tokenId = valid.tokenId,
+            rotatedToTokenId = newTokenId,
+            rotatedAt = issuedAt,
         )
         val accessToken =
             tokenManager.generateAccessToken(
@@ -291,22 +309,30 @@ class UserServiceI(
 
     private suspend fun handleAlreadyRevokedRefreshToken(
         user: User,
-        familyId: String,
+        alreadyRevoked: TokenValidationResult.AlreadyRevoked,
     ): RefreshOutcome {
+        val databaseNow = userRepository.currentDatabaseTime()
+        if (isWithinRotationGraceWindow(alreadyRevoked, databaseNow)) {
+            logger.info {
+                "Concurrent refresh detected within rotation grace period for user ${user.id}."
+            }
+            return RefreshOutcome(result = AppResult.Error(RefreshError.REFRESH_ALREADY_ROTATED))
+        }
         logger.warn {
             "Refresh token reuse detected for user ${user.id}. " +
                 "Revoking the token family — possible token theft."
         }
-        userRepository.revokeTokenFamily(familyId)
-        val endedAssignment = vehicleAssignmentSessionTerminator?.endActiveAssignmentForSession(user.id, familyId)
+        userRepository.revokeTokenFamily(alreadyRevoked.familyId)
+        val endedAssignment =
+            vehicleAssignmentSessionTerminator?.endActiveAssignmentForSession(user.id, alreadyRevoked.familyId)
         auditLog?.appendInCurrentTransaction(
             SecurityAuditEntry(
-                occurredAt = userRepository.currentDatabaseTime(),
+                occurredAt = databaseNow,
                 eventType = SecurityAuditEventType.TOKEN_REFRESH_REUSE_DETECTED,
                 outcome = SecurityAuditOutcome.DENIED,
                 actorUserId = user.id,
                 actorRole = user.role.name,
-                sessionId = familyId,
+                sessionId = alreadyRevoked.familyId,
                 targetType = "USER",
                 targetId = user.id.toString(),
                 reasonCode = "TOKEN_REUSE_DETECTED",
@@ -314,9 +340,20 @@ class UserServiceI(
         )
         return RefreshOutcome(
             result = AppResult.Error(RefreshError.TOKEN_REUSE_DETECTED),
-            reusedFamilyId = familyId,
+            reusedFamilyId = alreadyRevoked.familyId,
             endedAssignment = endedAssignment,
         )
+    }
+
+    private suspend fun isWithinRotationGraceWindow(
+        alreadyRevoked: TokenValidationResult.AlreadyRevoked,
+        databaseNow: Instant,
+    ): Boolean {
+        val rotatedAt = alreadyRevoked.rotatedAt ?: return false
+        val rotatedToTokenId = alreadyRevoked.rotatedToTokenId ?: return false
+        val graceDeadline = rotatedAt.plus(REFRESH_ROTATION_GRACE_PERIOD.toJavaDuration())
+        return databaseNow.isBefore(graceDeadline) &&
+            userRepository.isRefreshTokenActive(rotatedToTokenId, databaseNow)
     }
 
     override suspend fun verifyEmail(token: String): AppResult<Unit, VerifyEmailError> {

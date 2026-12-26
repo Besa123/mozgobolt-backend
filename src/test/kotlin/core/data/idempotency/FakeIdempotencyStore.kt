@@ -25,13 +25,17 @@ class FakeIdempotencyStore : IdempotencyStore {
 
     override suspend fun find(scope: IdempotencyScope): IdempotencyRecord? = mutex.withLock { records[scope] }
 
-    override suspend fun purgeExpiredRecords(): Int =
+    override suspend fun purgeExpiredRecords(): Int = purgeExpiredRecords(emptySet())
+
+    override suspend fun purgeExpiredRecords(excludePrincipalScopes: Set<String>): Int =
         mutex.withLock {
             val now = Instant.now()
             val expiredScopes =
                 records.values
-                    .filter { record -> !record.expiresAt.isAfter(now) }
-                    .map(IdempotencyRecord::scope)
+                    .filter { record ->
+                        !record.expiresAt.isAfter(now) &&
+                            record.scope.principalScope !in excludePrincipalScopes
+                    }.map(IdempotencyRecord::scope)
 
             expiredScopes.forEach(records::remove)
             expiredScopes.size

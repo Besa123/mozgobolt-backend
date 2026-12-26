@@ -4,8 +4,12 @@
 
 package com.mozgobolt.core.data.audit
 
+import com.mozgobolt.core.database.PartitionHoldPredicate
 import com.mozgobolt.core.database.PartitionMaintenanceSpec
 import com.mozgobolt.core.database.PartitionMaintenanceSupport
+import com.mozgobolt.core.database.SqlArrayParam
+import com.mozgobolt.core.database.partitionContainsHeldRows
+import com.mozgobolt.feature.compliance.domain.ScopedLegalHolds
 import java.time.Instant
 import javax.sql.DataSource
 
@@ -46,10 +50,61 @@ object SecurityAuditLogPartitionMaintenance {
     suspend fun dropExpiredPartitions(
         dataSource: DataSource,
         retentionCutoff: Instant,
-    ): List<String> =
-        PartitionMaintenanceSupport.dropExpiredPartitions(
+        holdScope: ScopedLegalHolds = ScopedLegalHolds(),
+    ): List<String> {
+        if (holdScope.isEmpty) {
+            return PartitionMaintenanceSupport.dropExpiredPartitions(
+                dataSource = dataSource,
+                spec = SPEC,
+                retentionCutoff = retentionCutoff,
+            )
+        }
+        val predicate = buildHoldCheckPredicate(holdScope)
+        return PartitionMaintenanceSupport.dropExpiredPartitions(
             dataSource = dataSource,
             spec = SPEC,
             retentionCutoff = retentionCutoff,
+        ) { connection, partitionName ->
+            !partitionContainsHeldRows(
+                connection = connection,
+                spec = SPEC,
+                partitionName = partitionName,
+                predicate = predicate,
+            )
+        }
+    }
+
+    private fun buildHoldCheckPredicate(holdScope: ScopedLegalHolds): PartitionHoldPredicate {
+        val conditions = mutableListOf<String>()
+        val params = mutableListOf<SqlArrayParam>()
+        if (holdScope.userIds.isNotEmpty()) {
+            val userIdTexts = holdScope.userIds.map(Long::toString)
+            conditions += "actor_user_id = ANY(?::bigint[])"
+            params += SqlArrayParam.BigInt(holdScope.userIds)
+            conditions += "(target_type = 'USER' AND target_id = ANY(?::text[]))"
+            params += SqlArrayParam.Text(userIdTexts)
+            conditions += "(target_type = 'COMPANY_MEMBERSHIP' AND split_part(target_id, ':', 2) = ANY(?::text[]))"
+            params += SqlArrayParam.Text(userIdTexts)
+        }
+        if (holdScope.companyIds.isNotEmpty()) {
+            val companyIdTexts = holdScope.companyIds.map(Long::toString)
+            conditions += "(target_type = 'COMPANY' AND target_id = ANY(?::text[]))"
+            params += SqlArrayParam.Text(companyIdTexts)
+            conditions += "(target_type = 'COMPANY_MEMBERSHIP' AND split_part(target_id, ':', 1) = ANY(?::text[]))"
+            params += SqlArrayParam.Text(companyIdTexts)
+            conditions +=
+                "(target_type = 'VEHICLE' AND " +
+                "target_id IN (SELECT id::text FROM vehicles WHERE company_id = ANY(?::bigint[])))"
+            params += SqlArrayParam.BigInt(holdScope.companyIds)
+        }
+        if (holdScope.vehicleIds.isNotEmpty()) {
+            val vehicleIdTexts = holdScope.vehicleIds.map(Long::toString)
+            conditions += "(target_type = 'VEHICLE' AND target_id = ANY(?::text[]))"
+            params += SqlArrayParam.Text(vehicleIdTexts)
+        }
+        return PartitionHoldPredicate(
+            whereSql = conditions.joinToString(separator = " OR "),
+            params = params,
         )
+    }
 }

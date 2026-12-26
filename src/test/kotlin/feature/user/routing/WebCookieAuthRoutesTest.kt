@@ -14,14 +14,18 @@ import com.mozgobolt.core.modules.plugin.configureStatusPages
 import com.mozgobolt.core.routing.apiV1
 import com.mozgobolt.core.testAccessTokenFor
 import com.mozgobolt.core.testTokenManager
+import com.mozgobolt.feature.user.domain.model.AccountDeletionError
 import com.mozgobolt.feature.user.domain.model.AuthResponse
 import com.mozgobolt.feature.user.domain.model.RefreshError
 import io.ktor.client.request.bearerAuth
 import io.ktor.client.request.header
 import io.ktor.client.request.post
+import io.ktor.client.request.setBody
 import io.ktor.client.statement.bodyAsText
+import io.ktor.http.ContentType
 import io.ktor.http.HttpHeaders
 import io.ktor.http.HttpStatusCode
+import io.ktor.http.contentType
 import io.ktor.server.application.install
 import io.ktor.server.auth.Authentication
 import io.ktor.server.auth.jwt.jwt
@@ -318,6 +322,79 @@ class WebCookieAuthRoutesTest {
 
             assertEquals(HttpStatusCode.NoContent, response.status)
             assertClearedRefreshCookie(assertNotNull(response.headers[HttpHeaders.SetCookie]))
+        }
+
+    @Test
+    fun `delete-account with cookie transport or cookie clears __Host-refresh_token on 204 and preserves on error`() =
+        testApplication {
+            configureTestEnvironment()
+            val userSessionService = FakeUserSessionService()
+            application { installAuthRoutesTestApp(userSessionService = userSessionService) }
+            val accessToken = testAccessTokenFor(userId = 11L, familyId = "fam-${UUID.randomUUID()}")
+            val password = UUID.randomUUID().toString()
+
+            val headerDeleted =
+                client.post(AuthPaths.DELETE_ACCOUNT) {
+                    bearerAuth(accessToken)
+                    header("X-Auth-Transport", "cookie")
+                    contentType(ContentType.Application.Json)
+                    setBody("""{"currentPassword":"$password"}""")
+                }
+            assertEquals(HttpStatusCode.NoContent, headerDeleted.status)
+            assertClearedRefreshCookie(assertNotNull(headerDeleted.headers[HttpHeaders.SetCookie]))
+
+            val cookieDeleted =
+                client.post(AuthPaths.DELETE_ACCOUNT) {
+                    bearerAuth(accessToken)
+                    header(HttpHeaders.Cookie, "__Host-refresh_token=rt-${UUID.randomUUID()}")
+                    contentType(ContentType.Application.Json)
+                    setBody("""{"currentPassword":"$password"}""")
+                }
+            assertEquals(HttpStatusCode.NoContent, cookieDeleted.status)
+            assertClearedRefreshCookie(assertNotNull(cookieDeleted.headers[HttpHeaders.SetCookie]))
+
+            val mobileDeleted =
+                client.post(AuthPaths.DELETE_ACCOUNT) {
+                    bearerAuth(accessToken)
+                    contentType(ContentType.Application.Json)
+                    setBody("""{"currentPassword":"$password"}""")
+                }
+            assertEquals(HttpStatusCode.NoContent, mobileDeleted.status)
+            assertNull(mobileDeleted.headers[HttpHeaders.SetCookie])
+
+            userSessionService.deleteAccountResult = AppResult.Error(AccountDeletionError.INVALID_CREDENTIALS)
+            val failedDelete =
+                client.post(AuthPaths.DELETE_ACCOUNT) {
+                    bearerAuth(accessToken)
+                    header("X-Auth-Transport", "cookie")
+                    header(HttpHeaders.Cookie, "__Host-refresh_token=rt-${UUID.randomUUID()}")
+                    contentType(ContentType.Application.Json)
+                    setBody("""{"currentPassword":"$password"}""")
+                }
+            assertEquals(HttpStatusCode.Unauthorized, failedDelete.status)
+            assertNull(failedDelete.headers[HttpHeaders.SetCookie])
+        }
+
+    @Test
+    fun `cookie refresh on REFRESH_ALREADY_ROTATED returns 409 with Retry-After and preserves cookie`() =
+        testApplication {
+            configureTestEnvironment(corsAllowedHosts = "app.example.com")
+            val userService =
+                FakeUserService().apply {
+                    refreshTokenResult = AppResult.Error(RefreshError.REFRESH_ALREADY_ROTATED)
+                }
+            application { installAuthRoutesTestApp(userService) }
+
+            val response =
+                client.post(AuthPaths.REFRESH) {
+                    header(HttpHeaders.Cookie, "__Host-refresh_token=rt-${UUID.randomUUID()}")
+                    header(HttpHeaders.Origin, "https://app.example.com")
+                }
+
+            assertEquals(HttpStatusCode.Conflict, response.status)
+            assertEquals("REFRESH_ALREADY_ROTATED", response.errorBody().code)
+            assertEquals("1", response.headers[HttpHeaders.RetryAfter])
+            assertNull(response.headers[HttpHeaders.SetCookie])
         }
 
     private fun runtimeLoginBody(): String =

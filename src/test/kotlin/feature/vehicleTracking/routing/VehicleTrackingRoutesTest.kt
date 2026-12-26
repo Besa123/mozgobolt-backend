@@ -31,7 +31,9 @@ import com.mozgobolt.feature.vehicleTracking.domain.model.TelemetryError
 import com.mozgobolt.feature.vehicleTracking.domain.model.TelemetryPoint
 import com.mozgobolt.feature.vehicleTracking.domain.model.VehicleLiveEvent
 import com.mozgobolt.feature.vehicleTracking.domain.model.VehicleLocationUpdate
+import com.mozgobolt.feature.vehicleTracking.domain.snapToCellCenter
 import com.mozgobolt.feature.vehicleTracking.routing.dto.response.VehicleLocationBatchResponseDto
+import com.mozgobolt.feature.vehicleTracking.service.H3CellIndexer
 import io.ktor.client.request.bearerAuth
 import io.ktor.client.request.get
 import io.ktor.client.request.header
@@ -230,8 +232,12 @@ class VehicleTrackingRoutesTest {
             assertEquals(HttpStatusCode.BadRequest, nationwide.status)
             assertInvalidLiveQuery(nationwide.bodyAsText())
             assertEquals(HttpStatusCode.OK, nearby.status)
+            val expectedArea = H3CellIndexer().snapToCellCenter(47.4979, 19.0402)
             assertTrue(
-                nearby.bodyAsText().contains(""""area":{"latitude":47.4979,"longitude":19.0402,"radiusKm":5.0}"""),
+                nearby.bodyAsText().contains(
+                    """"area":{"latitude":${expectedArea.latitude},"longitude":${expectedArea.longitude},""" +
+                        """"radiusKm":5.0}""",
+                ),
             )
         }
 

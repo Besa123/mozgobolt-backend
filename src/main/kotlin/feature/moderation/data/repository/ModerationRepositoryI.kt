@@ -12,6 +12,7 @@ import org.jetbrains.exposed.v1.core.ResultRow
 import org.jetbrains.exposed.v1.core.eq
 import org.jetbrains.exposed.v1.jdbc.insertAndGetId
 import org.jetbrains.exposed.v1.jdbc.select
+import org.jetbrains.exposed.v1.jdbc.update
 
 private val CONTENT_REPORT_COLUMNS =
     listOf(
@@ -73,6 +74,15 @@ class ModerationRepositoryI : ModerationRepository {
             .where { ContentReportsTable.id eq reportId }
             .singleOrNull()
             ?.toContentReport()
+
+    override suspend fun anonymizeReportsSubmittedBy(userId: Long): Int =
+        ContentReportsTable.update(
+            where = { ContentReportsTable.submittedByUserId eq userId },
+        ) {
+            it[submittedByUserId] = null
+            it[reporterName] = null
+            it[reporterEmail] = null
+        }
 }
 
 private fun ResultRow.toContentReport(): ContentReport =

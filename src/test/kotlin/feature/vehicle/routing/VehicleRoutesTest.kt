@@ -263,7 +263,9 @@ class VehicleRoutesTest {
 
     internal class FakeVehicleAssignmentService : VehicleAssignmentService {
         var activeAssignmentForVehicle: VehicleAssignment? = null
+        var activeAssignmentsByVehicleId: Map<Long, VehicleAssignment> = emptyMap()
         val findActiveForVehicleCalls = mutableListOf<Long>()
+        val findActiveForVehiclesCalls = mutableListOf<List<Long>>()
 
         override suspend fun link(
             vendorUserId: Long,
@@ -306,6 +308,22 @@ class VehicleRoutesTest {
         override suspend fun findActiveForVehicle(vehicleId: Long): VehicleAssignment? {
             findActiveForVehicleCalls += vehicleId
             return activeAssignmentForVehicle
+        }
+
+        override suspend fun findActiveForVehicles(vehicleIds: Collection<Long>): Map<Long, VehicleAssignment> {
+            findActiveForVehiclesCalls += vehicleIds.toList()
+            if (activeAssignmentsByVehicleId.isNotEmpty()) {
+                return vehicleIds
+                    .distinct()
+                    .mapNotNull { id -> activeAssignmentsByVehicleId[id]?.let { id to it } }
+                    .toMap()
+            }
+            if (vehicleIds.isEmpty()) return emptyMap()
+            val result = LinkedHashMap<Long, VehicleAssignment>(vehicleIds.size)
+            for (vehicleId in vehicleIds.distinct()) {
+                activeAssignmentForVehicle?.let { assignment -> result[vehicleId] = assignment }
+            }
+            return result
         }
     }
 
@@ -1375,13 +1393,16 @@ class VehicleRoutesAdditionalTest {
                     locationSharingConsentedAt = Instant.now(),
                 )
             val users = FakeUserService()
-            users.findContactInfoResult =
-                DriverContactInfo(
-                    displayName = "Alex Vendor",
-                    phoneNumber = "+3612345678",
-                    whatsappNumber = "+3612345679",
-                    viberNumber = null,
-                    messengerUsername = "vendor.chat",
+            users.findContactInfosByIdsResult =
+                mapOf(
+                    77L to
+                        DriverContactInfo(
+                            displayName = "Alex Vendor",
+                            phoneNumber = "+3612345678",
+                            whatsappNumber = "+3612345679",
+                            viberNumber = null,
+                            messengerUsername = "vendor.chat",
+                        ),
                 )
             application {
                 installTestModules()
@@ -1417,8 +1438,10 @@ class VehicleRoutesAdditionalTest {
             assertNull(vehicle.currentDriverViberLink)
             assertNotNull(vehicle.currentDriverMessengerLink)
             assertEquals(listOf(42L to 5L), service.listCompanyVehiclesCalls)
-            assertEquals(listOf(3L), assignments.findActiveForVehicleCalls)
-            assertEquals(listOf(77L), users.findContactInfoCalls)
+            assertEquals(emptyList(), assignments.findActiveForVehicleCalls)
+            assertEquals(listOf(listOf(3L)), assignments.findActiveForVehiclesCalls)
+            assertEquals(emptyList(), users.findContactInfoCalls)
+            assertEquals(listOf(setOf(77L)), users.findContactInfosByIdsCalls)
 
             val buyerResponse =
                 client.get("/api/v1/companies/5/vehicles") {
@@ -1455,13 +1478,16 @@ class VehicleRoutesAdditionalTest {
             assignments.activeAssignmentForVehicle =
                 VehicleAssignment(id = 9, vehicleId = 3, vendorUserId = 77, startedAt = Instant.now())
             val users = FakeUserService()
-            users.findContactInfoResult =
-                DriverContactInfo(
-                    displayName = "Sam Vendor",
-                    phoneNumber = null,
-                    whatsappNumber = null,
-                    viberNumber = null,
-                    messengerUsername = null,
+            users.findContactInfosByIdsResult =
+                mapOf(
+                    77L to
+                        DriverContactInfo(
+                            displayName = "Sam Vendor",
+                            phoneNumber = null,
+                            whatsappNumber = null,
+                            viberNumber = null,
+                            messengerUsername = null,
+                        ),
                 )
             application {
                 installTestModules()
@@ -1552,8 +1578,10 @@ class VehicleRoutesAdditionalTest {
             assertEquals(VehicleAvailability.AVAILABLE, vehicle.availability)
             assertNull(vehicle.currentDriverName)
             assertNull(vehicle.currentDriverPhoneNumber)
-            assertEquals(listOf(3L), assignments.findActiveForVehicleCalls)
+            assertEquals(emptyList(), assignments.findActiveForVehicleCalls)
+            assertEquals(listOf(listOf(3L)), assignments.findActiveForVehiclesCalls)
             assertEquals(emptyList(), users.findContactInfoCalls)
+            assertEquals(emptyList(), users.findContactInfosByIdsCalls)
         }
 
     @Test
@@ -1593,7 +1621,9 @@ class VehicleRoutesAdditionalTest {
             )
             assertFalse("nextPageToken" in Json.parseToJsonElement(response.bodyAsText()).jsonObject)
             assertEquals(emptyList(), assignments.findActiveForVehicleCalls)
+            assertEquals(emptyList(), assignments.findActiveForVehiclesCalls)
             assertEquals(emptyList(), users.findContactInfoCalls)
+            assertEquals(emptyList(), users.findContactInfosByIdsCalls)
         }
 
     @Test
@@ -2376,23 +2406,33 @@ class VehicleRoutesAdditionalTest {
                         )
                 }
             val assignments =
-                object : VehicleAssignmentService by VehicleRoutesTest.FakeVehicleAssignmentService() {
-                    override suspend fun findActiveForVehicle(vehicleId: Long): VehicleAssignment? =
-                        when (vehicleId) {
-                            1L -> VehicleAssignment(10L, 1L, vendorUserId = 42L, startedAt = Instant.now())
-                            2L -> VehicleAssignment(20L, 2L, vendorUserId = 77L, startedAt = Instant.now())
-                            else -> null
-                        }
+                VehicleRoutesTest.FakeVehicleAssignmentService().apply {
+                    activeAssignmentsByVehicleId =
+                        mapOf(
+                            1L to VehicleAssignment(10L, 1L, vendorUserId = 42L, startedAt = Instant.now()),
+                            2L to VehicleAssignment(20L, 2L, vendorUserId = 77L, startedAt = Instant.now()),
+                        )
                 }
             val users =
                 FakeUserService().apply {
-                    findContactInfoResult =
-                        DriverContactInfo(
-                            displayName = "Self Driver",
-                            phoneNumber = "+3612345678",
-                            whatsappNumber = null,
-                            viberNumber = null,
-                            messengerUsername = null,
+                    findContactInfosByIdsResult =
+                        mapOf(
+                            42L to
+                                DriverContactInfo(
+                                    displayName = "Self Driver",
+                                    phoneNumber = "+3612345678",
+                                    whatsappNumber = null,
+                                    viberNumber = null,
+                                    messengerUsername = null,
+                                ),
+                            77L to
+                                DriverContactInfo(
+                                    displayName = "Peer Driver",
+                                    phoneNumber = "+3699999999",
+                                    whatsappNumber = null,
+                                    viberNumber = null,
+                                    messengerUsername = null,
+                                ),
                         )
                 }
             application {
@@ -2431,5 +2471,77 @@ class VehicleRoutesAdditionalTest {
             assertNull(peerVehicle.currentDriverWhatsAppLink)
             assertNull(peerVehicle.currentDriverViberLink)
             assertNull(peerVehicle.currentDriverMessengerLink)
+            assertEquals(listOf(listOf(1L, 2L)), assignments.findActiveForVehiclesCalls)
+            assertEquals(emptyList(), assignments.findActiveForVehicleCalls)
+            assertEquals(listOf(setOf(42L)), users.findContactInfosByIdsCalls)
+            assertEquals(emptyList(), users.findContactInfoCalls)
+        }
+
+    @Test
+    fun `company admin sees all active drivers via a single batch lookup`() =
+        testApplication {
+            configureTestEnvironment()
+            val service =
+                VehicleRoutesTest.FakeVehicleService().apply {
+                    callerCompanyRole = CompanyRole.ADMIN
+                    listCompanyVehiclesResult =
+                        AppResult.Success(
+                            listOf(
+                                Vehicle(1L, 5L, "Van 1", "VAN-1", null, Instant.now()),
+                                Vehicle(2L, 5L, "Van 2", "VAN-2", null, Instant.now()),
+                                Vehicle(3L, 5L, "Van 3", "VAN-3", null, Instant.now()),
+                            ),
+                        )
+                }
+            val assignments =
+                VehicleRoutesTest.FakeVehicleAssignmentService().apply {
+                    activeAssignmentsByVehicleId =
+                        mapOf(
+                            1L to VehicleAssignment(10L, 1L, vendorUserId = 42L, startedAt = Instant.now()),
+                            2L to VehicleAssignment(20L, 2L, vendorUserId = 77L, startedAt = Instant.now()),
+                        )
+                }
+            val users =
+                FakeUserService().apply {
+                    findContactInfosByIdsResult =
+                        mapOf(
+                            42L to DriverContactInfo("Admin Driver", "+3611111111", null, null, null),
+                            77L to DriverContactInfo("Peer Driver", "+3622222222", null, null, null),
+                        )
+                }
+            application {
+                installTestModules()
+                routing {
+                    apiV1 {
+                        vehicleRoutes(
+                            VehicleRouteDependencies(
+                                service,
+                                assignments,
+                                users,
+                                FakeIdempotencyStore(),
+                                isUserEmailVerified = { true },
+                                paginationCursorCodec = testPaginationCursorCodec(),
+                            ),
+                        )
+                    }
+                }
+            }
+            val adminToken = testAccessTokenFor(userId = 42, role = "VENDOR")
+
+            val response = client.get("/api/v1/companies/5/vehicles") { bearerAuth(adminToken) }
+            assertEquals(HttpStatusCode.OK, response.status)
+            val items =
+                Json.decodeFromString<PaginatedResponseDto<CompanyVehicleResponseDto>>(response.bodyAsText()).data
+
+            assertEquals(VehicleAvailability.IN_USE, items.first { it.id == 1L }.availability)
+            assertEquals("Admin Driver", items.first { it.id == 1L }.currentDriverName)
+            assertEquals(VehicleAvailability.IN_USE, items.first { it.id == 2L }.availability)
+            assertEquals("Peer Driver", items.first { it.id == 2L }.currentDriverName)
+            assertEquals(VehicleAvailability.AVAILABLE, items.first { it.id == 3L }.availability)
+            assertNull(items.first { it.id == 3L }.currentDriverName)
+            assertEquals(listOf(listOf(1L, 2L, 3L)), assignments.findActiveForVehiclesCalls)
+            assertEquals(emptyList(), assignments.findActiveForVehicleCalls)
+            assertEquals(listOf(setOf(42L, 77L)), users.findContactInfosByIdsCalls)
+            assertEquals(emptyList(), users.findContactInfoCalls)
         }
 }

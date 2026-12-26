@@ -283,15 +283,21 @@ private fun Route.registerCompanyVehicleListRoute(
             )
         vehiclesResult.fold(
             onSuccess = { page ->
+                val driverMaps =
+                    page.vehicles.items.loadCompanyVehicleDriverMaps(
+                        vehicleAssignmentService = vehicleAssignmentService,
+                        userService = userService,
+                        viewerUserId = userId,
+                        callerRole = page.callerRole,
+                    )
                 val response =
                     page.vehicles.toPaginatedResponseDto(
                         codec = paginationCursorCodec,
                         context = context,
                         payloadOf = { IdKeysetCursor(it.id).toPayload() },
                         mapItem = { vehicle ->
-                            vehicle.toCompanyResponseDtoWithDriverInfo(
-                                vehicleAssignmentService = vehicleAssignmentService,
-                                userService = userService,
+                            vehicle.toCompanyResponseDto(
+                                driverMaps = driverMaps,
                                 viewerUserId = userId,
                                 callerRole = page.callerRole,
                             )

@@ -47,6 +47,9 @@ class FakeUserService :
     var findContactInfoResult: DriverContactInfo? = null
     val findContactInfoCalls = mutableListOf<Long>()
 
+    var findContactInfosByIdsResult: Map<Long, DriverContactInfo> = emptyMap()
+    val findContactInfosByIdsCalls = mutableListOf<Set<Long>>()
+
     var findCurrentUserResult: CurrentUserProfile? = null
     val findCurrentUserCalls = mutableListOf<Long>()
 
@@ -168,6 +171,13 @@ class FakeUserService :
     override suspend fun findContactInfo(userId: Long): DriverContactInfo? {
         findContactInfoCalls += userId
         return findContactInfoResult
+    }
+
+    override suspend fun findContactInfosByIds(userIds: Collection<Long>): Map<Long, DriverContactInfo> {
+        findContactInfosByIdsCalls += userIds.toSet()
+        val distinctIds = userIds.toSet()
+        if (distinctIds.isEmpty()) return emptyMap()
+        return findContactInfosByIdsResult.filterKeys { it in distinctIds }
     }
 
     override suspend fun findCurrentUser(userId: Long): CurrentUserProfile? {

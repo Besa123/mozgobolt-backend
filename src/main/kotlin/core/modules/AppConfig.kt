@@ -239,7 +239,7 @@ private fun AppConfig.validateProductionHardening() {
         "CLAMAV_ENABLED must be true in production for vehicle-picture uploads"
     }
     ProductionConfigValidator.validateRedis(redis)
-    require(ProductionConfigValidator.isStrictHttpsUrl(baseUrl)) {
+    require(isStrictHttpsUrl(baseUrl)) {
         "APP_BASE_URL must be an absolute HTTPS URL without credentials, query, or fragment in production"
     }
     val baseHost = requireNotNull(URI.create(baseUrl).host).lowercase(Locale.ROOT)
@@ -253,6 +253,7 @@ private fun AppConfig.validateProductionHardening() {
     require(corsHosts.all { host -> '*' !in host && "://" !in host }) {
         "CORS_ALLOWED_HOSTS entries must be hostnames without '*' wildcards or '://' schemes in production"
     }
+    legal.validateProduction()
 }
 
 private object ProductionConfigValidator {
@@ -443,14 +444,6 @@ private object ProductionConfigValidator {
             }
         }
     }
-
-    fun isStrictHttpsUrl(rawUrl: String): Boolean {
-        if (rawUrl.isBlank()) return false
-        val uri = parseUriOrNull(rawUrl) ?: return false
-        val isHttpsWithHost = uri.scheme.equals("https", ignoreCase = true) && !uri.host.isNullOrBlank()
-        val hasNoExtras = uri.userInfo == null && uri.query == null && uri.fragment == null
-        return isHttpsWithHost && hasNoExtras
-    }
 }
 
 private fun requireProductionSecret(
@@ -461,13 +454,6 @@ private fun requireProductionSecret(
         "$envName must be a non-placeholder value of at least $MIN_PRODUCTION_SECRET_BYTES bytes in production"
     }
 }
-
-private fun parseUriOrNull(rawUrl: String): URI? =
-    try {
-        URI.create(rawUrl)
-    } catch (_: IllegalArgumentException) {
-        null
-    }
 
 private fun AppConfig.Jwt.validateProductionKeys() {
     require(keyId.isNotBlank() && keyId.trim() == keyId) {

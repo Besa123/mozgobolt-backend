@@ -998,6 +998,8 @@ private class FakeVehicleRepository(
         pictureStorageKey: String?,
         expectedVersion: Long?,
     ) = error("not exercised by this test")
+
+    override suspend fun clearPhotoConsentAttestedBy(userId: Long) = error("not exercised by this test")
 }
 
 private class FakeProximityAlertService : ProximityAlertService {

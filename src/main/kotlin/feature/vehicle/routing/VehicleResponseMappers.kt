@@ -19,6 +19,13 @@ import com.mozgobolt.feature.vehicle.routing.dto.response.VehicleResponseDto
 import com.mozgobolt.feature.vehicle.routing.dto.response.toCompanyVehicleResponseDto
 import com.mozgobolt.feature.vehicle.routing.dto.response.toResponseDto
 import com.mozgobolt.feature.vehicleAssignment.domain.VehicleAssignmentService
+import com.mozgobolt.feature.vehicleAssignment.domain.model.VehicleAssignment
+
+private fun canViewDriverDetails(
+    vendorUserId: Long,
+    viewerUserId: Long?,
+    callerRole: CompanyRole?,
+): Boolean = callerRole == CompanyRole.ADMIN || vendorUserId == viewerUserId
 
 /** Adds visible contact methods without exposing company-only or peer-driver details. */
 internal suspend fun Vehicle.toResponseDtoWithDriverInfo(
@@ -28,11 +35,8 @@ internal suspend fun Vehicle.toResponseDtoWithDriverInfo(
     callerRole: CompanyRole? = CompanyRole.ADMIN,
 ): VehicleResponseDto {
     val activeAssignment = vehicleAssignmentService.findActiveForVehicle(id)
-    val canSeeDriverDetails =
-        activeAssignment != null &&
-            (callerRole == CompanyRole.ADMIN || activeAssignment.vendorUserId == viewerUserId)
     val contactInfo =
-        if (canSeeDriverDetails) {
+        if (activeAssignment != null && canViewDriverDetails(activeAssignment.vendorUserId, viewerUserId, callerRole)) {
             userService.findContactInfo(activeAssignment.vendorUserId)
         } else {
             null
@@ -45,29 +49,105 @@ internal suspend fun Vehicle.toResponseDtoWithDriverInfo(
     )
 }
 
-/** Adds the company-only driver identity and availability for a company-scoped vehicle response. */
-internal suspend fun Vehicle.toCompanyResponseDtoWithDriverInfo(
+/**
+ * Pre-fetches active assignments and authorized driver contacts for a vehicle page in at most two
+ * batch calls, excluding peer drivers for non-admin callers before querying [userService].
+ */
+internal suspend fun List<Vehicle>.loadCompanyVehicleDriverMaps(
     vehicleAssignmentService: VehicleAssignmentService,
     userService: UserService,
     viewerUserId: Long? = null,
-    callerRole: CompanyRole = CompanyRole.ADMIN,
+    callerRole: CompanyRole = CompanyRole.MEMBER,
+): CompanyVehicleDriverMaps {
+    if (isEmpty()) {
+        return CompanyVehicleDriverMaps(emptyMap(), emptyMap())
+    }
+    val activeAssignmentsByVehicleId = vehicleAssignmentService.findActiveForVehicles(map(Vehicle::id))
+    val authorizedVendorUserIds =
+        activeAssignmentsByVehicleId.values
+            .asSequence()
+            .map(VehicleAssignment::vendorUserId)
+            .filter { vendorUserId -> canViewDriverDetails(vendorUserId, viewerUserId, callerRole) }
+            .toSet()
+    val contactsByUserId =
+        if (authorizedVendorUserIds.isEmpty()) {
+            emptyMap()
+        } else {
+            userService.findContactInfosByIds(authorizedVendorUserIds)
+        }
+    return CompanyVehicleDriverMaps(
+        activeAssignmentsByVehicleId = activeAssignmentsByVehicleId,
+        contactsByUserId = contactsByUserId,
+    )
+}
+
+/** Maps a company vehicle using pre-fetched [driverMaps] with zero per-vehicle queries. */
+internal fun Vehicle.toCompanyResponseDto(
+    driverMaps: CompanyVehicleDriverMaps,
+    viewerUserId: Long? = null,
+    callerRole: CompanyRole = CompanyRole.MEMBER,
 ): CompanyVehicleResponseDto {
     val activeAssignment =
-        vehicleAssignmentService.findActiveForVehicle(id)
+        driverMaps.activeAssignmentsByVehicleId[id]
             ?: return toCompanyVehicleResponseDto(currentDriverInfo = null)
-    val canSeeDriverDetails =
-        callerRole == CompanyRole.ADMIN || activeAssignment.vendorUserId == viewerUserId
-    if (!canSeeDriverDetails) {
+    if (!canViewDriverDetails(activeAssignment.vendorUserId, viewerUserId, callerRole)) {
         return toCompanyVehicleResponseDto(
             currentDriverInfo = null,
             availabilityOverride = VehicleAvailability.IN_USE,
         )
     }
-    val contactInfo = userService.findContactInfo(activeAssignment.vendorUserId)
-    check(contactInfo?.run { displayName.isNotBlank() } != false) {
-        "An active driver must have a non-blank display name"
+    val contactInfo = driverMaps.contactsByUserId[activeAssignment.vendorUserId]
+    if (contactInfo != null) {
+        check(contactInfo.displayName.isNotBlank()) {
+            "An active driver must have a non-blank display name"
+        }
     }
     return toCompanyVehicleResponseDto(contactInfo)
+}
+
+/** Batch-enriches company vehicles with visible driver identity and availability. */
+internal suspend fun List<Vehicle>.toCompanyResponseDtosWithDriverInfo(
+    vehicleAssignmentService: VehicleAssignmentService,
+    userService: UserService,
+    viewerUserId: Long? = null,
+    callerRole: CompanyRole = CompanyRole.MEMBER,
+): List<CompanyVehicleResponseDto> {
+    val driverMaps =
+        loadCompanyVehicleDriverMaps(
+            vehicleAssignmentService = vehicleAssignmentService,
+            userService = userService,
+            viewerUserId = viewerUserId,
+            callerRole = callerRole,
+        )
+    return map { vehicle ->
+        vehicle.toCompanyResponseDto(
+            driverMaps = driverMaps,
+            viewerUserId = viewerUserId,
+            callerRole = callerRole,
+        )
+    }
+}
+
+/** Adds the company-only driver identity and availability for a company-scoped vehicle response. */
+@Suppress("RedundantSuspendModifier") // Detekt K1 misses suspend resolution on loadCompanyVehicleDriverMaps.
+internal suspend fun Vehicle.toCompanyResponseDtoWithDriverInfo(
+    vehicleAssignmentService: VehicleAssignmentService,
+    userService: UserService,
+    viewerUserId: Long? = null,
+    callerRole: CompanyRole = CompanyRole.MEMBER,
+): CompanyVehicleResponseDto {
+    val driverMaps =
+        listOf(this).loadCompanyVehicleDriverMaps(
+            vehicleAssignmentService = vehicleAssignmentService,
+            userService = userService,
+            viewerUserId = viewerUserId,
+            callerRole = callerRole,
+        )
+    return toCompanyResponseDto(
+        driverMaps = driverMaps,
+        viewerUserId = viewerUserId,
+        callerRole = callerRole,
+    )
 }
 
 /** Builds the buyer-facing live vehicle response, omitting licensePlate and gating driver contact opt-in. */

@@ -6,6 +6,7 @@ package com.mozgobolt.core.data.idempotency
 
 import com.mozgobolt.core.utility.ApplicationBackgroundScope
 import com.mozgobolt.core.utility.functions.runSuspendCatching
+import com.mozgobolt.feature.compliance.domain.ActiveLegalHoldState
 import com.mozgobolt.feature.compliance.domain.LegalHoldChecker
 import com.mozgobolt.feature.compliance.domain.NoOpLegalHoldChecker
 import io.github.oshai.kotlinlogging.KotlinLogging
@@ -59,10 +60,25 @@ class IdempotencyRetentionPurger(
     }
 
     suspend fun purge(): Int {
-        if (legalHoldChecker.hasAnyActiveHold()) {
-            logger.warn { "Deferring idempotency_keys retention purge because an active legal hold exists" }
-            return 0
+        val holdScope =
+            when (val holdState = legalHoldChecker.findActiveHoldState()) {
+                ActiveLegalHoldState.Global -> {
+                    logger.warn {
+                        "Deferring idempotency_keys retention purge because a global active legal hold exists"
+                    }
+                    return 0
+                }
+
+                is ActiveLegalHoldState.Scoped -> {
+                    holdState.holds
+                }
+            }
+        val excludedPrincipalScopes =
+            holdScope.userIds.mapTo(mutableSetOf(), ::userPrincipalScope)
+        return if (excludedPrincipalScopes.isEmpty()) {
+            store.purgeExpiredRecords()
+        } else {
+            store.purgeExpiredRecords(excludedPrincipalScopes)
         }
-        return store.purgeExpiredRecords()
     }
 }

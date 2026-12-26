@@ -4,20 +4,24 @@
 
 package com.mozgobolt.feature.vehicle.data.repository
 
+import com.mozgobolt.core.assertInstantMatchesPostgresPrecision
 import com.mozgobolt.core.domain.pagination.IdKeysetCursor
 import com.mozgobolt.core.domain.security.SecureTokenGenerator
 import com.mozgobolt.core.skipIfNoDocker
 import com.mozgobolt.core.withRealDatabase
 import com.mozgobolt.feature.company.data.repository.CompanyRepositoryI
 import com.mozgobolt.feature.company.domain.model.CompanyConstraints
+import com.mozgobolt.feature.vehicle.domain.model.UpdateVehiclePictureWithConsent
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
 import java.sql.SQLException
+import java.time.Instant
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFails
 import kotlin.test.assertFalse
 import kotlin.test.assertNotNull
+import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
 /**
@@ -340,6 +344,67 @@ class VehicleRepositoryRealDatabaseTest {
                 }
             assertTrue(empty.items.isEmpty())
             assertFalse(empty.hasMore)
+        }
+    }
+
+    @Test
+    fun `clearPhotoConsentAttestedBy clears user reference without touching timestamp or version`() {
+        skipIfNoDocker()
+
+        withRealDatabase { _, tx ->
+            val repository = VehicleRepositoryI()
+            val companyId =
+                tx.transactional {
+                    CompanyRepositoryI()
+                        .create(
+                            name = "Consent Co",
+                            inviteCode = SecureTokenGenerator.generate(CompanyConstraints.INVITE_CODE_BYTE_LENGTH),
+                        ).id
+                }
+            val attestedAtOne = Instant.parse("2026-12-26T08:00:00Z")
+            val attestedAtTwo = Instant.parse("2026-12-26T09:00:00Z")
+            val targetUserId = 101L
+            val otherUserId = 202L
+
+            val (vehicleOneId, vehicleTwoId) =
+                tx.transactional {
+                    val v1 = repository.create(companyId, "Van 1", "CONS-1")!!
+                    val v2 = repository.create(companyId, "Van 2", "CONS-2")!!
+                    repository.updatePictureWithConsent(
+                        UpdateVehiclePictureWithConsent(
+                            vehicleId = v1.id,
+                            pictureUrl = "/api/v1/vehicles/${v1.id}/picture",
+                            pictureStorageKey = "vehicles/${v1.id}/img-1",
+                            expectedVersion = null,
+                            photoConsentAttestedAt = attestedAtOne,
+                            photoConsentAttestedByUserId = targetUserId,
+                        ),
+                    )
+                    repository.updatePictureWithConsent(
+                        UpdateVehiclePictureWithConsent(
+                            vehicleId = v2.id,
+                            pictureUrl = "/api/v1/vehicles/${v2.id}/picture",
+                            pictureStorageKey = "vehicles/${v2.id}/img-2",
+                            expectedVersion = null,
+                            photoConsentAttestedAt = attestedAtTwo,
+                            photoConsentAttestedByUserId = otherUserId,
+                        ),
+                    )
+                    v1.id to v2.id
+                }
+
+            val updatedCount = tx.transactional { repository.clearPhotoConsentAttestedBy(targetUserId) }
+            assertEquals(1, updatedCount)
+
+            val cleared = requireNotNull(tx.transactional { repository.findById(vehicleOneId) })
+            assertNull(cleared.photoConsentAttestedByUserId)
+            assertInstantMatchesPostgresPrecision(attestedAtOne, requireNotNull(cleared.photoConsentAttestedAt))
+            assertEquals(2L, cleared.version)
+
+            val untouched = requireNotNull(tx.transactional { repository.findById(vehicleTwoId) })
+            assertEquals(otherUserId, untouched.photoConsentAttestedByUserId)
+            assertInstantMatchesPostgresPrecision(attestedAtTwo, requireNotNull(untouched.photoConsentAttestedAt))
+            assertEquals(2L, untouched.version)
         }
     }
 }

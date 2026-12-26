@@ -15,14 +15,17 @@ import com.mozgobolt.feature.compliance.domain.model.ConsentPurpose
 import com.mozgobolt.feature.compliance.domain.model.ConsentRecord
 import com.mozgobolt.feature.compliance.domain.model.ExportedCompanyFavorite
 import com.mozgobolt.feature.compliance.domain.model.ExportedCompanyMembership
+import com.mozgobolt.feature.compliance.domain.model.ExportedDeviceInstallation
 import com.mozgobolt.feature.compliance.domain.model.ExportedSavedLocation
 import com.mozgobolt.feature.compliance.domain.model.ExportedUserProfile
 import com.mozgobolt.feature.compliance.domain.model.ExportedVehicleAssignment
+import com.mozgobolt.feature.compliance.domain.model.ExportedVehiclePing
 import com.mozgobolt.feature.compliance.domain.model.PersonalDataExport
 import com.mozgobolt.feature.compliance.domain.model.PersonalDataExportSnapshot
 import com.mozgobolt.feature.compliance.domain.model.PrivacyExportScope
 import com.mozgobolt.feature.compliance.domain.model.PrivacyRightsError
 import com.mozgobolt.feature.compliance.domain.model.UserPolicyAcknowledgement
+import com.mozgobolt.feature.deviceInstallation.domain.model.DevicePlatform
 import com.mozgobolt.feature.sync.routing.FakeSyncService
 import com.mozgobolt.feature.user.domain.UserPrivacyRestrictionRepository
 import com.mozgobolt.feature.user.domain.model.ProcessingRestrictionState
@@ -217,6 +220,24 @@ class PrivacyRightsServiceTest {
                         acknowledgedAt = fixedNow.minusSeconds(1_000),
                     ),
                 ),
+            deviceInstallations =
+                listOf(
+                    ExportedDeviceInstallation(
+                        id = 77L,
+                        installationId = "install-user-$userId",
+                        platform = DevicePlatform.ANDROID,
+                        createdAt = fixedNow.minusSeconds(900),
+                        updatedAt = fixedNow.minusSeconds(600),
+                        registrationVersion = 2L,
+                    ),
+                ),
+            vehiclePings =
+                listOf(
+                    ExportedVehiclePing(
+                        vehicleId = 8L,
+                        sentAt = fixedNow.minusSeconds(300),
+                    ),
+                ),
         )
 
     @Test
@@ -263,6 +284,8 @@ class PrivacyRightsServiceTest {
             assertEquals(1, export.vehicleAssignments.size)
             assertEquals(1, export.consents.size)
             assertEquals(1, export.policyAcknowledgements?.size)
+            assertEquals(1, export.deviceInstallations?.size)
+            assertEquals(1, export.vehiclePings?.size)
             assertTrue(export.consents.all { it.userId == 10L })
             assertTrue(export.policyAcknowledgements?.all { it.userId == 10L } == true)
 
@@ -310,6 +333,8 @@ class PrivacyRightsServiceTest {
             assertNull(export.metadata)
             assertNull(export.companyMemberships)
             assertNull(export.policyAcknowledgements)
+            assertNull(export.deviceInstallations)
+            assertNull(export.vehiclePings)
         }
 
     @Test

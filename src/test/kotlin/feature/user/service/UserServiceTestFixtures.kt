@@ -22,6 +22,7 @@ import com.mozgobolt.feature.deviceInstallation.domain.FakeDeviceInstallationRep
 import com.mozgobolt.feature.sync.routing.FakeSyncService
 import com.mozgobolt.feature.user.domain.UserEmailOutboxRepository
 import com.mozgobolt.feature.user.domain.UserRepository
+import com.mozgobolt.feature.user.domain.model.DriverContactInfo
 import com.mozgobolt.feature.user.domain.model.PasswordResetToken
 import com.mozgobolt.feature.user.domain.model.TokenValidationResult
 import com.mozgobolt.feature.user.domain.model.User
@@ -362,6 +363,8 @@ class FakeUserRepository : UserRepository {
         val expiresAt: Instant,
         val familyExpiresAt: Instant,
         val isRevoked: Boolean,
+        val rotatedAt: Instant? = null,
+        val rotatedToTokenId: Long? = null,
     )
 
     private val usersById = mutableMapOf<Long, User>()
@@ -446,6 +449,24 @@ class FakeUserRepository : UserRepository {
 
     override suspend fun findUserById(userId: Long): User? = usersById[userId]
 
+    override suspend fun findContactInfosByIds(userIds: Collection<Long>): Map<Long, DriverContactInfo> {
+        val distinctIds = userIds.toSet()
+        if (distinctIds.isEmpty()) return emptyMap()
+        return distinctIds
+            .mapNotNull { id ->
+                usersById[id]?.let { user ->
+                    id to
+                        DriverContactInfo(
+                            displayName = user.name,
+                            phoneNumber = user.phoneNumber.takeIf { user.phoneNumberVisible },
+                            whatsappNumber = user.whatsappNumber.takeIf { user.whatsappVisible },
+                            viberNumber = user.viberNumber.takeIf { user.viberVisible },
+                            messengerUsername = user.messengerUsername.takeIf { user.messengerVisible },
+                        )
+                }
+            }.toMap()
+    }
+
     override suspend fun deleteUser(userId: Long): Boolean {
         if (usersById.remove(userId) == null) return false
         refreshTokens.entries.removeAll { it.value.userId == userId }
@@ -516,7 +537,7 @@ class FakeUserRepository : UserRepository {
         familyId: String,
         tokenExpiresAt: Instant,
         familyExpiresAt: Instant,
-    ) {
+    ): Long {
         require(tokenExpiresAt <= familyExpiresAt) {
             "Refresh-token expiry must not exceed its family expiry"
         }
@@ -532,6 +553,30 @@ class FakeUserRepository : UserRepository {
                 familyExpiresAt = familyExpiresAt,
                 isRevoked = false,
             )
+        return id
+    }
+
+    override suspend fun markRefreshTokenRotated(
+        tokenId: Long,
+        rotatedToTokenId: Long,
+        rotatedAt: Instant,
+    ) {
+        val existing = refreshTokens[tokenId] ?: return
+        refreshTokens[tokenId] =
+            existing.copy(
+                rotatedAt = rotatedAt,
+                rotatedToTokenId = rotatedToTokenId,
+            )
+    }
+
+    override suspend fun isRefreshTokenActive(
+        tokenId: Long,
+        databaseNow: Instant,
+    ): Boolean {
+        val record = refreshTokens[tokenId] ?: return false
+        return !record.isRevoked &&
+            record.expiresAt.isAfter(databaseNow) &&
+            record.familyExpiresAt.isAfter(databaseNow)
     }
 
     override suspend fun validateAndRevokeRefreshToken(
@@ -549,7 +594,13 @@ class FakeUserRepository : UserRepository {
             return TokenValidationResult.NotFound
         }
 
-        if (record.isRevoked) return TokenValidationResult.AlreadyRevoked(familyId = record.familyId)
+        if (record.isRevoked) {
+            return TokenValidationResult.AlreadyRevoked(
+                familyId = record.familyId,
+                rotatedAt = record.rotatedAt,
+                rotatedToTokenId = record.rotatedToTokenId,
+            )
+        }
 
         refreshTokens[entry.key] = record.copy(isRevoked = true)
         databaseNowAfterNextRefreshTokenClaim?.let {
@@ -559,6 +610,7 @@ class FakeUserRepository : UserRepository {
         return TokenValidationResult.Valid(
             familyId = record.familyId,
             familyExpiresAt = record.familyExpiresAt,
+            tokenId = record.id,
         )
     }
 

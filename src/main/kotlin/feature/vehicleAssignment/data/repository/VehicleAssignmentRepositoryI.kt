@@ -23,6 +23,7 @@ import org.jetbrains.exposed.v1.core.SortOrder
 import org.jetbrains.exposed.v1.core.VarCharColumnType
 import org.jetbrains.exposed.v1.core.and
 import org.jetbrains.exposed.v1.core.eq
+import org.jetbrains.exposed.v1.core.inList
 import org.jetbrains.exposed.v1.core.isNull
 import org.jetbrains.exposed.v1.core.less
 import org.jetbrains.exposed.v1.core.or
@@ -94,6 +95,19 @@ class VehicleAssignmentRepositoryI : VehicleAssignmentRepository {
                     VehicleAssignmentsTable.endedAt.isNull()
             }.singleOrNull()
             ?.toVehicleAssignment()
+
+    override suspend fun findActiveForVehicles(vehicleIds: Collection<Long>): Map<Long, VehicleAssignment> {
+        val distinctIds = vehicleIds.distinct()
+        if (distinctIds.isEmpty()) return emptyMap()
+
+        return VehicleAssignmentsTable
+            .selectAll()
+            .where {
+                (VehicleAssignmentsTable.vehicleId inList distinctIds) and
+                    VehicleAssignmentsTable.endedAt.isNull()
+            }.map { it.toVehicleAssignment() }
+            .associateBy(VehicleAssignment::vehicleId)
+    }
 
     override suspend fun findAllForCompany(companyId: Long): List<VehicleAssignment> =
         (VehicleAssignmentsTable innerJoin VehiclesTable)

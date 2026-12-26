@@ -5,6 +5,7 @@
 package com.mozgobolt.feature.user.data.repository
 
 import com.mozgobolt.core.assertInstantMatchesPostgresPrecision
+import com.mozgobolt.core.captureExecutedSql
 import com.mozgobolt.core.skipIfNoDocker
 import com.mozgobolt.core.withRealDatabase
 import com.mozgobolt.feature.user.data.database.RefreshTokensTable
@@ -18,8 +19,12 @@ import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withTimeout
 import org.jetbrains.exposed.v1.core.eq
+import org.jetbrains.exposed.v1.jdbc.deleteWhere
+import org.jetbrains.exposed.v1.jdbc.insert
 import org.jetbrains.exposed.v1.jdbc.selectAll
 import java.time.Instant
+import java.util.Locale
+import java.util.UUID
 import java.util.concurrent.CyclicBarrier
 import java.util.concurrent.TimeUnit
 import kotlin.test.Test
@@ -635,6 +640,133 @@ class UserRepositoryRealDatabaseTest {
                     repository.findPasswordResetToken(listOf("active-reset-hash", previousResetHash))
                 }
             assertEquals(previousResetHash, assertNotNull(resetRecord).token)
+        }
+    }
+
+    @Test
+    fun `findContactInfosByIds uses narrow projection and short-circuits empty input in PostgreSQL`() {
+        skipIfNoDocker()
+
+        withRealDatabase { _, tx ->
+            val repository = UserRepositoryI()
+            val (emptyMapResult, emptySql) =
+                captureExecutedSql {
+                    tx.transactional { repository.findContactInfosByIds(emptyList()) }
+                }
+            assertEquals(emptyMap(), emptyMapResult)
+            assertEquals(0, emptySql.size)
+
+            val createdIds =
+                tx.transactional {
+                    val visibleUser =
+                        assertNotNull(
+                            repository.createUser(
+                                email = "batch-visible-${UUID.randomUUID()}@example.com",
+                                password = UUID.randomUUID().toString(),
+                                name = "Visible Driver",
+                                role = UserRole.VENDOR,
+                                phoneNumber = "+36301112233",
+                            ),
+                        )
+                    repository.updateContactInfo(
+                        userId = visibleUser.id,
+                        contactInfo =
+                            UserContactInfo(
+                                phoneNumber = "+36301112233",
+                                phoneNumberVisible = true,
+                                whatsappNumber = "+36301112244",
+                                whatsappVisible = false,
+                                viberNumber = null,
+                                viberVisible = true,
+                                messengerUsername = "visible.driver",
+                                messengerVisible = true,
+                            ),
+                        expectedVersion = visibleUser.version,
+                    )
+                    listOf(visibleUser.id, 1L, 999_999L)
+                }
+
+            val (contacts, capturedSql) =
+                tx.transactional {
+                    captureExecutedSql { repository.findContactInfosByIds(createdIds) }
+                }
+
+            assertEquals(1, capturedSql.size)
+            val normalizedSql = capturedSql.single().lowercase(Locale.ROOT)
+            assertFalse("password_hash" in normalizedSql, "Query must not project password_hash: $normalizedSql")
+            assertFalse("email" in normalizedSql, "Query must not project email: $normalizedSql")
+            assertEquals(setOf(createdIds[0], 1L), contacts.keys)
+            val visibleContact = assertNotNull(contacts[createdIds[0]])
+            assertEquals("Visible Driver", visibleContact.displayName)
+            assertEquals("+36301112233", visibleContact.phoneNumber)
+            assertNull(visibleContact.whatsappNumber)
+            assertEquals("visible.driver", visibleContact.messengerUsername)
+        }
+    }
+
+    @Test
+    fun `refresh_tokens rotation linkage enforces check constraint and clears rotated_to_token_id on purge`() {
+        skipIfNoDocker()
+
+        withRealDatabase { _, tx ->
+            val repository = UserRepositoryI()
+            val now = Instant.parse("2030-01-01T00:00:00Z")
+            val familyExpiry = now.plusSeconds(3600)
+
+            val (firstId, secondId) =
+                tx.transactional {
+                    val first =
+                        repository.saveRefreshToken(
+                            userId = 1L,
+                            token = "rot-${UUID.randomUUID()}",
+                            familyId = "rot-family",
+                            tokenExpiresAt = familyExpiry,
+                            familyExpiresAt = familyExpiry,
+                        )
+                    val second =
+                        repository.saveRefreshToken(
+                            userId = 1L,
+                            token = "rot-${UUID.randomUUID()}",
+                            familyId = "rot-family",
+                            tokenExpiresAt = familyExpiry,
+                            familyExpiresAt = familyExpiry,
+                        )
+                    first to second
+                }
+
+            assertFailsWith<Exception> {
+                tx.transactional {
+                    RefreshTokensTable.insert {
+                        it[userId] = 1L
+                        it[token] = "bad-${UUID.randomUUID()}"
+                        it[familyId] = "bad-family"
+                        it[createdAt] = now
+                        it[expiresAt] = familyExpiry
+                        it[familyExpiresAt] = familyExpiry
+                        it[rotatedAt] = null
+                        it[rotatedToTokenId] = secondId
+                    }
+                }
+            }
+
+            tx.transactional {
+                repository.markRefreshTokenRotated(
+                    tokenId = firstId,
+                    rotatedToTokenId = secondId,
+                    rotatedAt = now,
+                )
+                assertTrue(repository.isRefreshTokenActive(secondId, now.plusSeconds(1)))
+                RefreshTokensTable.deleteWhere { RefreshTokensTable.id eq secondId }
+                assertFalse(repository.isRefreshTokenActive(secondId, now.plusSeconds(1)))
+
+                val updatedPredecessor =
+                    RefreshTokensTable
+                        .selectAll()
+                        .where { RefreshTokensTable.id eq firstId }
+                        .single()
+                assertNotNull(updatedPredecessor[RefreshTokensTable.rotatedAt])
+                assertNull(updatedPredecessor[RefreshTokensTable.rotatedToTokenId])
+            }
         }
     }
 

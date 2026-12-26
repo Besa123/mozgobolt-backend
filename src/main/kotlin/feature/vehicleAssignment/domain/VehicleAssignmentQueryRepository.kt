@@ -26,6 +26,19 @@ interface VehicleAssignmentQueryRepository {
     /** Finds the active assignment for a vehicle, if one exists. */
     suspend fun findActiveForVehicle(vehicleId: Long): VehicleAssignment?
 
+    /**
+     * Finds the active assignments for the requested [vehicleIds], keyed by vehicle ID.
+     * Short-circuits an empty collection to an empty map.
+     */
+    suspend fun findActiveForVehicles(vehicleIds: Collection<Long>): Map<Long, VehicleAssignment> {
+        if (vehicleIds.isEmpty()) return emptyMap()
+        val result = LinkedHashMap<Long, VehicleAssignment>(vehicleIds.size)
+        for (vehicleId in vehicleIds.distinct()) {
+            findActiveForVehicle(vehicleId)?.let { assignment -> result[vehicleId] = assignment }
+        }
+        return result
+    }
+
     /** Lists all assignments associated with a company. */
     suspend fun findAllForCompany(companyId: Long): List<VehicleAssignment>
 

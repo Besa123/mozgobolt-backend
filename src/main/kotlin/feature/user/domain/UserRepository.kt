@@ -4,6 +4,7 @@
 
 package com.mozgobolt.feature.user.domain
 
+import com.mozgobolt.feature.user.domain.model.DriverContactInfo
 import com.mozgobolt.feature.user.domain.model.PasswordResetToken
 import com.mozgobolt.feature.user.domain.model.TokenValidationResult
 import com.mozgobolt.feature.user.domain.model.User
@@ -20,6 +21,9 @@ interface UserRepository {
 
     /** Finds an account by its identifier. */
     suspend fun findUserById(userId: Long): User?
+
+    /** Returns visibility-filtered driver contact details keyed by user id. */
+    suspend fun findContactInfosByIds(userIds: Collection<Long>): Map<Long, DriverContactInfo>
 
     /** Reads and locks the account row by email for a related mutation in the same transaction. */
     suspend fun findUserByEmailForUpdate(email: String): User?
@@ -87,9 +91,9 @@ interface UserRepository {
     ): User?
 
     /**
-     * Stores a refresh token using its JWT expiry and the fixed expiry of its token family.
-     * Every token in the same family must retain the same [familyExpiresAt], and
-     * [tokenExpiresAt] must not be after it.
+     * Stores a refresh token using its JWT expiry and the fixed expiry of its token family,
+     * returning its persisted row identifier. Every token in the same family must retain the
+     * same [familyExpiresAt], and [tokenExpiresAt] must not be after it.
      */
     suspend fun saveRefreshToken(
         userId: Long,
@@ -97,7 +101,20 @@ interface UserRepository {
         familyId: String,
         tokenExpiresAt: Instant,
         familyExpiresAt: Instant,
+    ): Long
+
+    /** Links an explicitly rotated refresh token [tokenId] to its replacement [rotatedToTokenId] at [rotatedAt]. */
+    suspend fun markRefreshTokenRotated(
+        tokenId: Long,
+        rotatedToTokenId: Long,
+        rotatedAt: Instant,
     )
+
+    /** Returns whether refresh token [tokenId] exists, is unrevoked, and is unexpired at [databaseNow]. */
+    suspend fun isRefreshTokenActive(
+        tokenId: Long,
+        databaseNow: Instant,
+    ): Boolean
 
     /** Validates a refresh token using PostgreSQL time and atomically revokes it when accepted. */
     suspend fun validateAndRevokeRefreshToken(

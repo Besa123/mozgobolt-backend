@@ -21,6 +21,7 @@ import com.mozgobolt.feature.vehicleTracking.domain.model.TelemetryDispatchPlan
 import com.mozgobolt.feature.vehicleTracking.domain.model.TelemetryPoint
 import com.mozgobolt.feature.vehicleTracking.domain.model.VehicleLocationUpdate
 import com.mozgobolt.feature.vehicleTracking.domain.roundBuyerCoordinate
+import com.mozgobolt.feature.vehicleTracking.domain.snapToCellCenter
 import com.mozgobolt.feature.vehicleTracking.routing.dto.response.VehicleLocationBatchResponseDto
 import com.mozgobolt.feature.vehicleTracking.routing.vehicleTrackingRoutes
 import com.mozgobolt.loadtest.LatencyHistogram
@@ -279,7 +280,8 @@ private class NearbyFanoutScenario(
                 currentView.value = NearbyView(retained + updated, receivedAt)
                 if (event.event == "snapshot") {
                     val area = requireNotNull(batch.area)
-                    assertEquals(viewer.center, GeoPoint(area.latitude, area.longitude))
+                    val expectedCenter = indexer.snapToCellCenter(viewer.center.latitude, viewer.center.longitude)
+                    assertEquals(expectedCenter, GeoPoint(area.latitude, area.longitude))
                     assertEquals(viewer.radiusKm, area.radiusKm)
                     snapshot.complete(NearbySnapshot(currentView.value.positions.keys, receivedAt - start))
                 }

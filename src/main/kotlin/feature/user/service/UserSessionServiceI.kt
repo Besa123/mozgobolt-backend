@@ -59,6 +59,8 @@ class UserSessionServiceI(
     private val deviceInstallationRepository: DeviceInstallationRepository? = null,
     private val legalHoldChecker: LegalHoldChecker = NoOpLegalHoldChecker,
     private val erasureTombstoneRecorder: ErasureTombstoneRecorder = NoOpErasureTombstoneRecorder,
+    private val vehiclePhotoConsentEraser: suspend (userId: Long) -> Int = { 0 },
+    private val moderationReportEraser: suspend (userId: Long) -> Int = { 0 },
 ) : UserSessionService {
     override suspend fun logoutUser(
         userId: Long,
@@ -290,6 +292,9 @@ class UserSessionServiceI(
         erasureTombstoneRecorder.recordUserErasure(userId, databaseNow)
         // idempotency_keys has no FK to users; erase cached response bodies in the same TX.
         idempotencyEraser?.invoke(userId)
+        // vehicles.photo_consent_attested_by_user_id and content_reports have no FK to users.
+        check(vehiclePhotoConsentEraser(userId) >= 0) { "vehiclePhotoConsentEraser returned negative row count" }
+        check(moderationReportEraser(userId) >= 0) { "moderationReportEraser returned negative row count" }
         // security_audit_log has no FK to users; record permanent deletion atomically.
         appendDeletionAudit(
             occurredAt = databaseNow,

@@ -18,6 +18,7 @@ import com.mozgobolt.feature.vehicleTracking.domain.model.VehicleLiveEvent
 import com.mozgobolt.feature.vehicleTracking.domain.model.VehicleLocationStateSnapshot
 import com.mozgobolt.feature.vehicleTracking.domain.model.VehicleLocationUpdate
 import com.mozgobolt.feature.vehicleTracking.domain.remainingLiveNanos
+import com.mozgobolt.feature.vehicleTracking.domain.snapToCellCenter
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.emitAll
 import kotlinx.coroutines.flow.emptyFlow
@@ -75,7 +76,7 @@ class InMemoryVehicleLocationHub(
 
     // Retain one assignment epoch per observed vehicle so a delayed relay cannot resurrect an ended shift.
     internal val assignmentFences = HashMap<Long, AssignmentFence>()
-    private val nearbySubscribers = NearbySubscriberRegistry(stateLock, metrics, maxSubscriberGroups)
+    private val nearbySubscribers = NearbySubscriberRegistry(stateLock, cellIndexer, metrics, maxSubscriberGroups)
     private val coverageCache = NearbySpatialCoverageCache(cellIndexer)
     private val snapshotReconciler = InMemoryVehicleLocationSnapshotReconciler(this)
 
@@ -360,13 +361,21 @@ class InMemoryVehicleLocationHub(
         longitude: Double,
         radiusKm: Double,
     ): NearbyLocationFeed {
-        val cells = coverageCache.cellsFor(latitude, longitude, radiusKm)
+        val center = cellIndexer.snapToCellCenter(latitude, longitude)
+        val cells = coverageCache.cellsFor(center.latitude, center.longitude, radiusKm)
         if (cells.isEmpty()) return NearbyLocationFeed(emptyList(), emptyFlow())
 
         return synchronized(stateLock) {
             sweepStaleLocationsLocked(System.nanoTime())
             nearbySubscribers.openLocked(
-                snapshotProvider = { snapshotNearLocked(latitude, longitude, radiusKm, cells) },
+                snapshotProvider = { snappedCenter ->
+                    snapshotNearLocked(
+                        latitude = snappedCenter.latitude,
+                        longitude = snappedCenter.longitude,
+                        radiusKm = radiusKm,
+                        cells = cells,
+                    )
+                },
                 latitude = latitude,
                 longitude = longitude,
                 radiusKm = radiusKm,

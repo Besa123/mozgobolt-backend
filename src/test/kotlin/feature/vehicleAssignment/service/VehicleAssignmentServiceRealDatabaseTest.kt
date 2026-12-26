@@ -828,6 +828,41 @@ class VehicleAssignmentServiceRealDatabaseTest {
         }
     }
 
+    @Test
+    fun `findActiveForVehicles short-circuits empty input and fetches only active shifts in one batch`() {
+        skipIfNoDocker()
+
+        withRealVehicleAssignmentDatabase { harness ->
+            val (vehicleA, vehicleB) = harness.seedSharedCompanyWithTwoVehicles()
+            val vehicleC =
+                harness.tx.transactional {
+                    val companyId = harness.vehicleRepository.findById(vehicleA)!!.companyId
+                    harness.vehicleRepository.create(companyId, "Truck C", "BATCH-C")!!.id
+                }
+
+            val activeA =
+                harness.service.link(vendorUserId = 1L, vehicleId = vehicleA).fold(
+                    onSuccess = { it },
+                    onError = { fail("link A failed: $it") },
+                )
+            harness.service.link(vendorUserId = 2L, vehicleId = vehicleB).fold(
+                onSuccess = { it },
+                onError = { fail("link B failed: $it") },
+            )
+            harness.service.unlink(vendorUserId = 2L, vehicleId = vehicleB).fold(
+                onSuccess = { it },
+                onError = { fail("unlink B failed: $it") },
+            )
+
+            assertEquals(emptyMap(), harness.service.findActiveForVehicles(emptyList()))
+
+            val activeMap =
+                harness.service.findActiveForVehicles(listOf(vehicleA, vehicleB, vehicleC, vehicleA, 999_999L))
+            assertEquals(setOf(vehicleA), activeMap.keys)
+            assertEquals(activeA.id, activeMap.getValue(vehicleA).id)
+        }
+    }
+
     private class CoordinatedVendorAssignmentRepository(
         private val delegate: VehicleAssignmentRepository,
         private val vendorUserId: Long,

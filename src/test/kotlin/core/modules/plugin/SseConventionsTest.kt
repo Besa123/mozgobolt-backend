@@ -7,6 +7,8 @@ package com.mozgobolt.core.modules.plugin
 import com.auth0.jwt.JWT
 import com.mozgobolt.core.di.APP_LIFECYCLE_ATTRIBUTE
 import com.mozgobolt.core.di.ApplicationLifecycleState
+import com.mozgobolt.core.routing.dto.response.ProblemDetails
+import com.mozgobolt.core.routing.dto.response.ProblemJson
 import com.mozgobolt.core.testAccessTokenFor
 import io.ktor.client.request.get
 import io.ktor.client.request.header
@@ -27,6 +29,7 @@ import io.ktor.server.routing.routing
 import io.ktor.server.sse.SSE
 import io.ktor.server.testing.testApplication
 import io.ktor.sse.ServerSentEvent
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -43,7 +46,9 @@ import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
+import kotlin.test.assertIs
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
 import kotlin.time.Duration
@@ -312,14 +317,16 @@ class SseConventionsTest {
                     private val userLeases = ConcurrentHashMap<Long, MutableSet<String>>()
                     private val ipLeases = ConcurrentHashMap<String, MutableSet<String>>()
 
-                    override suspend fun tryAcquire(request: SseLeaseRequest): Boolean {
+                    override suspend fun tryAcquire(request: SseLeaseRequest): SseLeaseAcquireResult {
                         synchronized(this) {
                             val users = userLeases.getOrPut(request.userId) { mutableSetOf() }
                             val ips = ipLeases.getOrPut(request.sourceIpKey) { mutableSetOf() }
-                            if (users.size >= request.maxPerUser || ips.size >= request.maxPerIp) return false
+                            if (users.size >= request.maxPerUser || ips.size >= request.maxPerIp) {
+                                return SseLeaseAcquireResult.LimitExceeded
+                            }
                             users.add(request.leaseId)
                             ips.add(request.leaseId)
-                            return true
+                            return SseLeaseAcquireResult.Acquired
                         }
                     }
 
@@ -435,10 +442,10 @@ class SseConventionsTest {
             val releaseCount = AtomicInteger(0)
             val blockingStore =
                 object : SseConnectionLeaseStore {
-                    override suspend fun tryAcquire(request: SseLeaseRequest): Boolean {
+                    override suspend fun tryAcquire(request: SseLeaseRequest): SseLeaseAcquireResult {
                         storeEntered.complete(Unit)
                         CompletableDeferred<Unit>().await()
-                        return true
+                        return SseLeaseAcquireResult.Acquired
                     }
 
                     override suspend fun renew(
@@ -476,7 +483,8 @@ class SseConventionsTest {
         runBlocking {
             val lostStore =
                 object : SseConnectionLeaseStore {
-                    override suspend fun tryAcquire(request: SseLeaseRequest): Boolean = true
+                    override suspend fun tryAcquire(request: SseLeaseRequest): SseLeaseAcquireResult =
+                        SseLeaseAcquireResult.Acquired
 
                     override suspend fun renew(
                         leaseId: String,
@@ -504,7 +512,8 @@ class SseConventionsTest {
             val released = AtomicInteger(0)
             val failingStore =
                 object : SseConnectionLeaseStore {
-                    override suspend fun tryAcquire(request: SseLeaseRequest): Boolean = true
+                    override suspend fun tryAcquire(request: SseLeaseRequest): SseLeaseAcquireResult =
+                        SseLeaseAcquireResult.Acquired
 
                     override suspend fun renew(
                         leaseId: String,
@@ -551,4 +560,165 @@ class SseConventionsTest {
             assertTrue(retry in SSE_RETRY_MIN_MILLIS..SSE_RETRY_MAX_MILLIS)
         }
     }
+
+    @Test
+    fun `enforceSseConnectionLimit maps StoreUnavailable to 503 with Retry-After 5 and releases local slot`() =
+        testApplication {
+            val unavailableStore =
+                object : SseConnectionLeaseStore {
+                    override suspend fun tryAcquire(request: SseLeaseRequest): SseLeaseAcquireResult =
+                        SseLeaseAcquireResult.StoreUnavailable
+
+                    override suspend fun renew(
+                        leaseId: String,
+                        userId: Long,
+                        sourceIpKey: String,
+                        ttl: Duration,
+                    ): Boolean = false
+
+                    override suspend fun release(
+                        leaseId: String,
+                        userId: Long,
+                        sourceIpKey: String,
+                    ) = Unit
+                }
+            val limiter = SseConnectionLimiter(maxPerUser = 1, maxPerIp = 1, leaseStore = unavailableStore)
+            var handlerCalled = false
+            application {
+                install(XForwardedHeaders)
+                install(SSE)
+                install(Authentication) {
+                    bearer("auth-jwt") {
+                        authenticate { credential -> JWTPrincipal(JWT.decode(credential.token)) }
+                    }
+                }
+                routing {
+                    authenticate("auth-jwt") {
+                        route("/live") {
+                            enforceSseConnectionLimit(limiter)
+                            sseWithConventions {
+                                handlerCalled = true
+                                send(ServerSentEvent(data = "ok"))
+                            }
+                        }
+                    }
+                }
+            }
+
+            val token = testAccessTokenFor(userId = 201)
+            val response =
+                client.get("/live") {
+                    header(HttpHeaders.Authorization, "Bearer $token")
+                    header(HttpHeaders.XForwardedFor, "203.0.113.201")
+                }
+
+            assertFalse(handlerCalled, "StoreUnavailable must fail closed without falling back to local-only leases")
+            assertEquals(HttpStatusCode.ServiceUnavailable, response.status)
+            assertEquals("5", response.headers[HttpHeaders.RetryAfter])
+            val problem = ProblemJson.decodeFromString<ProblemDetails>(response.bodyAsText())
+            assertEquals(503, problem.status)
+            assertEquals("SSE_LEASE_STORE_UNAVAILABLE", problem.code)
+            assertEquals(0, limiter.activeConnections)
+            assertTrue(
+                limiter.tryAcquire(userId = 201, sourceIpKey = "ip:203.0.113.201"),
+                "local user/IP slot acquired prior to cluster check must be released on StoreUnavailable",
+            )
+            limiter.release(userId = 201, sourceIpKey = "ip:203.0.113.201")
+        }
+
+    @Test
+    fun `enforceSseConnectionLimit maps cluster LimitExceeded to 429 and releases local slot`() =
+        testApplication {
+            val exhaustedStore =
+                object : SseConnectionLeaseStore {
+                    override suspend fun tryAcquire(request: SseLeaseRequest): SseLeaseAcquireResult =
+                        SseLeaseAcquireResult.LimitExceeded
+
+                    override suspend fun renew(
+                        leaseId: String,
+                        userId: Long,
+                        sourceIpKey: String,
+                        ttl: Duration,
+                    ): Boolean = false
+
+                    override suspend fun release(
+                        leaseId: String,
+                        userId: Long,
+                        sourceIpKey: String,
+                    ) = Unit
+                }
+            val limiter = SseConnectionLimiter(maxPerUser = 1, maxPerIp = 1, leaseStore = exhaustedStore)
+            application {
+                install(XForwardedHeaders)
+                install(SSE)
+                install(Authentication) {
+                    bearer("auth-jwt") {
+                        authenticate { credential -> JWTPrincipal(JWT.decode(credential.token)) }
+                    }
+                }
+                routing {
+                    authenticate("auth-jwt") {
+                        route("/live") {
+                            enforceSseConnectionLimit(limiter)
+                            sseWithConventions {
+                                send(ServerSentEvent(data = "ok"))
+                            }
+                        }
+                    }
+                }
+            }
+
+            val token = testAccessTokenFor(userId = 202)
+            val response =
+                client.get("/live") {
+                    header(HttpHeaders.Authorization, "Bearer $token")
+                    header(HttpHeaders.XForwardedFor, "203.0.113.202")
+                }
+
+            assertEquals(HttpStatusCode.TooManyRequests, response.status)
+            assertNull(response.headers[HttpHeaders.RetryAfter])
+            val problem = ProblemJson.decodeFromString<ProblemDetails>(response.bodyAsText())
+            assertEquals(429, problem.status)
+            assertEquals("TOO_MANY_SSE_CONNECTIONS", problem.code)
+            assertEquals(0, limiter.activeConnections)
+            assertTrue(limiter.tryAcquire(userId = 202, sourceIpKey = "ip:203.0.113.202"))
+            limiter.release(userId = 202, sourceIpKey = "ip:203.0.113.202")
+        }
+
+    @Test
+    fun `acquireLease propagates CancellationException from lease store and releases local slot`() =
+        runBlocking {
+            val releaseCount = AtomicInteger(0)
+            val cancellingStore =
+                object : SseConnectionLeaseStore {
+                    override suspend fun tryAcquire(request: SseLeaseRequest): SseLeaseAcquireResult =
+                        throw CancellationException("caller cancelled")
+
+                    override suspend fun renew(
+                        leaseId: String,
+                        userId: Long,
+                        sourceIpKey: String,
+                        ttl: Duration,
+                    ): Boolean = false
+
+                    override suspend fun release(
+                        leaseId: String,
+                        userId: Long,
+                        sourceIpKey: String,
+                    ) {
+                        releaseCount.incrementAndGet()
+                    }
+                }
+            val limiter = SseConnectionLimiter(maxPerUser = 1, maxPerIp = 1, leaseStore = cancellingStore)
+
+            val thrown =
+                assertFailsWith<CancellationException> {
+                    limiter.acquireLease(userId = 203, sourceIpKey = "ip:203.0.113.203")
+                }
+            assertIs<CancellationException>(thrown)
+            assertEquals(1, releaseCount.get())
+            assertEquals(0, limiter.activeConnections)
+            assertTrue(limiter.tryAcquire(userId = 203, sourceIpKey = "ip:203.0.113.203"))
+            limiter.release(userId = 203, sourceIpKey = "ip:203.0.113.203")
+        }
 }

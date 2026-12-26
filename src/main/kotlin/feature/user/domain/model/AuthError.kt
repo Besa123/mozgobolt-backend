@@ -32,4 +32,5 @@ enum class LoginError {
 enum class RefreshError {
     INVALID_CREDENTIALS,
     TOKEN_REUSE_DETECTED,
+    REFRESH_ALREADY_ROTATED,
 }

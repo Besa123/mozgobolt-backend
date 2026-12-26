@@ -196,6 +196,8 @@ class PrivacyRightsServiceI(
                     vehicleAssignments = snapshot.vehicleAssignments,
                     consents = snapshot.consents,
                     policyAcknowledgements = snapshot.policyAcknowledgements,
+                    deviceInstallations = snapshot.deviceInstallations,
+                    vehiclePings = snapshot.vehiclePings,
                     metadata = buildExportMetadata(exportedAt),
                 )
             }
@@ -211,6 +213,8 @@ class PrivacyRightsServiceI(
                     vehicleAssignments = snapshot.vehicleAssignments,
                     consents = snapshot.consents,
                     policyAcknowledgements = null,
+                    deviceInstallations = null,
+                    vehiclePings = null,
                     metadata = null,
                 )
             }

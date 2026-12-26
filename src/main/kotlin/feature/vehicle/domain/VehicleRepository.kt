@@ -9,8 +9,17 @@ import com.mozgobolt.core.domain.pagination.PageResult
 import com.mozgobolt.feature.vehicle.domain.model.UpdateVehiclePictureWithConsent
 import com.mozgobolt.feature.vehicle.domain.model.Vehicle
 
+/** Erasure port for clearing user photo-consent attestations on account deletion. */
+interface VehiclePhotoConsentEraser {
+    /**
+     * Clears `photoConsentAttestedByUserId` (`null`) on all vehicles where it matches [userId],
+     * leaving `photoConsentAttestedAt` and `version` untouched. Returns the number of updated rows.
+     */
+    suspend fun clearPhotoConsentAttestedBy(userId: Long): Int
+}
+
 /** Persistence operations for vehicle records and their archival state. */
-interface VehicleRepository {
+interface VehicleRepository : VehiclePhotoConsentEraser {
     /**
      * `null` means a concurrent request already took this exact (companyId, licensePlate) pair
      * first — the DB's `UNIQUE(company_id, license_plate)` index is the actual guard, mirroring

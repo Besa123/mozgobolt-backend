@@ -41,6 +41,7 @@ import com.mozgobolt.feature.user.service.VERIFICATION_RESEND_COOLDOWN_SECONDS
 import io.ktor.http.HttpHeaders
 import io.ktor.http.HttpStatusCode
 import io.ktor.server.request.receive
+import io.ktor.server.response.header
 import io.ktor.server.response.respond
 import io.ktor.server.routing.Route
 import io.ktor.server.routing.RoutingContext
@@ -201,19 +202,33 @@ private suspend fun RoutingContext.handleCookieRefresh(
             )
         },
         onError = { error ->
-            call.clearRefreshTokenCookie()
+            if (error != RefreshError.REFRESH_ALREADY_ROTATED) {
+                call.clearRefreshTokenCookie()
+            }
             respondRefreshError(error)
         },
     )
 }
 
 private suspend fun RoutingContext.respondRefreshError(error: RefreshError) {
-    val code =
-        when (error) {
-            RefreshError.TOKEN_REUSE_DETECTED -> "TOKEN_REUSE_DETECTED"
-            RefreshError.INVALID_CREDENTIALS -> error.name
+    when (error) {
+        RefreshError.TOKEN_REUSE_DETECTED -> {
+            call.respondProblem(status = HttpStatusCode.Unauthorized, code = "TOKEN_REUSE_DETECTED")
         }
-    call.respondProblem(status = HttpStatusCode.Unauthorized, code = code)
+
+        RefreshError.INVALID_CREDENTIALS -> {
+            call.respondProblem(status = HttpStatusCode.Unauthorized, code = error.name)
+        }
+
+        RefreshError.REFRESH_ALREADY_ROTATED -> {
+            call.response.header(HttpHeaders.RetryAfter, "1")
+            call.respondProblem(
+                status = HttpStatusCode.Conflict,
+                code = "REFRESH_ALREADY_ROTATED",
+                detail = "Refresh token was already rotated concurrently; retry with the replacement token",
+            )
+        }
+    }
 }
 
 private fun Route.registerResendVerificationRoute(
@@ -305,7 +320,12 @@ private fun Route.registerAccountDeletionRoute(userSessionService: UserSessionSe
                 ?: return@validatedPost call.respondUnauthorized()
 
         userSessionService.deleteAccount(userId, request.currentPassword).fold(
-            onSuccess = { call.respond(HttpStatusCode.NoContent) },
+            onSuccess = {
+                if (call.isCookieTransportRequested() || call.refreshTokenCookieOrNull() != null) {
+                    call.clearRefreshTokenCookie()
+                }
+                call.respond(HttpStatusCode.NoContent)
+            },
             onError = { error ->
                 val status =
                     when (error) {

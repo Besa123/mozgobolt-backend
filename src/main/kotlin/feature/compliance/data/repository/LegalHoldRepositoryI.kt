@@ -9,8 +9,10 @@ import com.mozgobolt.core.database.TransactionalRunner
 import com.mozgobolt.core.domain.security.TokenManager
 import com.mozgobolt.feature.compliance.data.database.ErasureTombstoneLedgerTable
 import com.mozgobolt.feature.compliance.data.database.LegalHoldRecordsTable
+import com.mozgobolt.feature.compliance.domain.ActiveLegalHoldState
 import com.mozgobolt.feature.compliance.domain.ErasureTombstoneRecorder
 import com.mozgobolt.feature.compliance.domain.LegalHoldChecker
+import com.mozgobolt.feature.compliance.domain.ScopedLegalHolds
 import org.jetbrains.exposed.v1.core.Column
 import org.jetbrains.exposed.v1.core.Op
 import org.jetbrains.exposed.v1.core.and
@@ -46,6 +48,30 @@ class LegalHoldRepositoryI(
 
     override suspend fun findActiveHeldVehicleIds(): Set<Long> = findActiveHeldIds(LegalHoldRecordsTable.vehicleId)
 
+    override suspend fun findActiveHoldScope(): ScopedLegalHolds =
+        inTransaction {
+            val now = PostgresDatabaseClock.now()
+            val userIds = mutableSetOf<Long>()
+            val companyIds = mutableSetOf<Long>()
+            val vehicleIds = mutableSetOf<Long>()
+            LegalHoldRecordsTable
+                .select(
+                    LegalHoldRecordsTable.subjectUserId,
+                    LegalHoldRecordsTable.companyId,
+                    LegalHoldRecordsTable.vehicleId,
+                ).where { activeHoldCondition(now) }
+                .forEach { row ->
+                    row[LegalHoldRecordsTable.subjectUserId]?.let(userIds::add)
+                    row[LegalHoldRecordsTable.companyId]?.let(companyIds::add)
+                    row[LegalHoldRecordsTable.vehicleId]?.let(vehicleIds::add)
+                }
+            ScopedLegalHolds(
+                userIds = userIds,
+                companyIds = companyIds,
+                vehicleIds = vehicleIds,
+            )
+        }
+
     override suspend fun hasAnyActiveHold(): Boolean =
         inTransaction {
             val now = PostgresDatabaseClock.now()
@@ -54,6 +80,60 @@ class LegalHoldRepositoryI(
                 .where { activeHoldCondition(now) }
                 .limit(1)
                 .singleOrNull() != null
+        }
+
+    override suspend fun hasGlobalActiveHold(): Boolean =
+        inTransaction {
+            val now = PostgresDatabaseClock.now()
+            LegalHoldRecordsTable
+                .select(LegalHoldRecordsTable.id)
+                .where {
+                    activeHoldCondition(now) and
+                        LegalHoldRecordsTable.subjectUserId.isNull() and
+                        LegalHoldRecordsTable.companyId.isNull() and
+                        LegalHoldRecordsTable.vehicleId.isNull()
+                }.limit(1)
+                .singleOrNull() != null
+        }
+
+    override suspend fun findActiveHoldState(): ActiveLegalHoldState =
+        inTransaction {
+            val now = PostgresDatabaseClock.now()
+            val userIds = mutableSetOf<Long>()
+            val companyIds = mutableSetOf<Long>()
+            val vehicleIds = mutableSetOf<Long>()
+            val rows =
+                LegalHoldRecordsTable
+                    .select(
+                        LegalHoldRecordsTable.subjectUserId,
+                        LegalHoldRecordsTable.companyId,
+                        LegalHoldRecordsTable.vehicleId,
+                    ).where { activeHoldCondition(now) }
+            var hasGlobalHold = false
+            for (row in rows) {
+                val subjectUserId = row[LegalHoldRecordsTable.subjectUserId]
+                val companyId = row[LegalHoldRecordsTable.companyId]
+                val vehicleId = row[LegalHoldRecordsTable.vehicleId]
+                val hasAnyScope = (subjectUserId ?: companyId ?: vehicleId) != null
+                if (!hasAnyScope) {
+                    hasGlobalHold = true
+                    break
+                }
+                subjectUserId?.let(userIds::add)
+                companyId?.let(companyIds::add)
+                vehicleId?.let(vehicleIds::add)
+            }
+            if (hasGlobalHold) {
+                ActiveLegalHoldState.Global
+            } else {
+                ActiveLegalHoldState.Scoped(
+                    ScopedLegalHolds(
+                        userIds = userIds,
+                        companyIds = companyIds,
+                        vehicleIds = vehicleIds,
+                    ),
+                )
+            }
         }
 
     private suspend fun hasActiveHoldForColumn(

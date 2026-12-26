@@ -4,6 +4,7 @@
 
 package com.mozgobolt.feature.vehicleTracking.data.repository
 
+import com.mozgobolt.feature.compliance.domain.ScopedLegalHolds
 import com.mozgobolt.feature.vehicleTracking.domain.VehicleLocationPartitionManager
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
@@ -40,6 +41,18 @@ class PostgresVehicleLocationPartitionManager(
             VehicleLocationPartitionMaintenance.dropExpiredPartitions(
                 dataSource = dataSource,
                 retentionCutoff = retentionCutoff,
+            )
+        }
+
+    override suspend fun dropExpiredPartitions(
+        retentionCutoff: Instant,
+        holdScope: ScopedLegalHolds,
+    ): List<String> =
+        withContext(ioDispatcher) {
+            VehicleLocationPartitionMaintenance.dropExpiredPartitions(
+                dataSource = dataSource,
+                retentionCutoff = retentionCutoff,
+                holdScope = holdScope,
             )
         }
 

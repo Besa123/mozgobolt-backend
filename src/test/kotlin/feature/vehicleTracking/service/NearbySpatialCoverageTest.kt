@@ -12,6 +12,7 @@ import com.mozgobolt.feature.vehicleTracking.domain.model.CellId
 import com.mozgobolt.feature.vehicleTracking.domain.model.GeoPoint
 import com.mozgobolt.feature.vehicleTracking.domain.model.VehicleLiveEvent
 import com.mozgobolt.feature.vehicleTracking.domain.model.VehicleLocationUpdate
+import com.mozgobolt.feature.vehicleTracking.domain.snapToCellCenter
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
@@ -37,7 +38,7 @@ class NearbySpatialCoverageTest {
             val publicPoint = GeoPoint(0.01, 0.0)
             val first = updateAt(vehicleId = 1L, point = publicPoint)
             val later = updateAt(vehicleId = 1L, point = GeoPoint(0.01004, 0.0), sequence = 2L)
-            val radiusKm = 1.1125
+            val radiusKm = 5.0
             hub.publish(first)
 
             hub.openNearby(0.0, 0.0, radiusKm).use { feed ->
@@ -183,8 +184,14 @@ class NearbySpatialCoverageTest {
         try {
             feeds.forEachIndexed { buyer, feed ->
                 val (buyerLongitude, radiusKm) = viewports[buyer]
+                val snapped = h3Indexer.snapToCellCenter(latitude, buyerLongitude)
                 val expectedInside =
-                    haversineKm(latitude, buyerLongitude, publicPin.latitude, publicPin.longitude) <= radiusKm
+                    haversineKm(
+                        snapped.latitude,
+                        snapped.longitude,
+                        publicPin.latitude,
+                        publicPin.longitude,
+                    ) <= radiusKm
                 assertEquals(expectedInside, feed.snapshot.any { it.vehicleId == 1L }, "buyer $buyer")
             }
         } finally {
@@ -227,14 +234,15 @@ class NearbySpatialCoverageTest {
             val hub = InMemoryVehicleLocationHub(h3Indexer)
             // Near the +0.0049° edge of the 47.50 / 19.04 bucket.
             val edgeCenter = GeoPoint(47.5049, 19.0449)
+            val snappedEdge = h3Indexer.snapToCellCenter(edgeCenter.latitude, edgeCenter.longitude)
             val radiusKm = 2.0
 
-            val insidePoint = pointAtEastwardDistance(edgeCenter, 1.95)
-            val outsidePoint = pointAtEastwardDistance(edgeCenter, 2.15)
+            val insidePoint = pointAtEastwardDistance(snappedEdge, 1.95)
+            val outsidePoint = pointAtEastwardDistance(snappedEdge, 2.15)
 
             hub.publish(updateAt(vehicleId = 10L, point = insidePoint, sequence = 1L))
 
-            val snapshot = hub.snapshotNear(edgeCenter.latitude, edgeCenter.longitude, radiusKm)
+            val snapshot = hub.snapshotNear(snappedEdge.latitude, snappedEdge.longitude, radiusKm)
             assertEquals(listOf(10L), snapshot.map { it.vehicleId })
 
             val feed = hub.openNearby(edgeCenter.latitude, edgeCenter.longitude, radiusKm)
@@ -246,7 +254,7 @@ class NearbySpatialCoverageTest {
                 val removal = withTimeout(2.seconds) { it.individualEvents().first() }
                 assertEquals(VehicleLiveEvent.Offline(10L), removal)
                 assertFalse(
-                    hub.snapshotNear(edgeCenter.latitude, edgeCenter.longitude, radiusKm).any { loc ->
+                    hub.snapshotNear(snappedEdge.latitude, snappedEdge.longitude, radiusKm).any { loc ->
                         loc.vehicleId ==
                             10L
                     },

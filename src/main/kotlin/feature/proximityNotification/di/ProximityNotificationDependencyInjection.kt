@@ -20,11 +20,14 @@ import com.mozgobolt.feature.proximityNotification.service.ProximityAlertService
 import com.mozgobolt.feature.proximityNotification.service.ProximityNotificationRetentionPurger
 import com.mozgobolt.feature.vehicleTracking.domain.VehicleTrackingMetrics
 import io.ktor.server.application.Application
-import io.ktor.server.application.ApplicationStopping
 import io.ktor.server.plugins.di.dependencies
 import io.ktor.server.plugins.di.provide
 import io.ktor.server.plugins.di.resolve
+import io.ktor.util.AttributeKey
 import kotlin.time.Duration.Companion.days
+
+internal val ASYNC_PROXIMITY_ALERT_DISPATCHER_ATTRIBUTE =
+    AttributeKey<AsyncProximityAlertDispatcher>("async-proximity-alert-dispatcher")
 
 fun Application.configureProximityNotificationDependencyInjection() {
     dependencies {
@@ -55,7 +58,12 @@ fun Application.configureProximityNotificationDependencyInjection() {
                 delegate = delegate,
                 backgroundScope = resolve<ApplicationBackgroundScope>(),
                 metrics = metrics,
-            )
+            ).also { dispatcher ->
+                this@configureProximityNotificationDependencyInjection.attributes.put(
+                    ASYNC_PROXIMITY_ALERT_DISPATCHER_ATTRIBUTE,
+                    dispatcher,
+                )
+            }
         }
         provide<ProximityAlertService> { resolve<AsyncProximityAlertDispatcher>() }
     }
@@ -63,8 +71,8 @@ fun Application.configureProximityNotificationDependencyInjection() {
 
 fun Application.configureAsyncProximityAlertDispatcher() {
     val dispatcher: AsyncProximityAlertDispatcher by dependencies
+    attributes.put(ASYNC_PROXIMITY_ALERT_DISPATCHER_ATTRIBUTE, dispatcher)
     dispatcher.start()
-    monitor.subscribe(ApplicationStopping) { dispatcher.stop() }
 }
 
 fun Application.configureProximityNotificationRetentionPurger() {

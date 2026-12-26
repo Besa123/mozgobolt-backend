@@ -176,7 +176,7 @@ class ArchitectureRulesTest {
     }
 
     @Test
-    fun `feature routes use protectedApi or publicRateLimitedApi instead of raw authenticate or rateLimit`() {
+    fun `feature routes use boundary helpers instead of raw authenticate or rateLimit`() {
         Konsist
             .scopeFromProduction()
             .files
@@ -187,7 +187,7 @@ class ArchitectureRulesTest {
     }
 
     @Test
-    fun `feature route files registering endpoints use protectedApi or publicRateLimitedApi`() {
+    fun `feature route files registering endpoints use approved API boundary helpers`() {
         val routeFiles =
             Konsist
                 .scopeFromProduction()
@@ -506,7 +506,7 @@ class ArchitectureRulesTest {
             )
 
         val API_BOUNDARY_CALL_REGEX =
-            Regex("""(?<![.\w])(protectedApi|publicRateLimitedApi)\s*[({]""")
+            Regex("""(?<![.\w])(protectedApi|publicRateLimitedApi|optionalAuthRateLimitedApi)\s*[({]""")
 
         val PROTECTED_API_CALL_REGEX =
             Regex("""(?<![.\w])protectedApi(?=[\s({])""")

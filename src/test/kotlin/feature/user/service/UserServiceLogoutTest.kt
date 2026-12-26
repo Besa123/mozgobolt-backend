@@ -11,6 +11,7 @@ import com.mozgobolt.feature.user.domain.model.AccountDeletionError
 import com.mozgobolt.feature.user.domain.model.RefreshError
 import com.mozgobolt.feature.vehicleAssignment.domain.model.VehicleAssignment
 import kotlinx.coroutines.runBlocking
+import java.time.Instant
 import java.util.UUID
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -261,6 +262,8 @@ class UserServiceLogoutTest {
     fun `refresh token reuse terminates the active vendor assignment for that session family`() {
         runBlocking {
             val harness = newHarness()
+            val start = Instant.parse("2026-01-01T00:00:00Z")
+            harness.repository.databaseNow = start
             val password = UUID.randomUUID().toString()
             val user = harness.repository.seedVerifiedUser(email = "vendor@example.com", password = password)
             val signIn =
@@ -273,12 +276,13 @@ class UserServiceLogoutTest {
                     id = 33,
                     vehicleId = 9,
                     vendorUserId = user.id,
-                    startedAt = java.time.Instant.parse("2026-01-01T00:00:00Z"),
+                    startedAt = start,
                     sessionFamilyId = familyId,
                 )
             harness.assignmentTerminator.activeAssignment = assignment
             harness.service.refreshToken(signIn.refreshToken).fold(onSuccess = {}, onError = { fail("$it") })
 
+            harness.repository.databaseNow = start.plusSeconds(6)
             val reuseResult = harness.service.refreshToken(signIn.refreshToken)
 
             assertError(RefreshError.TOKEN_REUSE_DETECTED, reuseResult)

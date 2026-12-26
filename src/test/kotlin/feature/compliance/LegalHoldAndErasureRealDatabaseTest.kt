@@ -4,14 +4,25 @@
 
 package com.mozgobolt.feature.compliance
 
+import com.mozgobolt.core.assertInstantMatchesPostgresPrecision
+import com.mozgobolt.core.data.idempotency.ExposedIdempotencyStore
+import com.mozgobolt.core.data.idempotency.IdempotencyRetentionPurger
+import com.mozgobolt.core.data.idempotency.IdempotencyScope
+import com.mozgobolt.core.data.idempotency.IdempotencyStatus
+import com.mozgobolt.core.data.idempotency.database.IdempotencyKeysTable
+import com.mozgobolt.core.data.idempotency.userPrincipalScope
 import com.mozgobolt.core.data.security.JwtTokenManager
+import com.mozgobolt.core.database.DatabaseFactory
+import com.mozgobolt.core.database.ExposedTransactionalRunner
 import com.mozgobolt.core.database.InstantTimestamptzColumnType
+import com.mozgobolt.core.database.setSystemRlsScopeInCurrentTransaction
 import com.mozgobolt.core.domain.AppResult
 import com.mozgobolt.core.domain.security.PasswordService
 import com.mozgobolt.core.domain.security.SecureTokenGenerator
 import com.mozgobolt.core.skipIfNoDocker
 import com.mozgobolt.core.utility.ApplicationBackgroundScope
 import com.mozgobolt.core.withRealDatabase
+import com.mozgobolt.core.withRealDatabaseDataSource
 import com.mozgobolt.feature.company.data.repository.CompanyMembershipRepositoryI
 import com.mozgobolt.feature.company.data.repository.CompanyRepositoryI
 import com.mozgobolt.feature.company.domain.model.CompanyConstraints
@@ -21,6 +32,9 @@ import com.mozgobolt.feature.compliance.data.database.LegalDocumentVersionsTable
 import com.mozgobolt.feature.compliance.data.database.LegalHoldRecordsTable
 import com.mozgobolt.feature.compliance.data.database.UserPolicyAcknowledgementsTable
 import com.mozgobolt.feature.compliance.data.repository.LegalHoldRepositoryI
+import com.mozgobolt.feature.compliance.domain.ActiveLegalHoldState
+import com.mozgobolt.feature.compliance.domain.LegalHoldChecker
+import com.mozgobolt.feature.compliance.domain.ScopedLegalHolds
 import com.mozgobolt.feature.compliance.domain.model.LegalDocumentType
 import com.mozgobolt.feature.compliance.domain.model.LegalHoldType
 import com.mozgobolt.feature.deviceInstallation.data.database.DeviceInstallationsTable
@@ -28,9 +42,11 @@ import com.mozgobolt.feature.deviceInstallation.data.repository.DeviceInstallati
 import com.mozgobolt.feature.deviceInstallation.domain.model.DevicePlatform
 import com.mozgobolt.feature.deviceInstallation.service.DeviceInstallationRetentionPurger
 import com.mozgobolt.feature.moderation.data.database.ContentReportsTable
+import com.mozgobolt.feature.moderation.data.repository.ModerationRepositoryI
 import com.mozgobolt.feature.moderation.domain.model.ContentReportStatus
 import com.mozgobolt.feature.moderation.domain.model.ModerationTargetType
 import com.mozgobolt.feature.moderation.domain.model.ModerationTrack
+import com.mozgobolt.feature.moderation.domain.model.NewContentReport
 import com.mozgobolt.feature.sync.routing.FakeSyncService
 import com.mozgobolt.feature.user.data.database.UsersTable
 import com.mozgobolt.feature.user.data.repository.UserRepositoryI
@@ -39,6 +55,7 @@ import com.mozgobolt.feature.user.domain.model.UserRole
 import com.mozgobolt.feature.user.service.UserSessionServiceI
 import com.mozgobolt.feature.vehicle.data.database.VehiclesTable
 import com.mozgobolt.feature.vehicle.data.repository.VehicleRepositoryI
+import com.mozgobolt.feature.vehicle.domain.model.UpdateVehiclePictureWithConsent
 import com.mozgobolt.feature.vehicleAssignment.data.database.VehicleAssignmentsTable
 import com.mozgobolt.feature.vehicleAssignment.data.repository.VehicleAssignmentRepositoryI
 import com.mozgobolt.feature.vehicleAssignment.domain.model.VehicleAssignmentError
@@ -51,6 +68,8 @@ import com.mozgobolt.feature.vehicleTracking.domain.VehicleLocationPartitionMana
 import com.mozgobolt.feature.vehicleTracking.domain.model.CellId
 import com.mozgobolt.feature.vehicleTracking.domain.model.VehicleLocationUpdate
 import com.mozgobolt.feature.vehicleTracking.service.VehicleLocationRetentionPurger
+import com.zaxxer.hikari.HikariDataSource
+import io.ktor.http.HttpStatusCode
 import org.jetbrains.exposed.v1.core.eq
 import org.jetbrains.exposed.v1.core.statements.StatementType
 import org.jetbrains.exposed.v1.jdbc.deleteWhere
@@ -141,7 +160,13 @@ class LegalHoldAndErasureRealDatabaseTest {
             assertTrue(legalHoldRepository.hasActiveHoldForUser(1L))
             assertFalse(legalHoldRepository.hasActiveHoldForUser(2L))
             assertEquals(setOf(1L), legalHoldRepository.findActiveHeldUserIds())
+            assertEquals(ScopedLegalHolds(userIds = setOf(1L)), legalHoldRepository.findActiveHoldScope())
+            assertEquals(
+                ActiveLegalHoldState.Scoped(ScopedLegalHolds(userIds = setOf(1L))),
+                legalHoldRepository.findActiveHoldState(),
+            )
             assertTrue(legalHoldRepository.hasAnyActiveHold())
+            assertFalse(legalHoldRepository.hasGlobalActiveHold())
 
             tx.transactional {
                 LegalHoldRecordsTable.update(where = { LegalHoldRecordsTable.id eq activeHoldId }) {
@@ -151,7 +176,10 @@ class LegalHoldAndErasureRealDatabaseTest {
 
             assertFalse(legalHoldRepository.hasActiveHoldForUser(1L))
             assertEquals(emptySet(), legalHoldRepository.findActiveHeldUserIds())
+            assertEquals(ScopedLegalHolds(), legalHoldRepository.findActiveHoldScope())
+            assertEquals(ActiveLegalHoldState.Scoped(ScopedLegalHolds()), legalHoldRepository.findActiveHoldState())
             assertFalse(legalHoldRepository.hasAnyActiveHold())
+            assertFalse(legalHoldRepository.hasGlobalActiveHold())
 
             legalHoldRepository.recordUserErasure(userId = 1L, erasedAt = now)
             val tombstones =
@@ -352,13 +380,22 @@ class LegalHoldAndErasureRealDatabaseTest {
                     }.value
                 }
 
-            var partitionDrops = 0
+            var unscopedPartitionDrops = 0
+            val scopedPartitionDropScopes = mutableListOf<ScopedLegalHolds>()
             val partitionManager =
                 object : VehicleLocationPartitionManager {
                     override suspend fun ensurePartitions(anchor: Instant?): Int = 0
 
                     override suspend fun dropExpiredPartitions(retentionCutoff: Instant): List<String> {
-                        partitionDrops++
+                        unscopedPartitionDrops++
+                        return emptyList()
+                    }
+
+                    override suspend fun dropExpiredPartitions(
+                        retentionCutoff: Instant,
+                        holdScope: ScopedLegalHolds,
+                    ): List<String> {
+                        scopedPartitionDropScopes += holdScope
                         return emptyList()
                     }
                 }
@@ -376,7 +413,8 @@ class LegalHoldAndErasureRealDatabaseTest {
             try {
                 // Only unheldExpiredAssignmentId (> 72h) is purged; held & fresh survive.
                 assertEquals(1, purger.purge())
-                assertEquals(0, partitionDrops)
+                assertEquals(0, unscopedPartitionDrops)
+                assertEquals(listOf(ScopedLegalHolds(userIds = setOf(1L))), scopedPartitionDropScopes)
                 assertEquals(
                     2L,
                     tx.transactional { VehicleLocationsTable.selectAll().count() },
@@ -388,7 +426,7 @@ class LegalHoldAndErasureRealDatabaseTest {
                     }
                 }
                 assertEquals(1, purger.purge())
-                assertEquals(1, partitionDrops)
+                assertEquals(1, unscopedPartitionDrops)
                 assertEquals(
                     1L,
                     tx.transactional { VehicleLocationsTable.selectAll().count() },
@@ -765,6 +803,288 @@ class LegalHoldAndErasureRealDatabaseTest {
                 },
             )
             assertEquals(0L, tx.transactional { UsersTable.selectAll().where { UsersTable.id eq 999_999L }.count() })
+        }
+    }
+
+    @Test
+    fun `IdempotencyRetentionPurger honors user holds, global holds, and released holds against real Postgres`() {
+        skipIfNoDocker()
+
+        withRealDatabase { database, tx ->
+            val tokenManager = newTokenManager()
+            val legalHoldRepository = LegalHoldRepositoryI(tokenManager = tokenManager, tx = tx)
+            val store = ExposedIdempotencyStore(database, UUID.randomUUID().toString())
+            val now = tx.transactional { UserRepositoryI().currentDatabaseTime() }
+
+            val heldUserScope =
+                IdempotencyScope(
+                    principalScope = userPrincipalScope(1L),
+                    httpMethod = "POST",
+                    routeTemplate = "/api/v1/companies",
+                    key = UUID.randomUUID().toString(),
+                )
+            val unheldUserScope =
+                IdempotencyScope(
+                    principalScope = userPrincipalScope(2L),
+                    httpMethod = "POST",
+                    routeTemplate = "/api/v1/companies",
+                    key = UUID.randomUUID().toString(),
+                )
+            val anonScope =
+                IdempotencyScope(
+                    principalScope = "anon:${UUID.randomUUID()}",
+                    httpMethod = "POST",
+                    routeTemplate = "/api/v1/auth/login",
+                    key = UUID.randomUUID().toString(),
+                )
+
+            tx.transactional {
+                listOf(heldUserScope, unheldUserScope, anonScope).forEach { scope ->
+                    IdempotencyKeysTable.insert {
+                        it[principalScope] = scope.principalScope
+                        it[httpMethod] = scope.httpMethod
+                        it[routeTemplate] = scope.routeTemplate
+                        it[idempotencyKey] = scope.key
+                        it[requestHash] = store.hashFingerprint("req-${scope.key}")
+                        it[status] = IdempotencyStatus.COMPLETED
+                        it[statusCode] = HttpStatusCode.Created.value
+                        it[responseBody] = "expired"
+                        it[responseHeaders] = "{}"
+                        it[createdAt] = now.minusSeconds(120)
+                        it[expiresAt] = now.minusSeconds(60)
+                    }
+                }
+            }
+
+            val holdId =
+                tx.transactional {
+                    LegalHoldRecordsTable.insertAndGetId {
+                        it[holdType] = LegalHoldType.NAIH_CONTESTED
+                        it[subjectUserId] = 1L
+                        it[referenceId] = "IDEM-USER-HOLD"
+                        it[createdAt] = now
+                    }.value
+                }
+
+            assertFalse(legalHoldRepository.hasGlobalActiveHold())
+            val scope = ApplicationBackgroundScope()
+            try {
+                val globalHoldChecker =
+                    object : LegalHoldChecker by legalHoldRepository {
+                        override suspend fun hasGlobalActiveHold(): Boolean = true
+
+                        override suspend fun findActiveHoldState(): ActiveLegalHoldState = ActiveLegalHoldState.Global
+                    }
+                val globalPurger =
+                    IdempotencyRetentionPurger(
+                        store = store,
+                        backgroundScope = scope,
+                        legalHoldChecker = globalHoldChecker,
+                    )
+                assertEquals(0, globalPurger.purge())
+                assertNotNull(store.find(heldUserScope))
+                assertNotNull(store.find(unheldUserScope))
+                assertNotNull(store.find(anonScope))
+
+                val scopedPurger =
+                    IdempotencyRetentionPurger(
+                        store = store,
+                        backgroundScope = scope,
+                        legalHoldChecker = legalHoldRepository,
+                    )
+                assertEquals(2, scopedPurger.purge())
+                assertNotNull(store.find(heldUserScope))
+                assertNull(store.find(unheldUserScope))
+                assertNull(store.find(anonScope))
+
+                tx.transactional {
+                    LegalHoldRecordsTable.update(where = { LegalHoldRecordsTable.id eq holdId }) {
+                        it[releasedAt] = now
+                    }
+                }
+                assertEquals(1, scopedPurger.purge())
+                assertNull(store.find(heldUserScope))
+            } finally {
+                scope.cancel()
+            }
+        }
+    }
+
+    @Test
+    fun `deleteAccount clears photo consent attester under FORCE RLS and anonymizes only user-attributed reports`() {
+        skipIfNoDocker()
+
+        withRealDatabaseDataSource { _, adminTx, adminDataSource ->
+            val userRepository = UserRepositoryI()
+            val companyRepository = CompanyRepositoryI()
+            val membershipRepository = CompanyMembershipRepositoryI()
+            val vehicleRepository = VehicleRepositoryI()
+            val assignmentRepository = VehicleAssignmentRepositoryI()
+            val moderationRepository = ModerationRepositoryI()
+            val runtimePassword = UUID.randomUUID().toString()
+            val runtimeRole = "app_erasure_${UUID.randomUUID().toString().replace("-", "").take(10)}"
+            val runtimeRolePassword = UUID.randomUUID().toString()
+            val sharedEmail = "reporter-${UUID.randomUUID()}@example.invalid"
+            val attestedAt = Instant.parse("2026-12-26T10:15:30Z")
+
+            val createdIds =
+                adminTx.transactional {
+                    val user =
+                        checkNotNull(
+                            userRepository.createUser(
+                                email = "erasure-consent-${UUID.randomUUID()}@example.invalid",
+                                password = passwordService.hashPassword(runtimePassword),
+                                name = "Attesting Admin",
+                                role = UserRole.VENDOR,
+                            ),
+                        )
+                    val company =
+                        companyRepository.create(
+                            name = "Erasure Consent Co",
+                            inviteCode = SecureTokenGenerator.generate(CompanyConstraints.INVITE_CODE_BYTE_LENGTH),
+                        )
+                    membershipRepository.addIfAbsent(company.id, user.id, CompanyRole.ADMIN)
+                    membershipRepository.addIfAbsent(company.id, 2L, CompanyRole.ADMIN)
+                    val vehicle = checkNotNull(vehicleRepository.create(company.id, "Consent Van", "ERASE-01"))
+                    checkNotNull(
+                        vehicleRepository.updatePictureWithConsent(
+                            UpdateVehiclePictureWithConsent(
+                                vehicleId = vehicle.id,
+                                pictureUrl = "/api/v1/vehicles/${vehicle.id}/picture",
+                                pictureStorageKey = "vehicles/${vehicle.id}/photo",
+                                expectedVersion = null,
+                                photoConsentAttestedAt = attestedAt,
+                                photoConsentAttestedByUserId = user.id,
+                            ),
+                        ),
+                    )
+                    val now = userRepository.currentDatabaseTime()
+                    val userReport =
+                        moderationRepository.create(
+                            NewContentReport(
+                                track = ModerationTrack.DSA_ART16,
+                                targetType = ModerationTargetType.VEHICLE,
+                                targetId = vehicle.id,
+                                reason = "User-attributed report",
+                                exactLocation = "/api/v1/vehicles/${vehicle.id}",
+                                reporterName = "Alice Attester",
+                                reporterEmail = sharedEmail,
+                                isGoodFaithConfirmed = true,
+                                isReporterIdentitySecret = false,
+                                submittedByUserId = user.id,
+                                submittedAt = now,
+                                slaDueAt = now.plusSeconds(3_600),
+                                status = ContentReportStatus.OPEN,
+                            ),
+                        )
+                    val anonymousReport =
+                        moderationRepository.create(
+                            NewContentReport(
+                                track = ModerationTrack.DSA_ART16,
+                                targetType = ModerationTargetType.VEHICLE,
+                                targetId = vehicle.id,
+                                reason = "Anonymous report sharing email",
+                                exactLocation = "/api/v1/vehicles/${vehicle.id}",
+                                reporterName = "Anonymous Alice",
+                                reporterEmail = sharedEmail,
+                                isGoodFaithConfirmed = true,
+                                isReporterIdentitySecret = false,
+                                submittedByUserId = null,
+                                submittedAt = now,
+                                slaDueAt = now.plusSeconds(3_600),
+                                status = ContentReportStatus.OPEN,
+                            ),
+                        )
+
+                    TransactionManager.current().exec(
+                        stmt =
+                            "CREATE ROLE $runtimeRole LOGIN PASSWORD '$runtimeRolePassword' " +
+                                "NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS",
+                        explicitStatementType = StatementType.OTHER,
+                    )
+                    TransactionManager.current().exec(
+                        stmt = "GRANT USAGE ON SCHEMA public TO $runtimeRole",
+                        explicitStatementType = StatementType.OTHER,
+                    )
+                    TransactionManager.current().exec(
+                        stmt = "GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO $runtimeRole",
+                        explicitStatementType = StatementType.OTHER,
+                    )
+                    TransactionManager.current().exec(
+                        stmt = "GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO $runtimeRole",
+                        explicitStatementType = StatementType.OTHER,
+                    )
+                    listOf(user.id, vehicle.id, userReport.id, anonymousReport.id)
+                }
+            val userId = createdIds[0]
+            val vehicleId = createdIds[1]
+            val userReportId = createdIds[2]
+            val anonymousReportId = createdIds[3]
+
+            val jdbcUrl = (adminDataSource as HikariDataSource).jdbcUrl
+            val runtimeDataSource =
+                DatabaseFactory.createHikariDataSource(
+                    dbUrl = jdbcUrl,
+                    dbUser = runtimeRole,
+                    dbPassword = runtimeRolePassword,
+                    poolSize = 2,
+                )
+            try {
+                val runtimeDb = DatabaseFactory.createDatabase(runtimeDataSource)
+                try {
+                    val runtimeTx = ExposedTransactionalRunner(runtimeDb)
+                    val assignmentService =
+                        VehicleAssignmentServiceI(
+                            vehicleAssignmentRepository = assignmentRepository,
+                            companyRepository = companyRepository,
+                            vehicleRepository = vehicleRepository,
+                            membershipRepository = membershipRepository,
+                            syncService = FakeSyncService(),
+                            hub = NoOpVehicleLocationHub(),
+                            tx = runtimeTx,
+                        )
+                    val sessionService =
+                        UserSessionServiceI(
+                            userRepository = userRepository,
+                            passwordService = passwordService,
+                            vehicleAssignmentSessionTerminator = assignmentService,
+                            accountDeletionSyncChangePlanner = { emptyList() },
+                            syncService = FakeSyncService(),
+                            tx = runtimeTx,
+                            vehiclePhotoConsentEraser = { id -> vehicleRepository.clearPhotoConsentAttestedBy(id) },
+                            moderationReportEraser = { id -> moderationRepository.anonymizeReportsSubmittedBy(id) },
+                        )
+
+                    val deletionResult = sessionService.deleteAccount(userId, runtimePassword)
+                    assertIs<AppResult.Success<Unit>>(deletionResult)
+
+                    runtimeTx.transactional {
+                        setSystemRlsScopeInCurrentTransaction()
+                        assertNull(userRepository.findUserById(userId))
+
+                        val survivingVehicle = assertNotNull(vehicleRepository.findById(vehicleId))
+                        assertNull(survivingVehicle.photoConsentAttestedByUserId)
+                        assertInstantMatchesPostgresPrecision(
+                            attestedAt,
+                            assertNotNull(survivingVehicle.photoConsentAttestedAt),
+                        )
+
+                        val erasedReport = assertNotNull(moderationRepository.findById(userReportId))
+                        assertNull(erasedReport.submittedByUserId)
+                        assertNull(erasedReport.reporterName)
+                        assertNull(erasedReport.reporterEmail)
+
+                        val untouchedAnonymousReport = assertNotNull(moderationRepository.findById(anonymousReportId))
+                        assertNull(untouchedAnonymousReport.submittedByUserId)
+                        assertEquals("Anonymous Alice", untouchedAnonymousReport.reporterName)
+                        assertEquals(sharedEmail, untouchedAnonymousReport.reporterEmail)
+                    }
+                } finally {
+                    TransactionManager.closeAndUnregister(runtimeDb)
+                }
+            } finally {
+                (runtimeDataSource as? AutoCloseable)?.close()
+            }
         }
     }
 }

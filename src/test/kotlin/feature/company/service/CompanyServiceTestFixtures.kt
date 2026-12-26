@@ -392,6 +392,8 @@ internal class FakeVehicleRepository : VehicleRepository {
         pictureStorageKey: String?,
         expectedVersion: Long?,
     ) = error("not exercised by this test")
+
+    override suspend fun clearPhotoConsentAttestedBy(userId: Long): Int = 0
 }
 
 internal class FakeVehicleAssignmentRepository(

@@ -196,6 +196,8 @@ class VehicleAssignmentServiceITest {
             vehiclesById[vehicleId] = updated
             return updated
         }
+
+        override suspend fun clearPhotoConsentAttestedBy(userId: Long): Int = 0
     }
 
     private class FakeCompanyMembershipRepository : CompanyMembershipRepository {
@@ -306,6 +308,14 @@ class VehicleAssignmentServiceITest {
 
         override suspend fun findActiveForVehicle(vehicleId: Long): VehicleAssignment? =
             assignments.find { it.vehicleId == vehicleId && it.isActive }
+
+        override suspend fun findActiveForVehicles(vehicleIds: Collection<Long>): Map<Long, VehicleAssignment> {
+            val distinctIds = vehicleIds.distinct()
+            if (distinctIds.isEmpty()) return emptyMap()
+            return assignments
+                .filter { it.isActive && it.vehicleId in distinctIds }
+                .associateBy(VehicleAssignment::vehicleId)
+        }
 
         override suspend fun findAllForCompany(companyId: Long): List<VehicleAssignment> = assignments.toList()
 
@@ -1625,6 +1635,26 @@ class VehicleAssignmentServiceITest {
                 onSuccess = { fail("expected VEHICLE_NOT_FOUND") },
                 onError = { assertEquals(VehicleAssignmentError.VEHICLE_NOT_FOUND, it) },
             )
+        }
+    }
+
+    @Test
+    fun `findActiveForVehicles returns empty map for empty input and maps only active shifts`() {
+        runBlocking {
+            val fx = Fixture()
+            val driverOne = fx.seedVendor(companyId = 1, role = CompanyRole.MEMBER)
+            val driverTwo = fx.seedVendor(companyId = 1, role = CompanyRole.MEMBER)
+            val v1 = fx.vehicleRepository.seed(id = 10, companyId = 1)
+            val v2 = fx.vehicleRepository.seed(id = 20, companyId = 1)
+            val v3 = fx.vehicleRepository.seed(id = 30, companyId = 1)
+
+            val activeOne = fx.service.link(driverOne, v1.id).fold(onSuccess = { it }, onError = { fail("$it") })
+            fx.service.link(driverTwo, v2.id).fold(onSuccess = { it }, onError = { fail("$it") })
+            fx.service.unlink(driverTwo, v2.id).fold(onSuccess = { it }, onError = { fail("$it") })
+
+            assertEquals(emptyMap(), fx.service.findActiveForVehicles(emptyList()))
+            val byVehicle = fx.service.findActiveForVehicles(listOf(v1.id, v2.id, v3.id, v1.id))
+            assertEquals(mapOf(v1.id to activeOne), byVehicle)
         }
     }
 }

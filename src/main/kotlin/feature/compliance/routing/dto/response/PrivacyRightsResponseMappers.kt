@@ -7,9 +7,11 @@ package com.mozgobolt.feature.compliance.routing.dto.response
 import com.mozgobolt.feature.compliance.domain.model.ExportMetadata
 import com.mozgobolt.feature.compliance.domain.model.ExportedCompanyFavorite
 import com.mozgobolt.feature.compliance.domain.model.ExportedCompanyMembership
+import com.mozgobolt.feature.compliance.domain.model.ExportedDeviceInstallation
 import com.mozgobolt.feature.compliance.domain.model.ExportedSavedLocation
 import com.mozgobolt.feature.compliance.domain.model.ExportedUserProfile
 import com.mozgobolt.feature.compliance.domain.model.ExportedVehicleAssignment
+import com.mozgobolt.feature.compliance.domain.model.ExportedVehiclePing
 import com.mozgobolt.feature.compliance.domain.model.PersonalDataExport
 
 fun PersonalDataExport.toResponseDto(): PersonalDataExportResponseDto =
@@ -23,6 +25,8 @@ fun PersonalDataExport.toResponseDto(): PersonalDataExportResponseDto =
         vehicleAssignments = vehicleAssignments.map(ExportedVehicleAssignment::toResponseDto),
         consents = consents.map { record -> record.toResponseDto() },
         policyAcknowledgements = policyAcknowledgements?.map { ack -> ack.toResponseDto() },
+        deviceInstallations = deviceInstallations?.map(ExportedDeviceInstallation::toResponseDto),
+        vehiclePings = vehiclePings?.map(ExportedVehiclePing::toResponseDto),
         metadata = metadata?.toResponseDto(),
     )
 
@@ -79,6 +83,22 @@ private fun ExportedVehicleAssignment.toResponseDto(): ExportedVehicleAssignment
         shiftDurationSeconds = shiftDurationSeconds,
         sharesLocationWithCustomers = sharesLocationWithCustomers,
         actorCapacity = actorCapacity.name,
+    )
+
+private fun ExportedDeviceInstallation.toResponseDto(): ExportedDeviceInstallationResponseDto =
+    ExportedDeviceInstallationResponseDto(
+        id = id,
+        installationId = installationId,
+        platform = platform.name,
+        createdAt = createdAt.toString(),
+        updatedAt = updatedAt.toString(),
+        registrationVersion = registrationVersion,
+    )
+
+private fun ExportedVehiclePing.toResponseDto(): ExportedVehiclePingResponseDto =
+    ExportedVehiclePingResponseDto(
+        vehicleId = vehicleId,
+        sentAt = sentAt.toString(),
     )
 
 private fun ExportMetadata.toResponseDto(): ExportMetadataResponseDto =

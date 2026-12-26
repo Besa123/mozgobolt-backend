@@ -62,6 +62,22 @@ data class ExportedVehicleAssignmentResponseDto(
 )
 
 @Serializable
+data class ExportedDeviceInstallationResponseDto(
+    val id: Long,
+    val installationId: String,
+    val platform: String,
+    val createdAt: String,
+    val updatedAt: String,
+    val registrationVersion: Long,
+)
+
+@Serializable
+data class ExportedVehiclePingResponseDto(
+    val vehicleId: Long,
+    val sentAt: String,
+)
+
+@Serializable
 data class ExportRetentionWindowsResponseDto(
     val syncEventsRetentionDays: Int,
     val proximityNotificationsRetentionDays: Int,
@@ -93,5 +109,7 @@ data class PersonalDataExportResponseDto(
     val vehicleAssignments: List<ExportedVehicleAssignmentResponseDto>,
     val consents: List<ConsentRecordResponseDto>,
     val policyAcknowledgements: List<UserPolicyAcknowledgementResponseDto>?,
+    val deviceInstallations: List<ExportedDeviceInstallationResponseDto>? = null,
+    val vehiclePings: List<ExportedVehiclePingResponseDto>? = null,
     val metadata: ExportMetadataResponseDto?,
 )

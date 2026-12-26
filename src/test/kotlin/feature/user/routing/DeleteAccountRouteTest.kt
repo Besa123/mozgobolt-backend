@@ -9,15 +9,20 @@ import com.mozgobolt.core.domain.AppResult
 import com.mozgobolt.core.testAccessTokenFor
 import com.mozgobolt.feature.user.domain.model.AccountDeletionError
 import io.ktor.client.request.bearerAuth
+import io.ktor.client.request.header
 import io.ktor.client.request.post
 import io.ktor.client.request.setBody
 import io.ktor.http.ContentType
+import io.ktor.http.HttpHeaders
 import io.ktor.http.HttpStatusCode
 import io.ktor.http.contentType
 import io.ktor.server.testing.testApplication
 import java.util.UUID
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertNotNull
+import kotlin.test.assertNull
+import kotlin.test.assertTrue
 
 class DeleteAccountRouteTest {
     @Test
@@ -35,10 +40,75 @@ class DeleteAccountRouteTest {
                 }
 
             assertEquals(HttpStatusCode.NoContent, response.status)
+            assertNull(response.headers[HttpHeaders.SetCookie])
             assertEquals(
                 listOf(FakeUserSessionService.DeleteAccountCall(7, "current password")),
                 sessionService.deleteAccountCalls,
             )
+        }
+
+    @Test
+    fun `account deletion clears __Host-refresh_token cookie on 204 when cookie transport or cookie is sent`() =
+        testApplication {
+            configureTestEnvironment()
+            val sessionService = FakeUserSessionService()
+            application { installAuthRoutesTestApp(userSessionService = sessionService) }
+            val accessToken = testAccessTokenFor(userId = 7)
+            val password = UUID.randomUUID().toString()
+
+            val byHeader =
+                client.post(AuthPaths.DELETE_ACCOUNT) {
+                    bearerAuth(accessToken)
+                    header("X-Auth-Transport", "cookie")
+                    contentType(ContentType.Application.Json)
+                    setBody("""{"currentPassword":"$password"}""")
+                }
+            assertEquals(HttpStatusCode.NoContent, byHeader.status)
+            val clearedByHeader = assertNotNull(byHeader.headers[HttpHeaders.SetCookie])
+            assertTrue(clearedByHeader.contains("__Host-refresh_token="))
+            assertTrue("max-age=0" in clearedByHeader.lowercase())
+
+            val byCookie =
+                client.post(AuthPaths.DELETE_ACCOUNT) {
+                    bearerAuth(accessToken)
+                    header(HttpHeaders.Cookie, "__Host-refresh_token=rt-${UUID.randomUUID()}")
+                    contentType(ContentType.Application.Json)
+                    setBody("""{"currentPassword":"$password"}""")
+                }
+            assertEquals(HttpStatusCode.NoContent, byCookie.status)
+            val clearedByCookie = assertNotNull(byCookie.headers[HttpHeaders.SetCookie])
+            assertTrue(clearedByCookie.contains("__Host-refresh_token="))
+            assertTrue("max-age=0" in clearedByCookie.lowercase())
+        }
+
+    @Test
+    fun `account deletion leaves __Host-refresh_token cookie untouched on error responses`() =
+        testApplication {
+            configureTestEnvironment()
+            val sessionService = FakeUserSessionService()
+            application { installAuthRoutesTestApp(userSessionService = sessionService) }
+            val accessToken = testAccessTokenFor(userId = 7)
+            val errorCases =
+                listOf(
+                    AccountDeletionError.INVALID_CREDENTIALS to HttpStatusCode.Unauthorized,
+                    AccountDeletionError.USER_NOT_FOUND to HttpStatusCode.NotFound,
+                    AccountDeletionError.LAST_COMPANY_ADMIN to HttpStatusCode.Conflict,
+                    AccountDeletionError.LEGAL_HOLD_ACTIVE to HttpStatusCode.Conflict,
+                )
+
+            for ((error, expectedStatus) in errorCases) {
+                sessionService.deleteAccountResult = AppResult.Error(error)
+                val response =
+                    client.post(AuthPaths.DELETE_ACCOUNT) {
+                        bearerAuth(accessToken)
+                        header("X-Auth-Transport", "cookie")
+                        header(HttpHeaders.Cookie, "__Host-refresh_token=rt-${UUID.randomUUID()}")
+                        contentType(ContentType.Application.Json)
+                        setBody("""{"currentPassword":"${UUID.randomUUID()}"}""")
+                    }
+                assertEquals(expectedStatus, response.status)
+                assertNull(response.headers[HttpHeaders.SetCookie], "Cookie must not be cleared on $error")
+            }
         }
 
     @Test

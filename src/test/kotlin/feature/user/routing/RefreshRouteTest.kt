@@ -9,8 +9,10 @@ import com.mozgobolt.core.domain.AppResult
 import com.mozgobolt.feature.user.domain.model.AuthResponse
 import com.mozgobolt.feature.user.domain.model.RefreshError
 import io.ktor.client.statement.bodyAsText
+import io.ktor.http.HttpHeaders
 import io.ktor.http.HttpStatusCode
 import io.ktor.server.testing.testApplication
+import java.util.UUID
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertTrue
@@ -63,6 +65,21 @@ class RefreshRouteTest {
 
             assertEquals(HttpStatusCode.Unauthorized, response.status)
             assertEquals("TOKEN_REUSE_DETECTED", response.errorBody().code)
+        }
+
+    @Test
+    fun `concurrent already-rotated refresh returns 409 Conflict with Retry-After`() =
+        testApplication {
+            configureTestEnvironment()
+            val userService =
+                FakeUserService().apply { refreshTokenResult = AppResult.Error(RefreshError.REFRESH_ALREADY_ROTATED) }
+            application { installAuthRoutesTestApp(userService) }
+
+            val response = postJson(AuthPaths.REFRESH, """{"refreshToken":"rt-${UUID.randomUUID()}"}""")
+
+            assertEquals(HttpStatusCode.Conflict, response.status)
+            assertEquals("REFRESH_ALREADY_ROTATED", response.errorBody().code)
+            assertEquals("1", response.headers[HttpHeaders.RetryAfter])
         }
 
     @Test

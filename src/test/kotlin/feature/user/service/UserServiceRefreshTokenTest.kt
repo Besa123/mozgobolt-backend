@@ -18,6 +18,7 @@ import java.util.UUID
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertNotEquals
+import kotlin.test.assertNull
 import kotlin.test.assertTrue
 import kotlin.test.fail
 
@@ -257,19 +258,23 @@ class UserServiceRefreshTokenTest {
     }
 
     @Test
-    fun `reusing an already-rotated refresh token is detected and revokes the whole family`() {
+    fun `reusing an already-rotated refresh token after grace period is detected and revokes the whole family`() {
         runBlocking {
             val harness = newHarness()
-            harness.repository.seedVerifiedUser(email = "user@example.com", password = "Str0ngPass")
+            val password = UUID.randomUUID().toString()
+            val start = Instant.parse("2030-01-02T03:04:05Z")
+            harness.repository.databaseNow = start
+            harness.repository.seedVerifiedUser(email = "user@example.com", password = password)
             val signIn =
                 harness.service
-                    .signInUser(password = "Str0ngPass", email = "user@example.com")
+                    .signInUser(password = password, email = "user@example.com")
                     .fold(onSuccess = { it }, onError = { fail("expected success but got $it") })
             val rotated =
                 harness.service
                     .refreshToken(signIn.refreshToken)
                     .fold(onSuccess = { it }, onError = { fail("expected success but got $it") })
 
+            harness.repository.databaseNow = start.plusSeconds(5)
             val reuseResult = harness.service.refreshToken(signIn.refreshToken)
             assertError(RefreshError.TOKEN_REUSE_DETECTED, reuseResult)
             val reuseAudit =
@@ -279,6 +284,99 @@ class UserServiceRefreshTokenTest {
 
             val secondUseOfRotated = harness.service.refreshToken(rotated.refreshToken)
             assertError(RefreshError.TOKEN_REUSE_DETECTED, secondUseOfRotated)
+        }
+    }
+
+    @Test
+    fun `replaying rotated refresh token within 5s grace returns REFRESH_ALREADY_ROTATED and keeps successor valid`() {
+        runBlocking {
+            val harness = newHarness()
+            val password = UUID.randomUUID().toString()
+            val start = Instant.parse("2030-01-02T03:04:05Z")
+            harness.repository.databaseNow = start
+            harness.repository.seedVerifiedUser(email = "user@example.com", password = password)
+            val signIn =
+                harness.service
+                    .signInUser(password = password, email = "user@example.com")
+                    .fold(onSuccess = { it }, onError = { fail("expected success but got $it") })
+            val rotated =
+                harness.service
+                    .refreshToken(signIn.refreshToken)
+                    .fold(onSuccess = { it }, onError = { fail("expected success but got $it") })
+
+            harness.repository.databaseNow = start.plusSeconds(4).plusMillis(999)
+            val concurrentReplay = harness.service.refreshToken(signIn.refreshToken)
+            assertError(RefreshError.REFRESH_ALREADY_ROTATED, concurrentReplay)
+            assertTrue(
+                harness.auditEntries.none { it.eventType == SecurityAuditEventType.TOKEN_REFRESH_REUSE_DETECTED },
+            )
+
+            val successorRefresh =
+                harness.service
+                    .refreshToken(rotated.refreshToken)
+                    .fold(onSuccess = { it }, onError = { fail("successor must remain valid, got $it") })
+            assertNotEquals(rotated.refreshToken, successorRefresh.refreshToken)
+        }
+    }
+
+    @Test
+    fun `replaying rotated token after successor is already rotated wipes family even within 5s grace`() {
+        runBlocking {
+            val harness = newHarness()
+            val password = UUID.randomUUID().toString()
+            val start = Instant.parse("2030-01-02T03:04:05Z")
+            harness.repository.databaseNow = start
+            harness.repository.seedVerifiedUser(email = "user@example.com", password = password)
+            val signIn =
+                harness.service
+                    .signInUser(password = password, email = "user@example.com")
+                    .fold(onSuccess = { it }, onError = { fail("expected success but got $it") })
+            val firstRotated =
+                harness.service
+                    .refreshToken(signIn.refreshToken)
+                    .fold(onSuccess = { it }, onError = { fail("expected success but got $it") })
+            harness.repository.databaseNow = start.plusSeconds(1)
+            val secondRotated =
+                harness.service
+                    .refreshToken(firstRotated.refreshToken)
+                    .fold(onSuccess = { it }, onError = { fail("expected success but got $it") })
+
+            harness.repository.databaseNow = start.plusSeconds(2)
+            val replayOfOldest = harness.service.refreshToken(signIn.refreshToken)
+            assertError(RefreshError.TOKEN_REUSE_DETECTED, replayOfOldest)
+            assertEquals(
+                1,
+                harness.auditEntries.count { it.eventType == SecurityAuditEventType.TOKEN_REFRESH_REUSE_DETECTED },
+            )
+
+            val latestResult = harness.service.refreshToken(secondRotated.refreshToken)
+            assertError(RefreshError.TOKEN_REUSE_DETECTED, latestResult)
+        }
+    }
+
+    @Test
+    fun `replaying a logged-out token triggers immediate family wipe even within 5s`() {
+        runBlocking {
+            val harness = newHarness()
+            val password = UUID.randomUUID().toString()
+            val start = Instant.parse("2030-01-02T03:04:05Z")
+            harness.repository.databaseNow = start
+            val user = harness.repository.seedVerifiedUser(email = "user@example.com", password = password)
+            val signIn =
+                harness.service
+                    .signInUser(password = password, email = "user@example.com")
+                    .fold(onSuccess = { it }, onError = { fail("expected success but got $it") })
+            val familyId = assertNotNullOrFail(harness.tokenManager.lastGeneratedAccessFamilyId)
+
+            harness.sessionService.logoutUser(userId = user.id, familyId = familyId)
+            harness.repository.databaseNow = start.plusSeconds(1)
+            val replayAfterLogout = harness.service.refreshToken(signIn.refreshToken)
+            assertError(RefreshError.TOKEN_REUSE_DETECTED, replayAfterLogout)
+            assertEquals(
+                1,
+                harness.auditEntries.count { it.eventType == SecurityAuditEventType.TOKEN_REFRESH_REUSE_DETECTED },
+            )
+            assertNull(harness.repository.activeTokenFamilyExpiresAt(user.id, familyId, start.plusSeconds(1)))
         }
     }
 
@@ -347,17 +445,21 @@ class UserServiceRefreshTokenTest {
     fun `two separate logins are independent token families and revoking one does not affect the other`() {
         runBlocking {
             val harness = newHarness()
-            harness.repository.seedVerifiedUser(email = "user@example.com", password = "Str0ngPass")
+            val start = Instant.parse("2030-01-02T03:04:05Z")
+            harness.repository.databaseNow = start
+            val password = UUID.randomUUID().toString()
+            harness.repository.seedVerifiedUser(email = "user@example.com", password = password)
             val firstSession =
                 harness.service
-                    .signInUser(password = "Str0ngPass", email = "user@example.com")
+                    .signInUser(password = password, email = "user@example.com")
                     .fold(onSuccess = { it }, onError = { fail("expected success but got $it") })
             val secondSession =
                 harness.service
-                    .signInUser(password = "Str0ngPass", email = "user@example.com")
+                    .signInUser(password = password, email = "user@example.com")
                     .fold(onSuccess = { it }, onError = { fail("expected success but got $it") })
 
             harness.service.refreshToken(firstSession.refreshToken)
+            harness.repository.databaseNow = start.plusSeconds(6)
             val reuseOfFirstSession = harness.service.refreshToken(firstSession.refreshToken)
             assertError(RefreshError.TOKEN_REUSE_DETECTED, reuseOfFirstSession)
 
@@ -412,4 +514,6 @@ class UserServiceRefreshTokenTest {
             assertError(RefreshError.INVALID_CREDENTIALS, result)
         }
     }
+
+    private fun <T> assertNotNullOrFail(value: T?): T = value ?: fail("expected non-null value")
 }

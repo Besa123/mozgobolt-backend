@@ -21,6 +21,7 @@ import kotlin.time.Duration.Companion.seconds
 
 private const val HTTP_UNAUTHORIZED = 401
 private const val HTTP_FORBIDDEN = 403
+private const val HTTP_CONFLICT = 409
 private const val EVIL_ORIGIN = "https://evil.example"
 private val base64Url = Base64.getUrlEncoder().withoutPadding()
 
@@ -127,38 +128,7 @@ private suspend fun sessionRevocationProbes(
     accounts: ProbeAccountFactory,
 ): List<ProbeOutcome> =
     listOf(
-        probe(
-            ProbeCategory.BROKEN_AUTHENTICATION,
-            "refresh-token reuse revokes the whole token family, not just the reused token",
-            "reusing an already-rotated refresh token -> 401 TOKEN_REUSE_DETECTED, and the legitimately " +
-                "rotated replacement issued just before the reuse is also invalidated (CLAUDE.md: " +
-                "'Refresh-token reuse invalidates the whole family')",
-        ) {
-            val account = accounts.register("BUYER")
-            val rotated = api.postJson("/api/v1/auth/refresh", refreshBody(account.refreshToken))
-            if (rotated.status != HttpStatusCode.OK.value) {
-                return@probe fail(
-                    "the first, legitimate refresh was itself rejected: HTTP ${rotated.status} ${rotated.body}",
-                )
-            }
-            val rotatedRefreshToken =
-                rotated.stringField("refreshToken") ?: return@probe fail("refresh response had no refreshToken field")
-
-            val reuseResponse = api.postJson("/api/v1/auth/refresh", refreshBody(account.refreshToken))
-            if (reuseResponse.status != HTTP_UNAUTHORIZED) {
-                return@probe fail(
-                    "reusing the old refresh token was not rejected: " +
-                        "HTTP ${reuseResponse.status} ${reuseResponse.body}",
-                )
-            }
-
-            val replacementResponse = api.postJson("/api/v1/auth/refresh", refreshBody(rotatedRefreshToken))
-            if (replacementResponse.status == HttpStatusCode.OK.value) {
-                fail("the family's legitimately rotated replacement token still worked after a reuse was detected")
-            } else {
-                pass()
-            }
-        },
+        refreshTokenReuseFamilyRevocationProbe(api, accounts),
         probe(
             ProbeCategory.BROKEN_AUTHENTICATION,
             "a logged-out-everywhere session's live-map stream stops delivering within its recheck window",
@@ -195,43 +165,96 @@ private suspend fun sessionRevocationProbes(
         concurrentRefreshRaceProbe(api, accounts),
     )
 
+private suspend fun refreshTokenReuseFamilyRevocationProbe(
+    api: ProbeApi,
+    accounts: ProbeAccountFactory,
+): ProbeOutcome =
+    probe(
+        ProbeCategory.BROKEN_AUTHENTICATION,
+        "refresh-token reuse revokes the whole token family, not just the reused token",
+        "reusing an already-rotated refresh token -> 401 TOKEN_REUSE_DETECTED, and the legitimately " +
+            "rotated replacement issued just before the reuse is also invalidated (CLAUDE.md: " +
+            "'Refresh-token reuse invalidates the whole family')",
+    ) {
+        val account = accounts.register("BUYER")
+        val rotatedRefreshToken =
+            rotateRefreshOrNull(api, account.refreshToken)
+                ?: return@probe fail("the first, legitimate refresh failed")
+        val latestRefreshToken =
+            rotateRefreshOrNull(api, rotatedRefreshToken)
+                ?: return@probe fail("the second, legitimate refresh failed")
+
+        val reuseResponse = api.postJson("/api/v1/auth/refresh", refreshBody(account.refreshToken))
+        if (reuseResponse.status != HTTP_UNAUTHORIZED) {
+            return@probe fail(
+                "reusing the old refresh token was not rejected: HTTP ${reuseResponse.status} ${reuseResponse.body}",
+            )
+        }
+        val replacementResponse = api.postJson("/api/v1/auth/refresh", refreshBody(latestRefreshToken))
+        if (replacementResponse.status == HttpStatusCode.OK.value) {
+            fail("the family's legitimately rotated replacement token still worked after a reuse was detected")
+        } else {
+            pass()
+        }
+    }
+
+private suspend fun rotateRefreshOrNull(
+    api: ProbeApi,
+    refreshToken: String,
+    headers: Map<String, String> = emptyMap(),
+): String? {
+    val response = api.postJson("/api/v1/auth/refresh", refreshBody(refreshToken), headers = headers)
+    if (response.status != HttpStatusCode.OK.value) return null
+    return response.stringField("refreshToken")
+}
+
+private suspend fun runParallelRefreshPair(
+    api: ProbeApi,
+    refreshToken: String,
+): List<ProbeResponse> =
+    coroutineScope {
+        (1..2)
+            .map {
+                async {
+                    api.postJson(
+                        "/api/v1/auth/refresh",
+                        refreshBody(refreshToken),
+                        headers = mapOf("X-Forwarded-For" to forwardedFor(nextOneOffAuthClientAddress())),
+                    )
+                }
+            }.awaitAll()
+    }
+
+private fun extractConcurrentWinnerOrNull(raceResponses: List<ProbeResponse>): String? {
+    val statuses = raceResponses.map { it.status }.sorted()
+    if (statuses != listOf(HttpStatusCode.OK.value, HTTP_CONFLICT)) return null
+    val conflict = raceResponses.single { it.status == HTTP_CONFLICT }
+    if (conflict.stringField("code") != "REFRESH_ALREADY_ROTATED") return null
+    return raceResponses.single { it.status == HttpStatusCode.OK.value }.stringField("refreshToken")
+}
+
 private suspend fun concurrentRefreshRaceProbe(
     api: ProbeApi,
     accounts: ProbeAccountFactory,
 ): ProbeOutcome =
     probe(
         ProbeCategory.BROKEN_AUTHENTICATION,
-        "concurrent refresh-token reuse race allows at most one winner and revokes the family on reuse",
-        "2 parallel POST /auth/refresh with same token -> at most 1 succeeds; subsequent reuse -> 401 & family revoked",
+        "concurrent refresh-token race returns 200 + 409 without wiping successor, " +
+            "and replay after successor rotation wipes family",
+        "2 parallel POST /auth/refresh with same token -> one 200 & one 409 REFRESH_ALREADY_ROTATED; " +
+            "successor still rotates -> 200; replay of original after successor rotation -> 401 & family revoked",
     ) {
         val account = accounts.register("BUYER")
-        val raceResponses =
-            coroutineScope {
-                (1..2)
-                    .map {
-                        async {
-                            api.postJson(
-                                "/api/v1/auth/refresh",
-                                refreshBody(account.refreshToken),
-                                headers = mapOf("X-Forwarded-For" to forwardedFor(nextOneOffAuthClientAddress())),
-                            )
-                        }
-                    }.awaitAll()
-            }
-        val unexpectedStatuses =
-            raceResponses
-                .map { it.status }
-                .filterNot { it == HttpStatusCode.OK.value || it == HTTP_UNAUTHORIZED }
-        if (unexpectedStatuses.isNotEmpty()) {
-            return@probe fail("concurrent refresh returned unexpected statuses: $unexpectedStatuses")
-        }
-        val successes = raceResponses.filter { it.status == HttpStatusCode.OK.value }
-        if (successes.size != 1) {
-            return@probe fail(
-                "expected exactly 1 winner in concurrent refresh race, got ${successes.size} " +
-                    "(${raceResponses.map { it.status }})",
-            )
-        }
+        val raceResponses = runParallelRefreshPair(api, account.refreshToken)
+        val rotatedRefreshToken =
+            extractConcurrentWinnerOrNull(raceResponses)
+                ?: return@probe fail("concurrent refresh race did not return valid 200 + 409 REFRESH_ALREADY_ROTATED")
+        val secondRefreshToken =
+            rotateRefreshOrNull(
+                api = api,
+                refreshToken = rotatedRefreshToken,
+                headers = mapOf("X-Forwarded-For" to forwardedFor(nextOneOffAuthClientAddress())),
+            ) ?: return@probe fail("concurrent 409 wiped active successor token")
         val reuseResponse =
             api.postJson(
                 "/api/v1/auth/refresh",
@@ -239,22 +262,21 @@ private suspend fun concurrentRefreshRaceProbe(
                 headers = mapOf("X-Forwarded-For" to forwardedFor(nextOneOffAuthClientAddress())),
             )
         if (reuseResponse.status != HTTP_UNAUTHORIZED) {
-            return@probe fail("subsequent reuse was not rejected: HTTP ${reuseResponse.status}")
+            return@probe fail(
+                "replay after successor rotation was not rejected with 401: HTTP ${reuseResponse.status}",
+            )
         }
-        val rotatedRefreshToken =
-            successes.single().stringField("refreshToken")
-                ?: return@probe fail("winning concurrent refresh response lacked refreshToken")
         val replacementResponse =
             api.postJson(
                 "/api/v1/auth/refresh",
-                refreshBody(rotatedRefreshToken),
+                refreshBody(secondRefreshToken),
                 headers = mapOf("X-Forwarded-For" to forwardedFor(nextOneOffAuthClientAddress())),
             )
         if (replacementResponse.status == HTTP_UNAUTHORIZED) {
             pass()
         } else {
             fail(
-                "expected 401 for rotated replacement token after concurrent reuse, " +
+                "expected 401 for active replacement token after post-rotation reuse, " +
                     "got HTTP ${replacementResponse.status}",
             )
         }

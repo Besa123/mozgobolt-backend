@@ -53,6 +53,23 @@ private class FakeModerationRepository : ModerationRepository {
     }
 
     override suspend fun findById(reportId: Long): ContentReport? = stored.find { it.id == reportId }
+
+    override suspend fun anonymizeReportsSubmittedBy(userId: Long): Int {
+        var updated = 0
+        stored.replaceAll { report ->
+            if (report.submittedByUserId == userId) {
+                updated++
+                report.copy(
+                    submittedByUserId = null,
+                    reporterName = null,
+                    reporterEmail = null,
+                )
+            } else {
+                report
+            }
+        }
+        return updated
+    }
 }
 
 class ModerationServiceTest {

@@ -443,6 +443,87 @@ class IdempotencyStoreRealDatabaseTest {
     }
 
     @Test
+    fun `purging with excludePrincipalScopes preserves held users expired records while purging unrelated scopes`() {
+        skipIfNoDocker()
+
+        withRealDatabase { database, _ ->
+            val store = ExposedIdempotencyStore(database, UUID.randomUUID().toString())
+            val now = suspendTransaction(db = database) { databaseNow() }
+            val responseCutoff = now.minus(IDEMPOTENCY_RESPONSE_RETENTION.toJavaDuration())
+            val heldUserScope = scopeFor("held-user-expired", principalScope = userPrincipalScope(42L))
+            val unheldUserScope = scopeFor("unheld-user-expired", principalScope = userPrincipalScope(99L))
+            val anonScope = scopeFor("anon-expired", principalScope = "anon:${UUID.randomUUID()}")
+            val heldUserRetainedScope = scopeFor("held-user-retained", principalScope = userPrincipalScope(42L))
+
+            suspendTransaction(db = database) {
+                listOf(
+                    IdempotencyRecord(
+                        scope = heldUserScope,
+                        requestHash = store.hashFingerprint("held-expired"),
+                        status = IdempotencyStatus.COMPLETED,
+                        statusCode = HttpStatusCode.Created.value,
+                        responseBody = "held-expired",
+                        createdAt = responseCutoff.minusSeconds(120),
+                        expiresAt = now.minusSeconds(120),
+                    ),
+                    IdempotencyRecord(
+                        scope = unheldUserScope,
+                        requestHash = store.hashFingerprint("unheld-expired"),
+                        status = IdempotencyStatus.COMPLETED,
+                        statusCode = HttpStatusCode.Created.value,
+                        responseBody = "unheld-expired",
+                        createdAt = responseCutoff.minusSeconds(120),
+                        expiresAt = now.minusSeconds(120),
+                    ),
+                    IdempotencyRecord(
+                        scope = anonScope,
+                        requestHash = store.hashFingerprint("anon-expired"),
+                        status = IdempotencyStatus.COMPLETED,
+                        statusCode = HttpStatusCode.Created.value,
+                        responseBody = "anon-expired",
+                        createdAt = responseCutoff.minusSeconds(120),
+                        expiresAt = now.minusSeconds(120),
+                    ),
+                    IdempotencyRecord(
+                        scope = heldUserRetainedScope,
+                        requestHash = store.hashFingerprint("held-retained"),
+                        status = IdempotencyStatus.COMPLETED,
+                        statusCode = HttpStatusCode.Created.value,
+                        responseBody = "held-retained",
+                        createdAt = responseCutoff.plusSeconds(120),
+                        expiresAt = now.plusSeconds(120),
+                    ),
+                ).forEach { record ->
+                    IdempotencyKeysTable.insert {
+                        it[principalScope] = record.scope.principalScope
+                        it[httpMethod] = record.scope.httpMethod
+                        it[routeTemplate] = record.scope.routeTemplate
+                        it[idempotencyKey] = record.scope.key
+                        it[requestHash] = record.requestHash
+                        it[status] = record.status
+                        it[statusCode] = record.statusCode
+                        it[responseBody] = record.responseBody
+                        it[responseHeaders] = "{}"
+                        it[createdAt] = record.createdAt
+                        it[expiresAt] = record.expiresAt
+                    }
+                }
+            }
+
+            assertEquals(2, store.purgeExpiredRecords(setOf(userPrincipalScope(42L))))
+            assertEquals("held-expired", store.find(heldUserScope)?.responseBody)
+            assertEquals("held-retained", store.find(heldUserRetainedScope)?.responseBody)
+            assertNull(store.find(unheldUserScope))
+            assertNull(store.find(anonScope))
+
+            // Once the hold is released (no excluded scopes), the remaining expired row is purged.
+            assertEquals(1, store.purgeExpiredRecords(emptySet()))
+            assertNull(store.find(heldUserScope))
+            assertEquals("held-retained", store.find(heldUserRetainedScope)?.responseBody)
+        }
+    }
+
+    @Test
     fun `executePrepared runs prepare strictly once under concurrency and releases claim on failure or cancellation`() {
         skipIfNoDocker()
 

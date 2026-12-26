@@ -158,6 +158,19 @@ internal class FakeVehicleRepository : VehicleRepository {
         return updated
     }
 
+    override suspend fun clearPhotoConsentAttestedBy(userId: Long): Int {
+        var updated = 0
+        vehiclesById.replaceAll { _, vehicle ->
+            if (vehicle.photoConsentAttestedByUserId == userId) {
+                updated++
+                vehicle.copy(photoConsentAttestedByUserId = null)
+            } else {
+                vehicle
+            }
+        }
+        return updated
+    }
+
     fun setQuarantinedAt(
         vehicleId: Long,
         quarantinedAt: Instant?,

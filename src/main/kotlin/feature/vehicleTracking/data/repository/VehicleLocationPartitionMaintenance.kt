@@ -4,8 +4,12 @@
 
 package com.mozgobolt.feature.vehicleTracking.data.repository
 
+import com.mozgobolt.core.database.PartitionHoldPredicate
 import com.mozgobolt.core.database.PartitionMaintenanceSpec
 import com.mozgobolt.core.database.PartitionMaintenanceSupport
+import com.mozgobolt.core.database.SqlArrayParam
+import com.mozgobolt.core.database.partitionContainsHeldRows
+import com.mozgobolt.feature.compliance.domain.ScopedLegalHolds
 import java.time.Instant
 import javax.sql.DataSource
 
@@ -45,10 +49,48 @@ object VehicleLocationPartitionMaintenance {
     suspend fun dropExpiredPartitions(
         dataSource: DataSource,
         retentionCutoff: Instant,
-    ): List<String> =
-        PartitionMaintenanceSupport.dropExpiredPartitions(
+        holdScope: ScopedLegalHolds = ScopedLegalHolds(),
+    ): List<String> {
+        if (holdScope.isEmpty) {
+            return PartitionMaintenanceSupport.dropExpiredPartitions(
+                dataSource = dataSource,
+                spec = SPEC,
+                retentionCutoff = retentionCutoff,
+            )
+        }
+        val predicate = buildHoldCheckPredicate(holdScope)
+        return PartitionMaintenanceSupport.dropExpiredPartitions(
             dataSource = dataSource,
             spec = SPEC,
             retentionCutoff = retentionCutoff,
+        ) { connection, partitionName ->
+            !partitionContainsHeldRows(
+                connection = connection,
+                spec = SPEC,
+                partitionName = partitionName,
+                predicate = predicate,
+            )
+        }
+    }
+
+    private fun buildHoldCheckPredicate(holdScope: ScopedLegalHolds): PartitionHoldPredicate {
+        val conditions = mutableListOf<String>()
+        val params = mutableListOf<SqlArrayParam>()
+        if (holdScope.userIds.isNotEmpty()) {
+            conditions += "vendor_user_id = ANY(?::bigint[])"
+            params += SqlArrayParam.BigInt(holdScope.userIds)
+        }
+        if (holdScope.vehicleIds.isNotEmpty()) {
+            conditions += "vehicle_id = ANY(?::bigint[])"
+            params += SqlArrayParam.BigInt(holdScope.vehicleIds)
+        }
+        if (holdScope.companyIds.isNotEmpty()) {
+            conditions += "vehicle_id IN (SELECT id FROM vehicles WHERE company_id = ANY(?::bigint[]))"
+            params += SqlArrayParam.BigInt(holdScope.companyIds)
+        }
+        return PartitionHoldPredicate(
+            whereSql = conditions.joinToString(separator = " OR "),
+            params = params,
         )
+    }
 }

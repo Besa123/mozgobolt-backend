@@ -5,6 +5,7 @@
 package com.mozgobolt.feature.compliance.domain.model
 
 import com.mozgobolt.feature.company.domain.model.CompanyRole
+import com.mozgobolt.feature.deviceInstallation.domain.model.DevicePlatform
 import com.mozgobolt.feature.user.domain.model.ProcessingRestrictionState
 import com.mozgobolt.feature.user.domain.model.UserRole
 import com.mozgobolt.feature.vehicleAssignment.domain.model.DriverActorCapacity
@@ -72,6 +73,20 @@ data class ExportedVehicleAssignment(
     val actorCapacity: DriverActorCapacity,
 )
 
+data class ExportedDeviceInstallation(
+    val id: Long,
+    val installationId: String,
+    val platform: DevicePlatform,
+    val createdAt: Instant,
+    val updatedAt: Instant,
+    val registrationVersion: Long,
+)
+
+data class ExportedVehiclePing(
+    val vehicleId: Long,
+    val sentAt: Instant,
+)
+
 data class ExportRetentionWindows(
     val syncEventsRetentionDays: Int,
     val proximityNotificationsRetentionDays: Int,
@@ -112,6 +127,8 @@ data class PersonalDataExportSnapshot(
     val vehicleAssignments: List<ExportedVehicleAssignment>,
     val consents: List<ConsentRecord>,
     val policyAcknowledgements: List<UserPolicyAcknowledgement>,
+    val deviceInstallations: List<ExportedDeviceInstallation> = emptyList(),
+    val vehiclePings: List<ExportedVehiclePing> = emptyList(),
 )
 
 data class PersonalDataExport(
@@ -124,5 +141,7 @@ data class PersonalDataExport(
     val vehicleAssignments: List<ExportedVehicleAssignment>,
     val consents: List<ConsentRecord>,
     val policyAcknowledgements: List<UserPolicyAcknowledgement>?,
+    val deviceInstallations: List<ExportedDeviceInstallation>? = null,
+    val vehiclePings: List<ExportedVehiclePing>? = null,
     val metadata: ExportMetadata?,
 )

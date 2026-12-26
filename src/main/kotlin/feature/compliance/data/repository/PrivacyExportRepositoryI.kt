@@ -15,15 +15,19 @@ import com.mozgobolt.feature.compliance.domain.PrivacyExportRepository
 import com.mozgobolt.feature.compliance.domain.model.ConsentRecord
 import com.mozgobolt.feature.compliance.domain.model.ExportedCompanyFavorite
 import com.mozgobolt.feature.compliance.domain.model.ExportedCompanyMembership
+import com.mozgobolt.feature.compliance.domain.model.ExportedDeviceInstallation
 import com.mozgobolt.feature.compliance.domain.model.ExportedSavedLocation
 import com.mozgobolt.feature.compliance.domain.model.ExportedUserProfile
 import com.mozgobolt.feature.compliance.domain.model.ExportedVehicleAssignment
+import com.mozgobolt.feature.compliance.domain.model.ExportedVehiclePing
 import com.mozgobolt.feature.compliance.domain.model.PersonalDataExportSnapshot
 import com.mozgobolt.feature.compliance.domain.model.UserPolicyAcknowledgement
+import com.mozgobolt.feature.deviceInstallation.data.database.DeviceInstallationsTable
 import com.mozgobolt.feature.savedLocation.data.database.UserSavedLocationsTable
 import com.mozgobolt.feature.user.data.database.UsersTable
 import com.mozgobolt.feature.vehicle.data.database.VehiclesTable
 import com.mozgobolt.feature.vehicleAssignment.data.database.VehicleAssignmentsTable
+import com.mozgobolt.feature.vehiclePing.data.database.VehiclePingsTable
 import org.jetbrains.exposed.v1.core.JoinType
 import org.jetbrains.exposed.v1.core.SortOrder
 import org.jetbrains.exposed.v1.core.eq
@@ -73,6 +77,16 @@ private val EXPORTED_POLICY_ACK_COLUMNS =
         UserPolicyAcknowledgementsTable.acknowledgedAt,
     )
 
+private val EXPORTED_DEVICE_INSTALLATION_COLUMNS =
+    listOf(
+        DeviceInstallationsTable.id,
+        DeviceInstallationsTable.installationId,
+        DeviceInstallationsTable.platform,
+        DeviceInstallationsTable.createdAt,
+        DeviceInstallationsTable.updatedAt,
+        DeviceInstallationsTable.registrationVersion,
+    )
+
 class PrivacyExportRepositoryI : PrivacyExportRepository {
     override suspend fun findUserPersonalData(userId: Long): PersonalDataExportSnapshot? {
         setSystemRlsScopeInCurrentTransaction()
@@ -85,6 +99,8 @@ class PrivacyExportRepositoryI : PrivacyExportRepository {
             vehicleAssignments = findVehicleAssignments(userId),
             consents = findConsentRecords(userId),
             policyAcknowledgements = findPolicyAcknowledgements(userId),
+            deviceInstallations = findDeviceInstallations(userId),
+            vehiclePings = findVehiclePings(userId),
         )
     }
 
@@ -228,4 +244,38 @@ class PrivacyExportRepositoryI : PrivacyExportRepository {
                 UserPolicyAcknowledgementsTable.id to SortOrder.ASC,
             )
             .map { it.toUserPolicyAcknowledgement() }
+
+    private fun findDeviceInstallations(userId: Long): List<ExportedDeviceInstallation> =
+        DeviceInstallationsTable
+            .select(EXPORTED_DEVICE_INSTALLATION_COLUMNS)
+            .where { DeviceInstallationsTable.userId eq userId }
+            .orderBy(DeviceInstallationsTable.id to SortOrder.ASC)
+            .map { row ->
+                ExportedDeviceInstallation(
+                    id = row[DeviceInstallationsTable.id].value,
+                    installationId = row[DeviceInstallationsTable.installationId],
+                    platform = row[DeviceInstallationsTable.platform],
+                    createdAt = row[DeviceInstallationsTable.createdAt],
+                    updatedAt = row[DeviceInstallationsTable.updatedAt],
+                    registrationVersion = row[DeviceInstallationsTable.registrationVersion],
+                )
+            }
+
+    private fun findVehiclePings(userId: Long): List<ExportedVehiclePing> =
+        VehiclePingsTable
+            .select(
+                VehiclePingsTable.vehicleId,
+                VehiclePingsTable.sentAt,
+            )
+            .where { VehiclePingsTable.buyerUserId eq userId }
+            .orderBy(
+                VehiclePingsTable.sentAt to SortOrder.ASC,
+                VehiclePingsTable.vehicleId to SortOrder.ASC,
+            )
+            .map { row ->
+                ExportedVehiclePing(
+                    vehicleId = row[VehiclePingsTable.vehicleId],
+                    sentAt = row[VehiclePingsTable.sentAt],
+                )
+            }
 }

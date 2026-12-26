@@ -53,6 +53,8 @@ class UserSessionAccountErasureTest {
                     ),
                 )
             val erasedUserIds = mutableListOf<Long>()
+            val erasedPhotoConsentUserIds = mutableListOf<Long>()
+            val erasedModerationUserIds = mutableListOf<Long>()
             val sessionService =
                 UserSessionServiceI(
                     userRepository = harness.repository,
@@ -64,12 +66,22 @@ class UserSessionAccountErasureTest {
                     idempotencyEraser = { userId ->
                         erasedUserIds.add(userId)
                     },
+                    vehiclePhotoConsentEraser = { userId ->
+                        erasedPhotoConsentUserIds.add(userId)
+                        1
+                    },
+                    moderationReportEraser = { userId ->
+                        erasedModerationUserIds.add(userId)
+                        1
+                    },
                 )
 
             val result = sessionService.deleteAccount(created.id, runtimePassword)
 
             assertIs<AppResult.Success<Unit>>(result)
             assertEquals(listOf(created.id), erasedUserIds)
+            assertEquals(listOf(created.id), erasedPhotoConsentUserIds)
+            assertEquals(listOf(created.id), erasedModerationUserIds)
         }
 
     @Test
@@ -92,6 +104,8 @@ class UserSessionAccountErasureTest {
                     ),
                 )
             val erasedUserIds = mutableListOf<Long>()
+            val erasedPhotoConsentUserIds = mutableListOf<Long>()
+            val erasedModerationUserIds = mutableListOf<Long>()
             val sessionService =
                 UserSessionServiceI(
                     userRepository = harness.repository,
@@ -103,12 +117,22 @@ class UserSessionAccountErasureTest {
                     idempotencyEraser = { userId ->
                         erasedUserIds.add(userId)
                     },
+                    vehiclePhotoConsentEraser = { userId ->
+                        erasedPhotoConsentUserIds.add(userId)
+                        1
+                    },
+                    moderationReportEraser = { userId ->
+                        erasedModerationUserIds.add(userId)
+                        1
+                    },
                 )
 
             val result = sessionService.deleteAccount(created.id, wrongPassword)
 
             assertEquals(AppResult.Error(AccountDeletionError.INVALID_CREDENTIALS), result)
             assertEquals(emptyList(), erasedUserIds)
+            assertEquals(emptyList(), erasedPhotoConsentUserIds)
+            assertEquals(emptyList(), erasedModerationUserIds)
         }
 
     @Test

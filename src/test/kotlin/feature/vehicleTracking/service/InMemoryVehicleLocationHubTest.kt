@@ -8,6 +8,9 @@ import com.mozgobolt.feature.vehicleTracking.domain.CellIndexer
 import com.mozgobolt.feature.vehicleTracking.domain.EARTH_RADIUS_KM
 import com.mozgobolt.feature.vehicleTracking.domain.LIVE_VEHICLE_ALIAS_WINDOW_SECONDS
 import com.mozgobolt.feature.vehicleTracking.domain.LiveVehicleAliasCodec
+import com.mozgobolt.feature.vehicleTracking.domain.NearbyLocationFeed
+import com.mozgobolt.feature.vehicleTracking.domain.NoOpVehicleTrackingMetrics
+import com.mozgobolt.feature.vehicleTracking.domain.SphericalPoint
 import com.mozgobolt.feature.vehicleTracking.domain.buyerVisiblePoint
 import com.mozgobolt.feature.vehicleTracking.domain.haversineKm
 import com.mozgobolt.feature.vehicleTracking.domain.model.ActiveVehicleLocationAssignmentSnapshot
@@ -17,6 +20,7 @@ import com.mozgobolt.feature.vehicleTracking.domain.model.VehicleLiveEvent
 import com.mozgobolt.feature.vehicleTracking.domain.model.VehicleLiveEventBatch
 import com.mozgobolt.feature.vehicleTracking.domain.model.VehicleLocationStateSnapshot
 import com.mozgobolt.feature.vehicleTracking.domain.model.VehicleLocationUpdate
+import com.mozgobolt.feature.vehicleTracking.domain.snapToCellCenter
 import com.mozgobolt.feature.vehicleTracking.routing.dto.request.MAX_TELEMETRY_POINTS_PER_REQUEST
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry
 import kotlinx.coroutines.CompletableDeferred
@@ -648,7 +652,7 @@ class InMemoryVehicleLocationHubTest {
     fun `live subscription reports a vehicle leaving the exact radius as offline`() =
         runBlocking {
             val indexer = H3CellIndexer()
-            val center = GeoPoint(47.87401, 20.379238)
+            val center = indexer.snapToCellCenter(47.87401, 20.379238)
             val inside = pointAtEastwardDistance(center, 4.90)
             val outside = pointAtEastwardDistance(center, 5.10)
             assertTrue(haversineKm(center.latitude, center.longitude, inside.latitude, inside.longitude) < 5.0)
@@ -668,7 +672,7 @@ class InMemoryVehicleLocationHubTest {
     fun `a stalled radius-boundary subscriber converges to the latest state`() =
         runBlocking {
             val indexer = H3CellIndexer()
-            val center = GeoPoint(47.87401, 20.379238)
+            val center = indexer.snapToCellCenter(47.87401, 20.379238)
             val inside = pointAtEastwardDistance(center, 4.90)
             val outside = pointAtEastwardDistance(center, 5.10)
             val hub = InMemoryVehicleLocationHub(indexer)
@@ -1003,7 +1007,7 @@ class InMemoryVehicleLocationHubTest {
                 assertEquals(listOf(firstPosition), second.snapshot)
                 assertEquals(1, hub.indexedNearbyQueryGroupCount())
 
-                val differentViewport = hub.openNearby(latitude = 10.1, longitude = 10.0, radiusKm = 1.0)
+                val differentViewport = hub.openNearby(latitude = 12.0, longitude = 10.0, radiusKm = 1.0)
                 feeds.add(differentViewport)
                 assertTrue(differentViewport.snapshot.isEmpty())
                 val differentRadius = hub.openNearby(latitude = 10.0, longitude = 10.0, radiusKm = 2.0)
@@ -1080,6 +1084,87 @@ class InMemoryVehicleLocationHubTest {
             }
 
             assertEquals(0, hub.indexedNearbyQueryGroupCount())
+        }
+
+    @Test
+    fun `thousands of jittered coordinates in the same H3 res-7 cell collapse into 1 group without resync`() =
+        runBlocking {
+            assertEquals(4_096, MAX_SUBSCRIBER_GROUPS)
+            val indexer = H3CellIndexer()
+            val cellCenter = indexer.snapToCellCenter(47.4979, 19.0402)
+            val hub = InMemoryVehicleLocationHub(indexer)
+            val feeds = mutableListOf<NearbyLocationFeed>()
+
+            try {
+                repeat(MAX_SUBSCRIBER_GROUPS + 904) { idx ->
+                    val jitterLat = cellCenter.latitude + ((idx % 100) - 50) * 1e-6
+                    val jitterLon = cellCenter.longitude + ((idx / 100) - 25) * 1e-6
+                    feeds += hub.openNearby(jitterLat, jitterLon, 5.0)
+                }
+
+                assertEquals(1, hub.indexedNearbyQueryGroupCount())
+                val update = h3Update(indexer, vehicleId = 42L, point = cellCenter, second = 1L)
+                assertTrue(hub.publishIfCurrent(update))
+                val firstBatch = withTimeout(TEST_AWAIT_TIMEOUT) { feeds.first().eventBatches.first() }
+                val lastBatch = withTimeout(TEST_AWAIT_TIMEOUT) { feeds.last().eventBatches.first() }
+                assertIs<VehicleLiveEventBatch.Changes>(firstBatch)
+                assertIs<VehicleLiveEventBatch.Changes>(lastBatch)
+            } finally {
+                feeds.forEach(AutoCloseable::close)
+            }
+
+            assertEquals(0, hub.indexedNearbyQueryGroupCount())
+        }
+
+    @Test
+    fun `NearbySubscriberRegistry canonically snaps direct non-HTTP callers to cell center`() =
+        runBlocking {
+            val indexer = H3CellIndexer()
+            val cellCenter = indexer.snapToCellCenter(47.4979, 19.0402)
+            val stateLock = Any()
+            val registry = NearbySubscriberRegistry(stateLock, indexer, NoOpVehicleTrackingMetrics)
+            val feedA =
+                synchronized(stateLock) {
+                    registry.openLocked(
+                        snapshotProvider = { snapped ->
+                            assertEquals(cellCenter, snapped)
+                            emptyList()
+                        },
+                        latitude = cellCenter.latitude + 0.0001,
+                        longitude = cellCenter.longitude - 0.0001,
+                        radiusKm = 5.0,
+                    )
+                }
+            val feedB =
+                synchronized(stateLock) {
+                    registry.openLocked(
+                        snapshotProvider = { error("second jittered caller must reuse the snapped group") },
+                        latitude = cellCenter.latitude - 0.0001,
+                        longitude = cellCenter.longitude + 0.0001,
+                        radiusKm = 5.0,
+                    )
+                }
+
+            try {
+                assertEquals(1, registry.indexedQueryGroupCount())
+                val vehiclePoint = pointAtEastwardDistance(cellCenter, 4.90)
+                val update = h3Update(indexer, vehicleId = 7L, point = vehiclePoint, second = 1L)
+                synchronized(stateLock) {
+                    registry.publishPositionLocked(
+                        update = update,
+                        previousCell = null,
+                        point = SphericalPoint.fromDegrees(vehiclePoint.latitude, vehiclePoint.longitude),
+                    )
+                }
+                val batchA = assertIs<VehicleLiveEventBatch.Changes>(feedA.eventBatches.firstWithTimeout())
+                val batchB = assertIs<VehicleLiveEventBatch.Changes>(feedB.eventBatches.firstWithTimeout())
+                assertEquals(listOf(VehicleLiveEvent.Position(update)), batchA.events)
+                assertEquals(listOf(VehicleLiveEvent.Position(update)), batchB.events)
+            } finally {
+                feedA.close()
+                feedB.close()
+            }
+            assertEquals(0, registry.indexedQueryGroupCount())
         }
 
     @Test

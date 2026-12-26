@@ -14,4 +14,10 @@ interface ModerationRepository {
 
     /** Finds a content report by [reportId], or returns `null` when absent. */
     suspend fun findById(reportId: Long): ContentReport?
+
+    /**
+     * Anonymizes reports attributed to [userId] by clearing `submittedByUserId`, `reporterName`,
+     * and `reporterEmail` strictly where `submittedByUserId == userId`.
+     */
+    suspend fun anonymizeReportsSubmittedBy(userId: Long): Int
 }

@@ -4,11 +4,21 @@
 
 package com.mozgobolt.feature.vehicleTracking.data.repository
 
+import com.mozgobolt.core.data.security.JwtTokenManager
 import com.mozgobolt.core.database.setSystemRlsScopeInCurrentTransaction
+import com.mozgobolt.core.domain.security.SecureTokenGenerator
 import com.mozgobolt.core.skipIfNoDocker
 import com.mozgobolt.core.utility.ApplicationBackgroundScope
+import com.mozgobolt.feature.company.data.repository.CompanyRepositoryI
+import com.mozgobolt.feature.company.domain.model.CompanyConstraints
+import com.mozgobolt.feature.compliance.data.database.LegalHoldRecordsTable
+import com.mozgobolt.feature.compliance.data.repository.LegalHoldRepositoryI
+import com.mozgobolt.feature.compliance.domain.ActiveLegalHoldState
+import com.mozgobolt.feature.compliance.domain.LegalHoldChecker
+import com.mozgobolt.feature.compliance.domain.model.LegalHoldType
 import com.mozgobolt.feature.user.data.database.UsersTable
 import com.mozgobolt.feature.user.domain.model.UserRole
+import com.mozgobolt.feature.vehicle.data.repository.VehicleRepositoryI
 import com.mozgobolt.feature.vehicleTracking.VehicleTrackingTestHarness
 import com.mozgobolt.feature.vehicleTracking.data.database.UserLocationErasureQueueTable
 import com.mozgobolt.feature.vehicleTracking.data.database.VehicleLocationsTable
@@ -17,14 +27,22 @@ import com.mozgobolt.feature.vehicleTracking.domain.model.VehicleLocationUpdate
 import com.mozgobolt.feature.vehicleTracking.service.LOCATION_RETENTION_PERIOD
 import com.mozgobolt.feature.vehicleTracking.service.VehicleLocationRetentionPurger
 import com.mozgobolt.feature.vehicleTracking.withRealVehicleTrackingDatabase
+import kotlinx.coroutines.Dispatchers
+import org.jetbrains.exposed.v1.core.TextColumnType
 import org.jetbrains.exposed.v1.core.eq
+import org.jetbrains.exposed.v1.core.statements.StatementType
 import org.jetbrains.exposed.v1.jdbc.deleteWhere
+import org.jetbrains.exposed.v1.jdbc.insert
 import org.jetbrains.exposed.v1.jdbc.insertAndGetId
 import org.jetbrains.exposed.v1.jdbc.selectAll
+import org.jetbrains.exposed.v1.jdbc.transactions.TransactionManager
+import org.jetbrains.exposed.v1.jdbc.update
 import java.time.Instant
 import java.util.UUID
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFalse
+import kotlin.test.assertTrue
 import kotlin.time.Duration.Companion.days
 import kotlin.time.toJavaDuration
 
@@ -356,4 +374,220 @@ class VehicleLocationRetentionRealDatabaseTest {
             assertEquals(0, harness.countLocationsForAssignment(assignmentId))
         }
     }
+
+    @Test
+    fun `scoped holds skip held weekly partitions while dropping unrelated ones`() {
+        skipIfNoDocker()
+
+        withRealVehicleTrackingDatabase { harness ->
+            val tokenManager =
+                JwtTokenManager(
+                    secret = UUID.randomUUID().toString(),
+                    audience = "test-audience",
+                    issuer = "test-issuer",
+                    tokenHashKey = UUID.randomUUID().toString(),
+                )
+            val legalHoldRepository = LegalHoldRepositoryI(tokenManager = tokenManager, tx = harness.tx)
+            val partitionManager = PostgresVehicleLocationPartitionManager(harness.dataSource, Dispatchers.IO)
+            val now = harness.tx.transactional { harness.historyOutboxRepository.currentDatabaseTime() }
+
+            val seededFleet =
+                harness.tx.transactional {
+                    val companyRepo = CompanyRepositoryI()
+                    val vehicleRepo = VehicleRepositoryI()
+                    val heldCompany =
+                        companyRepo.create(
+                            name = "Held Partition Co",
+                            inviteCode = SecureTokenGenerator.generate(CompanyConstraints.INVITE_CODE_BYTE_LENGTH),
+                        )
+                    val freeCompany =
+                        companyRepo.create(
+                            name = "Free Partition Co",
+                            inviteCode = SecureTokenGenerator.generate(CompanyConstraints.INVITE_CODE_BYTE_LENGTH),
+                        )
+                    val heldCoVehicle = vehicleRepo.create(heldCompany.id, "Held Co Truck", "HLD-CO")!!.id
+                    val directHeldVehicle = vehicleRepo.create(freeCompany.id, "Held Vehicle", "HLD-VH")!!.id
+                    val freeVehicle = vehicleRepo.create(freeCompany.id, "Free Vehicle", "FREE-VH")!!.id
+                    Triple(
+                        heldCompany.id to heldCoVehicle,
+                        directHeldVehicle,
+                        freeVehicle,
+                    )
+                }
+            val (heldCompanyId, heldCompanyVehicleId) = seededFleet.first
+            val heldVehicleId = seededFleet.second
+            val freeVehicleId = seededFleet.third
+
+            val userHoldWeek = Instant.parse("2020-01-06T12:00:00Z")
+            val companyHoldWeek = Instant.parse("2020-01-13T12:00:00Z")
+            val vehicleHoldWeek = Instant.parse("2020-01-20T12:00:00Z")
+            val freeWeek = Instant.parse("2020-01-27T12:00:00Z")
+            listOf(userHoldWeek, companyHoldWeek, vehicleHoldWeek, freeWeek).forEach { week ->
+                harness.ensurePartitionFor(week)
+            }
+
+            harness.tx.transactional {
+                harness.locationRepository.insertAll(
+                    listOf(
+                        VehicleLocationUpdate(
+                            vehicleId = freeVehicleId,
+                            vendorUserId = 1L,
+                            assignmentId = null,
+                            latitude = 47.4979,
+                            longitude = 19.0402,
+                            recordedAt = userHoldWeek,
+                            receivedAt = userHoldWeek,
+                            cellId = CellId("891e204088fffff"),
+                            idempotencyKey = UUID.randomUUID(),
+                        ),
+                        VehicleLocationUpdate(
+                            vehicleId = heldCompanyVehicleId,
+                            vendorUserId = 2L,
+                            assignmentId = null,
+                            latitude = 47.4979,
+                            longitude = 19.0402,
+                            recordedAt = companyHoldWeek,
+                            receivedAt = companyHoldWeek,
+                            cellId = CellId("891e204088fffff"),
+                            idempotencyKey = UUID.randomUUID(),
+                        ),
+                        VehicleLocationUpdate(
+                            vehicleId = heldVehicleId,
+                            vendorUserId = 2L,
+                            assignmentId = null,
+                            latitude = 47.4979,
+                            longitude = 19.0402,
+                            recordedAt = vehicleHoldWeek,
+                            receivedAt = vehicleHoldWeek,
+                            cellId = CellId("891e204088fffff"),
+                            idempotencyKey = UUID.randomUUID(),
+                        ),
+                        VehicleLocationUpdate(
+                            vehicleId = freeVehicleId,
+                            vendorUserId = 2L,
+                            assignmentId = null,
+                            latitude = 47.4979,
+                            longitude = 19.0402,
+                            recordedAt = freeWeek,
+                            receivedAt = freeWeek,
+                            cellId = CellId("891e204088fffff"),
+                            idempotencyKey = UUID.randomUUID(),
+                        ),
+                    ),
+                )
+            }
+
+            val userHoldId =
+                harness.tx.transactional {
+                    LegalHoldRecordsTable.insertAndGetId {
+                        it[holdType] = LegalHoldType.NAIH_CONTESTED
+                        it[subjectUserId] = 1L
+                        it[referenceId] = "PART-USER-HOLD"
+                        it[createdAt] = now
+                    }.value
+                }
+            val companyHoldId =
+                harness.tx.transactional {
+                    LegalHoldRecordsTable.insertAndGetId {
+                        it[holdType] = LegalHoldType.CRIMINAL_OR_COURT_HOLD
+                        it[companyId] = heldCompanyId
+                        it[referenceId] = "PART-CO-HOLD"
+                        it[createdAt] = now
+                    }.value
+                }
+            val vehicleHoldId =
+                harness.tx.transactional {
+                    LegalHoldRecordsTable.insertAndGetId {
+                        it[holdType] = LegalHoldType.ART_17_3_E_CLAIM
+                        it[vehicleId] = heldVehicleId
+                        it[referenceId] = "PART-VEH-HOLD"
+                        it[createdAt] = now
+                    }.value
+                }
+            // Expired hold must NOT block dropping freeWeek.
+            harness.tx.transactional {
+                LegalHoldRecordsTable.insert {
+                    it[holdType] = LegalHoldType.DSAR_SNAPSHOT_HOLD
+                    it[subjectUserId] = 2L
+                    it[referenceId] = "PART-EXPIRED-HOLD"
+                    it[holdExpiresAt] = now.minusSeconds(60)
+                    it[createdAt] = now.minusSeconds(120)
+                }
+            }
+
+            val scope = ApplicationBackgroundScope()
+            try {
+                // Global hold defers all partition drops even though freeWeek has no held rows.
+                val globalHoldChecker =
+                    object : LegalHoldChecker by legalHoldRepository {
+                        override suspend fun hasGlobalActiveHold(): Boolean = true
+
+                        override suspend fun findActiveHoldState(): ActiveLegalHoldState = ActiveLegalHoldState.Global
+                    }
+                val globalPurger =
+                    VehicleLocationRetentionPurger(
+                        repository = harness.locationRepository,
+                        outbox = harness.historyOutboxRepository,
+                        tx = harness.tx,
+                        backgroundScope = scope,
+                        partitionManager = partitionManager,
+                        legalHoldChecker = globalHoldChecker,
+                    )
+                globalPurger.purge()
+                assertTrue(harness.partitionExists("vehicle_locations_p_20200127"))
+
+                // Scoped holds skip ONLY the 3 held partitions and drop the unrelated 20200127 partition.
+                val scopedPurger =
+                    VehicleLocationRetentionPurger(
+                        repository = harness.locationRepository,
+                        outbox = harness.historyOutboxRepository,
+                        tx = harness.tx,
+                        backgroundScope = scope,
+                        partitionManager = partitionManager,
+                        legalHoldChecker = legalHoldRepository,
+                    )
+                scopedPurger.purge()
+                assertTrue(harness.partitionExists("vehicle_locations_p_20200106"))
+                assertTrue(harness.partitionExists("vehicle_locations_p_20200113"))
+                assertTrue(harness.partitionExists("vehicle_locations_p_20200120"))
+                assertFalse(harness.partitionExists("vehicle_locations_p_20200127"))
+
+                // Release all holds -> remaining expired partitions are dropped.
+                harness.tx.transactional {
+                    LegalHoldRecordsTable.update(
+                        where = { LegalHoldRecordsTable.id eq userHoldId },
+                    ) {
+                        it[releasedAt] = now
+                    }
+                    LegalHoldRecordsTable.update(
+                        where = { LegalHoldRecordsTable.id eq companyHoldId },
+                    ) {
+                        it[releasedAt] = now
+                    }
+                    LegalHoldRecordsTable.update(
+                        where = { LegalHoldRecordsTable.id eq vehicleHoldId },
+                    ) {
+                        it[releasedAt] = now
+                    }
+                }
+                scopedPurger.purge()
+                assertFalse(harness.partitionExists("vehicle_locations_p_20200106"))
+                assertFalse(harness.partitionExists("vehicle_locations_p_20200113"))
+                assertFalse(harness.partitionExists("vehicle_locations_p_20200120"))
+            } finally {
+                scope.cancel()
+            }
+        }
+    }
+
+    private suspend fun VehicleTrackingTestHarness.partitionExists(partitionName: String): Boolean =
+        tx.transactional {
+            TransactionManager.current().exec(
+                stmt = "SELECT to_regclass(?) IS NOT NULL",
+                args = listOf(TextColumnType() to partitionName),
+                explicitStatementType = StatementType.SELECT,
+            ) { rs ->
+                rs.next() && rs.getBoolean(1)
+            } == true
+        }
 }

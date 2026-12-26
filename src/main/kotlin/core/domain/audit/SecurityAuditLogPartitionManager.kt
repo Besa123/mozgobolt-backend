@@ -4,6 +4,7 @@
 
 package com.mozgobolt.core.domain.audit
 
+import com.mozgobolt.feature.compliance.domain.ScopedLegalHolds
 import java.time.Instant
 
 /**
@@ -16,6 +17,15 @@ interface SecurityAuditLogPartitionManager {
 
     /** Detaches (`CONCURRENTLY`/`FINALIZE`) and drops monthly partitions whose upper bound <= [retentionCutoff]. */
     suspend fun dropExpiredPartitions(retentionCutoff: Instant): List<String>
+
+    /**
+     * Detaches (`CONCURRENTLY`/`FINALIZE`) and drops expired monthly partitions that contain no rows
+     * protected by [holdScope].
+     */
+    suspend fun dropExpiredPartitions(
+        retentionCutoff: Instant,
+        holdScope: ScopedLegalHolds,
+    ): List<String> = if (holdScope.isEmpty) dropExpiredPartitions(retentionCutoff) else emptyList()
 }
 
 /** No-op implementation for unit tests that do not exercise partition DDL. */
@@ -23,4 +33,9 @@ object NoOpSecurityAuditLogPartitionManager : SecurityAuditLogPartitionManager {
     override suspend fun ensurePartitions(anchor: Instant?): Int = 0
 
     override suspend fun dropExpiredPartitions(retentionCutoff: Instant): List<String> = emptyList()
+
+    override suspend fun dropExpiredPartitions(
+        retentionCutoff: Instant,
+        holdScope: ScopedLegalHolds,
+    ): List<String> = emptyList()
 }

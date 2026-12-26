@@ -5,6 +5,7 @@
 package com.mozgobolt.core.data.ratelimit
 
 import com.mozgobolt.core.modules.plugin.SseConnectionLeaseStore
+import com.mozgobolt.core.modules.plugin.SseLeaseAcquireResult
 import com.mozgobolt.core.modules.plugin.SseLeaseRequest
 import com.mozgobolt.core.utility.functions.closeAllResources
 import com.mozgobolt.core.utility.functions.runSuspendCatching
@@ -176,7 +177,7 @@ class RedisSseConnectionLeaseStore(
 
     @Suppress("GroovyScriptInjection")
     @OptIn(ExperimentalLettuceCoroutinesApi::class)
-    override suspend fun tryAcquire(request: SseLeaseRequest): Boolean {
+    override suspend fun tryAcquire(request: SseLeaseRequest): SseLeaseAcquireResult {
         val keys = arrayOf(redisKey("user", request.userId.toString()), redisKey("ip", request.sourceIpKey))
         val ttlMillis = request.ttl.inWholeMilliseconds.coerceAtLeast(1L)
         val ttlMs = ttlMillis.toString()
@@ -192,7 +193,11 @@ class RedisSseConnectionLeaseStore(
                     commands.eval<Long>(source, ScriptOutputType.INTEGER, keys, maxUser, maxIp, ttlMs, request.leaseId)
                 },
             )
-        return result == 1L
+        return when (result) {
+            1L -> SseLeaseAcquireResult.Acquired
+            0L -> SseLeaseAcquireResult.LimitExceeded
+            else -> SseLeaseAcquireResult.StoreUnavailable
+        }
     }
 
     @Suppress("GroovyScriptInjection")

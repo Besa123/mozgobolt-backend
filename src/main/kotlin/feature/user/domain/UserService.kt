@@ -35,6 +35,9 @@ interface UserService {
     /** Returns the driver's contact details used by vehicle-facing features. */
     suspend fun findContactInfo(userId: Long): DriverContactInfo?
 
+    /** Returns visibility-filtered driver contact details keyed by user id. */
+    suspend fun findContactInfosByIds(userIds: Collection<Long>): Map<Long, DriverContactInfo>
+
     /** Returns the profile visible to the authenticated account owner. */
     suspend fun findCurrentUser(userId: Long): CurrentUserProfile?
 

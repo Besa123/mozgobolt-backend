@@ -22,8 +22,10 @@ import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.Json
+import org.jetbrains.exposed.v1.core.ArrayColumnType
 import org.jetbrains.exposed.v1.core.LongColumnType
 import org.jetbrains.exposed.v1.core.Op
+import org.jetbrains.exposed.v1.core.TextColumnType
 import org.jetbrains.exposed.v1.core.and
 import org.jetbrains.exposed.v1.core.eq
 import org.jetbrains.exposed.v1.core.statements.StatementType
@@ -154,6 +156,13 @@ interface IdempotencyStore {
     suspend fun purgeExpiredRecords(): Int
 
     /**
+     * Purges expired idempotency records while preserving rows whose `principal_scope` is in
+     * [excludePrincipalScopes] (used to honor active user legal holds).
+     */
+    suspend fun purgeExpiredRecords(excludePrincipalScopes: Set<String>): Int =
+        if (excludePrincipalScopes.isEmpty()) purgeExpiredRecords() else 0
+
+    /**
      * Runs [handler] in the same transaction. Cacheable replay responses are stored atomically with
      * the handler's database writes. A non-cacheable result releases the key for a later retry.
      * A completed result may include a best-effort action that the caller must run only after this
@@ -233,18 +242,33 @@ class ExposedIdempotencyStore(
             existing.toExecutionIfCurrent(fingerprint, PostgresDatabaseClock.now())
         }
 
-    override suspend fun purgeExpiredRecords(): Int =
+    override suspend fun purgeExpiredRecords(): Int = purgeExpiredRecords(emptySet())
+
+    override suspend fun purgeExpiredRecords(excludePrincipalScopes: Set<String>): Int =
         drainChunkedBatchesAcrossTransactions(batchLimit = DEFAULT_PURGE_BATCH_SIZE) {
             withDatabaseTransaction {
                 val now = PostgresDatabaseClock.now()
                 // Both COMPLETED rows (expires_at = created_at + retention) and PENDING rows
                 // (expires_at = created_at + IDEMPOTENCY_LOCK_TIMEOUT_SECONDS) expire via expires_at,
                 // allowing PostgreSQL to satisfy the purge with idx_idempotency_keys_expires_at.
-                deleteChunkedBatchByCtid(
-                    table = ChunkedCtidPurgeTable.IDEMPOTENCY_KEYS,
-                    wherePredicateSql = "expires_at <= ?",
-                    args = listOf(InstantTimestamptzColumnType() to now),
-                )
+                if (excludePrincipalScopes.isEmpty()) {
+                    deleteChunkedBatchByCtid(
+                        table = ChunkedCtidPurgeTable.IDEMPOTENCY_KEYS,
+                        wherePredicateSql = "expires_at <= ?",
+                        args = listOf(InstantTimestamptzColumnType() to now),
+                    )
+                } else {
+                    deleteChunkedBatchByCtid(
+                        table = ChunkedCtidPurgeTable.IDEMPOTENCY_KEYS,
+                        wherePredicateSql = "expires_at <= ? AND NOT (principal_scope = ANY(?::text[]))",
+                        args =
+                            listOf(
+                                InstantTimestamptzColumnType() to now,
+                                ArrayColumnType<String, List<String>>(TextColumnType()) to
+                                    excludePrincipalScopes.toList(),
+                            ),
+                    )
+                }
             }
         }
 

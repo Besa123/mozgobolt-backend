@@ -326,4 +326,45 @@ class UserServiceContactInfoTest {
                 assertNull(harness.service.findContactInfo(user.id)?.messengerUsername)
             }
         }
+
+    @Test
+    fun `findContactInfosByIds short-circuits empty input and returns visibility-filtered entries`() =
+        runBlocking {
+            val harness = newHarness()
+            assertEquals(emptyMap(), harness.service.findContactInfosByIds(emptyList()))
+
+            val visibleDriver =
+                harness.repository.seedVerifiedUser(
+                    email = "driver-visible@example.com",
+                    password = UUID.randomUUID().toString(),
+                    role = UserRole.VENDOR,
+                )
+            val hiddenDriver =
+                harness.repository.seedVerifiedUser(
+                    email = "driver-hidden@example.com",
+                    password = UUID.randomUUID().toString(),
+                    role = UserRole.VENDOR,
+                )
+            harness.service
+                .updateContactInfo(visibleDriver.id, ALL_VISIBLE, expectedVersion = 1L)
+                .fold(onSuccess = {}, onError = { fail("expected success: $it") })
+            harness.service
+                .updateContactInfo(
+                    hiddenDriver.id,
+                    ALL_VISIBLE.copy(
+                        phoneNumberVisible = PatchField.Value(false),
+                        whatsappVisible = PatchField.Value(false),
+                    ),
+                    expectedVersion = 1L,
+                ).fold(onSuccess = {}, onError = { fail("expected success: $it") })
+
+            val found = harness.service.findContactInfosByIds(listOf(visibleDriver.id, hiddenDriver.id, 9_999L))
+
+            assertEquals(setOf(visibleDriver.id, hiddenDriver.id), found.keys)
+            assertEquals("+36301234567", found[visibleDriver.id]?.phoneNumber)
+            assertEquals("+491701234567", found[visibleDriver.id]?.whatsappNumber)
+            assertNull(found[hiddenDriver.id]?.phoneNumber)
+            assertNull(found[hiddenDriver.id]?.whatsappNumber)
+            assertEquals("+491701234567", found[hiddenDriver.id]?.viberNumber)
+        }
 }

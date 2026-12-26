@@ -20,15 +20,18 @@ import com.mozgobolt.feature.compliance.domain.model.ExportMetadata
 import com.mozgobolt.feature.compliance.domain.model.ExportRetentionWindows
 import com.mozgobolt.feature.compliance.domain.model.ExportedCompanyFavorite
 import com.mozgobolt.feature.compliance.domain.model.ExportedCompanyMembership
+import com.mozgobolt.feature.compliance.domain.model.ExportedDeviceInstallation
 import com.mozgobolt.feature.compliance.domain.model.ExportedSavedLocation
 import com.mozgobolt.feature.compliance.domain.model.ExportedUserProfile
 import com.mozgobolt.feature.compliance.domain.model.ExportedVehicleAssignment
+import com.mozgobolt.feature.compliance.domain.model.ExportedVehiclePing
 import com.mozgobolt.feature.compliance.domain.model.PersonalDataExport
 import com.mozgobolt.feature.compliance.domain.model.PrivacyExportScope
 import com.mozgobolt.feature.compliance.domain.model.PrivacyRightsError
 import com.mozgobolt.feature.compliance.domain.model.UserPolicyAcknowledgement
 import com.mozgobolt.feature.compliance.routing.dto.response.PersonalDataExportResponseDto
 import com.mozgobolt.feature.compliance.routing.dto.response.ProcessingRestrictionResponseDto
+import com.mozgobolt.feature.deviceInstallation.domain.model.DevicePlatform
 import com.mozgobolt.feature.user.domain.model.ProcessingRestrictionState
 import com.mozgobolt.feature.user.domain.model.ProcessingRestrictionStatus
 import com.mozgobolt.feature.user.domain.model.UserRole
@@ -143,11 +146,16 @@ class PrivacyRightsRoutesTest {
             assertEquals(PrivacyExportScope.ACCESS, service.lastRequestedScope)
             val accessText = defaultExport.bodyAsText()
             assertFalse("passwordHash" in accessText)
+            assertFalse("installationIdHash" in accessText)
             val accessDto = Json.decodeFromString<PersonalDataExportResponseDto>(accessText)
             assertEquals("ACCESS", accessDto.scope)
             assertNotNull(accessDto.metadata)
             assertNotNull(accessDto.companyMemberships)
             assertNotNull(accessDto.policyAcknowledgements)
+            assertEquals(1, accessDto.deviceInstallations?.size)
+            assertEquals("ANDROID", accessDto.deviceInstallations?.single()?.platform)
+            assertEquals(1, accessDto.vehiclePings?.size)
+            assertEquals(3L, accessDto.vehiclePings?.single()?.vehicleId)
 
             val portabilityExport =
                 client.get("/api/v1/privacy/export?scope=portability") { bearerAuth(buyerToken) }
@@ -159,6 +167,8 @@ class PrivacyRightsRoutesTest {
             assertNull(portabilityDto.metadata)
             assertNull(portabilityDto.companyMemberships)
             assertNull(portabilityDto.policyAcknowledgements)
+            assertNull(portabilityDto.deviceInstallations)
+            assertNull(portabilityDto.vehiclePings)
 
             val invalidScope = client.get("/api/v1/privacy/export?scope=everything") { bearerAuth(buyerToken) }
             assertEquals(HttpStatusCode.BadRequest, invalidScope.status)
@@ -324,6 +334,27 @@ private fun sampleExport(
                         acknowledgedAt = now,
                     ),
                 )
+            } else {
+                null
+            },
+        deviceInstallations =
+            if (scope == PrivacyExportScope.ACCESS) {
+                listOf(
+                    ExportedDeviceInstallation(
+                        id = 6L,
+                        installationId = "install-sample-$userId",
+                        platform = DevicePlatform.ANDROID,
+                        createdAt = now,
+                        updatedAt = now,
+                        registrationVersion = 1L,
+                    ),
+                )
+            } else {
+                null
+            },
+        vehiclePings =
+            if (scope == PrivacyExportScope.ACCESS) {
+                listOf(ExportedVehiclePing(vehicleId = 3L, sentAt = now))
             } else {
                 null
             },
