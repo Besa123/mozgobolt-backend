@@ -89,14 +89,15 @@ class MultiCompanyOfflineSyncRealDatabaseTest {
         val outboxRepository: SyncHintOutboxRepositoryI,
     )
 
-    @Suppress("UseDataClass")
     private class DeviceCursor(
         val userId: Long,
         val kind: DeviceKind,
         var offline: Boolean = false,
         var cursor: Long = 0,
         val appliedEvents: MutableList<SyncEvent> = mutableListOf(),
-    )
+    ) {
+        fun isOnline(): Boolean = !offline
+    }
 
     private data class OutboxReference(
         val userId: Long,
@@ -507,7 +508,7 @@ class MultiCompanyOfflineSyncRealDatabaseTest {
     ): List<DevicePullMeasurement> {
         val measurements = mutableListOf<DevicePullMeasurement>()
         devices
-            .filterNot(DeviceCursor::offline)
+            .filter(DeviceCursor::isOnline)
             .chunked(DEVICE_SYNC_CONCURRENCY)
             .forEach { batch ->
                 measurements +=

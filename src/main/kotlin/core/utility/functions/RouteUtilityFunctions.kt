@@ -2,8 +2,6 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-@file:Suppress("UnusedImports")
-
 package com.mozgobolt.core.utility.functions
 
 import com.mozgobolt.core.domain.security.AuthConstants

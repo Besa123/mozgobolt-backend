@@ -380,43 +380,48 @@ class UserServiceI(
         logger.info { "Email verified for user ${user.id}" }
     }
 
-    @Suppress("ReturnCount")
     override suspend fun resendVerificationEmail(userId: Long): AppResult<Unit, VerifyEmailError> =
         tx.transactional {
             val user =
                 userRepository.findUserByIdForUpdate(userId)
                     ?: return@transactional AppResult.Error(VerifyEmailError.INVALID_TOKEN)
             if (user.isEmailVerified) {
-                return@transactional AppResult.Error(VerifyEmailError.ALREADY_VERIFIED)
+                AppResult.Error(VerifyEmailError.ALREADY_VERIFIED)
+            } else {
+                enqueueVerificationResendIfAllowed(userId)
             }
-
-            val databaseNow = userRepository.currentDatabaseTime()
-            val latestCreatedAt = userRepository.latestVerificationTokenCreatedAt(userId)
-            val isCooldownActive =
-                latestCreatedAt != null &&
-                    latestCreatedAt.plusSeconds(VERIFICATION_RESEND_COOLDOWN_SECONDS).isAfter(databaseNow)
-            if (isCooldownActive) {
-                return@transactional AppResult.Error(VerifyEmailError.COOLDOWN_ACTIVE)
-            }
-
-            val verificationToken = SecureTokenGenerator.generate()
-            val expiresAt =
-                databaseNow.plus(appConfig.email.verificationTokenExpirationHours, ChronoUnit.HOURS)
-            val tokenHash = tokenManager.hashTokenForStorage(verificationToken)
-
-            userRepository.invalidateVerificationTokens(userId)
-            emailOutboxRepository.cancelPending(userId, UserEmailType.VERIFICATION)
-            userRepository.createVerificationToken(userId, tokenHash, expiresAt)
-            emailOutboxRepository.enqueue(
-                userId = userId,
-                type = UserEmailType.VERIFICATION,
-                tokenHash = tokenHash,
-                rawToken = verificationToken,
-                expiresAt = expiresAt,
-            )
-
-            AppResult.Success(Unit)
         }
+
+    private suspend fun enqueueVerificationResendIfAllowed(userId: Long): AppResult<Unit, VerifyEmailError> {
+        val databaseNow = userRepository.currentDatabaseTime()
+        val latestCreatedAt = userRepository.latestVerificationTokenCreatedAt(userId)
+        val isCooldownActive =
+            latestCreatedAt != null &&
+                latestCreatedAt.plusSeconds(VERIFICATION_RESEND_COOLDOWN_SECONDS).isAfter(databaseNow)
+        if (isCooldownActive) {
+            return AppResult.Error(VerifyEmailError.COOLDOWN_ACTIVE)
+        }
+
+        val verificationToken = SecureTokenGenerator.generate()
+        val expiresAt =
+            databaseNow.plus(
+                appConfig.email.verificationTokenExpirationHours,
+                ChronoUnit.HOURS,
+            )
+        val tokenHash = tokenManager.hashTokenForStorage(verificationToken)
+
+        userRepository.invalidateVerificationTokens(userId)
+        emailOutboxRepository.cancelPending(userId, UserEmailType.VERIFICATION)
+        userRepository.createVerificationToken(userId, tokenHash, expiresAt)
+        emailOutboxRepository.enqueue(
+            userId = userId,
+            type = UserEmailType.VERIFICATION,
+            tokenHash = tokenHash,
+            rawToken = verificationToken,
+            expiresAt = expiresAt,
+        )
+        return AppResult.Success(Unit)
+    }
 
     override suspend fun requestPasswordReset(email: String) {
         val normalizedEmail = emailValidator.normalize(email)

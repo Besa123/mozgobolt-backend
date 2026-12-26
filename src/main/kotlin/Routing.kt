@@ -2,8 +2,6 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-@file:Suppress("UnusedImports")
-
 package com.mozgobolt
 
 import com.mozgobolt.core.data.idempotency.IdempotencyStore
@@ -16,7 +14,6 @@ import com.mozgobolt.core.modules.plugin.SSE_CONNECTION_LEASE_STORE_ATTRIBUTE
 import com.mozgobolt.core.modules.plugin.SseConnectionLimiter
 import com.mozgobolt.core.modules.plugin.installGlobalRequestBodyLimit
 import com.mozgobolt.core.routing.apiV1
-import com.mozgobolt.core.routing.dto.response.respondProblem
 import com.mozgobolt.feature.company.domain.CompanyExportService
 import com.mozgobolt.feature.company.domain.CompanyService
 import com.mozgobolt.feature.company.routing.companyRoutes

@@ -47,7 +47,6 @@ internal val PARTITION_RETENTION_PERIOD = LOCATION_RETENTION_PERIOD + PARTITION_
  * asynchronous `user_location_erasure_queue` in bounded chunks while honoring legal holds, and
  * maintains weekly `vehicle_locations` partitions.
  */
-@Suppress("LongParameterList")
 class VehicleLocationRetentionPurger(
     private val repository: VehicleLocationRepository,
     private val outbox: VehicleLocationHistoryOutboxRepository,

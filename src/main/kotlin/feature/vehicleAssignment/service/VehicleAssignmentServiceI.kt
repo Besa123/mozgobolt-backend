@@ -16,6 +16,7 @@ import com.mozgobolt.feature.compliance.domain.LegalHoldChecker
 import com.mozgobolt.feature.compliance.domain.NoOpLegalHoldChecker
 import com.mozgobolt.feature.sync.domain.SyncService
 import com.mozgobolt.feature.vehicle.domain.VehicleRepository
+import com.mozgobolt.feature.vehicle.domain.model.Vehicle
 import com.mozgobolt.feature.vehicleAssignment.domain.TrackingNoticeComplianceChecker
 import com.mozgobolt.feature.vehicleAssignment.domain.VehicleAssignmentRepository
 import com.mozgobolt.feature.vehicleAssignment.domain.VehicleAssignmentService
@@ -33,7 +34,6 @@ import com.mozgobolt.feature.vehicleTracking.domain.VehicleLocationHub
 import com.mozgobolt.feature.vehicleTracking.domain.VehicleLocationRepository
 import java.time.Instant
 
-@Suppress("LongParameterList")
 class VehicleAssignmentServiceI(
     private val vehicleAssignmentRepository: VehicleAssignmentRepository,
     private val companyRepository: CompanyRepository,
@@ -152,7 +152,6 @@ class VehicleAssignmentServiceI(
     override suspend fun findPauseIntervals(assignmentId: Long): List<VehicleAssignmentPauseInterval> =
         tx.transactional { vehicleAssignmentRepository.findPauseIntervals(assignmentId) }
 
-    @Suppress("ReturnCount")
     override suspend fun deleteLocationHistory(
         vendorUserId: Long,
         assignmentId: Long,
@@ -160,15 +159,21 @@ class VehicleAssignmentServiceI(
         tx.transactional {
             setSystemRlsScopeInCurrentTransaction()
             val assignment = vehicleAssignmentRepository.findById(assignmentId)
-            if (assignment == null || assignment.vendorUserId != vendorUserId) {
-                return@transactional AppResult.Error(VehicleAssignmentError.ASSIGNMENT_NOT_FOUND)
+            when {
+                assignment == null || assignment.vendorUserId != vendorUserId -> {
+                    AppResult.Error(VehicleAssignmentError.ASSIGNMENT_NOT_FOUND)
+                }
+
+                hasActiveLegalHoldForHistory(vendorUserId, assignment) -> {
+                    AppResult.Error(VehicleAssignmentError.LEGAL_HOLD_ACTIVE)
+                }
+
+                else -> {
+                    vehicleLocationRepository?.deleteByAssignmentId(assignmentId)
+                    vehicleLocationHistoryOutboxRepository?.deleteByAssignmentId(assignmentId)
+                    AppResult.Success(Unit)
+                }
             }
-            if (hasActiveLegalHoldForHistory(vendorUserId, assignment)) {
-                return@transactional AppResult.Error(VehicleAssignmentError.LEGAL_HOLD_ACTIVE)
-            }
-            vehicleLocationRepository?.deleteByAssignmentId(assignmentId)
-            vehicleLocationHistoryOutboxRepository?.deleteByAssignmentId(assignmentId)
-            AppResult.Success(Unit)
         }
 
     private suspend fun hasActiveLegalHoldForHistory(
@@ -203,57 +208,59 @@ class VehicleAssignmentServiceI(
         return result
     }
 
-    @Suppress("ReturnCount")
     override suspend fun endActiveAssignment(
         adminUserId: Long,
         vehicleId: Long,
     ): AppResult<Unit, VehicleAssignmentError> {
         val (result, endedAssignment) =
             tx.transactional {
-                setSystemRlsScopeInCurrentTransaction()
-                val initialVehicle =
-                    vehicleRepository.findById(vehicleId)
-                        ?: return@transactional AppResult.Error(VehicleAssignmentError.VEHICLE_NOT_FOUND) to null
-
-                setTenantCompanyIdInCurrentTransaction(initialVehicle.companyId)
-                if (companyRepository.findByIdForUpdate(initialVehicle.companyId) == null) {
-                    return@transactional AppResult.Error(VehicleAssignmentError.VEHICLE_NOT_FOUND) to null
-                }
                 val vehicle =
-                    vehicleRepository.findByIdForUpdate(vehicleId)
-                        ?: return@transactional AppResult.Error(VehicleAssignmentError.VEHICLE_NOT_FOUND) to null
-                if (vehicle.companyId != initialVehicle.companyId) {
-                    return@transactional AppResult.Error(VehicleAssignmentError.VEHICLE_NOT_FOUND) to null
-                }
-
-                // Non-members receive VEHICLE_NOT_FOUND so cross-tenant vehicle IDs cannot be enumerated;
-                // members without admin privileges still receive NOT_ADMIN.
-                when (membershipRepository.requireAdminMembership(vehicle.companyId, adminUserId)) {
-                    MembershipCheck.NotAMember -> {
-                        return@transactional AppResult.Error(VehicleAssignmentError.VEHICLE_NOT_FOUND) to null
+                    when (val locked = lockVehicleForAdminEndAssignment(adminUserId, vehicleId)) {
+                        is AppResult.Error -> return@transactional locked to null
+                        is AppResult.Success -> locked.data
                     }
-
-                    MembershipCheck.NotAdmin -> {
-                        return@transactional AppResult.Error(VehicleAssignmentError.NOT_ADMIN) to null
-                    }
-
-                    is MembershipCheck.Admin -> {}
-                }
-
                 val active =
                     vehicleAssignmentRepository.findActiveForVehicle(vehicleId)
                         ?: return@transactional AppResult.Error(VehicleAssignmentError.NO_ACTIVE_ASSIGNMENT) to null
 
                 val endedAt = vehicleAssignmentRepository.currentDatabaseTime()
-                val endedAssignment =
-                    sessionSupport.endAssignmentIfActive(active, endedAt)
-                        ?: return@transactional AppResult.Error(VehicleAssignmentError.NO_ACTIVE_ASSIGNMENT) to null
-                syncService.recordChanges(sessionSupport.assignmentSyncChanges(vehicle.companyId, endedAssignment))
-
-                AppResult.Success(Unit) to endedAssignment
+                val endedAssignment = sessionSupport.endAssignmentIfActive(active, endedAt)
+                if (endedAssignment == null) {
+                    AppResult.Error(VehicleAssignmentError.NO_ACTIVE_ASSIGNMENT) to null
+                } else {
+                    syncService.recordChanges(sessionSupport.assignmentSyncChanges(vehicle.companyId, endedAssignment))
+                    AppResult.Success(Unit) to endedAssignment
+                }
             }
         endedAssignment?.let { notifyEndedAssignments(listOf(it)) }
         return result
+    }
+
+    private suspend fun lockVehicleForAdminEndAssignment(
+        adminUserId: Long,
+        vehicleId: Long,
+    ): AppResult<Vehicle, VehicleAssignmentError> {
+        setSystemRlsScopeInCurrentTransaction()
+        val initialVehicle =
+            vehicleRepository.findById(vehicleId)
+                ?: return AppResult.Error(VehicleAssignmentError.VEHICLE_NOT_FOUND)
+
+        setTenantCompanyIdInCurrentTransaction(initialVehicle.companyId)
+        val vehicle =
+            companyRepository
+                .findByIdForUpdate(initialVehicle.companyId)
+                ?.let { vehicleRepository.findByIdForUpdate(vehicleId) }
+        if (vehicle == null || vehicle.companyId != initialVehicle.companyId) {
+            return AppResult.Error(VehicleAssignmentError.VEHICLE_NOT_FOUND)
+        }
+
+        // Non-members receive VEHICLE_NOT_FOUND so cross-tenant vehicle IDs cannot be enumerated;
+        // members without admin privileges still receive NOT_ADMIN.
+        return when (membershipRepository.requireAdminMembership(vehicle.companyId, adminUserId)) {
+            MembershipCheck.NotAMember -> AppResult.Error(VehicleAssignmentError.VEHICLE_NOT_FOUND)
+            MembershipCheck.NotAdmin -> AppResult.Error(VehicleAssignmentError.NOT_ADMIN)
+            is MembershipCheck.Admin -> AppResult.Success(vehicle)
+        }
     }
 
     override suspend fun endActiveAssignmentForVendorInCompany(

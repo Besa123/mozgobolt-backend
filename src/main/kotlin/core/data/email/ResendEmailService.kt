@@ -111,7 +111,6 @@ class ResendEmailService internal constructor(
         )
     }
 
-    @Suppress("MultilineRawStringIndentation")
     private fun buildVerificationHtml(
         escapedUrl: String,
         expirationHours: Long,
@@ -126,7 +125,6 @@ class ResendEmailService internal constructor(
         <p>If you didn't create a MozgoBolt account, you can safely ignore this email.</p>
         """.trimIndent()
 
-    @Suppress("MultilineRawStringIndentation")
     private fun buildVerificationText(
         url: String,
         expirationHours: Long,
@@ -142,7 +140,6 @@ class ResendEmailService internal constructor(
         If you didn't create a MozgoBolt account, you can safely ignore this email.
         """.trimIndent()
 
-    @Suppress("MultilineRawStringIndentation")
     private fun buildPasswordResetHtml(
         escapedUrl: String,
         expirationMinutes: Long,
@@ -157,7 +154,6 @@ class ResendEmailService internal constructor(
         <p>If you didn't request a password reset, you can safely ignore this email.</p>
         """.trimIndent()
 
-    @Suppress("MultilineRawStringIndentation")
     private fun buildPasswordResetText(
         url: String,
         expirationMinutes: Long,

@@ -83,17 +83,22 @@ class RedisMessageRelay(
         check(client == null) { "RedisMessageRelay.start() may only be called once" }
         val newClient = RedisClient.create(redisUri)
         newClient.options = createClientOptions()
+        var newPublishConnection: StatefulRedisConnection<String, String>? = null
+        var isConnected = false
         try {
-            val newPublishConnection = newClient.connect()
+            newPublishConnection = newClient.connect()
             val newSubscribeConnection = newClient.connectPubSub()
             client = newClient
             publishConnection = newPublishConnection
             subscribeConnection = newSubscribeConnection
-        } catch (
-            @Suppress("TooGenericExceptionCaught") failure: Throwable,
-        ) {
-            newClient.shutdown()
-            throw failure
+            isConnected = true
+        } finally {
+            if (!isConnected) {
+                closeAllResources(
+                    { newPublishConnection?.close() },
+                    { newClient.shutdown() },
+                )
+            }
         }
     }
 

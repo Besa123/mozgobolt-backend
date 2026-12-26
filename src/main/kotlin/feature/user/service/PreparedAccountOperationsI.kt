@@ -82,39 +82,26 @@ internal class PreparedAccountOperationsI(
     private val auditLog: SecurityAuditLog? = null,
     private val vehicleAssignmentSessionTerminator: VehicleAssignmentSessionTerminator? = null,
 ) : PreparedAccountOperations {
-    @Suppress("ReturnCount")
     override suspend fun prepareUserRegistration(
         input: UserRegistrationInput,
     ): AppResult<PreparedUserRegistration, RegisterError> {
         val normalizedEmail = emailValidator.normalize(input.email)
-        if (!emailValidator.isValid(normalizedEmail)) return AppResult.Error(RegisterError.INVALID_EMAIL)
-        if (validateDisplayName(input.name, DISPLAY_NAME_MAX_LENGTH).isNotEmpty()) {
-            return AppResult.Error(RegisterError.INVALID_NAME)
-        }
+        val contactInfo =
+            when (val result = validateRegistrationContactInfo(input, normalizedEmail)) {
+                is AppResult.Error -> return result
+                is AppResult.Success -> result.data
+            }
 
-        val normalizedPhoneNumber =
-            input.contactInfo.phoneNumber?.let {
-                normalizePhoneNumber(it) ?: return AppResult.Error(RegisterError.INVALID_PHONE_NUMBER)
+        val passwordError =
+            if (PasswordPolicy.containsContextTerm(input.password, normalizedEmail, input.name)) {
+                RegisterError.WEAK_PASSWORD
+            } else {
+                passwordValidator.validate(input.password).fold(
+                    onSuccess = { null },
+                    onError = { error -> error.toRegisterError() },
+                )
             }
-        val normalizedWhatsappNumber =
-            input.contactInfo.whatsappNumber?.let {
-                normalizeInternationalPhoneNumber(it) ?: return AppResult.Error(RegisterError.INVALID_PHONE_NUMBER)
-            }
-        val normalizedViberNumber =
-            input.contactInfo.viberNumber?.let {
-                normalizeInternationalPhoneNumber(it) ?: return AppResult.Error(RegisterError.INVALID_PHONE_NUMBER)
-            }
-        if (validateMessengerUsername(input.contactInfo.messengerUsername).isNotEmpty()) {
-            return AppResult.Error(RegisterError.INVALID_MESSENGER_USERNAME)
-        }
-        if (PasswordPolicy.containsContextTerm(input.password, normalizedEmail, input.name)) {
-            return AppResult.Error(RegisterError.WEAK_PASSWORD)
-        }
-
-        passwordValidator.validate(input.password).fold(
-            onSuccess = {},
-            onError = { error -> return AppResult.Error(error.toRegisterError()) },
-        )
+        if (passwordError != null) return AppResult.Error(passwordError)
 
         return AppResult.Success(
             PreparedUserRegistration(
@@ -122,15 +109,46 @@ internal class PreparedAccountOperationsI(
                 passwordHash = passwordService.hashPassword(input.password),
                 name = input.name,
                 role = input.role,
-                contactInfo =
-                    PreparedRegistrationContactInfo(
-                        phoneNumber = normalizedPhoneNumber,
-                        whatsappNumber = normalizedWhatsappNumber,
-                        viberNumber = normalizedViberNumber,
-                        messengerUsername = input.contactInfo.messengerUsername,
-                    ),
+                contactInfo = contactInfo,
             ),
         )
+    }
+
+    private fun validateRegistrationContactInfo(
+        input: UserRegistrationInput,
+        normalizedEmail: String,
+    ): AppResult<PreparedRegistrationContactInfo, RegisterError> {
+        if (!emailValidator.isValid(normalizedEmail)) return AppResult.Error(RegisterError.INVALID_EMAIL)
+        if (validateDisplayName(input.name, DISPLAY_NAME_MAX_LENGTH).isNotEmpty()) {
+            return AppResult.Error(RegisterError.INVALID_NAME)
+        }
+        val normalizedPhone = input.contactInfo.phoneNumber?.let(::normalizePhoneNumber)
+        val normalizedWhatsapp = input.contactInfo.whatsappNumber?.let(::normalizeInternationalPhoneNumber)
+        val normalizedViber = input.contactInfo.viberNumber?.let(::normalizeInternationalPhoneNumber)
+        val hasInvalidPhone =
+            (input.contactInfo.phoneNumber != null && normalizedPhone == null) ||
+                (input.contactInfo.whatsappNumber != null && normalizedWhatsapp == null) ||
+                (input.contactInfo.viberNumber != null && normalizedViber == null)
+        return when {
+            hasInvalidPhone -> {
+                AppResult.Error(RegisterError.INVALID_PHONE_NUMBER)
+            }
+
+            validateMessengerUsername(input.contactInfo.messengerUsername).isNotEmpty() -> {
+                AppResult.Error(RegisterError.INVALID_MESSENGER_USERNAME)
+            }
+
+            else -> {
+                AppResult.Success(
+                    PreparedRegistrationContactInfo(
+                        phoneNumber = normalizedPhone,
+                        whatsappNumber = normalizedWhatsapp,
+                        viberNumber = normalizedViber,
+                        messengerUsername = input.contactInfo.messengerUsername,
+                    ),
+                )
+            }
+        }
     }
 
     override suspend fun completeUserRegistration(prepared: PreparedUserRegistration): AppResult<Unit, RegisterError> {
@@ -171,55 +189,50 @@ internal class PreparedAccountOperationsI(
         }
     }
 
-    @Suppress("ReturnCount")
     override suspend fun preparePasswordReset(
         token: String,
         newPassword: String,
     ): AppResult<PreparedPasswordReset, PasswordResetError> {
         val candidateHashes = tokenManager.candidateTokenHashesForLookup(token)
-        val recordAndNow =
+        val (record, now) =
             tx.transactional {
-                val record =
+                val found =
                     userRepository.findPasswordResetToken(candidateHashes)
                         ?: return@transactional null
-                record to userRepository.currentDatabaseTime()
+                found to userRepository.currentDatabaseTime()
             } ?: return AppResult.Error(PasswordResetError.INVALID_TOKEN)
-        val (record, now) = recordAndNow
-        val matchedHash = record.token
 
-        record.validationErrorAt(now)?.let { return AppResult.Error(it) }
-        passwordValidator.validate(newPassword).fold(
-            onSuccess = {},
-            onError = { error -> return AppResult.Error(error.toPasswordResetError()) },
-        )
+        val validationError =
+            record.validationErrorAt(now)
+                ?: passwordValidator.validate(newPassword).fold(
+                    onSuccess = { null },
+                    onError = { error -> error.toPasswordResetError() },
+                )
+        if (validationError != null) return AppResult.Error(validationError)
 
-        val userForPasswordCheck =
-            findCurrentPasswordResetUser(matchedHash, record.userId).fold(
-                onSuccess = { it },
-                onError = { error -> return AppResult.Error(error) },
-            )
-        if (
-            PasswordPolicy.containsContextTerm(
-                password = newPassword,
-                email = userForPasswordCheck.email,
-                displayName = userForPasswordCheck.name,
-            )
-        ) {
-            return AppResult.Error(PasswordResetError.WEAK_PASSWORD)
+        return findCurrentPasswordResetUser(record.token, record.userId).flatMapSuspend { user ->
+            if (
+                PasswordPolicy.containsContextTerm(
+                    password = newPassword,
+                    email = user.email,
+                    displayName = user.name,
+                )
+            ) {
+                AppResult.Error(PasswordResetError.WEAK_PASSWORD)
+            } else {
+                val isSameAsOld = passwordService.verifyPassword(password = newPassword, hash = user.passwordHash)
+                val newHashedPassword = if (isSameAsOld) null else passwordService.hashPassword(newPassword)
+                AppResult.Success(
+                    PreparedPasswordReset(
+                        userId = record.userId,
+                        hashedToken = record.token,
+                        expectedPasswordHash = user.passwordHash,
+                        isSameAsOld = isSameAsOld,
+                        newPasswordHash = newHashedPassword,
+                    ),
+                )
+            }
         }
-        val isSameAsOld =
-            passwordService.verifyPassword(password = newPassword, hash = userForPasswordCheck.passwordHash)
-        val newHashedPassword = if (isSameAsOld) null else passwordService.hashPassword(newPassword)
-
-        return AppResult.Success(
-            PreparedPasswordReset(
-                userId = record.userId,
-                hashedToken = matchedHash,
-                expectedPasswordHash = userForPasswordCheck.passwordHash,
-                isSameAsOld = isSameAsOld,
-                newPasswordHash = newHashedPassword,
-            ),
-        )
     }
 
     override suspend fun completePasswordReset(prepared: PreparedPasswordReset): AppResult<Unit, PasswordResetError> {

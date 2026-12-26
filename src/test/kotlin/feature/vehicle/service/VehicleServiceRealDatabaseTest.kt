@@ -572,7 +572,6 @@ class VehicleServiceRealDatabaseTest {
         }
     }
 
-    @Suppress("LongParameterList")
     private fun newVehicleService(
         companyRepository: CompanyRepository,
         vehicleRepository: VehicleRepositoryI,

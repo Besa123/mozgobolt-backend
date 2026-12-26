@@ -141,12 +141,9 @@ internal class FirebaseAppHandle(
     }
 }
 
-/**
- * [FirebaseApp.initializeApp] throws if a default-named app already exists — reuse it instead of
- * assuming this provider only ever runs once, since nothing about Ktor DI's `provide { }`
- * contract guarantees that. Only delete an app this provider created.
- */
-@Suppress("CommentOverPrivateFunction")
+// FirebaseApp.initializeApp throws if a default-named app already exists — reuse it instead of
+// assuming this provider only ever runs once, since nothing about Ktor DI's `provide { }`
+// contract guarantees that. Only delete an app this provider created.
 private fun firebaseAppFor(serviceAccountJson: String): FirebaseAppHandle {
     FirebaseApp
         .getApps()

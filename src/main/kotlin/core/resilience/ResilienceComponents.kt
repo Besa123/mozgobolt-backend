@@ -60,36 +60,34 @@ internal fun createCircuitBreaker(
     }
 }
 
-@Suppress("CascadingCallWrapping") // KtLint requires builder-chain dots to stay on the preceding line.
 internal fun createRetry(
     name: String,
     maxAttempts: Int,
     initialBackoff: Duration,
     shouldRetry: (Throwable) -> Boolean,
     maxBackoff: Duration = Duration.ofSeconds(DEFAULT_MAX_RETRY_BACKOFF_SECONDS),
-): Retry =
-    Retry
-        .of(
-            name,
-            RetryConfig
-                .custom<Any>()
-                .maxAttempts(maxAttempts)
-                .intervalFunction(fullJitterIntervalFunction(initialBackoff, maxBackoff))
-                .retryOnException(shouldRetry)
-                .build(),
-        ).apply {
-            eventPublisher
-                .onRetry { event ->
-                    logger.warn {
-                        "$name retry #${event.numberOfRetryAttempts} " +
-                            "(${event.lastThrowable.javaClass.simpleName})"
-                    }
-                }.onSuccess { event ->
-                    if (event.numberOfRetryAttempts > 0) {
-                        logger.info { "$name recovered after ${event.numberOfRetryAttempts} retries" }
-                    }
-                }
+): Retry {
+    val config =
+        RetryConfig
+            .custom<Any>()
+            .maxAttempts(maxAttempts)
+            .intervalFunction(fullJitterIntervalFunction(initialBackoff, maxBackoff))
+            .retryOnException(shouldRetry)
+            .build()
+    return Retry.of(name, config).apply {
+        eventPublisher.onRetry { event ->
+            logger.warn {
+                "$name retry #${event.numberOfRetryAttempts} " +
+                    "(${event.lastThrowable.javaClass.simpleName})"
+            }
         }
+        eventPublisher.onSuccess { event ->
+            if (event.numberOfRetryAttempts > 0) {
+                logger.info { "$name recovered after ${event.numberOfRetryAttempts} retries" }
+            }
+        }
+    }
+}
 
 internal fun fullJitterIntervalFunction(
     initialBackoff: Duration,

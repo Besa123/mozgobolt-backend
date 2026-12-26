@@ -67,37 +67,35 @@ private data class UploadPictureContext(
     val expectedVersion: Long?,
 )
 
-@Suppress("ReturnCount")
 private suspend fun RoutingContext.parseUploadPictureContext(): UploadPictureContext? {
-    val userId =
-        call.currentUserIdOrNull() ?: run {
-            call.respondUnauthorized()
-            return null
+    val userId = call.currentUserIdOrNull()
+    if (userId == null) {
+        call.respondUnauthorized()
+        return null
+    }
+    val companyId = call.requirePositiveLongParam(PARAM_COMPANY_ID, INVALID_COMPANY_ID)
+    val vehicleId = companyId?.let { call.requirePositiveLongParam("id", INVALID_VEHICLE_ID) }
+    val hasValidParams = companyId != null && vehicleId != null
+    if (!hasValidParams || !requirePhotoConsentAttestation(call)) return null
+    return when (val parsed = parseIfMatchVersion(call.request.headers.getAll(HttpHeaders.IfMatch))) {
+        IfMatchParseResult.Missing -> {
+            UploadPictureContext(userId = userId, companyId = companyId, vehicleId = vehicleId, expectedVersion = null)
         }
-    val companyId = call.requirePositiveLongParam(PARAM_COMPANY_ID, INVALID_COMPANY_ID) ?: return null
-    val vehicleId = call.requirePositiveLongParam("id", INVALID_VEHICLE_ID) ?: return null
-    if (!call.requirePhotoConsentAttestation()) return null
-    val expectedVersion =
-        when (val parsed = parseIfMatchVersion(call.request.headers.getAll(HttpHeaders.IfMatch))) {
-            IfMatchParseResult.Missing -> {
-                null
-            }
 
-            is IfMatchParseResult.Matched -> {
-                parsed.expectedVersion
-            }
-
-            IfMatchParseResult.Invalid -> {
-                call.respondInvalidIfMatch()
-                return null
-            }
+        is IfMatchParseResult.Matched -> {
+            UploadPictureContext(
+                userId = userId,
+                companyId = companyId,
+                vehicleId = vehicleId,
+                expectedVersion = parsed.expectedVersion,
+            )
         }
-    return UploadPictureContext(
-        userId = userId,
-        companyId = companyId,
-        vehicleId = vehicleId,
-        expectedVersion = expectedVersion,
-    )
+
+        IfMatchParseResult.Invalid -> {
+            respondInvalidIfMatch(call)
+            null
+        }
+    }
 }
 
 private fun ApplicationCall.declaredLengthKib(): Int {
@@ -119,7 +117,7 @@ internal suspend fun RoutingContext.preCheckUploadVehiclePicture(vehicleService:
             expectedVersion = ctx.expectedVersion,
         )
     if (precheckError != null) {
-        call.respondVehicleError(precheckError)
+        respondVehicleError(call, precheckError)
         return false
     }
     return consumeWeightedRateLimit(
@@ -155,7 +153,7 @@ internal suspend fun RoutingContext.handleUploadVehiclePicture(
             call.setVersionEtag(vehicle.version)
             call.respond<VehicleResponseDto>(HttpStatusCode.OK, vehicle.toResponseDto())
         },
-        onError = { error -> call.respondVehicleError(error) },
+        onError = { error -> respondVehicleError(call, error) },
     )
 }
 
@@ -179,7 +177,7 @@ internal suspend fun RoutingContext.handleGetLiveVehiclePicture(
     call.currentUserIdOrNull() ?: return call.respondUnauthorized()
     val alias = call.parameters["vehicleAlias"]?.trim().orEmpty()
     if (!LIVE_VEHICLE_ALIAS_PATTERN.matches(alias)) {
-        return call.respondVehicleError(VehicleError.VEHICLE_NOT_FOUND)
+        return respondVehicleError(call, VehicleError.VEHICLE_NOT_FOUND)
     }
 
     val pictureResult =
@@ -217,17 +215,16 @@ private suspend fun RoutingContext.respondVehiclePictureResult(
                 }
             }
         },
-        onError = { error -> call.respondVehicleError(error) },
+        onError = { error -> respondVehicleError(call, error) },
     )
 }
 
-@Suppress("SuspendFunWithCoroutineScopeReceiver")
-private suspend fun ApplicationCall.requirePhotoConsentAttestation(): Boolean {
-    val values = request.headers.getAll(PHOTO_CONSENT_ATTESTED_HEADER)
+private suspend fun requirePhotoConsentAttestation(call: ApplicationCall): Boolean {
+    val values = call.request.headers.getAll(PHOTO_CONSENT_ATTESTED_HEADER)
     if (values?.run { singleOrNull()?.trim() } == "true") {
         return true
     }
-    respondProblem(
+    call.respondProblem(
         status = HttpStatusCode.BadRequest,
         code = PHOTO_CONSENT_ATTESTATION_REQUIRED_CODE,
         detail = PHOTO_CONSENT_ATTESTATION_REQUIRED_DETAIL,
@@ -235,21 +232,22 @@ private suspend fun ApplicationCall.requirePhotoConsentAttestation(): Boolean {
     return false
 }
 
-@Suppress("SuspendFunWithCoroutineScopeReceiver")
-private suspend fun ApplicationCall.respondInvalidIfMatch() {
-    respondProblem(
+private suspend fun respondInvalidIfMatch(call: ApplicationCall) {
+    call.respondProblem(
         status = HttpStatusCode.BadRequest,
         code = INVALID_IF_MATCH_CODE,
         detail = INVALID_IF_MATCH_DETAIL,
     )
 }
 
-@Suppress("SuspendFunWithCoroutineScopeReceiver")
-internal suspend fun ApplicationCall.respondVehicleError(error: VehicleError) {
+internal suspend fun respondVehicleError(
+    call: ApplicationCall,
+    error: VehicleError,
+) {
     if (error == VehicleError.VIRUS_SCANNER_UNAVAILABLE || error == VehicleError.MEDIA_STORAGE_UNAVAILABLE) {
-        response.headers.append(HttpHeaders.RetryAfter, "5")
+        call.response.headers.append(HttpHeaders.RetryAfter, "5")
     }
-    respondProblem(status = error.toHttpStatusCode(), code = error.name)
+    call.respondProblem(status = error.toHttpStatusCode(), code = error.name)
 }
 
 internal fun VehicleError.toHttpStatusCode(): HttpStatusCode =

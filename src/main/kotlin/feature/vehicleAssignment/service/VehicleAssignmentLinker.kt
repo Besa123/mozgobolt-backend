@@ -108,7 +108,6 @@ internal class VehicleAssignmentLinker(
         return VehicleLinkResult(result, endedPreviousAssignment)
     }
 
-    @Suppress("ReturnCount")
     private suspend fun prepareLink(
         vendorUserId: Long,
         vehicleId: Long,
@@ -121,24 +120,35 @@ internal class VehicleAssignmentLinker(
                 is AppResult.Success -> result.data
             }
         val vehicle =
-            when (
-                val result =
-                    findLinkableVehicle(vendorUserId, vehicleId, previousState.previousCompanyId)
-            ) {
+            when (val result = findLinkableVehicle(vendorUserId, vehicleId, previousState.previousCompanyId)) {
                 is AppResult.Error -> return LinkPreparation.Finished(AppResult.Error(result.errorType))
                 is AppResult.Success -> result.data
             }
 
-        existingTargetResult(vehicle, vendorUserId, sessionFamilyId)?.let { return it }
+        return existingTargetResult(vehicle, vendorUserId, sessionFamilyId)
+            ?: buildReadyLinkPreparation(
+                vehicle = vehicle,
+                vendorUserId = vendorUserId,
+                previousState = previousState,
+                expectedCurrentAssignmentId = expectedCurrentAssignmentId,
+            )
+    }
 
+    private suspend fun buildReadyLinkPreparation(
+        vehicle: Vehicle,
+        vendorUserId: Long,
+        previousState: PreviousAssignmentState,
+        expectedCurrentAssignmentId: Long?,
+    ): LinkPreparation {
         if (!trackingNoticeChecker.hasAcknowledgedCurrentTrackingNotice(vendorUserId, vehicle.companyId)) {
             return LinkPreparation.Finished(AppResult.Error(VehicleAssignmentError.TRACKING_NOTICE_REQUIRED))
         }
 
         val previousAssignment = assignmentRepository.findActiveForVendor(vendorUserId)
-        if (previousAssignment?.id != previousState.assignment?.id ||
-            previousAssignment?.id != expectedCurrentAssignmentId
-        ) {
+        val isStale =
+            previousAssignment?.id != previousState.assignment?.id ||
+                previousAssignment?.id != expectedCurrentAssignmentId
+        if (isStale) {
             return LinkPreparation.Finished(AppResult.Error(VehicleAssignmentError.STALE_ASSIGNMENT))
         }
 
@@ -323,7 +333,6 @@ internal class VehicleAssignmentLinker(
         return TransactionOutcome.Rollback(AppResult.Error(error) to null)
     }
 
-    @Suppress("ReturnCount")
     private suspend fun findLinkableVehicle(
         vendorUserId: Long,
         vehicleId: Long,
@@ -334,34 +343,45 @@ internal class VehicleAssignmentLinker(
             vehicleRepository.findById(vehicleId)
                 ?: return AppResult.Error(VehicleAssignmentError.VEHICLE_NOT_FOUND)
         setTenantCompanyIdInCurrentTransaction(initialVehicle.companyId)
-        if (membershipRepository.find(initialVehicle.companyId, vendorUserId) == null) {
-            return AppResult.Error(VehicleAssignmentError.VEHICLE_NOT_FOUND)
-        }
-        val companyIdsToLock = listOfNotNull(initialVehicle.companyId, previousCompanyId).distinct().sorted()
-        for (companyId in companyIdsToLock) {
-            if (companyRepository.findByIdForUpdate(companyId) == null) {
-                return AppResult.Error(
-                    if (companyId == initialVehicle.companyId) {
-                        VehicleAssignmentError.VEHICLE_NOT_FOUND
-                    } else {
-                        VehicleAssignmentError.STALE_ASSIGNMENT
-                    },
-                )
+        lockCompaniesForLink(vendorUserId, initialVehicle.companyId, previousCompanyId)
+            ?.let { return AppResult.Error(it) }
+
+        val vehicle = vehicleRepository.findByIdForUpdate(vehicleId)
+        val isMissingOrHidden =
+            vehicle == null || vehicle.companyId != initialVehicle.companyId || vehicle.isQuarantined
+        return when {
+            isMissingOrHidden -> {
+                AppResult.Error(VehicleAssignmentError.VEHICLE_NOT_FOUND)
+            }
+
+            vehicle.archivedAt != null -> {
+                AppResult.Error(VehicleAssignmentError.VEHICLE_ARCHIVED)
+            }
+
+            membershipRepository.find(vehicle.companyId, vendorUserId) == null -> {
+                AppResult.Error(VehicleAssignmentError.VEHICLE_NOT_FOUND)
+            }
+
+            else -> {
+                AppResult.Success(vehicle)
             }
         }
+    }
 
-        val vehicle =
-            vehicleRepository.findByIdForUpdate(vehicleId)
-                ?: return AppResult.Error(VehicleAssignmentError.VEHICLE_NOT_FOUND)
-        if (vehicle.companyId != initialVehicle.companyId) {
-            return AppResult.Error(VehicleAssignmentError.VEHICLE_NOT_FOUND)
+    private suspend fun lockCompaniesForLink(
+        vendorUserId: Long,
+        targetCompanyId: Long,
+        previousCompanyId: Long?,
+    ): VehicleAssignmentError? {
+        if (membershipRepository.find(targetCompanyId, vendorUserId) == null) {
+            return VehicleAssignmentError.VEHICLE_NOT_FOUND
         }
-        if (vehicle.isQuarantined) return AppResult.Error(VehicleAssignmentError.VEHICLE_NOT_FOUND)
-        if (vehicle.archivedAt != null) return AppResult.Error(VehicleAssignmentError.VEHICLE_ARCHIVED)
-        if (membershipRepository.find(vehicle.companyId, vendorUserId) == null) {
-            return AppResult.Error(VehicleAssignmentError.VEHICLE_NOT_FOUND)
+        val companyIdsToLock = listOfNotNull(targetCompanyId, previousCompanyId).distinct().sorted()
+        val missingCompanyId = companyIdsToLock.firstOrNull { companyRepository.findByIdForUpdate(it) == null }
+        return when (missingCompanyId) {
+            null -> null
+            targetCompanyId -> VehicleAssignmentError.VEHICLE_NOT_FOUND
+            else -> VehicleAssignmentError.STALE_ASSIGNMENT
         }
-
-        return AppResult.Success(vehicle)
     }
 }

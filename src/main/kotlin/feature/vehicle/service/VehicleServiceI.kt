@@ -109,7 +109,6 @@ class VehicleServiceI(
         expectedVersion: Long?,
     ): VehicleError? = pictureHandler.canUploadPicture(adminUserId, companyId, vehicleId, expectedVersion)
 
-    @Suppress("ReturnCount")
     override suspend fun createVehicle(
         adminUserId: Long,
         companyId: Long,
@@ -125,9 +124,7 @@ class VehicleServiceI(
 
         return tx.transactional {
             setTenantCompanyIdInCurrentTransaction(companyId)
-            requireAdminAccess(adminUserId, companyId)?.let {
-                return@transactional AppResult.Error(it)
-            }
+            requireAdminAccess(adminUserId, companyId)?.let { return@transactional AppResult.Error(it) }
 
             val vehicle =
                 vehicleRepository.create(
@@ -135,17 +132,20 @@ class VehicleServiceI(
                     label = trimmedLabel,
                     licensePlate = trimmedPlate,
                     pictureUrl = null,
-                ) ?: return@transactional AppResult.Error(VehicleError.LICENSE_PLATE_TAKEN)
-            syncService.recordChanges(
-                SyncChange.forUsers(
-                    userIds = membershipRepository.findUserIdsForCompany(companyId),
-                    entityType = SyncEntityType.VEHICLE,
-                    entityId = vehicle.id,
-                    operation = SyncOperation.UPSERT,
-                ),
-            )
-
-            AppResult.Success(vehicle)
+                )
+            if (vehicle == null) {
+                AppResult.Error(VehicleError.LICENSE_PLATE_TAKEN)
+            } else {
+                syncService.recordChanges(
+                    SyncChange.forUsers(
+                        userIds = membershipRepository.findUserIdsForCompany(companyId),
+                        entityType = SyncEntityType.VEHICLE,
+                        entityId = vehicle.id,
+                        operation = SyncOperation.UPSERT,
+                    ),
+                )
+                AppResult.Success(vehicle)
+            }
         }
     }
 
@@ -257,35 +257,37 @@ class VehicleServiceI(
             )
         }
 
-    @Suppress("ReturnCount")
     private suspend fun loadLiveVehicleDetails(vehicleId: Long): AppResult<LiveVehicleDetails, VehicleError> {
         setSystemRlsScopeInCurrentTransaction()
-        val vehicle = vehicleRepository.findById(vehicleId)
-        if (vehicle == null || !vehicle.isVisible) {
-            return AppResult.Error(VehicleError.VEHICLE_NOT_FOUND)
-        }
+        val vehicle =
+            vehicleRepository.findById(vehicleId)?.takeIf { it.isVisible }
+                ?: return AppResult.Error(VehicleError.VEHICLE_NOT_FOUND)
         val assignment =
-            vehicleAssignmentService.findActiveForVehicle(vehicleId)
+            findPublicActiveAssignment(vehicleId)
                 ?: return AppResult.Error(VehicleError.VEHICLE_NOT_FOUND)
-        if (!assignment.sharesLocationWithCustomers || assignment.trackingPaused) {
-            return AppResult.Error(VehicleError.VEHICLE_NOT_FOUND)
+        val company = companyRepository.findById(vehicle.companyId)
+        return if (company == null) {
+            AppResult.Error(VehicleError.VEHICLE_NOT_FOUND)
+        } else {
+            AppResult.Success(
+                LiveVehicleDetails(
+                    vehicle = vehicle,
+                    companyName = company.name,
+                    assignment = assignment,
+                ),
+            )
         }
-        if (userRestrictionChecker.isProcessingRestricted(assignment.vendorUserId)) {
-            return AppResult.Error(VehicleError.VEHICLE_NOT_FOUND)
-        }
-        val company =
-            companyRepository.findById(vehicle.companyId)
-                ?: return AppResult.Error(VehicleError.VEHICLE_NOT_FOUND)
-        return AppResult.Success(
-            LiveVehicleDetails(
-                vehicle = vehicle,
-                companyName = company.name,
-                assignment = assignment,
-            ),
-        )
     }
 
-    @Suppress("ReturnCount")
+    private suspend fun findPublicActiveAssignment(vehicleId: Long): VehicleAssignment? {
+        val assignment = vehicleAssignmentService.findActiveForVehicle(vehicleId) ?: return null
+        val isPublic =
+            assignment.sharesLocationWithCustomers &&
+                !assignment.trackingPaused &&
+                !userRestrictionChecker.isProcessingRestricted(assignment.vendorUserId)
+        return assignment.takeIf { isPublic }
+    }
+
     override suspend fun archiveVehicle(
         adminUserId: Long,
         companyId: Long,
@@ -304,31 +306,55 @@ class VehicleServiceI(
         return result
     }
 
-    @Suppress("ReturnCount")
+    private suspend fun lockArchiveTarget(
+        adminUserId: Long,
+        companyId: Long,
+        vehicleId: Long,
+    ): AppResult<Vehicle, VehicleError> {
+        requireAdminAccess(adminUserId, companyId)?.let { return AppResult.Error(it) }
+        val existing = vehicleRepository.findByIdForUpdate(vehicleId)
+        return if (existing == null || existing.companyId != companyId) {
+            AppResult.Error(VehicleError.VEHICLE_NOT_FOUND)
+        } else {
+            AppResult.Success(existing)
+        }
+    }
+
     private suspend fun archiveVehicleInTransaction(
         adminUserId: Long,
         companyId: Long,
         vehicleId: Long,
     ): Pair<AppResult<Unit, VehicleError>, VehicleAssignment?> {
         setTenantCompanyIdInCurrentTransaction(companyId)
-        requireAdminAccess(adminUserId, companyId)?.let {
-            return AppResult.Error(it) to null
-        }
-
         val existing =
-            vehicleRepository.findByIdForUpdate(vehicleId)
-                ?: return AppResult.Error(VehicleError.VEHICLE_NOT_FOUND) to null
-        if (existing.companyId != companyId) {
-            return AppResult.Error(VehicleError.VEHICLE_NOT_FOUND) to null
-        }
+            when (val target = lockArchiveTarget(adminUserId, companyId, vehicleId)) {
+                is AppResult.Error -> return target to null
+                is AppResult.Success -> target.data
+            }
         if (existing.archivedAt != null) return AppResult.Success(Unit) to null
 
-        val endedAssignment =
-            when (val assignmentResult = endActiveAssignmentBeforeArchive(vehicleId, companyId)) {
-                is AppResult.Error -> return assignmentResult to null
-                is AppResult.Success -> assignmentResult.data
+        return when (val assignmentResult = endActiveAssignmentBeforeArchive(vehicleId, companyId)) {
+            is AppResult.Error -> {
+                assignmentResult to null
             }
 
+            is AppResult.Success -> {
+                completeVehicleArchive(
+                    existing = existing,
+                    companyId = companyId,
+                    vehicleId = vehicleId,
+                    endedAssignment = assignmentResult.data,
+                )
+            }
+        }
+    }
+
+    private suspend fun completeVehicleArchive(
+        existing: Vehicle,
+        companyId: Long,
+        vehicleId: Long,
+        endedAssignment: VehicleAssignment?,
+    ): Pair<AppResult<Unit, VehicleError>, VehicleAssignment?> {
         check(vehicleRepository.archive(vehicleId)) {
             "Vehicle archive failed after the company row was locked"
         }
@@ -353,33 +379,6 @@ class VehicleServiceI(
         )
         return AppResult.Success(Unit) to endedAssignment
     }
-
-    private fun buildArchiveSyncChanges(
-        vehicleId: Long,
-        memberUserIds: List<Long>,
-        adminUserIds: List<Long>,
-        endedAssignment: VehicleAssignment?,
-    ): List<SyncChange> =
-        buildList {
-            endedAssignment?.let { assignment ->
-                addAll(
-                    SyncChange.forUsers(
-                        userIds = (adminUserIds + assignment.vendorUserId).distinct(),
-                        entityType = SyncEntityType.VEHICLE_ASSIGNMENT,
-                        entityId = assignment.id,
-                        operation = SyncOperation.UPSERT,
-                    ),
-                )
-            }
-            addAll(
-                SyncChange.forUsers(
-                    userIds = memberUserIds,
-                    entityType = SyncEntityType.VEHICLE,
-                    entityId = vehicleId,
-                    operation = SyncOperation.UPSERT,
-                ),
-            )
-        }
 
     private suspend fun endActiveAssignmentBeforeArchive(
         vehicleId: Long,
@@ -451,3 +450,30 @@ class VehicleServiceI(
         }
     }
 }
+
+private fun buildArchiveSyncChanges(
+    vehicleId: Long,
+    memberUserIds: List<Long>,
+    adminUserIds: List<Long>,
+    endedAssignment: VehicleAssignment?,
+): List<SyncChange> =
+    buildList {
+        endedAssignment?.let { assignment ->
+            addAll(
+                SyncChange.forUsers(
+                    userIds = (adminUserIds + assignment.vendorUserId).distinct(),
+                    entityType = SyncEntityType.VEHICLE_ASSIGNMENT,
+                    entityId = assignment.id,
+                    operation = SyncOperation.UPSERT,
+                ),
+            )
+        }
+        addAll(
+            SyncChange.forUsers(
+                userIds = memberUserIds,
+                entityType = SyncEntityType.VEHICLE,
+                entityId = vehicleId,
+                operation = SyncOperation.UPSERT,
+            ),
+        )
+    }

@@ -4,14 +4,13 @@
 
 package com.mozgobolt.feature.compliance.domain
 
-import com.mozgobolt.feature.compliance.domain.model.ConsentAction
+import com.mozgobolt.feature.compliance.domain.model.AppendConsentRecord
 import com.mozgobolt.feature.compliance.domain.model.ConsentPurpose
 import com.mozgobolt.feature.compliance.domain.model.ConsentRecord
 import com.mozgobolt.feature.compliance.domain.model.InsertPolicyAcknowledgement
 import com.mozgobolt.feature.compliance.domain.model.LegalDocumentType
 import com.mozgobolt.feature.compliance.domain.model.LegalDocumentVersion
 import com.mozgobolt.feature.compliance.domain.model.UserPolicyAcknowledgement
-import java.time.Instant
 
 /** Persistence boundary for frozen legal document versions and the append-only consent ledger. */
 interface ComplianceRepository {
@@ -28,17 +27,7 @@ interface ComplianceRepository {
     suspend fun findDocumentById(id: Long): LegalDocumentVersion?
 
     /** Appends an immutable consent event row to the ledger. */
-    @Suppress("LongParameterList")
-    suspend fun appendConsentRecord(
-        userId: Long,
-        purpose: ConsentPurpose,
-        action: ConsentAction,
-        legalDocumentVersionId: Long,
-        uiSurface: String,
-        method: String,
-        occurredAt: Instant,
-        expiresAt: Instant?,
-    ): ConsentRecord
+    suspend fun appendConsentRecord(record: AppendConsentRecord): ConsentRecord
 
     /** Returns the latest consent record per [ConsentPurpose] for [userId]. */
     suspend fun findLatestConsentByUser(userId: Long): List<ConsentRecord>

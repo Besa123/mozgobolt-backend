@@ -10,7 +10,6 @@ import com.mozgobolt.feature.sync.data.repository.SYNC_NOTIFY_CHANNEL
 import com.mozgobolt.feature.sync.domain.SyncEventHub
 import io.github.oshai.kotlinlogging.KotlinLogging
 import io.github.resilience4j.core.IntervalFunction
-import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineName
 import kotlinx.coroutines.Dispatchers
@@ -130,7 +129,7 @@ class PostgresNotifyListener(
         }
 
     private fun handle(payload: String) {
-        try {
+        runSyncCatching {
             val parts = payload.split(":", limit = 3)
             val userId = parts.getOrNull(0)?.toLongOrNull()
             val eventId = parts.getOrNull(1)?.toLongOrNull()
@@ -138,17 +137,13 @@ class PostgresNotifyListener(
 
             if (userId == null || eventId == null) {
                 logger.warn { "Postgres NOTIFY payload could not be parsed as userId:eventId[:deviceId]" }
-                return
+                return@runSyncCatching
             }
 
             syncEventHub.publish(userId, eventId, originDeviceId)
             wakeOutbox()
-        } catch (e: CancellationException) {
-            throw e
-        } catch (
-            @Suppress("TooGenericExceptionCaught") e: Exception,
-        ) {
-            logger.error(e) { "Failed to handle Postgres NOTIFY payload" }
+        }.onError { failure ->
+            logger.error(failure) { "Failed to handle Postgres NOTIFY payload" }
         }
     }
 }

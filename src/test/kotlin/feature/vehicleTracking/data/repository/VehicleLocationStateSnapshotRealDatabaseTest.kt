@@ -578,7 +578,6 @@ class VehicleLocationStateSnapshotRealDatabaseTest {
         assignmentId = assignmentId,
     )
 
-    @Suppress("SqlInjection", "CommandInjection") // Fixed query with no interpolated values.
     private suspend fun VehicleTrackingTestHarness.databaseNow(): Instant =
         tx.transactional {
             checkNotNull(

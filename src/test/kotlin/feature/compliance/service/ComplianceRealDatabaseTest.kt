@@ -15,6 +15,7 @@ import com.mozgobolt.feature.company.domain.model.CompanyRole
 import com.mozgobolt.feature.compliance.data.database.LegalDocumentVersionsTable
 import com.mozgobolt.feature.compliance.data.repository.ComplianceRepositoryI
 import com.mozgobolt.feature.compliance.domain.model.AcknowledgeTrackingNoticeCommand
+import com.mozgobolt.feature.compliance.domain.model.AppendConsentRecord
 import com.mozgobolt.feature.compliance.domain.model.ComplianceError
 import com.mozgobolt.feature.compliance.domain.model.ConsentAction
 import com.mozgobolt.feature.compliance.domain.model.ConsentPurpose
@@ -209,24 +210,28 @@ class ComplianceRealDatabaseTest {
             tx.transactional {
                 val now = Instant.now()
                 complianceRepository.appendConsentRecord(
-                    userId = 1L,
-                    purpose = ConsentPurpose.PROXIMITY_ALERTS,
-                    action = ConsentAction.GRANTED,
-                    legalDocumentVersionId = privacyDocId,
-                    uiSurface = "settings",
-                    method = "checkbox",
-                    occurredAt = now.minusSeconds(10),
-                    expiresAt = null,
+                    AppendConsentRecord(
+                        userId = 1L,
+                        purpose = ConsentPurpose.PROXIMITY_ALERTS,
+                        action = ConsentAction.GRANTED,
+                        legalDocumentVersionId = privacyDocId,
+                        uiSurface = "settings",
+                        method = "checkbox",
+                        occurredAt = now.minusSeconds(10),
+                        expiresAt = null,
+                    ),
                 )
                 complianceRepository.appendConsentRecord(
-                    userId = 1L,
-                    purpose = ConsentPurpose.PROXIMITY_ALERTS,
-                    action = ConsentAction.WITHDRAWN,
-                    legalDocumentVersionId = privacyDocId,
-                    uiSurface = "settings",
-                    method = "toggle",
-                    occurredAt = now,
-                    expiresAt = null,
+                    AppendConsentRecord(
+                        userId = 1L,
+                        purpose = ConsentPurpose.PROXIMITY_ALERTS,
+                        action = ConsentAction.WITHDRAWN,
+                        legalDocumentVersionId = privacyDocId,
+                        uiSurface = "settings",
+                        method = "toggle",
+                        occurredAt = now,
+                        expiresAt = null,
+                    ),
                 )
             }
             val latestAll = tx.transactional { complianceRepository.findLatestConsentByUser(1L) }

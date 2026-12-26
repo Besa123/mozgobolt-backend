@@ -166,7 +166,7 @@ private fun Route.registerCreateVehicleRoute(
         val companyId = call.requirePositiveLongParam("id", INVALID_COMPANY_ID) ?: return@validatedPost
         val accessCheck = vehicleService.verifyAdminAccess(adminUserId = userId, companyId = companyId)
         if (accessCheck is AppResult.Error) {
-            return@validatedPost call.respondVehicleError(accessCheck.errorType)
+            return@validatedPost respondVehicleError(call, accessCheck.errorType)
         }
 
         // A network retry re-sending the same "add this vehicle" request must not create a
@@ -221,7 +221,7 @@ private fun Route.registerUpdateVehicleRoute(vehicleService: VehicleService) {
                 )
             }
         if (pictureIssue != null) {
-            return@validatedPatch call.respondPictureValidationIssue(pictureIssue)
+            return@validatedPatch respondPictureValidationIssue(call, pictureIssue)
         }
         val expectedVersion = call.requireIfMatchVersionOrRespond() ?: return@validatedPatch
 
@@ -326,7 +326,7 @@ private suspend fun RoutingContext.handleGetVehicle(
                 ),
             )
         },
-        onError = { error -> call.respondVehicleError(error) },
+        onError = { error -> respondVehicleError(call, error) },
     )
 }
 
@@ -338,7 +338,7 @@ private suspend fun RoutingContext.handleGetLiveVehicle(
     call.currentUserIdOrNull() ?: return call.respondUnauthorized()
     val alias = call.parameters["vehicleAlias"]?.trim().orEmpty()
     if (!LIVE_VEHICLE_ALIAS_PATTERN.matches(alias)) {
-        return call.respondVehicleError(VehicleError.VEHICLE_NOT_FOUND)
+        return respondVehicleError(call, VehicleError.VEHICLE_NOT_FOUND)
     }
 
     liveVehicleQueryService.findLiveVehicleByAlias(alias, liveVehicleAliasCodec).fold(
@@ -348,7 +348,7 @@ private suspend fun RoutingContext.handleGetLiveVehicle(
                 details.toBuyerLiveResponseDtoWithDriverInfo(alias, userService),
             )
         },
-        onError = { error -> call.respondVehicleError(error) },
+        onError = { error -> respondVehicleError(call, error) },
     )
 }
 
@@ -363,9 +363,11 @@ private suspend fun RoutingContext.handleArchiveVehicle(vehicleService: VehicleS
     )
 }
 
-@Suppress("SuspendFunWithCoroutineScopeReceiver")
-private suspend fun ApplicationCall.respondPictureValidationIssue(issue: ValidationIssue) {
-    respondProblem(
+private suspend fun respondPictureValidationIssue(
+    call: ApplicationCall,
+    issue: ValidationIssue,
+) {
+    call.respondProblem(
         status = HttpStatusCode.BadRequest,
         code = VALIDATION_FAILED_CODE,
         detail = "Request validation failed",

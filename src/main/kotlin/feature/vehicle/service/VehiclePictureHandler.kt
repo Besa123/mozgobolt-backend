@@ -11,6 +11,7 @@ import com.mozgobolt.core.domain.media.ImageSanitizer
 import com.mozgobolt.core.domain.media.ImageStorage
 import com.mozgobolt.core.domain.media.ImageStorageUnavailableException
 import com.mozgobolt.core.domain.media.MediaDeletionOutboxRepository
+import com.mozgobolt.core.domain.media.SanitizedImage
 import com.mozgobolt.core.domain.security.VirusScanResult
 import com.mozgobolt.core.domain.security.VirusScanner
 import com.mozgobolt.core.utility.functions.runSuspendCatching
@@ -49,7 +50,6 @@ internal data class VehicleMediaPorts(
     val mediaDeletionOutboxRepository: MediaDeletionOutboxRepository,
 )
 
-@Suppress("LongParameterList")
 internal class VehiclePictureHandler(
     private val vehicleRepository: VehicleRepository,
     private val membershipRepository: CompanyMembershipRepository,
@@ -59,7 +59,6 @@ internal class VehiclePictureHandler(
     private val requireAdminAccess: suspend (adminUserId: Long, companyId: Long) -> VehicleError?,
     private val clock: Clock = Clock.systemUTC(),
 ) {
-    @Suppress("ReturnCount")
     suspend fun canUploadPicture(
         adminUserId: Long,
         companyId: Long,
@@ -69,22 +68,33 @@ internal class VehiclePictureHandler(
         tx.transactional {
             setTenantCompanyIdInCurrentTransaction(companyId)
             when (membershipRepository.requireAdminMembership(companyId, adminUserId)) {
-                MembershipCheck.NotAMember -> return@transactional VehicleError.NOT_A_MEMBER
-                MembershipCheck.NotAdmin -> return@transactional VehicleError.NOT_ADMIN
-                is MembershipCheck.Admin -> Unit
-            }
-            val existing = vehicleRepository.findById(vehicleId) ?: return@transactional VehicleError.VEHICLE_NOT_FOUND
-            if (existing.companyId != companyId || !existing.isVisible) {
-                return@transactional VehicleError.VEHICLE_NOT_FOUND
-            }
-            if (expectedVersion != null && existing.version != expectedVersion) {
-                VehicleError.PRECONDITION_FAILED
-            } else {
-                null
+                MembershipCheck.NotAMember -> {
+                    VehicleError.NOT_A_MEMBER
+                }
+
+                MembershipCheck.NotAdmin -> {
+                    VehicleError.NOT_ADMIN
+                }
+
+                is MembershipCheck.Admin -> {
+                    val existing = vehicleRepository.findById(vehicleId)
+                    when {
+                        existing == null || existing.companyId != companyId || !existing.isVisible -> {
+                            VehicleError.VEHICLE_NOT_FOUND
+                        }
+
+                        expectedVersion != null && existing.version != expectedVersion -> {
+                            VehicleError.PRECONDITION_FAILED
+                        }
+
+                        else -> {
+                            null
+                        }
+                    }
+                }
             }
         }
 
-    @Suppress("ReturnCount")
     suspend fun uploadVehiclePicture(
         adminUserId: Long,
         companyId: Long,
@@ -92,22 +102,19 @@ internal class VehiclePictureHandler(
         file: Path,
         expectedVersion: Long? = null,
     ): AppResult<Vehicle, VehicleError> {
-        val precheckError =
-            canUploadPicture(
-                adminUserId = adminUserId,
-                companyId = companyId,
-                vehicleId = vehicleId,
-                expectedVersion = expectedVersion,
-            )
-        precheckError?.let { return AppResult.Error(it) }
-
-        val scanResult = media.virusScanner.scan(file)
-        scanResult.toVehicleErrorOrNull()?.let { return AppResult.Error(it) }
-
         val sanitized =
-            when (val result = media.imageSanitizer.sanitize(file)) {
-                is AppResult.Error -> return AppResult.Error(VehicleError.INVALID_IMAGE)
-                is AppResult.Success -> result.data
+            when (
+                val prepared =
+                    prepareUploadImage(
+                        adminUserId = adminUserId,
+                        companyId = companyId,
+                        vehicleId = vehicleId,
+                        file = file,
+                        expectedVersion = expectedVersion,
+                    )
+            ) {
+                is AppResult.Error -> return prepared
+                is AppResult.Success -> prepared.data
             }
 
         val newStorageKey = pictureStorageKey(vehicleId, UUID.randomUUID())
@@ -150,6 +157,26 @@ internal class VehiclePictureHandler(
         return result
     }
 
+    private suspend fun prepareUploadImage(
+        adminUserId: Long,
+        companyId: Long,
+        vehicleId: Long,
+        file: Path,
+        expectedVersion: Long?,
+    ): AppResult<SanitizedImage, VehicleError> {
+        canUploadPicture(
+            adminUserId = adminUserId,
+            companyId = companyId,
+            vehicleId = vehicleId,
+            expectedVersion = expectedVersion,
+        )?.let { return AppResult.Error(it) }
+        media.virusScanner
+            .scan(file)
+            .toVehicleErrorOrNull()
+            ?.let { return AppResult.Error(it) }
+        return media.imageSanitizer.sanitize(file).mapError { VehicleError.INVALID_IMAGE }
+    }
+
     suspend fun getVehiclePictureForViewer(
         viewerUserId: Long,
         vehicleId: Long,
@@ -177,32 +204,37 @@ internal class VehiclePictureHandler(
             readVehiclePicture(vehicle, vehicleId, isNotModified)
         }
 
-    @Suppress("ReturnCount")
     internal suspend fun readVehiclePicture(
         vehicle: Vehicle,
         vehicleId: Long,
         isNotModified: (Long) -> Boolean,
     ): AppResult<VehiclePictureResult, VehicleError> {
-        if (vehicle.isQuarantined) {
-            return AppResult.Error(VehicleError.VEHICLE_NOT_FOUND)
-        }
         val storageKey =
-            vehicle.pictureStorageKey?.takeIf { vehicle.pictureUrl == PictureUrl.selfRoute(vehicleId) }
-                ?: return AppResult.Error(VehicleError.VEHICLE_NOT_FOUND)
-        if (isNotModified(vehicle.version)) {
-            return AppResult.Success(VehiclePictureResult.NotModified(vehicle.version))
+            vehicle.pictureStorageKey?.takeIf {
+                !vehicle.isQuarantined && vehicle.pictureUrl == PictureUrl.selfRoute(vehicleId)
+            }
+        return when {
+            storageKey == null -> {
+                AppResult.Error(VehicleError.VEHICLE_NOT_FOUND)
+            }
+
+            isNotModified(vehicle.version) -> {
+                AppResult.Success(VehiclePictureResult.NotModified(vehicle.version))
+            }
+
+            else -> {
+                runSuspendCatching { media.imageStorage.read(storageKey) }.fold(
+                    onSuccess = { bytes ->
+                        bytes?.let {
+                            AppResult.Success(
+                                VehiclePictureResult.Content(VehiclePicture(bytes = it, version = vehicle.version)),
+                            )
+                        } ?: AppResult.Error(VehicleError.VEHICLE_NOT_FOUND)
+                    },
+                    onError = { failure -> AppResult.Error(failure.toVehicleStorageErrorOrThrow()) },
+                )
+            }
         }
-        val readResult = runSuspendCatching { media.imageStorage.read(storageKey) }
-        return readResult.fold(
-            onSuccess = { bytes ->
-                bytes?.let {
-                    AppResult.Success(
-                        VehiclePictureResult.Content(VehiclePicture(bytes = it, version = vehicle.version)),
-                    )
-                } ?: AppResult.Error(VehicleError.VEHICLE_NOT_FOUND)
-            },
-            onError = { failure -> AppResult.Error(failure.toVehicleStorageErrorOrThrow()) },
-        )
     }
 
     private suspend fun persistUploadedPicture(
@@ -231,7 +263,6 @@ internal class VehiclePictureHandler(
             }
         }
 
-    @Suppress("ReturnCount")
     private suspend fun validateUploadTarget(
         adminUserId: Long,
         companyId: Long,
@@ -239,16 +270,20 @@ internal class VehiclePictureHandler(
         expectedVersion: Long?,
     ): AppResult<Vehicle, VehicleError> {
         requireAdminAccess(adminUserId, companyId)?.let { return AppResult.Error(it) }
-        val existing =
-            vehicleRepository.findByIdForUpdate(vehicleId)
-                ?: return AppResult.Error(VehicleError.VEHICLE_NOT_FOUND)
-        if (existing.companyId != companyId || !existing.isVisible) {
-            return AppResult.Error(VehicleError.VEHICLE_NOT_FOUND)
+        val existing = vehicleRepository.findByIdForUpdate(vehicleId)
+        return when {
+            existing == null || existing.companyId != companyId || !existing.isVisible -> {
+                AppResult.Error(VehicleError.VEHICLE_NOT_FOUND)
+            }
+
+            expectedVersion != null && existing.version != expectedVersion -> {
+                AppResult.Error(VehicleError.PRECONDITION_FAILED)
+            }
+
+            else -> {
+                AppResult.Success(existing)
+            }
         }
-        if (expectedVersion != null && existing.version != expectedVersion) {
-            return AppResult.Error(VehicleError.PRECONDITION_FAILED)
-        }
-        return AppResult.Success(existing)
     }
 
     private suspend fun commitUploadedPicture(

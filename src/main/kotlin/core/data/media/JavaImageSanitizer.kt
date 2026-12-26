@@ -9,8 +9,8 @@ import com.mozgobolt.core.domain.media.ImageSanitizationError
 import com.mozgobolt.core.domain.media.ImageSanitizer
 import com.mozgobolt.core.domain.media.SanitizedImage
 import com.mozgobolt.core.modules.AppConfig
+import com.mozgobolt.core.utility.functions.runSyncCatching
 import io.github.oshai.kotlinlogging.KotlinLogging
-import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
@@ -37,7 +37,6 @@ private val logger = KotlinLogging.logger {}
 private val ALLOWED_FORMATS = setOf("JPEG", "PNG")
 private const val MAX_SINGLE_DIMENSION_PIXELS = 16_384
 
-@Suppress("TooGenericExceptionCaught")
 class JavaImageSanitizer(
     private val config: AppConfig.Media,
     private val processingDispatcher: CoroutineDispatcher = Dispatchers.Default,
@@ -77,35 +76,33 @@ class JavaImageSanitizer(
 
     private fun openImageReader(stream: ImageInputStream): AppResult<ImageReader, ImageSanitizationError> {
         var reader: ImageReader? = null
-        return try {
-            reader = ImageIO.getImageReaders(stream).asSequence().firstOrNull()
-            if (reader == null) {
-                AppResult.Error(ImageSanitizationError.UNSUPPORTED_FORMAT)
-            } else {
-                reader.setInput(stream, true, true)
-                AppResult.Success(reader)
-            }
-        } catch (e: CancellationException) {
-            reader?.dispose()
-            throw e
-        } catch (e: Exception) {
-            reader?.dispose()
-            logger.debug(e) { "Failed to open image reader — treating as corrupt" }
-            AppResult.Error(ImageSanitizationError.CORRUPT)
-        }
+        return runSyncCatching {
+            val found =
+                ImageIO.getImageReaders(stream).asSequence().firstOrNull()
+                    ?: return@runSyncCatching AppResult.Error(ImageSanitizationError.UNSUPPORTED_FORMAT)
+            reader = found
+            found.setInput(stream, true, true)
+            AppResult.Success(found)
+        }.fold(
+            onSuccess = { result -> result },
+            onError = { failure ->
+                reader?.dispose()
+                logger.debug(failure) { "Failed to open image reader — treating as corrupt" }
+                AppResult.Error(ImageSanitizationError.CORRUPT)
+            },
+        )
     }
 
     @Suppress("RedundantSuspendModifier") // currentCoroutineContext() is a suspend intrinsic missed by Detekt K1.
     private suspend fun sanitizeWithReader(reader: ImageReader): AppResult<SanitizedImage, ImageSanitizationError> {
         val formatName =
-            try {
-                reader.formatName.uppercase()
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                logger.debug(e) { "Failed to read image format name — treating as corrupt" }
-                return AppResult.Error(ImageSanitizationError.CORRUPT)
-            }
+            runSyncCatching { reader.formatName.uppercase() }.fold(
+                onSuccess = { name -> name },
+                onError = { failure ->
+                    logger.debug(failure) { "Failed to read image format name — treating as corrupt" }
+                    return AppResult.Error(ImageSanitizationError.CORRUPT)
+                },
+            )
         if (formatName !in ALLOWED_FORMATS) {
             return AppResult.Error(ImageSanitizationError.UNSUPPORTED_FORMAT)
         }
@@ -123,25 +120,23 @@ class JavaImageSanitizer(
     }
 
     private fun reencodeSafely(decoded: BufferedImage): AppResult<SanitizedImage, ImageSanitizationError> =
-        try {
-            AppResult.Success(reencode(decoded))
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            logger.debug(e) { "Failed to re-encode image — treating as corrupt" }
-            AppResult.Error(ImageSanitizationError.CORRUPT)
-        }
+        runSyncCatching { reencode(decoded) }.fold(
+            onSuccess = { sanitized -> AppResult.Success(sanitized) },
+            onError = { failure ->
+                logger.debug(failure) { "Failed to re-encode image — treating as corrupt" }
+                AppResult.Error(ImageSanitizationError.CORRUPT)
+            },
+        )
 
     private fun decodeWithinBudget(reader: ImageReader): AppResult<BufferedImage, ImageSanitizationError> {
         val (width, height) =
-            try {
-                reader.getWidth(0) to reader.getHeight(0)
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                logger.debug(e) { "Failed to read image dimensions — treating as corrupt" }
-                return AppResult.Error(ImageSanitizationError.CORRUPT)
-            }
+            runSyncCatching { reader.getWidth(0) to reader.getHeight(0) }.fold(
+                onSuccess = { dimensions -> dimensions },
+                onError = { failure ->
+                    logger.debug(failure) { "Failed to read image dimensions — treating as corrupt" }
+                    return AppResult.Error(ImageSanitizationError.CORRUPT)
+                },
+            )
 
         return when {
             width <= 0 || height <= 0 -> {
@@ -167,7 +162,7 @@ class JavaImageSanitizer(
         width: Int,
         height: Int,
     ): AppResult<BufferedImage, ImageSanitizationError> =
-        try {
+        runSyncCatching {
             val maxDecodeDimension = config.maxImageDimensionPixels.coerceAtLeast(1).toLong() * 2
             val longestEdge = maxOf(width, height).toLong()
             val sourceSubsampling =
@@ -179,13 +174,14 @@ class JavaImageSanitizer(
                     setSourceSubsampling(sourceSubsampling, sourceSubsampling, 0, 0)
                 }
 
-            AppResult.Success(reader.read(0, readParameters))
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            logger.debug(e) { "Failed to decode image — treating as corrupt" }
-            AppResult.Error(ImageSanitizationError.CORRUPT)
-        }
+            reader.read(0, readParameters)
+        }.fold(
+            onSuccess = { decoded -> AppResult.Success(decoded) },
+            onError = { failure ->
+                logger.debug(failure) { "Failed to decode image — treating as corrupt" }
+                AppResult.Error(ImageSanitizationError.CORRUPT)
+            },
+        )
 
     private fun reencode(decoded: BufferedImage): SanitizedImage {
         val longestEdge = maxOf(decoded.width, decoded.height)

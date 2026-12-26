@@ -51,7 +51,6 @@ private data class CachedLuaScript(
     val sha: AtomicReference<String?> = AtomicReference(null),
 )
 
-@Suppress("MultilineRawStringIndentation") // Lua ignores leading whitespace; keep scripts as constants.
 private const val ACQUIRE_LEASE_SCRIPT =
     """
     local maxUser = tonumber(ARGV[1])
@@ -79,7 +78,6 @@ private const val ACQUIRE_LEASE_SCRIPT =
     return 1
     """
 
-@Suppress("MultilineRawStringIndentation")
 private const val RENEW_LEASE_SCRIPT =
     """
     local ttlMs = tonumber(ARGV[1])
@@ -102,7 +100,6 @@ private const val RENEW_LEASE_SCRIPT =
     return 1
     """
 
-@Suppress("MultilineRawStringIndentation")
 private const val RELEASE_LEASE_SCRIPT =
     """
     local leaseId = ARGV[1]
@@ -151,15 +148,14 @@ class RedisSseConnectionLeaseStore(
         check(client == null) { "RedisSseConnectionLeaseStore.start() may only be called once" }
         val newClient = RedisClient.create(redisUri)
         newClient.options = createClientOptions()
+        var isConnected = false
         try {
             val newConnection = newClient.connect()
             client = newClient
             connection = newConnection
-        } catch (
-            @Suppress("TooGenericExceptionCaught") failure: Throwable,
-        ) {
-            newClient.shutdown()
-            throw failure
+            isConnected = true
+        } finally {
+            if (!isConnected) newClient.shutdown()
         }
     }
 

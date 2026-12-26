@@ -52,7 +52,6 @@ internal const val MAX_PING_DISTANCE_KM = 15.0
 // actually uses.
 internal const val PING_LOCATION_RESOLUTION = 9
 
-@Suppress("LongParameterList") // Explicit ports for one transactional vehicle-ping boundary.
 class VehiclePingServiceI(
     private val pingRepository: VehiclePingRepository,
     private val vehicleRepository: VehicleRepository,

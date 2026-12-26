@@ -11,6 +11,7 @@ import com.mozgobolt.feature.company.domain.model.CompanyRole
 import com.mozgobolt.feature.company.service.FakeCompanyMembershipRepository
 import com.mozgobolt.feature.compliance.domain.ComplianceRepository
 import com.mozgobolt.feature.compliance.domain.model.AcknowledgeTrackingNoticeCommand
+import com.mozgobolt.feature.compliance.domain.model.AppendConsentRecord
 import com.mozgobolt.feature.compliance.domain.model.ComplianceError
 import com.mozgobolt.feature.compliance.domain.model.ConsentAction
 import com.mozgobolt.feature.compliance.domain.model.ConsentPurpose
@@ -100,30 +101,21 @@ class ComplianceServiceTest {
                 acknowledgedAt = acknowledgement.acknowledgedAt,
             ).also(acknowledgements::add)
 
-        override suspend fun appendConsentRecord(
-            userId: Long,
-            purpose: ConsentPurpose,
-            action: ConsentAction,
-            legalDocumentVersionId: Long,
-            uiSurface: String,
-            method: String,
-            occurredAt: Instant,
-            expiresAt: Instant?,
-        ): ConsentRecord {
-            val record =
+        override suspend fun appendConsentRecord(record: AppendConsentRecord): ConsentRecord {
+            val saved =
                 ConsentRecord(
                     id = nextId++,
-                    userId = userId,
-                    purpose = purpose,
-                    action = action,
-                    legalDocumentVersionId = legalDocumentVersionId,
-                    uiSurface = uiSurface,
-                    method = method,
-                    occurredAt = occurredAt,
-                    expiresAt = expiresAt,
+                    userId = record.userId,
+                    purpose = record.purpose,
+                    action = record.action,
+                    legalDocumentVersionId = record.legalDocumentVersionId,
+                    uiSurface = record.uiSurface,
+                    method = record.method,
+                    occurredAt = record.occurredAt,
+                    expiresAt = record.expiresAt,
                 )
-            consentRecords += record
-            return record
+            consentRecords += saved
+            return saved
         }
 
         override suspend fun findLatestConsentByUser(userId: Long): List<ConsentRecord> =
@@ -257,44 +249,52 @@ class ComplianceServiceTest {
             val service = ComplianceServiceI(repo, FakeTransactionalRunner(), fixedClock)
 
             repo.appendConsentRecord(
-                userId = 7L,
-                purpose = ConsentPurpose.PROXIMITY_ALERTS,
-                action = ConsentAction.GRANTED,
-                legalDocumentVersionId = 42L,
-                uiSurface = "settings",
-                method = "toggle",
-                occurredAt = fixedNow.minusSeconds(120),
-                expiresAt = fixedNow.plusSeconds(60),
+                AppendConsentRecord(
+                    userId = 7L,
+                    purpose = ConsentPurpose.PROXIMITY_ALERTS,
+                    action = ConsentAction.GRANTED,
+                    legalDocumentVersionId = 42L,
+                    uiSurface = "settings",
+                    method = "toggle",
+                    occurredAt = fixedNow.minusSeconds(120),
+                    expiresAt = fixedNow.plusSeconds(60),
+                ),
             )
             repo.appendConsentRecord(
-                userId = 7L,
-                purpose = ConsentPurpose.OPTIONAL_ANALYTICS,
-                action = ConsentAction.GRANTED,
-                legalDocumentVersionId = 42L,
-                uiSurface = "settings",
-                method = "toggle",
-                occurredAt = fixedNow.minusSeconds(120),
-                expiresAt = fixedNow,
+                AppendConsentRecord(
+                    userId = 7L,
+                    purpose = ConsentPurpose.OPTIONAL_ANALYTICS,
+                    action = ConsentAction.GRANTED,
+                    legalDocumentVersionId = 42L,
+                    uiSurface = "settings",
+                    method = "toggle",
+                    occurredAt = fixedNow.minusSeconds(120),
+                    expiresAt = fixedNow,
+                ),
             )
             repo.appendConsentRecord(
-                userId = 7L,
-                purpose = ConsentPurpose.LIVE_MAP_SHARING,
-                action = ConsentAction.GRANTED,
-                legalDocumentVersionId = 42L,
-                uiSurface = "shift_start",
-                method = "toggle",
-                occurredAt = fixedNow.minusSeconds(120),
-                expiresAt = null,
+                AppendConsentRecord(
+                    userId = 7L,
+                    purpose = ConsentPurpose.LIVE_MAP_SHARING,
+                    action = ConsentAction.GRANTED,
+                    legalDocumentVersionId = 42L,
+                    uiSurface = "shift_start",
+                    method = "toggle",
+                    occurredAt = fixedNow.minusSeconds(120),
+                    expiresAt = null,
+                ),
             )
             repo.appendConsentRecord(
-                userId = 7L,
-                purpose = ConsentPurpose.LIVE_MAP_SHARING,
-                action = ConsentAction.WITHDRAWN,
-                legalDocumentVersionId = 42L,
-                uiSurface = "settings",
-                method = "explicit_withdrawal",
-                occurredAt = fixedNow.minusSeconds(10),
-                expiresAt = null,
+                AppendConsentRecord(
+                    userId = 7L,
+                    purpose = ConsentPurpose.LIVE_MAP_SHARING,
+                    action = ConsentAction.WITHDRAWN,
+                    legalDocumentVersionId = 42L,
+                    uiSurface = "settings",
+                    method = "explicit_withdrawal",
+                    occurredAt = fixedNow.minusSeconds(10),
+                    expiresAt = null,
+                ),
             )
 
             val states = service.listUserConsents(7L).associateBy { it.purpose }

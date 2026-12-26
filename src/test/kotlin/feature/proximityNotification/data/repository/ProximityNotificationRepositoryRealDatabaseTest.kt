@@ -1413,7 +1413,6 @@ class ProximityNotificationRepositoryRealDatabaseTest {
         )
     }
 
-    @Suppress("SqlInjection", "CommandInjection") // Fixed PostgreSQL diagnostic query with a bound PID.
     private fun currentPostgresBackendPid(): Int =
         checkNotNull(
             TransactionManager.current().exec(
@@ -1424,7 +1423,6 @@ class ProximityNotificationRepositoryRealDatabaseTest {
             },
         ) { "PostgreSQL did not return the current backend PID" }
 
-    @Suppress("SqlInjection", "CommandInjection") // Fixed PostgreSQL diagnostic query with bound PIDs.
     private suspend fun awaitPostgresLockWait(
         tx: TransactionalRunner,
         waitingBackendPid: Int,

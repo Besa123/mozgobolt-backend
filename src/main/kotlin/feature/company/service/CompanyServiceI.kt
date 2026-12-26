@@ -133,63 +133,71 @@ class CompanyServiceI(
             }
         }
 
-    @Suppress("ReturnCount")
     override suspend fun joinCompany(
         userId: Long,
         inviteCode: String,
     ): AppResult<Company, CompanyError> =
         tx.transactional {
             setSystemRlsScopeInCurrentTransaction()
-            val companyFoundByInviteCode = companyRepository.findByInviteCode(inviteCode)
-            if (companyFoundByInviteCode == null) {
-                recordInvalidInviteAttempt(userId)
-                return@transactional AppResult.Error(CompanyError.INVALID_INVITE_CODE)
-            }
-            // Acquire users FOR NO KEY UPDATE before companies FOR NO KEY UPDATE (users -> companies order).
-            if (membershipRepository.countCompaniesForUserForUpdate(userId) >=
-                CompanyConstraints.MAX_COMPANIES_PER_USER
-            ) {
-                return@transactional AppResult.Error(CompanyError.COMPANY_LIMIT_REACHED)
-            }
-            val company =
-                companyRepository
-                    .findByIdForUpdate(companyFoundByInviteCode.id)
-                    ?.takeIf { it.inviteCode == inviteCode }
-            if (company == null) {
-                recordInvalidInviteAttempt(userId)
-                return@transactional AppResult.Error(CompanyError.INVALID_INVITE_CODE)
-            }
-
-            setTenantCompanyIdInCurrentTransaction(company.id)
-            // insertIgnore-backed: the actual guard against a double-submitted join racing itself
-            // is the DB's UNIQUE(company_id, user_id) index. The company-row lock serializes this
-            // use with invite-code rotation, and the code is rechecked after acquiring that lock.
-            membershipRepository.addIfAbsent(company.id, userId, CompanyRole.MEMBER)
-                ?: return@transactional AppResult.Error(CompanyError.ALREADY_MEMBER)
-
-            syncService.recordChanges(
-                buildList {
-                    add(
-                        SyncChange(
-                            userId = userId,
-                            entityType = SyncEntityType.COMPANY,
-                            entityId = company.id,
-                            operation = SyncOperation.UPSERT,
-                        ),
+            lockCompanyForInviteJoin(userId, inviteCode).flatMapSuspend { company ->
+                setTenantCompanyIdInCurrentTransaction(company.id)
+                // insertIgnore-backed: the actual guard against a double-submitted join racing itself
+                // is the DB's UNIQUE(company_id, user_id) index. The company-row lock serializes this
+                // use with invite-code rotation, and the code is rechecked after acquiring that lock.
+                if (membershipRepository.addIfAbsent(company.id, userId, CompanyRole.MEMBER) == null) {
+                    AppResult.Error(CompanyError.ALREADY_MEMBER)
+                } else {
+                    syncService.recordChanges(
+                        buildList {
+                            add(
+                                SyncChange(
+                                    userId = userId,
+                                    entityType = SyncEntityType.COMPANY,
+                                    entityId = company.id,
+                                    operation = SyncOperation.UPSERT,
+                                ),
+                            )
+                            addAll(
+                                SyncChange.forUsers(
+                                    userIds = membershipRepository.findUserIdsForCompany(company.id),
+                                    entityType = SyncEntityType.COMPANY_MEMBERSHIP,
+                                    entityId = company.id,
+                                    operation = SyncOperation.UPSERT,
+                                ),
+                            )
+                        },
                     )
-                    addAll(
-                        SyncChange.forUsers(
-                            userIds = membershipRepository.findUserIdsForCompany(company.id),
-                            entityType = SyncEntityType.COMPANY_MEMBERSHIP,
-                            entityId = company.id,
-                            operation = SyncOperation.UPSERT,
-                        ),
-                    )
-                },
-            )
+                    AppResult.Success(company)
+                }
+            }
+        }
 
+    private suspend fun lockCompanyForInviteJoin(
+        userId: Long,
+        inviteCode: String,
+    ): AppResult<Company, CompanyError> {
+        val companyFoundByInviteCode = companyRepository.findByInviteCode(inviteCode)
+        if (companyFoundByInviteCode == null) {
+            recordInvalidInviteAttempt(userId)
+            return AppResult.Error(CompanyError.INVALID_INVITE_CODE)
+        }
+        // Acquire users FOR NO KEY UPDATE before companies FOR NO KEY UPDATE (users -> companies order).
+        if (membershipRepository.countCompaniesForUserForUpdate(userId) >=
+            CompanyConstraints.MAX_COMPANIES_PER_USER
+        ) {
+            return AppResult.Error(CompanyError.COMPANY_LIMIT_REACHED)
+        }
+        val company =
+            companyRepository
+                .findByIdForUpdate(companyFoundByInviteCode.id)
+                ?.takeIf { it.inviteCode == inviteCode }
+        return if (company == null) {
+            recordInvalidInviteAttempt(userId)
+            AppResult.Error(CompanyError.INVALID_INVITE_CODE)
+        } else {
             AppResult.Success(company)
         }
+    }
 
     override suspend fun updateCompany(command: UpdateCompanyCommand): AppResult<Company, CompanyError> =
         tx.transactional {
@@ -217,23 +225,29 @@ class CompanyServiceI(
         return outcome.result
     }
 
-    @Suppress("ReturnCount")
+    private suspend fun lockCompanyForDeleteAsAdmin(
+        adminUserId: Long,
+        companyId: Long,
+    ): AppResult.Error<CompanyError>? {
+        requireAdmin(adminUserId, companyId)?.let { return it }
+        if (companyRepository.findByIdForDelete(companyId) == null) {
+            return AppResult.Error(CompanyError.COMPANY_NOT_FOUND)
+        }
+        return requireAdmin(adminUserId, companyId)
+            ?: if (legalHoldChecker.hasActiveHoldForCompany(companyId)) {
+                AppResult.Error(CompanyError.LEGAL_HOLD_ACTIVE)
+            } else {
+                null
+            }
+    }
+
     private suspend fun deleteCompanyInTransaction(
         adminUserId: Long,
         companyId: Long,
     ): CompanyDeleteOutcome {
         setTenantCompanyIdInCurrentTransaction(companyId)
-        requireAdmin(adminUserId, companyId)?.let {
+        lockCompanyForDeleteAsAdmin(adminUserId, companyId)?.let {
             return CompanyDeleteOutcome(result = it)
-        }
-        if (companyRepository.findByIdForDelete(companyId) == null) {
-            return CompanyDeleteOutcome(result = AppResult.Error(CompanyError.COMPANY_NOT_FOUND))
-        }
-        requireAdmin(adminUserId, companyId)?.let {
-            return CompanyDeleteOutcome(result = it)
-        }
-        if (legalHoldChecker.hasActiveHoldForCompany(companyId)) {
-            return CompanyDeleteOutcome(result = AppResult.Error(CompanyError.LEGAL_HOLD_ACTIVE))
         }
 
         val favoriteUserIds = companyFavoriteRepository.findUserIdsFavoritingCompany(companyId).toSet()
@@ -285,45 +299,53 @@ class CompanyServiceI(
         )
     }
 
-    @Suppress("ReturnCount")
+    private suspend fun lockCompanyAsAdmin(
+        adminUserId: Long,
+        companyId: Long,
+    ): AppResult.Error<CompanyError>? {
+        requireAdmin(adminUserId, companyId)?.let { return it }
+        if (companyRepository.findByIdForUpdate(companyId) == null) {
+            return AppResult.Error(CompanyError.COMPANY_NOT_FOUND)
+        }
+        return requireAdmin(adminUserId, companyId)
+    }
+
     override suspend fun regenerateInviteCode(
         adminUserId: Long,
         companyId: Long,
     ): AppResult<Company, CompanyError> =
         tx.transactional {
             setTenantCompanyIdInCurrentTransaction(companyId)
-            requireAdmin(adminUserId, companyId)?.let { return@transactional it }
-            if (companyRepository.findByIdForUpdate(companyId) == null) {
-                return@transactional AppResult.Error(CompanyError.COMPANY_NOT_FOUND)
-            }
-            requireAdmin(adminUserId, companyId)?.let { return@transactional it }
-
+            lockCompanyAsAdmin(adminUserId, companyId)?.let { return@transactional it }
             val updated =
                 companyRepository.updateInviteCode(
                     companyId,
                     SecureTokenGenerator.generate(CompanyConstraints.INVITE_CODE_BYTE_LENGTH),
-                ) ?: return@transactional AppResult.Error(CompanyError.COMPANY_NOT_FOUND)
-            val adminUserIds =
-                membershipRepository
-                    .findAllForCompany(companyId)
-                    .filter { it.role == CompanyRole.ADMIN }
-                    .map(CompanyMemberSummary::userId)
-            syncService.recordChanges(
-                SyncChange.forUsers(
-                    userIds = adminUserIds,
-                    entityType = SyncEntityType.COMPANY,
-                    entityId = companyId,
-                    operation = SyncOperation.UPSERT,
-                ),
-            )
-            appendAdminActionAudit(
-                adminUserId = adminUserId,
-                companyId = companyId,
-                reasonCode = "INVITE_CODE_REGENERATED",
-                changedFields = listOf("invite_code"),
-            )
-
-            AppResult.Success(updated)
+                )
+            if (updated == null) {
+                AppResult.Error(CompanyError.COMPANY_NOT_FOUND)
+            } else {
+                val adminUserIds =
+                    membershipRepository
+                        .findAllForCompany(companyId)
+                        .filter { it.role == CompanyRole.ADMIN }
+                        .map(CompanyMemberSummary::userId)
+                syncService.recordChanges(
+                    SyncChange.forUsers(
+                        userIds = adminUserIds,
+                        entityType = SyncEntityType.COMPANY,
+                        entityId = companyId,
+                        operation = SyncOperation.UPSERT,
+                    ),
+                )
+                appendAdminActionAudit(
+                    adminUserId = adminUserId,
+                    companyId = companyId,
+                    reasonCode = "INVITE_CODE_REGENERATED",
+                    changedFields = listOf("invite_code"),
+                )
+                AppResult.Success(updated)
+            }
         }
 
     override suspend fun getCurrentInviteCode(
@@ -449,21 +471,17 @@ class CompanyServiceI(
     ): AppResult.Error<CompanyError>? = membershipRepository.requireAdminError(userId, companyId)
 }
 
-@Suppress("ReturnCount")
 private suspend fun performCompanyUpdate(
     companyRepository: CompanyRepository,
     membershipRepository: CompanyMembershipRepository,
     syncService: SyncService,
     command: UpdateCompanyCommand,
 ): AppResult<Company, CompanyError> {
-    membershipRepository.requireAdminError(command.adminUserId, command.companyId)?.let { return it }
     val existing =
-        companyRepository.findByIdForUpdate(command.companyId)
-            ?: return AppResult.Error(CompanyError.COMPANY_NOT_FOUND)
-    membershipRepository.requireAdminError(command.adminUserId, command.companyId)?.let { return it }
-    if (existing.version != command.expectedVersion) {
-        return AppResult.Error(CompanyError.PRECONDITION_FAILED)
-    }
+        when (val locked = lockCompanyForUpdateAsAdmin(companyRepository, membershipRepository, command)) {
+            is AppResult.Error -> return locked
+            is AppResult.Success -> locked.data
+        }
 
     val fields =
         resolveCompanyUpdateFields(
@@ -487,6 +505,23 @@ private suspend fun performCompanyUpdate(
     )
 
     return AppResult.Success(updated)
+}
+
+private suspend fun lockCompanyForUpdateAsAdmin(
+    companyRepository: CompanyRepository,
+    membershipRepository: CompanyMembershipRepository,
+    command: UpdateCompanyCommand,
+): AppResult<Company, CompanyError> {
+    membershipRepository.requireAdminError(command.adminUserId, command.companyId)?.let { return it }
+    val existing =
+        companyRepository.findByIdForUpdate(command.companyId)
+            ?: return AppResult.Error(CompanyError.COMPANY_NOT_FOUND)
+    val postLockError = membershipRepository.requireAdminError(command.adminUserId, command.companyId)
+    return when {
+        postLockError != null -> postLockError
+        existing.version != command.expectedVersion -> AppResult.Error(CompanyError.PRECONDITION_FAILED)
+        else -> AppResult.Success(existing)
+    }
 }
 
 private suspend fun resolveCompanyUpdateFields(

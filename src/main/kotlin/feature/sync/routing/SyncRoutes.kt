@@ -27,6 +27,7 @@ import com.mozgobolt.feature.sync.domain.SyncEventHub
 import com.mozgobolt.feature.sync.domain.SyncService
 import com.mozgobolt.feature.sync.domain.model.PubNubSyncError
 import com.mozgobolt.feature.sync.domain.model.SyncHint
+import com.mozgobolt.feature.sync.domain.model.isOwnAction
 import com.mozgobolt.feature.sync.routing.dto.response.toResponseDto
 import com.mozgobolt.feature.user.routing.anyAuthenticatedRole
 import com.mozgobolt.feature.user.routing.requireVerifiedEmail

@@ -88,6 +88,17 @@ data class AcknowledgeTrackingNoticeCommand(
     val actorCapacity: String,
 )
 
+data class AppendConsentRecord(
+    val userId: Long,
+    val purpose: ConsentPurpose,
+    val action: ConsentAction,
+    val legalDocumentVersionId: Long,
+    val uiSurface: String,
+    val method: String,
+    val occurredAt: Instant,
+    val expiresAt: Instant?,
+)
+
 data class InsertPolicyAcknowledgement(
     val userId: Long,
     val companyId: Long,

@@ -33,37 +33,41 @@ class CompanyFavoriteServiceI(
     private val syncService: SyncService,
     private val tx: TransactionalRunner,
 ) : CompanyFavoriteService {
-    @Suppress("ReturnCount")
     override suspend fun favoriteCompany(
         userId: Long,
         companyId: Long,
     ): AppResult<Unit, CompanyFavoriteError> =
         try {
             tx.transactional {
-                companyRepository.findById(companyId)
-                    ?: return@transactional AppResult.Error(CompanyFavoriteError.COMPANY_NOT_FOUND)
+                if (companyRepository.findById(companyId) == null) {
+                    return@transactional AppResult.Error(CompanyFavoriteError.COMPANY_NOT_FOUND)
+                }
 
                 val currentCount = favoriteRepository.countForUserForUpdate(userId)
                 // Re-favoriting an existing favorite stays idempotent even when the user is at cap,
                 // checked after acquiring the per-user lock so concurrent duplicate requests serialize cleanly.
-                if (favoriteRepository.exists(userId, companyId)) {
-                    return@transactional AppResult.Success(Unit)
-                }
-                if (currentCount >= MAX_FAVORITES_PER_USER) {
-                    return@transactional AppResult.Error(CompanyFavoriteError.LIMIT_REACHED)
-                }
+                when {
+                    favoriteRepository.exists(userId, companyId) -> {
+                        AppResult.Success(Unit)
+                    }
 
-                if (favoriteRepository.addIfAbsent(userId, companyId) != null) {
-                    // The company ID is the stable favorite key exposed to clients; the row ID is internal.
-                    syncService.recordChange(
-                        userId = userId,
-                        entityType = SyncEntityType.COMPANY_FAVORITE,
-                        entityId = companyId,
-                        operation = SyncOperation.UPSERT,
-                    )
-                }
+                    currentCount >= MAX_FAVORITES_PER_USER -> {
+                        AppResult.Error(CompanyFavoriteError.LIMIT_REACHED)
+                    }
 
-                AppResult.Success(Unit)
+                    else -> {
+                        if (favoriteRepository.addIfAbsent(userId, companyId) != null) {
+                            // The company ID is the stable favorite key exposed to clients; the row ID is internal.
+                            syncService.recordChange(
+                                userId = userId,
+                                entityType = SyncEntityType.COMPANY_FAVORITE,
+                                entityId = companyId,
+                                operation = SyncOperation.UPSERT,
+                            )
+                        }
+                        AppResult.Success(Unit)
+                    }
+                }
             }
         } catch (failure: SQLException) {
             if (failure.isDeletedCompanyForeignKeyViolation()) {

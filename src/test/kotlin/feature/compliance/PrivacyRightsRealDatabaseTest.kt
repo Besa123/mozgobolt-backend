@@ -17,6 +17,7 @@ import com.mozgobolt.feature.companyFavorite.data.repository.CompanyFavoriteRepo
 import com.mozgobolt.feature.compliance.data.database.LegalDocumentVersionsTable
 import com.mozgobolt.feature.compliance.data.repository.ComplianceRepositoryI
 import com.mozgobolt.feature.compliance.data.repository.PrivacyExportRepositoryI
+import com.mozgobolt.feature.compliance.domain.model.AppendConsentRecord
 import com.mozgobolt.feature.compliance.domain.model.ConsentAction
 import com.mozgobolt.feature.compliance.domain.model.ConsentPurpose
 import com.mozgobolt.feature.compliance.domain.model.InsertPolicyAcknowledgement
@@ -132,24 +133,28 @@ class PrivacyRightsRealDatabaseTest {
                         }[LegalDocumentVersionsTable.id].value
 
                     complianceRepo.appendConsentRecord(
-                        userId = subject.id,
-                        purpose = ConsentPurpose.PROXIMITY_ALERTS,
-                        action = ConsentAction.GRANTED,
-                        legalDocumentVersionId = docId,
-                        uiSurface = "settings",
-                        method = "toggle",
-                        occurredAt = now,
-                        expiresAt = null,
+                        AppendConsentRecord(
+                            userId = subject.id,
+                            purpose = ConsentPurpose.PROXIMITY_ALERTS,
+                            action = ConsentAction.GRANTED,
+                            legalDocumentVersionId = docId,
+                            uiSurface = "settings",
+                            method = "toggle",
+                            occurredAt = now,
+                            expiresAt = null,
+                        ),
                     )
                     complianceRepo.appendConsentRecord(
-                        userId = other.id,
-                        purpose = ConsentPurpose.OPTIONAL_ANALYTICS,
-                        action = ConsentAction.GRANTED,
-                        legalDocumentVersionId = docId,
-                        uiSurface = "settings",
-                        method = "toggle",
-                        occurredAt = now,
-                        expiresAt = null,
+                        AppendConsentRecord(
+                            userId = other.id,
+                            purpose = ConsentPurpose.OPTIONAL_ANALYTICS,
+                            action = ConsentAction.GRANTED,
+                            legalDocumentVersionId = docId,
+                            uiSurface = "settings",
+                            method = "toggle",
+                            occurredAt = now,
+                            expiresAt = null,
+                        ),
                     )
                     complianceRepo.insertAcknowledgementIfAbsent(
                         InsertPolicyAcknowledgement(

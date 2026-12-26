@@ -11,6 +11,7 @@ import com.mozgobolt.feature.company.domain.CompanyMembershipRepository
 import com.mozgobolt.feature.compliance.domain.ComplianceRepository
 import com.mozgobolt.feature.compliance.domain.ComplianceService
 import com.mozgobolt.feature.compliance.domain.model.AcknowledgeTrackingNoticeCommand
+import com.mozgobolt.feature.compliance.domain.model.AppendConsentRecord
 import com.mozgobolt.feature.compliance.domain.model.ComplianceConstraints
 import com.mozgobolt.feature.compliance.domain.model.ComplianceError
 import com.mozgobolt.feature.compliance.domain.model.ConsentAction
@@ -71,16 +72,13 @@ class ComplianceServiceI(
         }
         return tx.transactional {
             val document = complianceRepository.findDocumentById(command.legalDocumentVersionId)
-            val validationError = validateConsentDocument(document, occurredAt)
-            if (validationError != null) {
-                AppResult.Error(validationError)
-            } else {
-                AppResult.Success(
-                    complianceRepository.appendConsentRecord(
+            validateConsentDocument(document, occurredAt).mapSuspend { validDocument ->
+                complianceRepository.appendConsentRecord(
+                    AppendConsentRecord(
                         userId = command.userId,
                         purpose = command.purpose,
                         action = ConsentAction.GRANTED,
-                        legalDocumentVersionId = checkNotNull(document).id,
+                        legalDocumentVersionId = validDocument.id,
                         uiSurface = normalizedSurface,
                         method = normalizedMethod,
                         occurredAt = occurredAt,
@@ -94,12 +92,23 @@ class ComplianceServiceI(
     private fun validateConsentDocument(
         document: LegalDocumentVersion?,
         occurredAt: Instant,
-    ): ComplianceError? =
+    ): AppResult<LegalDocumentVersion, ComplianceError> =
         when {
-            document == null -> ComplianceError.DOCUMENT_VERSION_NOT_FOUND
-            document.effectiveAt.isAfter(occurredAt) -> ComplianceError.INVALID_CONSENT_REQUEST
-            document.docType == LegalDocumentType.WORKPLACE_TRACKING_NOTICE -> ComplianceError.INVALID_CONSENT_REQUEST
-            else -> null
+            document == null -> {
+                AppResult.Error(ComplianceError.DOCUMENT_VERSION_NOT_FOUND)
+            }
+
+            document.effectiveAt.isAfter(occurredAt) -> {
+                AppResult.Error(ComplianceError.INVALID_CONSENT_REQUEST)
+            }
+
+            document.docType == LegalDocumentType.WORKPLACE_TRACKING_NOTICE -> {
+                AppResult.Error(ComplianceError.INVALID_CONSENT_REQUEST)
+            }
+
+            else -> {
+                AppResult.Success(document)
+            }
         }
 
     override suspend fun withdrawConsent(
@@ -117,14 +126,16 @@ class ComplianceServiceI(
             // silently fall back to legitimate interest (EDPB 5/2020 paras 117-123).
             val withdrawnRecord =
                 complianceRepository.appendConsentRecord(
-                    userId = userId,
-                    purpose = purpose,
-                    action = ConsentAction.WITHDRAWN,
-                    legalDocumentVersionId = latest.legalDocumentVersionId,
-                    uiSurface = normalizedSurface,
-                    method = WITHDRAWAL_METHOD,
-                    occurredAt = occurredAt,
-                    expiresAt = null,
+                    AppendConsentRecord(
+                        userId = userId,
+                        purpose = purpose,
+                        action = ConsentAction.WITHDRAWN,
+                        legalDocumentVersionId = latest.legalDocumentVersionId,
+                        uiSurface = normalizedSurface,
+                        method = WITHDRAWAL_METHOD,
+                        occurredAt = occurredAt,
+                        expiresAt = null,
+                    ),
                 )
             AppResult.Success(withdrawnRecord)
         }
@@ -177,7 +188,6 @@ class ComplianceServiceI(
         }
     }
 
-    @Suppress("ReturnCount")
     override suspend fun acknowledgeTrackingNotice(
         command: AcknowledgeTrackingNoticeCommand,
     ): AppResult<UserPolicyAcknowledgement, ComplianceError> {
@@ -190,24 +200,31 @@ class ComplianceServiceI(
             verifyCompanyMembership(command.userId, command.companyId)?.let {
                 return@transactional AppResult.Error(it)
             }
-            val document =
-                complianceRepository.findDocumentById(command.legalDocumentVersionId)
-                    ?: return@transactional AppResult.Error(ComplianceError.DOCUMENT_VERSION_NOT_FOUND)
-            if (document.docType != LegalDocumentType.WORKPLACE_TRACKING_NOTICE) {
-                return@transactional AppResult.Error(ComplianceError.INVALID_DOCUMENT_TYPE)
+            val document = complianceRepository.findDocumentById(command.legalDocumentVersionId)
+            when {
+                document == null -> {
+                    AppResult.Error(ComplianceError.DOCUMENT_VERSION_NOT_FOUND)
+                }
+
+                document.docType != LegalDocumentType.WORKPLACE_TRACKING_NOTICE -> {
+                    AppResult.Error(ComplianceError.INVALID_DOCUMENT_TYPE)
+                }
+
+                else -> {
+                    val acknowledgement =
+                        complianceRepository.insertAcknowledgementIfAbsent(
+                            InsertPolicyAcknowledgement(
+                                userId = command.userId,
+                                companyId = command.companyId,
+                                actorCapacity = capacity,
+                                legalDocumentVersionId = document.id,
+                                noticeSha256 = document.contentSha256,
+                                acknowledgedAt = acknowledgedAt,
+                            ),
+                        )
+                    AppResult.Success(acknowledgement)
+                }
             }
-            val acknowledgement =
-                complianceRepository.insertAcknowledgementIfAbsent(
-                    InsertPolicyAcknowledgement(
-                        userId = command.userId,
-                        companyId = command.companyId,
-                        actorCapacity = capacity,
-                        legalDocumentVersionId = document.id,
-                        noticeSha256 = document.contentSha256,
-                        acknowledgedAt = acknowledgedAt,
-                    ),
-                )
-            AppResult.Success(acknowledgement)
         }
     }
 

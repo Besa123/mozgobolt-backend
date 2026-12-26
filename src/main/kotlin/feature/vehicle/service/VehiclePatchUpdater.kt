@@ -28,7 +28,6 @@ private data class PictureUpdate(
     val storageKeyToDelete: String?,
 )
 
-@Suppress("LongParameterList")
 internal class VehiclePatchUpdater(
     private val vehicleRepository: VehicleRepository,
     private val membershipRepository: CompanyMembershipRepository,
@@ -88,7 +87,6 @@ internal class VehiclePatchUpdater(
         }
     }
 
-    @Suppress("ReturnCount")
     private suspend fun applyValidatedUpdate(
         existing: Vehicle,
         companyId: Long,
@@ -115,17 +113,17 @@ internal class VehiclePatchUpdater(
         val isPictureUnchanged =
             existing.pictureUrl == pictureUpdate.url &&
                 existing.pictureStorageKey == pictureUpdate.storageKey
-        if (isPlateUnchanged && isPictureUnchanged) {
-            return AppResult.Success(existing) to null
+        return if (isPlateUnchanged && isPictureUnchanged) {
+            AppResult.Success(existing) to null
+        } else {
+            persistUpdate(
+                existing = existing,
+                companyId = companyId,
+                licensePlate = nextLicensePlate,
+                pictureUpdate = pictureUpdate,
+                expectedVersion = expectedVersion,
+            )
         }
-
-        return persistUpdate(
-            existing = existing,
-            companyId = companyId,
-            licensePlate = nextLicensePlate,
-            pictureUpdate = pictureUpdate,
-            expectedVersion = expectedVersion,
-        )
     }
 
     private suspend fun persistUpdate(

@@ -47,7 +47,6 @@ internal fun parseLiveRequest(
     }
 }
 
-@Suppress("ReturnCount")
 private fun parseNearbyRequest(
     lat: String?,
     lon: String?,
@@ -64,22 +63,29 @@ private fun parseNearbyRequest(
             radiusKmRaw.toDoubleOrNull() ?: return LiveRequest.Invalid("radiusKm must be a number")
         }
 
-    if (latitude !in GeoBounds.MIN_LATITUDE..GeoBounds.MAX_LATITUDE) {
-        return LiveRequest.Invalid("lat must be between ${GeoBounds.MIN_LATITUDE} and ${GeoBounds.MAX_LATITUDE}")
-    }
-    if (longitude !in GeoBounds.MIN_LONGITUDE..GeoBounds.MAX_LONGITUDE) {
-        return LiveRequest.Invalid("lon must be between ${GeoBounds.MIN_LONGITUDE} and ${GeoBounds.MAX_LONGITUDE}")
-    }
-    if (!radiusKm.isFinite()) {
-        return LiveRequest.Invalid("radiusKm must be finite")
-    }
-    if (radiusKm <= 0.0 || radiusKm > MAX_RADIUS_KM) {
-        return LiveRequest.Invalid("radiusKm must be greater than 0 and at most $MAX_RADIUS_KM")
-    }
+    return when {
+        latitude !in GeoBounds.MIN_LATITUDE..GeoBounds.MAX_LATITUDE -> {
+            LiveRequest.Invalid("lat must be between ${GeoBounds.MIN_LATITUDE} and ${GeoBounds.MAX_LATITUDE}")
+        }
 
-    return LiveRequest.Nearby(
-        latitude = latitude,
-        longitude = longitude,
-        radiusKm = quantizeRadiusKm(radiusKm),
-    )
+        longitude !in GeoBounds.MIN_LONGITUDE..GeoBounds.MAX_LONGITUDE -> {
+            LiveRequest.Invalid("lon must be between ${GeoBounds.MIN_LONGITUDE} and ${GeoBounds.MAX_LONGITUDE}")
+        }
+
+        !radiusKm.isFinite() -> {
+            LiveRequest.Invalid("radiusKm must be finite")
+        }
+
+        radiusKm <= 0.0 || radiusKm > MAX_RADIUS_KM -> {
+            LiveRequest.Invalid("radiusKm must be greater than 0 and at most $MAX_RADIUS_KM")
+        }
+
+        else -> {
+            LiveRequest.Nearby(
+                latitude = latitude,
+                longitude = longitude,
+                radiusKm = quantizeRadiusKm(radiusKm),
+            )
+        }
+    }
 }

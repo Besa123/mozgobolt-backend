@@ -258,8 +258,6 @@ private fun AppConfig.validateProductionHardening() {
 private object ProductionConfigValidator {
     private val emailValidator = StandardEmailValidator()
 
-    // False positive: these require blocks build validation error messages, not SQL.
-    @Suppress("SqlInjection")
     fun validateSecurity(
         security: AppConfig.Security,
         jwt: AppConfig.Jwt,
@@ -297,8 +295,9 @@ private object ProductionConfigValidator {
             }
         validateTokenHmacKeys(security, distinctSecrets)
         val uniqueValues = distinctSecrets.map { it.second }.toSet()
+        val secretNames = distinctSecrets.joinToString { it.first }
         require(uniqueValues.size == distinctSecrets.size) {
-            "Production cryptographic secrets (${distinctSecrets.joinToString { it.first }}) must all be distinct"
+            "Production cryptographic secrets ($secretNames) must all be distinct"
         }
         require(security.shouldCheckPasswordBreach) {
             "PASSWORD_BREACH_CHECK_ENABLED must be true in production"
@@ -412,8 +411,6 @@ private object ProductionConfigValidator {
         }
     }
 
-    // False positive: these require blocks build validation error messages, not SQL.
-    @Suppress("SqlInjection")
     fun validateEmail(
         email: AppConfig.Email,
         baseHost: String,
@@ -422,7 +419,11 @@ private object ProductionConfigValidator {
         require(trimmed.isNotEmpty()) { "EMAIL_FROM_ADDRESS must not be blank in production" }
         val normalized = emailValidator.normalize(trimmed)
         require(normalized != DEFAULT_FROM_ADDRESS) {
-            "EMAIL_FROM_ADDRESS must not use placeholder '$DEFAULT_FROM_ADDRESS' in production"
+            buildString {
+                append("EMAIL_FROM_ADDRESS must not use placeholder '")
+                append(DEFAULT_FROM_ADDRESS)
+                append("' in production")
+            }
         }
         require(emailValidator.isValid(normalized)) {
             "EMAIL_FROM_ADDRESS must be a valid email address in production"
@@ -433,7 +434,13 @@ private object ProductionConfigValidator {
                 emailDomain.endsWith(".$baseHost") ||
                 baseHost.endsWith(".$emailDomain")
         require(isFirstParty) {
-            "EMAIL_FROM_ADDRESS domain '$emailDomain' must match APP_BASE_URL host '$baseHost' in production"
+            buildString {
+                append("EMAIL_FROM_ADDRESS domain '")
+                append(emailDomain)
+                append("' must match APP_BASE_URL host '")
+                append(baseHost)
+                append("' in production")
+            }
         }
     }
 

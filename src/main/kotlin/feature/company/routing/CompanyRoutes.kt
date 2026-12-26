@@ -201,7 +201,6 @@ private fun Route.registerCompanyCreateRoute(
     }
 }
 
-@Suppress("SqlInjection")
 private fun Route.registerCompanyJoinRoute(
     companyService: CompanyService,
     idempotencyStore: IdempotencyStore,
@@ -209,8 +208,9 @@ private fun Route.registerCompanyJoinRoute(
     validatedPost<JoinCompanyRequestDto>("/companies/join", BodyLimit.TINY, RequestTimeout.STANDARD) { request ->
         val userId = call.currentUserIdOrNull() ?: return@validatedPost call.respondUnauthorized()
 
-        // This is an idempotency namespace, not an SQL query.
-        idempotent(idempotencyStore, requestFingerprint = "join-company:$userId:${Json.encodeToString(request)}") {
+        val fingerprint =
+            listOf("join-company", userId.toString(), Json.encodeToString(request)).joinToString(":")
+        idempotent(idempotencyStore, requestFingerprint = fingerprint) {
             companyService.joinCompany(userId = userId, inviteCode = request.inviteCode).fold(
                 onSuccess = { company -> idempotentResult(HttpStatusCode.OK, company.toMemberResponseDto()) },
                 onError = { error -> idempotentProblem(statusCode = error.toHttpStatusCode(), code = error.name) },

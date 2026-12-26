@@ -43,7 +43,6 @@ private val BASE64_URL_ENCODER: Base64.Encoder = Base64.getUrlEncoder().withoutP
 private const val RATE_LIMIT_KEY_PREFIX = "mozgobolt:rate-limits:v2:"
 private const val RATE_LIMIT_KEY_CONTEXT = "mozgobolt:rate-limits:v2"
 
-@Suppress("MultilineRawStringIndentation") // Lua ignores leading whitespace; keep the script as a constant.
 private const val RATE_LIMIT_SCRIPT =
     """
     local limit = tonumber(ARGV[1])
@@ -124,15 +123,14 @@ class RedisRateLimitStore(
         check(client == null) { "RedisRateLimitStore.start() may only be called once" }
         val newClient = RedisClient.create(redisUri)
         newClient.options = createClientOptions()
+        var isConnected = false
         try {
             val newConnection = newClient.connect()
             client = newClient
             connection = newConnection
-        } catch (
-            @Suppress("TooGenericExceptionCaught") failure: Throwable,
-        ) {
-            newClient.shutdown()
-            throw failure
+            isConnected = true
+        } finally {
+            if (!isConnected) newClient.shutdown()
         }
     }
 

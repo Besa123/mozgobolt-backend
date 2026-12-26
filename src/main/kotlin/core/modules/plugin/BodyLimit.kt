@@ -2,8 +2,6 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-@file:Suppress("UnusedImports")
-
 package com.mozgobolt.core.modules.plugin
 
 import com.mozgobolt.core.routing.dto.response.respondProblem

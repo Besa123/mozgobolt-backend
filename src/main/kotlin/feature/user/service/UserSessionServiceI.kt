@@ -46,7 +46,6 @@ private sealed interface DeletionReservation {
     ) : DeletionReservation
 }
 
-@Suppress("LongParameterList") // Explicit ports for one transactional user-session boundary.
 class UserSessionServiceI(
     private val userRepository: UserRepository,
     private val passwordService: PasswordService,
@@ -111,16 +110,14 @@ class UserSessionServiceI(
         endedAssignment?.let { vehicleAssignmentSessionTerminator.notifyEndedAssignments(listOf(it)) }
     }
 
-    @Suppress("ReturnCount")
     override suspend fun deleteAccount(
         userId: Long,
         currentPassword: String,
     ): AppResult<Unit, AccountDeletionError> {
         val reserved =
-            when (val reservation = reserveDeletionAttempt(userId)) {
-                DeletionReservation.MissingUser -> return AppResult.Error(AccountDeletionError.USER_NOT_FOUND)
-                DeletionReservation.AlreadyLocked -> return AppResult.Error(AccountDeletionError.INVALID_CREDENTIALS)
-                is DeletionReservation.Reserved -> reservation
+            when (val reservation = reserveDeletionAttemptOrError(userId)) {
+                is AppResult.Error -> return reservation
+                is AppResult.Success -> reservation.data
             }
 
         if (!passwordService.verifyPassword(currentPassword, reserved.passwordHash)) {
@@ -134,18 +131,7 @@ class UserSessionServiceI(
             return AppResult.Error(AccountDeletionError.INVALID_CREDENTIALS)
         }
 
-        val outcome =
-            try {
-                executeAccountDeletion(userId, reserved)
-            } catch (failure: SQLException) {
-                if (failure.isLastCompanyAdminDeleteViolation()) {
-                    resetFailedLoginsIfUnchanged(userId, reserved)
-                    return AppResult.Error(AccountDeletionError.LAST_COMPANY_ADMIN)
-                }
-                throw failure
-            }
-
-        val (result, activeAssignment) = outcome
+        val (result, activeAssignment) = executeAccountDeletionHandlingConstraint(userId, reserved)
         if (result is AppResult.Success) {
             revocationBus?.notifyUserRevoked(userId)
             activeAssignment?.let {
@@ -154,6 +140,30 @@ class UserSessionServiceI(
         }
         return result
     }
+
+    private suspend fun executeAccountDeletionHandlingConstraint(
+        userId: Long,
+        reserved: DeletionReservation.Reserved,
+    ): Pair<AppResult<Unit, AccountDeletionError>, VehicleAssignment?> =
+        try {
+            executeAccountDeletion(userId, reserved)
+        } catch (failure: SQLException) {
+            if (failure.isLastCompanyAdminDeleteViolation()) {
+                resetFailedLoginsIfUnchanged(userId, reserved)
+                AppResult.Error(AccountDeletionError.LAST_COMPANY_ADMIN) to null
+            } else {
+                throw failure
+            }
+        }
+
+    private suspend fun reserveDeletionAttemptOrError(
+        userId: Long,
+    ): AppResult<DeletionReservation.Reserved, AccountDeletionError> =
+        when (val reservation = reserveDeletionAttempt(userId)) {
+            DeletionReservation.MissingUser -> AppResult.Error(AccountDeletionError.USER_NOT_FOUND)
+            DeletionReservation.AlreadyLocked -> AppResult.Error(AccountDeletionError.INVALID_CREDENTIALS)
+            is DeletionReservation.Reserved -> AppResult.Success(reservation)
+        }
 
     private suspend fun reserveDeletionAttempt(userId: Long): DeletionReservation =
         tx.transactional {

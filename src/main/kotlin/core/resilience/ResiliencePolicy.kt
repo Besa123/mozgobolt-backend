@@ -60,7 +60,9 @@ class ResiliencePolicy(
     }
 }
 
-private object TimeLimiterSentinel
+private data class TimeLimiterOutcome<T>(
+    val value: T,
+)
 
 private suspend fun <T> executeTimeLimited(
     timeLimiter: TimeLimiter,
@@ -70,15 +72,13 @@ private suspend fun <T> executeTimeLimited(
     val timeoutMillis = timeLimiter.timeLimiterConfig.timeoutDuration.toMillis()
     val outcome =
         withTimeoutOrNull(timeoutMillis.milliseconds) {
-            val result: Any? = block()
-            result ?: TimeLimiterSentinel
+            TimeLimiterOutcome(block())
         }
-    if (outcome === null) {
+    if (outcome == null) {
         val timeoutException = TimeLimiter.createdTimeoutExceptionWithName(timeLimiter.name, null)
         timeLimiter.onError(timeoutException)
         throw timeoutException
     }
     timeLimiter.onSuccess()
-    @Suppress("UNCHECKED_CAST")
-    return if (outcome === TimeLimiterSentinel) null as T else outcome as T
+    return outcome.value
 }

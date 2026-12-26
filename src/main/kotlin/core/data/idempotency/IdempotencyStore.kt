@@ -301,7 +301,6 @@ class ExposedIdempotencyStore(
             IdempotencyExecution.Completed(result = result, wasReplayed = false)
         }
 
-    @Suppress("ReturnCount")
     override suspend fun <T> executePrepared(
         scope: IdempotencyScope,
         fingerprint: String,
@@ -372,7 +371,6 @@ class ExposedIdempotencyStore(
         data object LockNotAcquired : ClaimCompletionOutcome
     }
 
-    @Suppress("ReturnCount")
     private suspend fun claimPreparedExecution(
         scope: IdempotencyScope,
         fingerprint: String,
@@ -383,22 +381,20 @@ class ExposedIdempotencyStore(
             }
 
             val now = PostgresDatabaseClock.now()
-            existingOutcome(
-                scope = scope,
-                fingerprint = fingerprint,
-                existing = findRecord(scope),
-                now = now,
-            )?.let { return@withDatabaseTransaction PreparedClaimResult.Existing(it) }
-
-            val claimToken = UUID.randomUUID().toString()
-            if (!tryInsertLock(scope = scope, fingerprint = fingerprint, createdAt = now, claimToken = claimToken)) {
-                return@withDatabaseTransaction PreparedClaimResult.Existing(inProgressRejection())
+            val existing =
+                existingOutcome(scope = scope, fingerprint = fingerprint, existing = findRecord(scope), now = now)
+            if (existing != null) {
+                PreparedClaimResult.Existing(existing)
+            } else {
+                val claimToken = UUID.randomUUID().toString()
+                if (tryInsertLock(scope = scope, fingerprint = fingerprint, createdAt = now, claimToken = claimToken)) {
+                    PreparedClaimResult.Claimed(claimToken)
+                } else {
+                    PreparedClaimResult.Existing(inProgressRejection())
+                }
             }
-
-            PreparedClaimResult.Claimed(claimToken)
         }
 
-    @Suppress("ReturnCount")
     private suspend fun completeClaimedExecution(
         scope: IdempotencyScope,
         fingerprint: String,
@@ -411,27 +407,38 @@ class ExposedIdempotencyStore(
             }
 
             val now = PostgresDatabaseClock.now()
-            val existing =
-                findRecord(scope)
-                    ?: return@withDatabaseTransaction ClaimCompletionOutcome.Resolved(inProgressRejection())
+            val existing = findRecord(scope)
             val isPendingClaimOwner =
-                existing.status == IdempotencyStatus.PENDING && existing.responseBody == claimToken
-            if (!isPendingClaimOwner) {
-                val otherOutcome = existing.toExecutionIfCurrent(fingerprint, now) ?: inProgressRejection()
-                return@withDatabaseTransaction ClaimCompletionOutcome.Resolved(otherOutcome)
-            }
-            if (existing.isExpired(now)) {
-                IdempotencyKeysTable.deleteWhere { matchesPendingClaim(scope, claimToken) }
-                return@withDatabaseTransaction ClaimCompletionOutcome.Resolved(inProgressRejection())
-            }
+                existing != null && existing.status == IdempotencyStatus.PENDING && existing.responseBody == claimToken
+            when {
+                existing == null -> {
+                    ClaimCompletionOutcome.Resolved(inProgressRejection())
+                }
 
-            val result = handler()
-            if (result.shouldCacheResponse) {
-                persistClaimedResult(scope, claimToken, result)
-                ClaimCompletionOutcome.Resolved(IdempotencyExecution.Completed(result = result, wasReplayed = false))
-            } else {
-                TransactionManager.current().rollback()
-                ClaimCompletionOutcome.RolledBack(IdempotencyExecution.Completed(result = result, wasReplayed = false))
+                !isPendingClaimOwner -> {
+                    val otherOutcome = existing.toExecutionIfCurrent(fingerprint, now) ?: inProgressRejection()
+                    ClaimCompletionOutcome.Resolved(otherOutcome)
+                }
+
+                existing.isExpired(now) -> {
+                    IdempotencyKeysTable.deleteWhere { matchesPendingClaim(scope, claimToken) }
+                    ClaimCompletionOutcome.Resolved(inProgressRejection())
+                }
+
+                else -> {
+                    val result = handler()
+                    if (result.shouldCacheResponse) {
+                        persistClaimedResult(scope, claimToken, result)
+                        ClaimCompletionOutcome.Resolved(
+                            IdempotencyExecution.Completed(result = result, wasReplayed = false),
+                        )
+                    } else {
+                        TransactionManager.current().rollback()
+                        ClaimCompletionOutcome.RolledBack(
+                            IdempotencyExecution.Completed(result = result, wasReplayed = false),
+                        )
+                    }
+                }
             }
         }
 

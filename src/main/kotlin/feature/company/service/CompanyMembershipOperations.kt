@@ -51,7 +51,6 @@ internal class CompanyMembershipOperations(
     private val auditLog: SecurityAuditLog? = null,
     private val idempotencyEraser: (suspend (userId: Long) -> Unit)? = null,
 ) {
-    @Suppress("ReturnCount")
     suspend fun listMembers(
         userId: Long,
         companyId: Long,
@@ -67,23 +66,23 @@ internal class CompanyMembershipOperations(
 
             val page = membershipRepository.findPageForCompany(companyId, boundedLimit, cursor)
             if (callerMembership.role != CompanyRole.ADMIN) {
-                return@transactional AppResult.Success(page)
+                AppResult.Success(page)
+            } else {
+                val activeVendorUserIds =
+                    vehicleAssignmentService
+                        .findActiveForCompany(companyId)
+                        .map { it.vendorUserId }
+                        .toSet()
+                AppResult.Success(
+                    PageResult(
+                        items =
+                            page.items.map { member ->
+                                member.copy(hasActiveShiftInCompany = member.userId in activeVendorUserIds)
+                            },
+                        hasMore = page.hasMore,
+                    ),
+                )
             }
-
-            val activeVendorUserIds =
-                vehicleAssignmentService
-                    .findActiveForCompany(companyId)
-                    .map { it.vendorUserId }
-                    .toSet()
-            AppResult.Success(
-                PageResult(
-                    items =
-                        page.items.map { member ->
-                            member.copy(hasActiveShiftInCompany = member.userId in activeVendorUserIds)
-                        },
-                    hasMore = page.hasMore,
-                ),
-            )
         }
     }
 
@@ -105,7 +104,6 @@ internal class CompanyMembershipOperations(
         }
     }
 
-    @Suppress("ReturnCount")
     suspend fun changeRole(
         adminUserId: Long,
         companyId: Long,
@@ -114,25 +112,40 @@ internal class CompanyMembershipOperations(
     ): AppResult<Unit, CompanyError> =
         tx.transactional {
             setTenantCompanyIdInCurrentTransaction(companyId)
-            membershipRepository.requireAdminError(adminUserId, companyId)?.let { return@transactional it }
-            if (companyRepository.findByIdForUpdate(companyId) == null) {
-                return@transactional AppResult.Error(CompanyError.COMPANY_NOT_FOUND)
+            lockCompanyAsAdmin(adminUserId, companyId)?.let { return@transactional it }
+
+            val target = membershipRepository.find(companyId, targetUserId)
+            when {
+                target == null -> {
+                    AppResult.Error(CompanyError.TARGET_NOT_A_MEMBER)
+                }
+
+                target.role == newRole -> {
+                    AppResult.Success(Unit)
+                }
+
+                else -> {
+                    applyRoleChange(
+                        adminUserId = adminUserId,
+                        companyId = companyId,
+                        targetUserId = targetUserId,
+                        previousRole = target.role,
+                        newRole = newRole,
+                    )
+                }
             }
-            membershipRepository.requireAdminError(adminUserId, companyId)?.let { return@transactional it }
-
-            val target =
-                membershipRepository.find(companyId, targetUserId)
-                    ?: return@transactional AppResult.Error(CompanyError.TARGET_NOT_A_MEMBER)
-            if (target.role == newRole) return@transactional AppResult.Success(Unit)
-
-            applyRoleChange(
-                adminUserId = adminUserId,
-                companyId = companyId,
-                targetUserId = targetUserId,
-                previousRole = target.role,
-                newRole = newRole,
-            )
         }
+
+    private suspend fun lockCompanyAsAdmin(
+        adminUserId: Long,
+        companyId: Long,
+    ): AppResult.Error<CompanyError>? {
+        membershipRepository.requireAdminError(adminUserId, companyId)?.let { return it }
+        if (companyRepository.findByIdForUpdate(companyId) == null) {
+            return AppResult.Error(CompanyError.COMPANY_NOT_FOUND)
+        }
+        return membershipRepository.requireAdminError(adminUserId, companyId)
+    }
 
     private suspend fun applyRoleChange(
         adminUserId: Long,
@@ -164,7 +177,6 @@ internal class CompanyMembershipOperations(
         return AppResult.Success(Unit)
     }
 
-    @Suppress("ReturnCount")
     suspend fun removeMembership(
         companyId: Long,
         targetUserId: Long,
@@ -173,19 +185,12 @@ internal class CompanyMembershipOperations(
         val (result, endedAssignment) =
             tx.transactional {
                 setTenantCompanyIdInCurrentTransaction(companyId)
-                authorizeMembershipRemoval(companyId, targetUserId, requireAdminUserId)?.let {
-                    return@transactional it to null
+                val authError = lockCompanyForMembershipRemoval(companyId, targetUserId, requireAdminUserId)
+                if (authError != null) {
+                    authError to null
+                } else {
+                    applyMembershipRemoval(companyId, targetUserId, requireAdminUserId)
                 }
-                if (companyRepository.findByIdForUpdate(companyId) == null) {
-                    return@transactional AppResult.Error(CompanyError.COMPANY_NOT_FOUND) to null
-                }
-                if (requireAdminUserId != null) {
-                    membershipRepository.requireAdminError(requireAdminUserId, companyId)?.let {
-                        return@transactional it to null
-                    }
-                }
-
-                applyMembershipRemoval(companyId, targetUserId, requireAdminUserId)
             }
 
         if (result is AppResult.Success) {
@@ -194,7 +199,18 @@ internal class CompanyMembershipOperations(
         return result
     }
 
-    @Suppress("ReturnCount")
+    private suspend fun lockCompanyForMembershipRemoval(
+        companyId: Long,
+        targetUserId: Long,
+        requireAdminUserId: Long?,
+    ): AppResult.Error<CompanyError>? {
+        authorizeMembershipRemoval(companyId, targetUserId, requireAdminUserId)?.let { return it }
+        if (companyRepository.findByIdForUpdate(companyId) == null) {
+            return AppResult.Error(CompanyError.COMPANY_NOT_FOUND)
+        }
+        return requireAdminUserId?.let { membershipRepository.requireAdminError(it, companyId) }
+    }
+
     private suspend fun applyMembershipRemoval(
         companyId: Long,
         targetUserId: Long,
@@ -207,9 +223,8 @@ internal class CompanyMembershipOperations(
         val adminUserIds = membershipRepository.findUserIdsForCompany(companyId, CompanyRole.ADMIN).toSet()
 
         if (target.role == CompanyRole.ADMIN) {
-            requireNotLastAdmin(companyId)?.let {
-                return it to null
-            }
+            val lastAdminError = requireNotLastAdmin(companyId)
+            if (lastAdminError != null) return lastAdminError to null
         }
 
         // The assignment service mutates durable state and returns the ended row, but

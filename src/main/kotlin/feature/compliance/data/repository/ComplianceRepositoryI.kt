@@ -12,7 +12,7 @@ import com.mozgobolt.feature.compliance.data.mapper.toConsentRecord
 import com.mozgobolt.feature.compliance.data.mapper.toLegalDocumentVersion
 import com.mozgobolt.feature.compliance.data.mapper.toUserPolicyAcknowledgement
 import com.mozgobolt.feature.compliance.domain.ComplianceRepository
-import com.mozgobolt.feature.compliance.domain.model.ConsentAction
+import com.mozgobolt.feature.compliance.domain.model.AppendConsentRecord
 import com.mozgobolt.feature.compliance.domain.model.ConsentPurpose
 import com.mozgobolt.feature.compliance.domain.model.ConsentRecord
 import com.mozgobolt.feature.compliance.domain.model.InsertPolicyAcknowledgement
@@ -28,7 +28,6 @@ import org.jetbrains.exposed.v1.jdbc.andWhere
 import org.jetbrains.exposed.v1.jdbc.insert
 import org.jetbrains.exposed.v1.jdbc.insertIgnore
 import org.jetbrains.exposed.v1.jdbc.select
-import java.time.Instant
 import java.util.Locale
 
 private val LEGAL_DOCUMENT_COLUMNS =
@@ -124,40 +123,29 @@ class ComplianceRepositoryI : ComplianceRepository {
             .singleOrNull()
             ?.toLegalDocumentVersion()
 
-    // Matches the explicit 8-column append-only consent record boundary required by ComplianceRepository.
-    @Suppress("LongParameterList")
-    override suspend fun appendConsentRecord(
-        userId: Long,
-        purpose: ConsentPurpose,
-        action: ConsentAction,
-        legalDocumentVersionId: Long,
-        uiSurface: String,
-        method: String,
-        occurredAt: Instant,
-        expiresAt: Instant?,
-    ): ConsentRecord {
+    override suspend fun appendConsentRecord(record: AppendConsentRecord): ConsentRecord {
         val insertedId =
             ConsentRecordsTable.insert { row ->
-                row[ConsentRecordsTable.userId] = userId
-                row[ConsentRecordsTable.purpose] = purpose
-                row[ConsentRecordsTable.action] = action
-                row[ConsentRecordsTable.legalDocumentVersionId] = legalDocumentVersionId
-                row[ConsentRecordsTable.uiSurface] = uiSurface
-                row[ConsentRecordsTable.method] = method
-                row[ConsentRecordsTable.occurredAt] = occurredAt
-                row[ConsentRecordsTable.expiresAt] = expiresAt
+                row[ConsentRecordsTable.userId] = record.userId
+                row[ConsentRecordsTable.purpose] = record.purpose
+                row[ConsentRecordsTable.action] = record.action
+                row[ConsentRecordsTable.legalDocumentVersionId] = record.legalDocumentVersionId
+                row[ConsentRecordsTable.uiSurface] = record.uiSurface
+                row[ConsentRecordsTable.method] = record.method
+                row[ConsentRecordsTable.occurredAt] = record.occurredAt
+                row[ConsentRecordsTable.expiresAt] = record.expiresAt
             }[ConsentRecordsTable.id].value
 
         return ConsentRecord(
             id = insertedId,
-            userId = userId,
-            purpose = purpose,
-            action = action,
-            legalDocumentVersionId = legalDocumentVersionId,
-            uiSurface = uiSurface,
-            method = method,
-            occurredAt = occurredAt,
-            expiresAt = expiresAt,
+            userId = record.userId,
+            purpose = record.purpose,
+            action = record.action,
+            legalDocumentVersionId = record.legalDocumentVersionId,
+            uiSurface = record.uiSurface,
+            method = record.method,
+            occurredAt = record.occurredAt,
+            expiresAt = record.expiresAt,
         )
     }
 

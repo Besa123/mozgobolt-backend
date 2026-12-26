@@ -323,7 +323,6 @@ class VehiclePictureRealDatabaseTest {
             company.id to vehicle.id
         }
 
-    @Suppress("LongParameterList")
     private fun createVehicleService(
         companyRepository: CompanyRepositoryI,
         membershipRepository: CompanyMembershipRepositoryI,

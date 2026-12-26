@@ -508,7 +508,6 @@ private fun purgeExpiredAuthenticationTokensInChunks(
     return totalDeleted
 }
 
-@Suppress("ReturnCount")
 private fun validateAndRevokeRefreshTokenDsl(
     userId: Long,
     candidateTokenHashes: List<String>,
@@ -536,36 +535,38 @@ private fun validateAndRevokeRefreshTokenDsl(
             .singleOrNull()
             ?: return TokenValidationResult.NotFound
 
-    val tokenExpiresAt = tokenRow[RefreshTokensTable.expiresAt]
     val familyExpiresAt = tokenRow[RefreshTokensTable.familyExpiresAt]
     val familyId = tokenRow[RefreshTokensTable.familyId]
-    val isTokenAndFamilyUnexpired = tokenExpiresAt.isAfter(now) && familyExpiresAt.isAfter(now)
-    if (!isTokenAndFamilyUnexpired) {
-        return TokenValidationResult.NotFound
-    }
-
-    if (tokenRow[RefreshTokensTable.isRevoked]) {
-        return TokenValidationResult.AlreadyRevoked(familyId = familyId)
-    }
-
-    val updated =
-        RefreshTokensTable.update(
-            where = {
-                (RefreshTokensTable.id eq tokenRow[RefreshTokensTable.id].value) and
-                    (RefreshTokensTable.isRevoked eq false)
-            },
-        ) {
-            it[RefreshTokensTable.isRevoked] = true
+    val isUnexpired = tokenRow[RefreshTokensTable.expiresAt].isAfter(now) && familyExpiresAt.isAfter(now)
+    return when {
+        !isUnexpired -> {
+            TokenValidationResult.NotFound
         }
 
-    if (updated == 0) {
-        return TokenValidationResult.AlreadyRevoked(familyId = familyId)
-    }
+        tokenRow[RefreshTokensTable.isRevoked] -> {
+            TokenValidationResult.AlreadyRevoked(familyId = familyId)
+        }
 
-    return TokenValidationResult.Valid(
-        familyId = familyId,
-        familyExpiresAt = familyExpiresAt,
-    )
+        else -> {
+            val updated =
+                RefreshTokensTable.update(
+                    where = {
+                        (RefreshTokensTable.id eq tokenRow[RefreshTokensTable.id].value) and
+                            (RefreshTokensTable.isRevoked eq false)
+                    },
+                ) {
+                    it[RefreshTokensTable.isRevoked] = true
+                }
+            if (updated == 0) {
+                TokenValidationResult.AlreadyRevoked(familyId = familyId)
+            } else {
+                TokenValidationResult.Valid(
+                    familyId = familyId,
+                    familyExpiresAt = familyExpiresAt,
+                )
+            }
+        }
+    }
 }
 
 private fun findVerificationTokenInList(hashes: List<String>): VerificationTokenRecord? =

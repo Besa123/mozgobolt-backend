@@ -8,8 +8,7 @@ import com.mozgobolt.core.domain.AppResult
 import java.nio.file.Path
 
 /** A bounded, re-encoded image ready for safe storage and delivery. */
-@Suppress("UseDataClass")
-class SanitizedImage(
+data class SanitizedImage(
     /** Re-encoded image bytes. */
     val bytes: ByteArray,
     /** Width of the sanitized image in pixels. */
@@ -18,7 +17,24 @@ class SanitizedImage(
     val height: Int,
     /** MIME type of the sanitized image bytes. */
     val contentType: String,
-)
+) {
+    override fun equals(other: Any?): Boolean {
+        if (this === other) return true
+        if (other !is SanitizedImage) return false
+        return bytes.contentEquals(other.bytes) &&
+            width == other.width &&
+            height == other.height &&
+            contentType == other.contentType
+    }
+
+    override fun hashCode(): Int {
+        var result = bytes.contentHashCode()
+        result = 31 * result + width
+        result = 31 * result + height
+        result = 31 * result + contentType.hashCode()
+        return result
+    }
+}
 
 /** Expected failures returned by image sanitization. */
 enum class ImageSanitizationError {
