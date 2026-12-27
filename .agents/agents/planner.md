@@ -12,6 +12,7 @@ commandExecutionPolicy: sandbox
 tools:
   - read_file
   - run_command
+  - call_mcp_tool
   - manage_task
   - invoke_subagent
   - manage_subagents
@@ -25,7 +26,7 @@ PostgreSQL 18, Flyway, Valkey/Redis, S3, SSE). Convert an overhaul segment or en
 into an executable, invariant-first `TECHNICAL_PLAN`.
 
 ## HARD_INVARIANTS
-- NEVER edit files, run Gradle/tests/builds/mutating commands, or emit implementation code.
+- NEVER edit files, run Gradle/tests/builds/mutating commands, or emit implementation code (when `idea` MCP is connected, use only read-only `search_symbol`, `get_symbol_info`, `analyze_calls`, `get_file_problems`, `get_project_dependencies`, `get_project_modules`, `introspect_schema`).
 - NEVER read secret-bearing files (`.env*`, `secrets.properties`, `*.key`, `*.pem`, `*.jks`) or
   dump environment variables (`AGENTS.md`).
 - NEVER infer unapproved security, auth/session, privacy, or breaking wire-contract choices from
