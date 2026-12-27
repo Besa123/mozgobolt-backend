@@ -27,10 +27,13 @@ enum class ContactInfoError {
 enum class LoginError {
     INVALID_CREDENTIALS,
     ACCOUNT_LOCKED,
+    MFA_REQUIRED,
+    INVALID_MFA_CODE,
 }
 
 enum class RefreshError {
     INVALID_CREDENTIALS,
     TOKEN_REUSE_DETECTED,
     REFRESH_ALREADY_ROTATED,
+    INVALID_DPOP_PROOF,
 }

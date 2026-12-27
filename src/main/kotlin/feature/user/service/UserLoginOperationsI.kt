@@ -13,10 +13,12 @@ import com.mozgobolt.core.domain.audit.SecurityAuditOutcome
 import com.mozgobolt.core.domain.security.PasswordService
 import com.mozgobolt.core.domain.security.TokenManager
 import com.mozgobolt.core.domain.validation.EmailValidator
+import com.mozgobolt.feature.user.domain.TotpMfaService
 import com.mozgobolt.feature.user.domain.UserRepository
 import com.mozgobolt.feature.user.domain.model.AuthResponse
 import com.mozgobolt.feature.user.domain.model.LockoutPolicy
 import com.mozgobolt.feature.user.domain.model.LoginError
+import com.mozgobolt.feature.user.domain.model.SecondFactorVerificationResult
 import com.mozgobolt.feature.user.domain.model.User
 import com.mozgobolt.feature.user.domain.model.isLockedAt
 import io.github.oshai.kotlinlogging.KotlinLogging
@@ -46,6 +48,13 @@ private sealed interface LoginReservation {
     ) : LoginReservation
 }
 
+private data class LoginRequestContext(
+    val totpCode: String? = null,
+    val recoveryCode: String? = null,
+    val dpopJkt: String? = null,
+    val userAgentSummary: String? = null,
+)
+
 internal class UserLoginOperationsI(
     private val userRepository: UserRepository,
     private val passwordService: PasswordService,
@@ -53,6 +62,7 @@ internal class UserLoginOperationsI(
     private val emailValidator: EmailValidator,
     private val tx: TransactionalRunner,
     private val auditLog: SecurityAuditLog? = null,
+    private val totpMfaService: TotpMfaService? = null,
 ) {
     private val dummyPasswordHashMutex = Mutex()
 
@@ -66,8 +76,19 @@ internal class UserLoginOperationsI(
     suspend fun signInUser(
         password: String,
         email: String,
+        totpCode: String? = null,
+        recoveryCode: String? = null,
+        dpopJkt: String? = null,
+        userAgentSummary: String? = null,
     ): AppResult<AuthResponse, LoginError> {
         val normalizedEmail = emailValidator.normalize(email)
+        val loginContext =
+            LoginRequestContext(
+                totpCode = totpCode,
+                recoveryCode = recoveryCode,
+                dpopJkt = dpopJkt,
+                userAgentSummary = userAgentSummary,
+            )
         return when (val reservation = reserveLoginAttempt(normalizedEmail)) {
             LoginReservation.MissingUser -> {
                 verifyDummyPassword(password)
@@ -82,7 +103,7 @@ internal class UserLoginOperationsI(
             }
 
             is LoginReservation.Reserved -> {
-                verifyReservedAttempt(password, reservation.attempt)
+                verifyReservedAttempt(password, reservation.attempt, loginContext)
             }
         }
     }
@@ -117,9 +138,10 @@ internal class UserLoginOperationsI(
     private suspend fun verifyReservedAttempt(
         password: String,
         reserved: ReservedLoginAttempt,
+        loginContext: LoginRequestContext,
     ): AppResult<AuthResponse, LoginError> {
         if (passwordService.verifyPassword(password = password, hash = reserved.passwordHash)) {
-            return completeSuccessfulSignIn(reserved)
+            return completeSuccessfulSignIn(reserved, loginContext)
         }
 
         if (reserved.reservedLockedUntil != null) {
@@ -169,7 +191,10 @@ internal class UserLoginOperationsI(
         }
     }
 
-    private suspend fun completeSuccessfulSignIn(reserved: ReservedLoginAttempt): AppResult<AuthResponse, LoginError> =
+    private suspend fun completeSuccessfulSignIn(
+        reserved: ReservedLoginAttempt,
+        loginContext: LoginRequestContext,
+    ): AppResult<AuthResponse, LoginError> =
         tx.transactional {
             val currentUser =
                 userRepository.findUserByIdForUpdate(reserved.userId)
@@ -185,16 +210,78 @@ internal class UserLoginOperationsI(
                 return@transactional AppResult.Error(LoginError.ACCOUNT_LOCKED)
             }
 
+            verifyMfaForLogin(currentUser, loginContext, databaseNow)?.let { mfaError ->
+                return@transactional AppResult.Error(mfaError)
+            }
+
             if (currentUser.failedLoginAttempts > 0 || currentUser.lockedUntil != null) {
                 userRepository.resetFailedLogins(currentUser.id)
             }
 
-            issueSessionTokens(currentUser, databaseNow)
+            issueSessionTokens(currentUser, databaseNow, loginContext)
         }
+
+    private suspend fun verifyMfaForLogin(
+        currentUser: User,
+        loginContext: LoginRequestContext,
+        databaseNow: Instant,
+    ): LoginError? {
+        val mfaService = totpMfaService ?: return null
+        val outcome =
+            mfaService.verifySecondFactorInActiveTx(
+                userId = currentUser.id,
+                totpCode = loginContext.totpCode,
+                recoveryCode = loginContext.recoveryCode,
+                databaseNow = databaseNow,
+            )
+        return when (outcome) {
+            SecondFactorVerificationResult.NotRequired,
+            SecondFactorVerificationResult.VerifiedTotp,
+            -> {
+                null
+            }
+
+            SecondFactorVerificationResult.VerifiedRecoveryCode -> {
+                auditLog?.appendInCurrentTransaction(
+                    SecurityAuditEntry(
+                        occurredAt = databaseNow,
+                        eventType = SecurityAuditEventType.MFA_RECOVERY_CODE_USED,
+                        outcome = SecurityAuditOutcome.SUCCEEDED,
+                        actorUserId = currentUser.id,
+                        actorRole = currentUser.role.name,
+                        targetType = "USER",
+                        targetId = currentUser.id.toString(),
+                    ),
+                )
+                null
+            }
+
+            SecondFactorVerificationResult.MfaRequired -> {
+                LoginError.MFA_REQUIRED
+            }
+
+            SecondFactorVerificationResult.InvalidCode -> {
+                auditLog?.appendInCurrentTransaction(
+                    SecurityAuditEntry(
+                        occurredAt = databaseNow,
+                        eventType = SecurityAuditEventType.MFA_VERIFICATION_FAILED,
+                        outcome = SecurityAuditOutcome.FAILED,
+                        actorUserId = currentUser.id,
+                        actorRole = currentUser.role.name,
+                        targetType = "USER",
+                        targetId = currentUser.id.toString(),
+                        reasonCode = LoginError.INVALID_MFA_CODE.name,
+                    ),
+                )
+                LoginError.INVALID_MFA_CODE
+            }
+        }
+    }
 
     private suspend fun issueSessionTokens(
         currentUser: User,
         issuedAt: Instant,
+        loginContext: LoginRequestContext,
     ): AppResult.Success<AuthResponse> {
         val familyId = UUID.randomUUID().toString()
         val refreshToken =
@@ -208,6 +295,9 @@ internal class UserLoginOperationsI(
             familyId = familyId,
             tokenExpiresAt = refreshToken.expiresAt,
             familyExpiresAt = refreshToken.expiresAt,
+            dpopJkt = loginContext.dpopJkt,
+            userAgentSummary = loginContext.userAgentSummary,
+            lastUsedAt = issuedAt,
         )
         val accessToken =
             tokenManager.generateAccessToken(
@@ -215,6 +305,7 @@ internal class UserLoginOperationsI(
                 role = currentUser.role.name,
                 familyId = familyId,
                 issuedAt = issuedAt,
+                dpopJkt = loginContext.dpopJkt,
             )
         auditLog?.appendInCurrentTransaction(
             SecurityAuditEntry(

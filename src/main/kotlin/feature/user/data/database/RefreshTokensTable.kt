@@ -37,6 +37,9 @@ object RefreshTokensTable : LongIdTable("refresh_tokens") {
                 onDelete = ReferenceOption.SET_NULL,
                 onUpdate = ReferenceOption.RESTRICT,
             ).nullable()
+    val dpopJkt = varchar("dpop_jkt", 64).nullable()
+    val userAgentSummary = varchar("user_agent_summary", 120).nullable()
+    val lastUsedAt = timestamptz("last_used_at").databaseGenerated()
 
     init {
         check("refresh_tokens_family_expires_at_check") {
@@ -60,6 +63,9 @@ class RefreshTokenEntity(
     var familyExpiresAt by RefreshTokensTable.familyExpiresAt
     var rotatedAt by RefreshTokensTable.rotatedAt
     var rotatedToTokenId by RefreshTokensTable.rotatedToTokenId
+    var dpopJkt by RefreshTokensTable.dpopJkt
+    var userAgentSummary by RefreshTokensTable.userAgentSummary
+    var lastUsedAt by RefreshTokensTable.lastUsedAt
 
     companion object : LongEntityClass<RefreshTokenEntity>(RefreshTokensTable)
 }

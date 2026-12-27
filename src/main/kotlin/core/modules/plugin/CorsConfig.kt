@@ -37,6 +37,7 @@ fun Application.configureCors() {
         }
 
         allowHeader(HttpHeaders.Authorization)
+        allowHeader("DPoP")
         allowHeader(HttpHeaders.ContentType)
         allowHeader(HttpHeaders.Accept)
         allowHeader(HttpHeaders.IfMatch)
@@ -60,6 +61,9 @@ fun Application.configureCors() {
         exposeHeader("Accept-Post")
         exposeHeader("Accept-Patch")
         exposeHeader(HttpHeaders.WWWAuthenticate)
+        exposeHeader(DEPRECATION_HEADER)
+        exposeHeader(SUNSET_HEADER)
+        exposeHeader(HttpHeaders.Link)
 
         allowMethod(HttpMethod.Get)
         allowMethod(HttpMethod.Post)

@@ -22,7 +22,9 @@ import com.mozgobolt.feature.sync.domain.model.SyncChange
 import com.mozgobolt.feature.user.domain.UserRepository
 import com.mozgobolt.feature.user.domain.UserSessionService
 import com.mozgobolt.feature.user.domain.model.AccountDeletionError
+import com.mozgobolt.feature.user.domain.model.ActiveSessionInfo
 import com.mozgobolt.feature.user.domain.model.LockoutPolicy
+import com.mozgobolt.feature.user.domain.model.SessionRevocationError
 import com.mozgobolt.feature.user.domain.model.User
 import com.mozgobolt.feature.user.domain.model.UserRole
 import com.mozgobolt.feature.user.domain.model.isLockedAt
@@ -110,6 +112,57 @@ class UserSessionServiceI(
             }
         revocationBus?.notifyUserRevoked(userId)
         endedAssignment?.let { vehicleAssignmentSessionTerminator.notifyEndedAssignments(listOf(it)) }
+    }
+
+    override suspend fun listActiveSessions(
+        userId: Long,
+        currentFamilyId: String,
+    ): List<ActiveSessionInfo> =
+        tx.transactional {
+            val databaseNow = userRepository.currentDatabaseTime()
+            userRepository.listActiveSessions(userId = userId, databaseNow = databaseNow).map { session ->
+                ActiveSessionInfo(
+                    familyId = session.familyId,
+                    createdAt = session.createdAt,
+                    lastUsedAt = session.lastUsedAt,
+                    expiresAt = session.expiresAt,
+                    userAgentSummary = session.userAgentSummary,
+                    isDpopBound = session.isDpopBound,
+                    isCurrent = session.familyId == currentFamilyId,
+                )
+            }
+        }
+
+    override suspend fun revokeSession(
+        userId: Long,
+        familyId: String,
+    ): AppResult<Unit, SessionRevocationError> {
+        val (wasRevoked, endedAssignment) =
+            tx.transactional {
+                val user = userRepository.findUserByIdForUpdate(userId) ?: return@transactional false to null
+                val isRevoked = userRepository.revokeSessionFamilyForUser(userId = userId, familyId = familyId)
+                if (!isRevoked) return@transactional false to null
+                auditLog?.appendInCurrentTransaction(
+                    SecurityAuditEntry(
+                        occurredAt = userRepository.currentDatabaseTime(),
+                        eventType = SecurityAuditEventType.SESSION_REVOKED,
+                        outcome = SecurityAuditOutcome.SUCCEEDED,
+                        actorUserId = userId,
+                        actorRole = user.role.name,
+                        sessionId = familyId,
+                        targetType = "USER",
+                        targetId = userId.toString(),
+                    ),
+                )
+                val assignment = vehicleAssignmentSessionTerminator.endActiveAssignmentForSession(userId, familyId)
+                true to assignment
+            }
+        if (!wasRevoked) {
+            return AppResult.Error(SessionRevocationError.SESSION_NOT_FOUND)
+        }
+        revocationBus?.notifyFamilyRevoked(userId, familyId)
+        endedAssignment?.let { vehicleAssignmentSessionTerminator.notifyEndedAssignments(listOf(it)) }
+        return AppResult.Success(Unit)
     }
 
     override suspend fun deleteAccount(

@@ -9,11 +9,16 @@ import com.mozgobolt.core.data.idempotency.IdempotentResult
 import com.mozgobolt.core.data.idempotency.idempotent
 import com.mozgobolt.core.data.idempotency.idempotentPrepared
 import com.mozgobolt.core.data.idempotency.idempotentResult
+import com.mozgobolt.core.domain.security.DpopVerifier
 import com.mozgobolt.core.modules.plugin.AUTH_LIMIT
 import com.mozgobolt.core.modules.plugin.BodyLimit
+import com.mozgobolt.core.modules.plugin.OptionalDpopProofResult
 import com.mozgobolt.core.modules.plugin.RequestTimeout
 import com.mozgobolt.core.modules.plugin.limitedPost
+import com.mozgobolt.core.modules.plugin.respondDpopReplayStoreUnavailable
+import com.mozgobolt.core.modules.plugin.respondInvalidDpopProof
 import com.mozgobolt.core.modules.plugin.validatedPost
+import com.mozgobolt.core.modules.plugin.verifyOptionalDpopProof
 import com.mozgobolt.core.routing.dto.response.idempotentProblem
 import com.mozgobolt.core.routing.dto.response.respondProblem
 import com.mozgobolt.core.utility.functions.publicRateLimitedApi
@@ -35,26 +40,42 @@ import com.mozgobolt.feature.user.routing.dto.request.VerifyEmailRequestDto
 import com.mozgobolt.feature.user.routing.dto.response.MessageResponseDto
 import com.mozgobolt.feature.user.routing.dto.response.PasswordResetValidateResponseDto
 import com.mozgobolt.feature.user.routing.dto.response.SignInResponseDto
+import com.mozgobolt.feature.user.service.parseUserAgentSummary
 import io.ktor.http.HttpHeaders
 import io.ktor.http.HttpStatusCode
+import io.ktor.server.request.header
 import io.ktor.server.response.respond
 import io.ktor.server.routing.Route
 import io.ktor.server.routing.RoutingContext
 import io.ktor.server.routing.route
 import kotlinx.serialization.json.Json
 
+@Suppress("LongParameterList")
 internal fun Route.authPublicRoutes(
     userService: UserService,
     idempotencyStore: IdempotencyStore,
     preparedAccountOperations: PreparedAccountOperations,
     allowedOriginHosts: Set<String>?,
     refreshTokenMaxAgeSeconds: Long?,
+    dpopVerifier: DpopVerifier? = null,
+    isDpopRequired: Boolean = false,
 ) {
     publicRateLimitedApi(limitName = AUTH_LIMIT) {
         route(ACCOUNT_ROUTE_PREFIX) {
             registerAccountRegistrationRoute(idempotencyStore, preparedAccountOperations)
-            registerLoginRoute(userService, refreshTokenMaxAgeSeconds)
-            registerRefreshRoute(userService, allowedOriginHosts, refreshTokenMaxAgeSeconds)
+            registerLoginRoute(
+                userService = userService,
+                refreshTokenMaxAgeSeconds = refreshTokenMaxAgeSeconds,
+                dpopVerifier = dpopVerifier,
+                isDpopRequired = isDpopRequired,
+            )
+            registerRefreshRoute(
+                userService = userService,
+                allowedOriginHosts = allowedOriginHosts,
+                refreshTokenMaxAgeSeconds = refreshTokenMaxAgeSeconds,
+                dpopVerifier = dpopVerifier,
+                isDpopRequired = isDpopRequired,
+            )
             registerVerifyEmailRoute(userService)
             registerPasswordResetRequestRoute(userService, idempotencyStore)
             registerPasswordResetValidateRoute(userService)
@@ -131,54 +152,95 @@ private fun RoutingContext.mapRegistrationErrorToIdempotentResult(registerError:
 private fun Route.registerLoginRoute(
     userService: UserService,
     refreshTokenMaxAgeSeconds: Long?,
+    dpopVerifier: DpopVerifier?,
+    isDpopRequired: Boolean,
 ) {
     validatedPost<LoginRequestDto>("/login", BodyLimit.TINY, RequestTimeout.FAST) { request ->
+        val dpopJkt =
+            when (val dpopResult = call.verifyOptionalDpopProof(dpopVerifier, isDpopRequired)) {
+                OptionalDpopProofResult.Unbound -> {
+                    null
+                }
+
+                is OptionalDpopProofResult.Bound -> {
+                    dpopResult.jkt
+                }
+
+                OptionalDpopProofResult.InvalidProof -> {
+                    call.respondInvalidDpopProof()
+                    return@validatedPost
+                }
+
+                OptionalDpopProofResult.ReplayStoreUnavailable -> {
+                    call.respondDpopReplayStoreUnavailable()
+                    return@validatedPost
+                }
+            }
         val signInResult =
             userService.signInUser(
                 password = request.password,
                 email = request.email,
+                totpCode = request.totpCode,
+                recoveryCode = request.recoveryCode,
+                dpopJkt = dpopJkt,
+                userAgentSummary = parseUserAgentSummary(call.request.header(HttpHeaders.UserAgent)),
             )
         val isCookieTransport = call.isCookieTransportRequested()
         val maxAgeSeconds =
             refreshTokenMaxAgeSeconds ?: call.application.configuredRefreshTokenMaxAgeSeconds()
-        signInResult.fold(
-            onSuccess = { authResponse ->
-                if (isCookieTransport) {
-                    call.setRefreshTokenCookie(authResponse.refreshToken, maxAgeSeconds)
-                    call.respond(
-                        HttpStatusCode.OK,
-                        SignInResponseDto(accessToken = authResponse.accessToken, refreshToken = null),
-                    )
-                } else {
-                    call.respond(
-                        HttpStatusCode.OK,
-                        SignInResponseDto(
-                            accessToken = authResponse.accessToken,
-                            refreshToken = authResponse.refreshToken,
-                        ),
-                    )
-                }
-            },
-            onError = { error ->
+        respondSignInResult(
+            signInResult = signInResult,
+            isCookieTransport = isCookieTransport,
+            maxAgeSeconds = maxAgeSeconds,
+        )
+    }
+}
+
+private suspend fun RoutingContext.respondSignInResult(
+    signInResult: com.mozgobolt.core.domain.AppResult<com.mozgobolt.feature.user.domain.model.AuthResponse, LoginError>,
+    isCookieTransport: Boolean,
+    maxAgeSeconds: Long,
+) {
+    signInResult.fold(
+        onSuccess = { authResponse ->
+            if (isCookieTransport) {
+                call.setRefreshTokenCookie(authResponse.refreshToken, maxAgeSeconds)
+                call.respond(
+                    HttpStatusCode.OK,
+                    SignInResponseDto(accessToken = authResponse.accessToken, refreshToken = null),
+                )
+            } else {
+                call.respond(
+                    HttpStatusCode.OK,
+                    SignInResponseDto(
+                        accessToken = authResponse.accessToken,
+                        refreshToken = authResponse.refreshToken,
+                    ),
+                )
+            }
+        },
+        onError = { error ->
+            val code =
                 when (error) {
                     LoginError.ACCOUNT_LOCKED,
                     LoginError.INVALID_CREDENTIALS,
-                    -> {
-                        call.respondProblem(
-                            status = HttpStatusCode.Unauthorized,
-                            code = LoginError.INVALID_CREDENTIALS.name,
-                        )
-                    }
+                    -> LoginError.INVALID_CREDENTIALS.name
+
+                    LoginError.MFA_REQUIRED,
+                    LoginError.INVALID_MFA_CODE,
+                    -> error.name
                 }
-            },
-        )
-    }
+            call.respondProblem(status = HttpStatusCode.Unauthorized, code = code)
+        },
+    )
 }
 
 private fun Route.registerRefreshRoute(
     userService: UserService,
     allowedOriginHosts: Set<String>?,
     refreshTokenMaxAgeSeconds: Long?,
+    dpopVerifier: DpopVerifier?,
+    isDpopRequired: Boolean,
 ) {
     // Supports empty-body cookie refresh and JSON refresh; JSON mode runs call.receive<RefreshRequestDto>()
     // so global RequestValidation still validates RefreshRequestDto.
@@ -188,6 +250,8 @@ private fun Route.registerRefreshRoute(
             allowedOriginHosts = allowedOriginHosts ?: call.application.configuredAllowedOriginHosts(),
             refreshTokenMaxAgeSeconds =
                 refreshTokenMaxAgeSeconds ?: call.application.configuredRefreshTokenMaxAgeSeconds(),
+            dpopVerifier = dpopVerifier,
+            isDpopRequired = isDpopRequired,
         )
     }
 }

@@ -72,9 +72,13 @@ data class AppConfig(
     data class Security(
         val passwordPepper: String,
         val shouldCheckPasswordBreach: Boolean = true,
+        val isDpopRequired: Boolean = false,
         val emailOutboxKeyId: String = "v1",
         val emailOutboxKey: String = "",
         val emailOutboxPreviousKeys: String = "",
+        val totpEncryptionKeyId: String = "v1",
+        val totpEncryptionKey: String = "",
+        val totpEncryptionPreviousKeys: String = "",
         val tokenHmacKey: String = "",
         val tokenHmacPreviousKeys: String = "",
         val auditIpHmacKey: String = "",
@@ -266,7 +270,20 @@ private object ProductionConfigValidator {
         hasRedis: Boolean,
     ) {
         requireProductionSecret("PASSWORD_PEPPER", security.passwordPepper)
-        validateEmailOutboxKeys(security)
+        validateVersionedEncryptionKeys(
+            envPrefix = "EMAIL_OUTBOX",
+            activeKeyId = security.emailOutboxKeyId,
+            activeKey = security.emailOutboxKey,
+            previousKeysRaw = security.emailOutboxPreviousKeys,
+            previousKeys = security.parsedEmailOutboxPreviousKeys(),
+        )
+        validateVersionedEncryptionKeys(
+            envPrefix = "TOTP_ENCRYPTION",
+            activeKeyId = security.totpEncryptionKeyId,
+            activeKey = security.totpEncryptionKey,
+            previousKeysRaw = security.totpEncryptionPreviousKeys,
+            previousKeys = security.parsedTotpPreviousKeys(),
+        )
         requireProductionSecret("AUDIT_IP_HMAC_KEY", security.auditIpHmacKey)
         requireProductionSecret("IDEMPOTENCY_HMAC_KEY", security.idempotencyHmacKey)
         requireProductionSecret("PAGINATION_CURSOR_KEY", security.paginationCursorKey)
@@ -281,19 +298,7 @@ private object ProductionConfigValidator {
             }
         }
 
-        val distinctSecrets =
-            buildList {
-                add("JWT_PRIVATE_KEY" to jwt.privateKey)
-                add("PASSWORD_PEPPER" to security.passwordPepper)
-                add("EMAIL_OUTBOX_KEY" to security.emailOutboxKey)
-                add(ACTIVE_HMAC_ENV_NAME to security.tokenHmacKey)
-                add("AUDIT_IP_HMAC_KEY" to security.auditIpHmacKey)
-                add("IDEMPOTENCY_HMAC_KEY" to security.idempotencyHmacKey)
-                add("PAGINATION_CURSOR_KEY" to security.paginationCursorKey)
-                add("LIVE_VEHICLE_ALIAS_KEY" to security.liveVehicleAliasKey)
-                if (hasRedis) add("RATE_LIMIT_HMAC_KEY" to security.rateLimitHmacKey)
-                if (metrics.enabled) add("METRICS_AUTH_TOKEN" to metrics.authToken)
-            }
+        val distinctSecrets = collectDistinctSecrets(security, jwt, metrics, hasRedis)
         validateTokenHmacKeys(security, distinctSecrets)
         val uniqueValues = distinctSecrets.map { it.second }.toSet()
         val secretNames = distinctSecrets.joinToString { it.first }
@@ -310,27 +315,6 @@ private object ProductionConfigValidator {
                 .filter(String::isNotBlank)
         require(configuredProxies.isNotEmpty()) {
             "TRUSTED_PROXIES must be configured in production so reverse-proxy client IPs do not collapse rate limits"
-        }
-    }
-
-    fun validateEmailOutboxKeys(security: AppConfig.Security) {
-        requireProductionSecret("EMAIL_OUTBOX_KEY", security.emailOutboxKey)
-        require(
-            security.emailOutboxKeyId.isNotBlank() &&
-                security.emailOutboxKeyId.trim() == security.emailOutboxKeyId &&
-                ':' !in security.emailOutboxKeyId,
-        ) {
-            "EMAIL_OUTBOX_KEY_ID must not be blank, contain ':', or have leading/trailing whitespace in production"
-        }
-        if (security.emailOutboxPreviousKeys.isNotBlank()) {
-            val previousKeys = security.parsedEmailOutboxPreviousKeys()
-            previousKeys.forEach { (kid, secret) ->
-                requireProductionSecret("EMAIL_OUTBOX_PREVIOUS_KEYS[$kid]", secret)
-            }
-            val existingForActiveKid = previousKeys[security.emailOutboxKeyId]
-            require(existingForActiveKid == null || existingForActiveKid == security.emailOutboxKey) {
-                "EMAIL_OUTBOX_PREVIOUS_KEYS entry for '${security.emailOutboxKeyId}' conflicts with EMAIL_OUTBOX_KEY"
-            }
         }
     }
 
@@ -441,6 +425,52 @@ private object ProductionConfigValidator {
                 append("' must match APP_BASE_URL host '")
                 append(baseHost)
                 append("' in production")
+            }
+        }
+    }
+
+    private fun collectDistinctSecrets(
+        security: AppConfig.Security,
+        jwt: AppConfig.Jwt,
+        metrics: AppConfig.Metrics,
+        hasRedis: Boolean,
+    ): List<Pair<String, String>> =
+        buildList {
+            add("JWT_PRIVATE_KEY" to jwt.privateKey)
+            add("PASSWORD_PEPPER" to security.passwordPepper)
+            add("EMAIL_OUTBOX_KEY" to security.emailOutboxKey)
+            add("TOTP_ENCRYPTION_KEY" to security.totpEncryptionKey)
+            add(ACTIVE_HMAC_ENV_NAME to security.tokenHmacKey)
+            add("AUDIT_IP_HMAC_KEY" to security.auditIpHmacKey)
+            add("IDEMPOTENCY_HMAC_KEY" to security.idempotencyHmacKey)
+            add("PAGINATION_CURSOR_KEY" to security.paginationCursorKey)
+            add("LIVE_VEHICLE_ALIAS_KEY" to security.liveVehicleAliasKey)
+            if (hasRedis) add("RATE_LIMIT_HMAC_KEY" to security.rateLimitHmacKey)
+            if (metrics.enabled) add("METRICS_AUTH_TOKEN" to metrics.authToken)
+        }
+
+    private fun validateVersionedEncryptionKeys(
+        envPrefix: String,
+        activeKeyId: String,
+        activeKey: String,
+        previousKeysRaw: String,
+        previousKeys: Map<String, String>,
+    ) {
+        requireProductionSecret("${envPrefix}_KEY", activeKey)
+        require(
+            activeKeyId.isNotBlank() &&
+                activeKeyId.trim() == activeKeyId &&
+                ':' !in activeKeyId,
+        ) {
+            "${envPrefix}_KEY_ID must not be blank, contain ':', or have leading/trailing whitespace in production"
+        }
+        if (previousKeysRaw.isNotBlank()) {
+            previousKeys.forEach { (kid, secret) ->
+                requireProductionSecret("${envPrefix}_PREVIOUS_KEYS[$kid]", secret)
+            }
+            val existingForActiveKid = previousKeys[activeKeyId]
+            require(existingForActiveKid == null || existingForActiveKid == activeKey) {
+                "${envPrefix}_PREVIOUS_KEYS entry for '$activeKeyId' conflicts with ${envPrefix}_KEY"
             }
         }
     }

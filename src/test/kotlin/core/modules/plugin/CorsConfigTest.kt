@@ -251,6 +251,44 @@ class CorsConfigTest {
         }
 
     @Test
+    fun `a preflight allows DPoP and responses expose Deprecation, Sunset, and Link`() =
+        testApplication {
+            environment {
+                config =
+                    MapApplicationConfig(
+                        "app.cors.allowedHosts" to "allowed.example.com",
+                        "ktor.environment" to "production",
+                    )
+            }
+            application { installCorsTestRoute() }
+
+            val preflight =
+                client.options("/cors-test") {
+                    header(HttpHeaders.Origin, "https://allowed.example.com")
+                    header(HttpHeaders.AccessControlRequestMethod, HttpMethod.Post.value)
+                    header(HttpHeaders.AccessControlRequestHeaders, "${HttpHeaders.Authorization}, DPoP")
+                }
+
+            assertEquals(HttpStatusCode.OK, preflight.status)
+            val allowedHeaders =
+                preflight.headers[HttpHeaders.AccessControlAllowHeaders]
+                    .orEmpty()
+                    .split(",")
+                    .map(String::trim)
+            assertTrue(allowedHeaders.any { it.equals("DPoP", ignoreCase = true) })
+
+            val response = client.get("/cors-test") { header(HttpHeaders.Origin, "https://allowed.example.com") }
+            val exposedHeaders =
+                response.headers[HttpHeaders.AccessControlExposeHeaders]
+                    .orEmpty()
+                    .split(",")
+                    .map(String::trim)
+            assertTrue(exposedHeaders.any { it.equals(DEPRECATION_HEADER, ignoreCase = true) })
+            assertTrue(exposedHeaders.any { it.equals(SUNSET_HEADER, ignoreCase = true) })
+            assertTrue(exposedHeaders.any { it.equals(HttpHeaders.Link, ignoreCase = true) })
+        }
+
+    @Test
     fun `cross-origin 413 payload too large includes Access-Control-Allow-Origin for allowed origins`() =
         testApplication {
             configureTestEnvironment(corsAllowedHosts = "allowed.example.com", environmentName = "production")

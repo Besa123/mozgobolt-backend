@@ -17,9 +17,12 @@ import com.mozgobolt.core.data.media.MediaDeletionOutboxWorker
 import com.mozgobolt.core.data.messaging.NoOpMessageRelay
 import com.mozgobolt.core.data.messaging.RedisMessageRelay
 import com.mozgobolt.core.data.security.AesGcmPaginationCursorCodec
+import com.mozgobolt.core.data.security.DpopProofVerifier
 import com.mozgobolt.core.data.security.HibpPasswordBreachCheckerI
+import com.mozgobolt.core.data.security.InMemoryDpopReplayCache
 import com.mozgobolt.core.data.security.JwtTokenManager
 import com.mozgobolt.core.data.security.PasswordServiceImpl
+import com.mozgobolt.core.data.security.TotpSecretCipherI
 import com.mozgobolt.core.data.validator.StandardEmailValidator
 import com.mozgobolt.core.data.validator.StandardPasswordValidator
 import com.mozgobolt.core.database.DatabaseFactory.createDatabase
@@ -35,9 +38,13 @@ import com.mozgobolt.core.domain.media.ImageStorage
 import com.mozgobolt.core.domain.media.MediaDeletionOutboxRepository
 import com.mozgobolt.core.domain.messaging.MessageRelay
 import com.mozgobolt.core.domain.pagination.PaginationCursorCodec
+import com.mozgobolt.core.domain.security.DpopReplayCache
+import com.mozgobolt.core.domain.security.DpopReplayResult
+import com.mozgobolt.core.domain.security.DpopVerifier
 import com.mozgobolt.core.domain.security.PasswordBreachChecker
 import com.mozgobolt.core.domain.security.PasswordService
 import com.mozgobolt.core.domain.security.TokenManager
+import com.mozgobolt.core.domain.security.TotpSecretCipher
 import com.mozgobolt.core.domain.validation.EmailValidator
 import com.mozgobolt.core.domain.validation.PasswordValidator
 import com.mozgobolt.core.modules.AppConfig
@@ -47,6 +54,8 @@ import com.mozgobolt.core.modules.appEnvironment
 import com.mozgobolt.core.modules.createDispatchers
 import com.mozgobolt.core.modules.metrics.PrometheusMetrics
 import com.mozgobolt.core.modules.parsedTokenHmacPreviousKeys
+import com.mozgobolt.core.modules.parsedTotpPreviousKeys
+import com.mozgobolt.core.modules.plugin.DPOP_REPLAY_CACHE_ATTRIBUTE
 import com.mozgobolt.core.modules.validateForEnvironment
 import com.mozgobolt.core.observability.DatabaseRecoveryHealthCollector
 import com.mozgobolt.core.observability.DatabaseRecoveryMetrics
@@ -120,6 +129,7 @@ fun Application.configureDependencyInjection() {
         createdMaintenanceDataSource = createdMaintenanceDataSource,
     )
     configureSecurityDependencies(appConfig, appEnv, rawEnvironment, runtimeDispatchers)
+    configureDpopAndTotpDependencies(appConfig, appEnv)
     configureSecurityAuditDependencyInjection(appConfig)
     configureCorePlatformDependencies(
         appConfig = appConfig,
@@ -243,6 +253,39 @@ private fun Application.configureSecurityDependencies(
                     "non-prod-pagination-cursor-v1:${appConfig.security.passwordPepper}"
                 }
             AesGcmPaginationCursorCodec(masterSecret = masterSecret)
+        }
+    }
+}
+
+private fun Application.configureDpopAndTotpDependencies(
+    appConfig: AppConfig,
+    appEnv: AppEnvironment,
+) {
+    val appAttributes = attributes
+    dependencies {
+        provide<DpopReplayCache> {
+            appAttributes.getOrNull(DPOP_REPLAY_CACHE_ATTRIBUTE)
+                ?: if (appConfig.redis.url.isNotBlank()) {
+                    DpopReplayCache { _, _, _ -> DpopReplayResult.StoreUnavailable }
+                } else {
+                    InMemoryDpopReplayCache()
+                }
+        }
+        provide<DpopVerifier> {
+            DpopProofVerifier(replayCache = resolve<DpopReplayCache>())
+        }
+        provide<TotpSecretCipher> {
+            val security = appConfig.security
+            val keyMaterial =
+                secretOrFallback(security.totpEncryptionKey, "TOTP_ENCRYPTION_KEY", appEnv) {
+                    logger.warn { "TOTP_ENCRYPTION_KEY is not set; using a deterministic non-production key" }
+                    "non-prod-totp-encryption-v1:${security.passwordPepper}"
+                }
+            TotpSecretCipherI(
+                activeKeyId = security.totpEncryptionKeyId,
+                activeKeyMaterial = keyMaterial,
+                previousKeys = security.parsedTotpPreviousKeys(),
+            )
         }
     }
 }

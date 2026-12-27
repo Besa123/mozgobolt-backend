@@ -39,9 +39,13 @@ class AppConfigValidationTest {
         jwtVerificationPublicKeys: String = "",
         jwtSecret: String = "",
         passwordPepper: String = newSecret(),
+        isDpopRequired: Boolean = false,
         emailOutboxKeyId: String = "v1",
         emailOutboxKey: String = newSecret(),
         emailOutboxPreviousKeys: String = "",
+        totpEncryptionKeyId: String = "v1",
+        totpEncryptionKey: String = newSecret(),
+        totpEncryptionPreviousKeys: String = "",
         tokenHmacKey: String = newSecret(),
         tokenHmacPreviousKeys: String = "",
         auditIpHmacKey: String = newSecret(),
@@ -105,9 +109,13 @@ class AppConfigValidationTest {
                 AppConfig.Security(
                     passwordPepper = passwordPepper,
                     shouldCheckPasswordBreach = true,
+                    isDpopRequired = isDpopRequired,
                     emailOutboxKeyId = emailOutboxKeyId,
                     emailOutboxKey = emailOutboxKey,
                     emailOutboxPreviousKeys = emailOutboxPreviousKeys,
+                    totpEncryptionKeyId = totpEncryptionKeyId,
+                    totpEncryptionKey = totpEncryptionKey,
+                    totpEncryptionPreviousKeys = totpEncryptionPreviousKeys,
                     tokenHmacKey = tokenHmacKey,
                     tokenHmacPreviousKeys = tokenHmacPreviousKeys,
                     auditIpHmacKey = auditIpHmacKey,
@@ -903,11 +911,79 @@ class AppConfigValidationTest {
     }
 
     @Test
+    fun `production rejects blank, short, whitespace, or duplicate totpEncryptionKey`() {
+        assertFailsWith<IllegalArgumentException> {
+            validProdConfig(totpEncryptionKey = "").validateForEnvironment("production")
+        }
+        assertFailsWith<IllegalArgumentException> {
+            validProdConfig(totpEncryptionKey = newSecretOfBytes(31)).validateForEnvironment("production")
+        }
+        assertFailsWith<IllegalArgumentException> {
+            validProdConfig(totpEncryptionKey = " ".repeat(32)).validateForEnvironment("production")
+        }
+        val shared = newSecret()
+        assertFailsWith<IllegalArgumentException> {
+            validProdConfig(passwordPepper = shared, totpEncryptionKey = shared)
+                .validateForEnvironment("production")
+        }
+        assertFailsWith<IllegalArgumentException> {
+            validProdConfig(emailOutboxKey = shared, totpEncryptionKey = shared)
+                .validateForEnvironment("production")
+        }
+    }
+
+    @Test
+    fun `production validates totpEncryptionKeyId and totpEncryptionPreviousKeys`() {
+        val prev1 = newSecret()
+        val prev2 = newSecret()
+        val valid =
+            validProdConfig(
+                totpEncryptionKeyId = "v3",
+                totpEncryptionPreviousKeys = "v1=$prev1, v2=$prev2",
+            )
+        valid.validateForEnvironment("production")
+        assertEquals(mapOf("v1" to prev1, "v2" to prev2), valid.security.parsedTotpPreviousKeys())
+
+        assertFailsWith<IllegalArgumentException> {
+            validProdConfig(totpEncryptionKeyId = "  ").validateForEnvironment("production")
+        }
+        assertFailsWith<IllegalArgumentException> {
+            validProdConfig(totpEncryptionKeyId = " v1").validateForEnvironment("production")
+        }
+        assertFailsWith<IllegalArgumentException> {
+            validProdConfig(totpEncryptionKeyId = "v1:2").validateForEnvironment("production")
+        }
+        assertFailsWith<IllegalArgumentException> {
+            validProdConfig(totpEncryptionPreviousKeys = "v1").validateForEnvironment("production")
+        }
+        assertFailsWith<IllegalArgumentException> {
+            validProdConfig(totpEncryptionPreviousKeys = "v1=too-short").validateForEnvironment("production")
+        }
+        assertFailsWith<IllegalArgumentException> {
+            validProdConfig(
+                totpEncryptionKeyId = "v3",
+                totpEncryptionPreviousKeys = "v1=$prev1,v1=$prev2",
+            ).validateForEnvironment("production")
+        }
+        assertFailsWith<IllegalArgumentException> {
+            validProdConfig(
+                totpEncryptionKeyId = "v1",
+                totpEncryptionPreviousKeys = "v1=$prev1",
+            ).validateForEnvironment("production")
+        }
+    }
+
+    @Test
     fun `application conf exposes retention and legal env var overrides`() {
         val hoconText =
             requireNotNull(this::class.java.classLoader.getResource("application.conf")) {
                 "application.conf resource missing"
             }.readText()
+
+        assertEquals(true, "DPOP_REQUIRED" in hoconText)
+        assertEquals(true, "TOTP_ENCRYPTION_KEY_ID" in hoconText)
+        assertEquals(true, "TOTP_ENCRYPTION_KEY" in hoconText)
+        assertEquals(true, "TOTP_ENCRYPTION_PREVIOUS_KEYS" in hoconText)
 
         assertEquals(true, "RETENTION_SYNC_EVENTS_DAYS" in hoconText)
         assertEquals(true, "RETENTION_PROXIMITY_NOTIFICATIONS_DAYS" in hoconText)

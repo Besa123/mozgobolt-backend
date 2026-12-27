@@ -21,6 +21,10 @@ CREATE TABLE IF NOT EXISTS users (
     processing_restriction_state TEXT COLLATE "C" DEFAULT 'NONE' NOT NULL,
     restricted_at TIMESTAMPTZ NULL,
     restriction_reason TEXT COLLATE "pg_c_utf8" NULL,
+    totp_secret_encrypted TEXT COLLATE "C" NULL,
+    totp_pending_secret_encrypted TEXT COLLATE "C" NULL,
+    totp_enabled_at TIMESTAMPTZ NULL,
+    last_used_totp_step BIGINT NULL,
     CONSTRAINT users_role_check CHECK ("role" IN ('BUYER', 'VENDOR')),
     CONSTRAINT users_processing_restriction_state_check CHECK (
         processing_restriction_state IN (
@@ -44,7 +48,14 @@ CREATE TABLE IF NOT EXISTS users (
     CONSTRAINT users_messenger_username_length_check CHECK (char_length(messenger_username) <= 50),
     CONSTRAINT users_processing_restriction_state_length_check
         CHECK (char_length(processing_restriction_state) <= 40),
-    CONSTRAINT users_restriction_reason_length_check CHECK (char_length(restriction_reason) <= 500)
+    CONSTRAINT users_restriction_reason_length_check CHECK (char_length(restriction_reason) <= 500),
+    CONSTRAINT users_totp_secret_encrypted_length_check CHECK (char_length(totp_secret_encrypted) <= 512),
+    CONSTRAINT users_totp_pending_secret_encrypted_length_check
+        CHECK (char_length(totp_pending_secret_encrypted) <= 512),
+    CONSTRAINT users_totp_enabled_secret_check
+        CHECK (totp_enabled_at IS NULL OR totp_secret_encrypted IS NOT NULL),
+    CONSTRAINT users_last_used_totp_step_nonnegative_check
+        CHECK (last_used_totp_step IS NULL OR last_used_totp_step >= 0)
 );
 CREATE UNIQUE INDEX users_email_lower_unique ON users (lower(email) COLLATE "C");
 ALTER TABLE users SET (
@@ -65,6 +76,9 @@ CREATE TABLE IF NOT EXISTS refresh_tokens (
     rotated_to_token_id BIGINT NULL,
     token TEXT COLLATE "C" NOT NULL,
     family_id TEXT COLLATE "C" NOT NULL,
+    dpop_jkt TEXT COLLATE "C" NULL,
+    user_agent_summary TEXT COLLATE "C" NULL,
+    last_used_at TIMESTAMPTZ DEFAULT now() NOT NULL,
     CONSTRAINT fk_refresh_tokens_user_id__id FOREIGN KEY (user_id)
         REFERENCES users(id) ON DELETE CASCADE ON UPDATE RESTRICT,
     CONSTRAINT fk_refresh_tokens_rotated_to_token_id__id FOREIGN KEY (rotated_to_token_id)
@@ -73,7 +87,16 @@ CREATE TABLE IF NOT EXISTS refresh_tokens (
     CONSTRAINT refresh_tokens_rotated_to_check CHECK (rotated_to_token_id IS NULL OR rotated_at IS NOT NULL),
     CONSTRAINT refresh_tokens_token_unique UNIQUE (token),
     CONSTRAINT refresh_tokens_token_length_check CHECK (char_length(token) <= 64),
-    CONSTRAINT refresh_tokens_family_id_length_check CHECK (char_length(family_id) <= 36)
+    CONSTRAINT refresh_tokens_family_id_length_check CHECK (char_length(family_id) <= 36),
+    CONSTRAINT refresh_tokens_dpop_jkt_check
+        CHECK (dpop_jkt IS NULL OR (char_length(dpop_jkt) <= 64 AND dpop_jkt ~ '^[A-Za-z0-9_-]{43}$')),
+    CONSTRAINT refresh_tokens_user_agent_summary_check
+        CHECK (
+            user_agent_summary IS NULL OR (
+                char_length(user_agent_summary) <= 120
+                AND user_agent_summary !~ '[[:cntrl:]]'
+            )
+        )
 );
 CREATE INDEX refresh_tokens_user_id ON refresh_tokens (user_id);
 CREATE INDEX refresh_tokens_family_id ON refresh_tokens (family_id);
@@ -84,6 +107,21 @@ CREATE INDEX IF NOT EXISTS refresh_tokens_active_user_family_idx
 CREATE INDEX IF NOT EXISTS refresh_tokens_rotated_to_token_id_idx
     ON refresh_tokens (rotated_to_token_id)
     WHERE rotated_to_token_id IS NOT NULL;
+
+CREATE TABLE IF NOT EXISTS user_mfa_recovery_codes (
+    id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    user_id BIGINT NOT NULL,
+    code_hash TEXT COLLATE "C" NOT NULL,
+    used_at TIMESTAMPTZ NULL,
+    created_at TIMESTAMPTZ NOT NULL,
+    CONSTRAINT fk_user_mfa_recovery_codes_user_id__id FOREIGN KEY (user_id)
+        REFERENCES users(id) ON DELETE CASCADE ON UPDATE RESTRICT,
+    CONSTRAINT user_mfa_recovery_codes_user_id_code_hash_unique UNIQUE (user_id, code_hash),
+    CONSTRAINT user_mfa_recovery_codes_code_hash_length_check CHECK (char_length(code_hash) <= 64)
+);
+CREATE INDEX IF NOT EXISTS user_mfa_recovery_codes_unused_user_idx
+    ON user_mfa_recovery_codes (user_id)
+    WHERE used_at IS NULL;
 
 CREATE TABLE IF NOT EXISTS email_verification_tokens (
     id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
@@ -816,6 +854,12 @@ CREATE TABLE IF NOT EXISTS security_audit_log (
             'TOKEN_REFRESHED',
             'TOKEN_REFRESH_REUSE_DETECTED',
             'LOGOUT',
+            'SESSION_REVOKED',
+            'MFA_SETUP_STARTED',
+            'MFA_ENABLED',
+            'MFA_DISABLED',
+            'MFA_VERIFICATION_FAILED',
+            'MFA_RECOVERY_CODE_USED',
             'PASSWORD_RESET_REQUESTED',
             'PASSWORD_RESET_COMPLETED',
             'EMAIL_VERIFICATION_COMPLETED',

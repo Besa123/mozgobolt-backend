@@ -1109,9 +1109,10 @@ private class FamilyExpiryAdvancingUserRepository(
 
     override suspend fun validateAndRevokeRefreshToken(
         userId: Long,
-        token: String,
+        candidateTokenHashes: List<String>,
+        callerDpopJkt: String?,
     ): TokenValidationResult {
-        val result = delegate.validateAndRevokeRefreshToken(userId, token)
+        val result = delegate.validateAndRevokeRefreshToken(userId, candidateTokenHashes, callerDpopJkt)
         if (result is TokenValidationResult.Valid) {
             databaseNowAfterRefreshClaim = result.familyExpiresAt
         }

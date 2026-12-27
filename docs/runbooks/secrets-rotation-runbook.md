@@ -52,6 +52,13 @@ Every rotation follows **Add-New → Roll-Consumers → Revoke-Old → Prove-Old
 5. Confirm zero pending `user_email_outbox` rows reference the old `key_id` (all delivered or expired).
 6. Remove the old key from `EMAIL_OUTBOX_PREVIOUS_KEYS`, roll, and verify old ciphertext fails decryption.
 
+### B2. TOTP Secret Encryption Key (`TOTP_ENCRYPTION_KEY_ID`, `TOTP_ENCRYPTION_KEY`, `TOTP_ENCRYPTION_PREVIOUS_KEYS`) & DPoP Enforcement (`DPOP_REQUIRED`)
+1. Generate a new 256-bit key in secrets manager (`TODO: key ID v2`), distinct from `EMAIL_OUTBOX_KEY` and all other app secrets (enforced at startup in prod).
+2. Move the current `TOTP_ENCRYPTION_KEY_ID:TOTP_ENCRYPTION_KEY` entry into `TOTP_ENCRYPTION_PREVIOUS_KEYS`.
+3. Set `TOTP_ENCRYPTION_KEY_ID` and `TOTP_ENCRYPTION_KEY` to the new key and roll all Ktor instances (AES-256-GCM envelope ciphertext carries the `key_id` prefix, so existing `users.totp_*_encrypted` rows continue to decrypt seamlessly while new enrollments encrypt under the new key).
+4. Re-encrypt remaining rows under the new `key_id` during a maintenance job before removing the old key from `TOTP_ENCRYPTION_PREVIOUS_KEYS`.
+5. **DPoP rollout (`DPOP_REQUIRED`):** Keep `DPOP_REQUIRED=false` during dual-mode rollout (clients presenting a `DPoP` header receive sender-constrained `cnf.jkt` tokens; legacy `Bearer` clients continue working). Flip `DPOP_REQUIRED=true` only after all production clients send RFC 9449 DPoP proofs.
+
 ### C. PostgreSQL Roles (`DB_USER`/`DB_PASSWORD`, `DB_MIGRATION_USER`/`DB_MIGRATION_PASSWORD`)
 1. Provision a new versioned runtime role (e.g., `mozgobolt_app_v2`) with `NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS` and identical least-privilege `GRANT`s (see `docs/runbooks/postgres-ops-and-admin-checklist.md` §6; `REVOKE UPDATE, DELETE, TRUNCATE ON security_audit_log`).
 2. Update `DB_USER` / `DB_PASSWORD` in the secrets manager and roll all Ktor instances.

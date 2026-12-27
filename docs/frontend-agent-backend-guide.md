@@ -115,8 +115,8 @@ Configured in `ContentNegotiationConfig.kt` with `kotlinx.serialization.json.Jso
 - **TLS 1.3 0-RTT Guard:** Non-`GET/HEAD/OPTIONS` requests with `Early-Data: 1` are rejected with `425 TOO_EARLY`. Retry normally over 1-RTT.
 - **CORS:** `allowCredentials = true`, `maxAge = 3600s`. Local/test allows `localhost:3000`, `localhost:5173`, `127.0.0.1:3000`, `127.0.0.1:5173`.
   - Allowed methods: `GET`, `POST`, `PUT`, `DELETE`, `PATCH`.
-  - Allowed request headers: `Authorization`, `Content-Type`, `Accept`, `If-Match`, `If-None-Match`, `Idempotency-Key`, `X-Device-Id`, `X-Auth-Transport`, `X-Request-ID`, `Last-Event-ID`, `Cache-Control`.
-  - Exposed response headers: `X-Request-ID`, `ETag`, `Location`, `RateLimit`, `RateLimit-Policy`, `Retry-After`, `X-Idempotency-Replayed`, `Content-Disposition`, `Allow`, `Accept-Post`, `Accept-Patch`, `WWW-Authenticate`.
+  - Allowed request headers: `Authorization`, `DPoP`, `Content-Type`, `Accept`, `If-Match`, `If-None-Match`, `Idempotency-Key`, `X-Device-Id`, `X-Auth-Transport`, `X-Request-ID`, `Last-Event-ID`, `Cache-Control`.
+  - Exposed response headers: `X-Request-ID`, `ETag`, `Location`, `RateLimit`, `RateLimit-Policy`, `Retry-After`, `X-Idempotency-Replayed`, `Content-Disposition`, `Allow`, `Accept-Post`, `Accept-Patch`, `WWW-Authenticate`, `Deprecation`, `Sunset`, `Link`.
 - **Body Limits (`413 PAYLOAD_TOO_LARGE`):** `TINY = 1 KB`, `SMALL = 16 KB`, `MEDIUM = 256 KB` (telemetry), `LARGE = 5 MB` (picture upload), `GLOBAL = 10 MB`.
 - **Request Timeouts (`504 REQUEST_TIMEOUT`):** `FAST = 10s`, `STANDARD = 30s`, `SLOW = 60s`, `UPLOAD = 120s`, global safety net `180s`. All SSE `GET .../live` routes are exempt.
 
@@ -150,9 +150,9 @@ All errors return `Content-Type: application/problem+json; charset=UTF-8`:
 | --- | --- | --- |
 | `400` | `VALIDATION_FAILED`, `INVALID_BODY`, `MALFORMED_REQUEST`, `INVALID_*_ID`, `INVALID_PAGINATION_PARAM`, `INVALID_PAGE_TOKEN`, `MISSING_IDEMPOTENCY_KEY`, `INVALID_IDEMPOTENCY_KEY`, `INVALID_DEVICE_ID`, `MISSING_FILE`, `MULTIPLE_FILES`, `INVALID_IF_MATCH` | Do **not** retry. Show field errors via `errors[].pointer` or fix client request. On `EXPIRED_PAGE_TOKEN`, restart pagination from page 1. |
 | `401` | `UNAUTHORIZED` | Access token missing, expired, or revoked (`WWW-Authenticate: Bearer ...`). Await single-flight refresh; if refresh fails, force logout. |
-| `401` | `INVALID_CREDENTIALS`, `TOKEN_REUSE_DETECTED` | On `/refresh`, clear all tokens and force re-login. |
+| `401` | `INVALID_CREDENTIALS`, `TOKEN_REUSE_DETECTED`, `INVALID_DPOP_PROOF`, `MFA_REQUIRED`, `INVALID_MFA_CODE` | On `/refresh` (`TOKEN_REUSE_DETECTED`), clear all tokens and force re-login. On `INVALID_DPOP_PROOF`, regenerate a fresh DPoP proof (`htm`, `htu`, `iat`, `jti`, `ath` when bound). On `MFA_REQUIRED`, prompt for a 6-digit TOTP or recovery code and re-submit `/auth/login`. |
 | `403` | `EMAIL_NOT_VERIFIED` | Route to email verification screen (do not log out). |
-| `403` | `FORBIDDEN`, `NOT_A_MEMBER`, `NOT_ADMIN`, `CSRF_REJECTED` | Do not retry. Refresh membership/role state or show permission error. |
+| `403` | `FORBIDDEN`, `NOT_A_MEMBER`, `NOT_ADMIN`, `CSRF_REJECTED`, `ACCOUNT_LOCKED` | Do not retry. Refresh membership/role state or show permission/lockout error. |
 | `409` | `REQUEST_IN_PROGRESS` | Same `Idempotency-Key` is still executing. Wait `Retry-After` (1s) + jitter and retry with the **same** key & payload. |
 | `409` | `REFRESH_ALREADY_ROTATED` | Concurrent `/auth/refresh` hit the active rotation grace window (family not revoked, `__Host-refresh_token` cookie preserved). Wait `Retry-After` (`1s`) and retry **once** (reading the replacement cookie in web cookie mode); if it fails again, force re-login. |
 | `412` | `PRECONDITION_FAILED` | Stale/malformed `If-Match`. Re-fetch resource (`GET`), merge edits, retry with new `ETag`. |
@@ -161,7 +161,7 @@ All errors return `Content-Type: application/problem+json; charset=UTF-8`:
 | `428` | `PRECONDITION_REQUIRED` | Missing `If-Match`. Fetch current `ETag` first. |
 | `429` | `RATE_LIMITED`, `COOLDOWN_ACTIVE` | Wait `Retry-After` seconds (default `60` if absent). |
 | `429` | `TOO_MANY_SSE_CONNECTIONS` | Close redundant tabs/streams (`6`/user, `24`/IP) before reconnecting with backoff. |
-| `503` | `RATE_LIMIT_STORE_UNAVAILABLE`, `SSE_LEASE_STORE_UNAVAILABLE`, `PASSWORD_CHECK_UNAVAILABLE`, `VIRUS_SCANNER_UNAVAILABLE`, `MEDIA_STORAGE_UNAVAILABLE`, `SERVER_DRAINING`, `STARTING`, `NOT_READY` | Transient outage. Exponential backoff + jitter, honoring `Retry-After` (typically `5s`). |
+| `503` | `RATE_LIMIT_STORE_UNAVAILABLE`, `SSE_LEASE_STORE_UNAVAILABLE`, `DPOP_REPLAY_STORE_UNAVAILABLE`, `PASSWORD_CHECK_UNAVAILABLE`, `VIRUS_SCANNER_UNAVAILABLE`, `MEDIA_STORAGE_UNAVAILABLE`, `SERVER_DRAINING`, `STARTING`, `NOT_READY` | Transient outage. Exponential backoff + jitter, honoring `Retry-After` (typically `5s`). |
 | `504` | `REQUEST_TIMEOUT` | Safe to retry **only** for `GET`/`DELETE` or mutations sent with an `Idempotency-Key`. |
 
 ### 2.4 Rate Limiting
@@ -217,9 +217,17 @@ Applies to `/sync/live`, `/vehicle-tracking/live`, and `/vehicle-tracking/pings/
 
 ## Part 3 — Shared Account, Auth & Device Flows (`BUYER` & `VENDOR`)
 
-### 3.1 Dual Refresh-Token Transport & Single-Flight Mutex
+### 3.1 Dual Refresh-Token Transport, Optional DPoP Sender-Constrained Tokens (RFC 9449) & Single-Flight Mutex
 
-- **Access Token:** Ed25519 JWT, **`15-minute`** TTL (`Authorization: Bearer <accessToken>`).
+- **Access Token:** Ed25519 JWT, **`15-minute`** TTL (`Authorization: Bearer <accessToken>`, or `Authorization: DPoP <accessToken>` + `DPoP: <proof-jwt>` when bound).
+- **Optional DPoP (RFC 9449, Dual-Mode Rollout):**
+  - Clients can generate a non-extractable ES256 (P-256) keypair (e.g., WebCrypto IndexedDB `CryptoKeyPair` or mobile Keystore/Keychain) and send a `DPoP` proof header (`typ: "dpop+jwt"`, `alg: "ES256"`, `jwk`, `jti`, `htm`, `htu`, `iat`) on `POST /api/v1/auth/login` and `POST /api/v1/auth/refresh`.
+  - When a valid `DPoP` proof is presented at login, the returned access token contains `cnf.jkt` and the refresh-token family is bound to that JWK thumbprint. Protected API calls using a DPoP-bound token MUST use `Authorization: DPoP <accessToken>` plus a fresh per-request `DPoP` proof containing `ath` (base64url SHA-256 of the access token).
+  - Unbound `Bearer` tokens continue to work while `DPOP_REQUIRED=false`. Invalid/replayed DPoP proofs return `401 INVALID_DPOP_PROOF`; Valkey replay-store outage fails closed with `503 DPOP_REPLAY_STORE_UNAVAILABLE`.
+- **Active Sessions & TOTP MFA:**
+  - `GET /api/v1/auth/sessions` lists active refresh-token families (`sessionId`, `deviceSummary`, `createdAt`, `lastUsedAt`, `expiresAt`, `isCurrent`, `dpopBound`), and `DELETE /api/v1/auth/sessions/{sessionId}` revokes a single session family (`204`, `404` if not found/not owned).
+  - `POST /api/v1/auth/mfa/totp/setup`, `POST /api/v1/auth/mfa/totp/confirm` (returns 10 single-use recovery codes once), and `POST /api/v1/auth/mfa/totp/disable` manage RFC 6238 TOTP MFA. When MFA is enabled, `POST /api/v1/auth/login` accepts optional `totpCode` or `recoveryCode` (if omitted -> `401 MFA_REQUIRED`; if wrong -> `401 INVALID_MFA_CODE`).
+- **Deprecation & Sunset Headers (RFC 9745 / 8594 / 8288):** Deprecated endpoints emit `Deprecation: @<epoch>`, optional `Sunset: <IMF-fixdate GMT>`, and optional `Link: <url>; rel="sunset"|"deprecation"`.
 - **Refresh Token:** Single-use rotating token, **`7-day`** absolute session ceiling (`familyExpiresAt` — sliding rotation never extends past 7 days).
 - **Mobile / Native Body Mode (default):** Omit `X-Auth-Transport`. `/auth/login` and `/auth/refresh` return `{ accessToken, refreshToken }`. Send `{ refreshToken }` on `/auth/refresh`.
 - **Web Cookie Mode (`X-Auth-Transport: cookie`):**

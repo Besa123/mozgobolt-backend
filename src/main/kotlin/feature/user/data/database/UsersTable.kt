@@ -14,6 +14,9 @@ import org.jetbrains.exposed.v1.core.dao.id.EntityID
 import org.jetbrains.exposed.v1.core.dao.id.LongIdTable
 import org.jetbrains.exposed.v1.core.greaterEq
 import org.jetbrains.exposed.v1.core.inList
+import org.jetbrains.exposed.v1.core.isNotNull
+import org.jetbrains.exposed.v1.core.isNull
+import org.jetbrains.exposed.v1.core.or
 import org.jetbrains.exposed.v1.dao.LongEntity
 import org.jetbrains.exposed.v1.dao.LongEntityClass
 
@@ -38,6 +41,10 @@ data object UsersTable : LongIdTable("users") {
             .default(ProcessingRestrictionState.NONE)
     val restrictedAt = timestamptz("restricted_at").nullable()
     val restrictionReason = varchar("restriction_reason", 500).nullable()
+    val totpSecretEncrypted = varchar("totp_secret_encrypted", 512).nullable()
+    val totpPendingSecretEncrypted = varchar("totp_pending_secret_encrypted", 512).nullable()
+    val totpEnabledAt = timestamptz("totp_enabled_at").nullable()
+    val lastUsedTotpStep = long("last_used_totp_step").nullable()
     val version = long("version").default(1L)
 
     init {
@@ -52,6 +59,12 @@ data object UsersTable : LongIdTable("users") {
         }
         check("users_version_positive_check") {
             version greaterEq 1L
+        }
+        check("users_totp_enabled_secret_check") {
+            totpEnabledAt.isNull() or totpSecretEncrypted.isNotNull()
+        }
+        check("users_last_used_totp_step_nonnegative_check") {
+            lastUsedTotpStep.isNull() or (lastUsedTotpStep greaterEq 0L)
         }
     }
 }
@@ -77,6 +90,10 @@ class UserEntity(
     var processingRestrictionState by UsersTable.processingRestrictionState
     var restrictedAt by UsersTable.restrictedAt
     var restrictionReason by UsersTable.restrictionReason
+    var totpSecretEncrypted by UsersTable.totpSecretEncrypted
+    var totpPendingSecretEncrypted by UsersTable.totpPendingSecretEncrypted
+    var totpEnabledAt by UsersTable.totpEnabledAt
+    var lastUsedTotpStep by UsersTable.lastUsedTotpStep
     var version by UsersTable.version
 
     companion object : LongEntityClass<UserEntity>(UsersTable)

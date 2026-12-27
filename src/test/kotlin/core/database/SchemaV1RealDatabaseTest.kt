@@ -12,6 +12,8 @@ import com.mozgobolt.core.skipIfNoDocker
 import com.mozgobolt.feature.company.data.repository.CompanyRepositoryI
 import com.mozgobolt.feature.companyFavorite.data.database.CompanyFavoritesTable
 import com.mozgobolt.feature.companyFavorite.data.repository.CompanyFavoriteRepositoryI
+import com.mozgobolt.feature.user.data.database.RefreshTokensTable
+import com.mozgobolt.feature.user.data.database.UserMfaRecoveryCodesTable
 import com.mozgobolt.feature.user.data.database.UsersTable
 import com.mozgobolt.feature.user.domain.model.UserRole
 import com.mozgobolt.feature.vehicle.data.repository.VehicleRepositoryI
@@ -30,6 +32,7 @@ import org.jetbrains.exposed.v1.core.eq
 import org.jetbrains.exposed.v1.core.statements.StatementType
 import org.jetbrains.exposed.v1.jdbc.Database
 import org.jetbrains.exposed.v1.jdbc.insert
+import org.jetbrains.exposed.v1.jdbc.insertAndGetId
 import org.jetbrains.exposed.v1.jdbc.select
 import org.jetbrains.exposed.v1.jdbc.transactions.TransactionManager
 import org.testcontainers.postgresql.PostgreSQLContainer
@@ -44,6 +47,7 @@ import java.time.OffsetDateTime
 import java.time.ZoneOffset
 import java.time.format.DateTimeFormatter
 import java.time.temporal.TemporalAdjusters
+import java.util.Locale
 import java.util.TimeZone
 import java.util.UUID
 import javax.sql.DataSource
@@ -829,6 +833,7 @@ class SchemaV1RealDatabaseTest {
                 "sync_events",
                 "sync_hint_outbox",
                 "user_email_outbox",
+                "user_mfa_recovery_codes",
                 "user_policy_acknowledgements",
                 "user_saved_locations",
                 "users",
@@ -858,7 +863,7 @@ class SchemaV1RealDatabaseTest {
         assertEquals(
             expectedIdentityTables,
             actualIdentityTables,
-            "All 25 surrogate-PK tables must use BIGINT GENERATED ALWAYS AS IDENTITY",
+            "All 26 surrogate-PK tables must use BIGINT GENERATED ALWAYS AS IDENTITY",
         )
         val syncEventEntityIdType =
             queryStrings(
@@ -871,6 +876,213 @@ class SchemaV1RealDatabaseTest {
                 """.trimIndent(),
             ).single()
         assertEquals("bigint", syncEventEntityIdType)
+    }
+
+    @Test
+    fun `V1 enforces MFA and DPoP columns, CHECKs, recovery-code cascade, and partial index`() {
+        skipIfNoDocker()
+
+        withMigratedDatabase { _, _, tx ->
+            assertUsersTotpConstraints(tx)
+            assertRefreshTokensDpopAndSessionMetadata(tx)
+            assertRecoveryCodesSchemaCascadeAndPartialIndex(tx)
+            assertNewSecurityAuditEventTypesAccepted(tx)
+        }
+    }
+
+    private suspend fun assertUsersTotpConstraints(tx: TransactionalRunner) {
+        val mfaUserId =
+            tx.transactional {
+                UsersTable.insertAndGetId { row ->
+                    row[email] = "mfa-schema@example.com"
+                    row[name] = "MFA Schema User"
+                    row[passwordHash] = UUID.randomUUID().toString()
+                    row[role] = UserRole.BUYER
+                    row[totpSecretEncrypted] = "v2:v1:encrypted-secret"
+                    row[totpPendingSecretEncrypted] = "v2:v1:pending-secret"
+                    row[totpEnabledAt] = Instant.now()
+                    row[lastUsedTotpStep] = 0L
+                }.value
+            }
+
+        val invalidUpdates =
+            listOf(
+                "UPDATE users SET totp_secret_encrypted = repeat('x', 513) WHERE id = $mfaUserId",
+                "UPDATE users SET totp_pending_secret_encrypted = repeat('x', 513) WHERE id = $mfaUserId",
+                "UPDATE users SET totp_secret_encrypted = NULL WHERE id = $mfaUserId",
+                "UPDATE users SET last_used_totp_step = -1 WHERE id = $mfaUserId",
+            )
+        invalidUpdates.forEach { sql ->
+            assertSqlState(assertFails { tx.transactional { execStatement(sql) } }, "23514")
+        }
+    }
+
+    private suspend fun assertRefreshTokensDpopAndSessionMetadata(tx: TransactionalRunner) {
+        val now = Instant.now()
+        val validDpopJkt = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQ"
+        assertEquals(43, validDpopJkt.length)
+        val insertedLastUsedAt =
+            tx.transactional {
+                val insertedId =
+                    RefreshTokensTable.insertAndGetId { row ->
+                        row[userId] = 1L
+                        row[token] = UUID.randomUUID().toString()
+                        row[familyId] = UUID.randomUUID().toString()
+                        row[createdAt] = now
+                        row[expiresAt] = now.plusSeconds(3600)
+                        row[familyExpiresAt] = now.plusSeconds(7200)
+                        row[dpopJkt] = validDpopJkt
+                        row[userAgentSummary] = "MozgoboltAndroid/1.0"
+                    }.value
+                RefreshTokensTable
+                    .select(RefreshTokensTable.lastUsedAt)
+                    .where { RefreshTokensTable.id eq insertedId }
+                    .single()[RefreshTokensTable.lastUsedAt]
+            }
+        assertNotNull(insertedLastUsedAt)
+
+        val invalidInserts =
+            listOf(
+                """
+                INSERT INTO refresh_tokens (
+                    user_id, created_at, expires_at, family_expires_at, token, family_id, dpop_jkt
+                )
+                VALUES (1, now(), now() + INTERVAL '1 hour', now() + INTERVAL '2 hours', '${UUID.randomUUID()}',
+                        '${UUID.randomUUID()}', 'too-short')
+                """.trimIndent(),
+                """
+                INSERT INTO refresh_tokens (
+                    user_id, created_at, expires_at, family_expires_at, token, family_id, dpop_jkt
+                )
+                VALUES (1, now(), now() + INTERVAL '1 hour', now() + INTERVAL '2 hours', '${UUID.randomUUID()}',
+                        '${UUID.randomUUID()}', '${"!".repeat(43)}')
+                """.trimIndent(),
+                """
+                INSERT INTO refresh_tokens (
+                    user_id, created_at, expires_at, family_expires_at, token, family_id, user_agent_summary
+                )
+                VALUES (1, now(), now() + INTERVAL '1 hour', now() + INTERVAL '2 hours', '${UUID.randomUUID()}',
+                        '${UUID.randomUUID()}', repeat('u', 121))
+                """.trimIndent(),
+                """
+                INSERT INTO refresh_tokens (
+                    user_id, created_at, expires_at, family_expires_at, token, family_id, user_agent_summary
+                )
+                VALUES (1, now(), now() + INTERVAL '1 hour', now() + INTERVAL '2 hours', '${UUID.randomUUID()}',
+                        '${UUID.randomUUID()}', E'Bad\nAgent')
+                """.trimIndent(),
+            )
+        invalidInserts.forEach { sql ->
+            assertSqlState(assertFails { tx.transactional { execStatement(sql) } }, "23514")
+        }
+    }
+
+    private suspend fun assertRecoveryCodesSchemaCascadeAndPartialIndex(tx: TransactionalRunner) {
+        val targetUserId =
+            tx.transactional {
+                UsersTable.insertAndGetId { row ->
+                    row[email] = "recovery-cascade@example.com"
+                    row[name] = "Recovery User"
+                    row[passwordHash] = UUID.randomUUID().toString()
+                    row[role] = UserRole.BUYER
+                }.value
+            }
+
+        val hashA = "a".repeat(64)
+        val hashB = "b".repeat(64)
+        val now = Instant.now()
+        tx.transactional {
+            UserMfaRecoveryCodesTable.insert { row ->
+                row[userId] = targetUserId
+                row[codeHash] = hashA
+                row[usedAt] = null
+                row[createdAt] = now
+            }
+            UserMfaRecoveryCodesTable.insert { row ->
+                row[userId] = targetUserId
+                row[codeHash] = hashB
+                row[usedAt] = now
+                row[createdAt] = now
+            }
+        }
+
+        val duplicateCodeFailure =
+            assertFails {
+                tx.transactional {
+                    UserMfaRecoveryCodesTable.insert { row ->
+                        row[userId] = targetUserId
+                        row[codeHash] = hashA
+                        row[createdAt] = now
+                    }
+                }
+            }
+        assertSqlState(duplicateCodeFailure, "23505")
+
+        val tooLongHashFailure =
+            assertFails {
+                tx.transactional {
+                    execStatement(
+                        """
+                        INSERT INTO user_mfa_recovery_codes (user_id, code_hash, created_at)
+                        VALUES ($targetUserId, repeat('c', 65), now())
+                        """.trimIndent(),
+                    )
+                }
+            }
+        assertSqlState(tooLongHashFailure, "23514")
+
+        val partialIndexMeta =
+            tx.transactional {
+                queryStringPairs(
+                    """
+                    SELECT pg_get_expr(idx.indpred, idx.indrelid), pg_get_indexdef(idx.indexrelid)
+                    FROM pg_index AS idx
+                    INNER JOIN pg_class AS cls ON cls.oid = idx.indexrelid
+                    WHERE cls.relnamespace = 'public'::regnamespace
+                      AND cls.relname = 'user_mfa_recovery_codes_unused_user_idx'
+                      AND idx.indisvalid
+                      AND idx.indisready
+                    """.trimIndent(),
+                ).singleOrNull()
+            }
+        val actualPartialIndex = assertNotNull(partialIndexMeta, "Expected valid ready unused recovery code index")
+        assertTrue("used_at is null" in actualPartialIndex.first.lowercase(Locale.ROOT))
+        assertTrue("ON public.user_mfa_recovery_codes" in actualPartialIndex.second)
+
+        tx.transactional {
+            execStatement("SET LOCAL app.rls_scope = 'system'")
+            execStatement("DELETE FROM users WHERE id = $targetUserId")
+        }
+        val remainingCodes =
+            tx.transactional {
+                queryLong(
+                    "SELECT COUNT(*) FROM user_mfa_recovery_codes WHERE user_id = ?",
+                    args = listOf(LongColumnType() to targetUserId),
+                )
+            }
+        assertEquals(0L, remainingCodes)
+    }
+
+    private suspend fun assertNewSecurityAuditEventTypesAccepted(tx: TransactionalRunner) {
+        val newEvents =
+            listOf(
+                "MFA_SETUP_STARTED",
+                "MFA_ENABLED",
+                "MFA_DISABLED",
+                "MFA_VERIFICATION_FAILED",
+                "MFA_RECOVERY_CODE_USED",
+                "SESSION_REVOKED",
+            )
+        tx.transactional {
+            newEvents.forEach { eventType ->
+                execStatement(
+                    """
+                    INSERT INTO security_audit_log (actor_user_id, occurred_at, event_type, outcome)
+                    VALUES (1, now(), '$eventType', 'SUCCEEDED')
+                    """.trimIndent(),
+                )
+            }
+        }
     }
 
     private suspend fun assertOutOfRangeInsertRejectedWithoutDefaultPartition(

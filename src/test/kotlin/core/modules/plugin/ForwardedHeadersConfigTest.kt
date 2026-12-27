@@ -232,4 +232,230 @@ class ForwardedHeadersConfigTest {
             assertEquals(HttpStatusCode.OK, response.status)
             assertEquals("203.0.113.42", response.bodyAsText())
         }
+
+    @Test
+    fun `Forwarded parses IPv4, IPv4 with port, IPv6, and IPv6 with port`() {
+        val matcher = TrustedProxyMatcher(setOf("10.0.0.0/8"))
+
+        assertEquals(
+            ForwardedResolution(clientIp = "192.0.2.43", scheme = null),
+            resolveForwardedHeaders(listOf("for=192.0.2.43"), matcher),
+        )
+        assertEquals(
+            ForwardedResolution(clientIp = "192.0.2.43", scheme = null),
+            resolveForwardedHeaders(listOf("""for="192.0.2.43:4711""""), matcher),
+        )
+        assertEquals(
+            ForwardedResolution(clientIp = "2001:db8:cafe:0:0:0:0:17", scheme = null),
+            resolveForwardedHeaders(listOf("""for="[2001:db8:cafe::17]""""), matcher),
+        )
+        assertEquals(
+            ForwardedResolution(clientIp = "2001:db8:cafe:0:0:0:0:17", scheme = null),
+            resolveForwardedHeaders(listOf("""for="[2001:db8:cafe::17]:4711""""), matcher),
+        )
+    }
+
+    @Test
+    fun `Forwarded quote-aware splitting handles escaped quotes, backslashes, and delimiters inside quotes`() {
+        val matcher = TrustedProxyMatcher(setOf("10.0.0.0/8"))
+        val header = """host="edge,internal;for=203.0.113.99\"quote\\slash";for="198.51.100.7:8443";proto=HTTPS"""
+
+        val resolution = resolveForwardedHeaders(listOf(header), matcher)
+
+        assertEquals("198.51.100.7", resolution.clientIp)
+        assertEquals("https", resolution.scheme)
+    }
+
+    @Test
+    fun `Forwarded walks multi-hop proxies right-to-left and strips spoofed left-side entries`() {
+        val matcher = TrustedProxyMatcher(setOf("10.0.0.0/8", "127.0.0.1"))
+        val header =
+            """for=203.0.113.99;proto=https, for="198.51.100.42:5000";proto=http, for=10.24.0.5;by=10.24.0.1"""
+
+        val resolution = resolveForwardedHeaders(listOf(header), matcher)
+
+        assertEquals("198.51.100.42", resolution.clientIp)
+        assertEquals("http", resolution.scheme)
+    }
+
+    @Test
+    fun `Forwarded inherits proto from client-facing trusted hop when rightmost proxy omits proto`() {
+        val matcher = TrustedProxyMatcher(setOf("10.0.0.0/8"))
+        val header = """for=198.51.100.42;Proto=HTTPS, for="[::ffff:10.24.0.5]:443""""
+
+        val resolution = resolveForwardedHeaders(listOf(header), matcher)
+
+        assertEquals("198.51.100.42", resolution.clientIp)
+        assertEquals("https", resolution.scheme)
+    }
+
+    @Test
+    fun `Forwarded rejects unknown, obfuscated, unclosed quotes, and invalid for values`() {
+        val matcher = TrustedProxyMatcher(setOf("10.0.0.0/8"))
+
+        val invalidHeaders =
+            listOf(
+                "for=unknown",
+                """for="unknown"""",
+                "for=_hidden",
+                """for="_obfuscated"""",
+                "for=unknown, for=10.0.0.5",
+                "for=_hidden, for=10.0.0.5",
+                """for="198.51.100.1""",
+                "for=192.0.2.43:99999",
+                "for=192.0.2.43:0",
+                "for=2001:db8::1",
+                """for="[192.0.2.43]"""",
+                "for=edge.example",
+                "proto=https",
+                "for=198.51.100.1;for=198.51.100.2",
+                "for=198.51.100.1;proto=http;proto=https",
+            )
+
+        invalidHeaders.forEach { badHeader ->
+            val resolution = resolveForwardedHeaders(listOf(badHeader), matcher)
+            assertNull(resolution.clientIp, "Expected null clientIp for header: $badHeader")
+            assertNull(resolution.scheme, "Expected null scheme for header: $badHeader")
+        }
+    }
+
+    @Test
+    fun `Forwarded rejects non-http proto schemes without falling back to left-side proto`() {
+        val matcher = TrustedProxyMatcher(setOf("10.0.0.0/8"))
+        val resolution =
+            resolveForwardedHeaders(
+                listOf("for=198.51.100.42;proto=https, for=10.0.0.5;proto=ftp"),
+                matcher,
+            )
+
+        assertEquals("198.51.100.42", resolution.clientIp)
+        assertNull(resolution.scheme)
+    }
+
+    @Test
+    fun `trusted proxy Forwarded sets remoteHost and resolvedRequestScheme in testApplication`() =
+        testApplication {
+            environment {
+                config =
+                    MapApplicationConfig(
+                        "ktor.environment" to "production",
+                        "app.security.trustedProxies" to "localhost,127.0.0.1",
+                    )
+            }
+            application {
+                configureForwardedHeaders()
+                routing {
+                    get("/origin") {
+                        call.respondText("${call.request.origin.remoteHost}|${call.resolvedRequestScheme()}")
+                    }
+                }
+            }
+
+            val response =
+                client.get("/origin") {
+                    header(
+                        HttpHeaders.Forwarded,
+                        """for=203.0.113.99;proto=http, for="[2001:db8:cafe::17]:4711";proto=https""",
+                    )
+                }
+
+            assertEquals(HttpStatusCode.OK, response.status)
+            assertEquals("2001:db8:cafe:0:0:0:0:17|https", response.bodyAsText())
+        }
+
+    @Test
+    fun `untrusted peer sending Forwarded cannot spoof client IP or scheme`() =
+        testApplication {
+            environment {
+                config =
+                    MapApplicationConfig(
+                        "ktor.environment" to "production",
+                        "app.security.trustedProxies" to "10.0.0.0/8",
+                    )
+            }
+            application {
+                configureForwardedHeaders()
+                routing {
+                    get("/origin") {
+                        call.respondText("${call.request.origin.remoteHost}|${call.resolvedRequestScheme()}")
+                    }
+                }
+            }
+
+            val response =
+                client.get("/origin") {
+                    header(HttpHeaders.Forwarded, "for=198.51.100.77;proto=https")
+                }
+
+            assertEquals(HttpStatusCode.OK, response.status)
+            assertEquals("localhost|http", response.bodyAsText())
+        }
+
+    @Test
+    fun `malformed Forwarded from trusted proxy never falls back to X-Forwarded-For or X-Forwarded-Proto`() =
+        testApplication {
+            environment {
+                config =
+                    MapApplicationConfig(
+                        "ktor.environment" to "production",
+                        "app.security.trustedProxies" to "localhost,127.0.0.1",
+                    )
+            }
+            application {
+                configureForwardedHeaders()
+                routing {
+                    get("/origin") {
+                        call.respondText("${call.request.origin.remoteHost}|${call.resolvedRequestScheme()}")
+                    }
+                }
+            }
+
+            listOf("for=unknown", "for=_hidden", """for="unclosed""", "garbage").forEach { malformed ->
+                val response =
+                    client.get("/origin") {
+                        header(HttpHeaders.Forwarded, malformed)
+                        header(HttpHeaders.XForwardedFor, "198.51.100.77")
+                        header(HttpHeaders.XForwardedProto, "https")
+                    }
+
+                assertEquals(HttpStatusCode.OK, response.status)
+                assertEquals("localhost|http", response.bodyAsText())
+            }
+        }
+
+    @Test
+    fun `trusted proxy without Forwarded resolves X-Forwarded-Proto and rejects invalid schemes`() =
+        testApplication {
+            environment {
+                config =
+                    MapApplicationConfig(
+                        "ktor.environment" to "production",
+                        "app.security.trustedProxies" to "localhost,127.0.0.1",
+                    )
+            }
+            application {
+                configureForwardedHeaders()
+                routing {
+                    get("/origin") {
+                        call.respondText("${call.request.origin.remoteHost}|${call.resolvedRequestScheme()}")
+                    }
+                }
+            }
+
+            val httpsResponse =
+                client.get("/origin") {
+                    header(HttpHeaders.XForwardedFor, "198.51.100.77")
+                    header(HttpHeaders.XForwardedProto, "http, HTTPS")
+                }
+            assertEquals(HttpStatusCode.OK, httpsResponse.status)
+            assertEquals("198.51.100.77|https", httpsResponse.bodyAsText())
+
+            val invalidProtoResponse =
+                client.get("/origin") {
+                    header(HttpHeaders.XForwardedFor, "198.51.100.77")
+                    header(HttpHeaders.XForwardedProto, "https, ftp")
+                }
+            assertEquals(HttpStatusCode.OK, invalidProtoResponse.status)
+            assertEquals("198.51.100.77|http", invalidProtoResponse.bodyAsText())
+        }
 }

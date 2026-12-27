@@ -140,28 +140,48 @@ class JwtTokenManager(
         role: String,
         familyId: String,
         issuedAt: Instant,
+    ): String =
+        generateAccessToken(
+            userId = userId,
+            role = role,
+            familyId = familyId,
+            issuedAt = issuedAt,
+            dpopJkt = null,
+        )
+
+    override fun generateAccessToken(
+        userId: Long,
+        role: String,
+        familyId: String,
+        issuedAt: Instant,
+        dpopJkt: String?,
     ): String {
+        require(dpopJkt == null || dpopJkt.isNotBlank()) { "dpopJkt must not be blank when provided" }
         val issuedAtTruncated = issuedAt.truncatedTo(ChronoUnit.SECONDS)
         val expirationDate =
             issuedAt
                 .plus(accessTokenExpiration.toJavaDuration())
                 .truncatedTo(ChronoUnit.SECONDS)
 
-        return JWT
-            .create()
-            .withHeader(mapOf("typ" to ACCESS_TOKEN_JOSE_TYP))
-            .withKeyId(activeKeyId)
-            .withAudience(audience)
-            .withIssuer(issuer)
-            .withJWTId(UUID.randomUUID().toString())
-            .withIssuedAt(issuedAtTruncated)
-            .withNotBefore(issuedAtTruncated)
-            .withExpiresAt(expirationDate)
-            .withClaim(AuthConstants.CLAIM_USER_ID, userId)
-            .withClaim(AuthConstants.CLAIM_USER_ROLE, role)
-            .withClaim(AuthConstants.CLAIM_TOKEN_FAMILY_ID, familyId)
-            .withClaim(AuthConstants.CLAIM_TOKEN_TYPE, AuthConstants.TOKEN_TYPE_ACCESS)
-            .sign(accessAlgorithm)
+        val builder =
+            JWT
+                .create()
+                .withHeader(mapOf("typ" to ACCESS_TOKEN_JOSE_TYP))
+                .withKeyId(activeKeyId)
+                .withAudience(audience)
+                .withIssuer(issuer)
+                .withJWTId(UUID.randomUUID().toString())
+                .withIssuedAt(issuedAtTruncated)
+                .withNotBefore(issuedAtTruncated)
+                .withExpiresAt(expirationDate)
+                .withClaim(AuthConstants.CLAIM_USER_ID, userId)
+                .withClaim(AuthConstants.CLAIM_USER_ROLE, role)
+                .withClaim(AuthConstants.CLAIM_TOKEN_FAMILY_ID, familyId)
+                .withClaim(AuthConstants.CLAIM_TOKEN_TYPE, AuthConstants.TOKEN_TYPE_ACCESS)
+        if (dpopJkt != null) {
+            builder.withClaim(AuthConstants.CLAIM_CNF, mapOf(AuthConstants.CLAIM_JKT to dpopJkt))
+        }
+        return builder.sign(accessAlgorithm)
     }
 
     override fun generateRefreshToken(

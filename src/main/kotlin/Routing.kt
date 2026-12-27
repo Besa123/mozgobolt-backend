@@ -7,6 +7,7 @@ package com.mozgobolt
 import com.mozgobolt.core.data.idempotency.IdempotencyStore
 import com.mozgobolt.core.domain.pagination.PaginationCursorCodec
 import com.mozgobolt.core.domain.security.AccessTokenSessionValidator
+import com.mozgobolt.core.domain.security.DpopVerifier
 import com.mozgobolt.core.modules.AppConfig
 import com.mozgobolt.core.modules.RuntimeExecutionDispatchers
 import com.mozgobolt.core.modules.hosts
@@ -35,9 +36,11 @@ import com.mozgobolt.feature.sync.domain.SyncEventHub
 import com.mozgobolt.feature.sync.domain.SyncService
 import com.mozgobolt.feature.sync.routing.syncRoutes
 import com.mozgobolt.feature.user.domain.PreparedAccountOperations
+import com.mozgobolt.feature.user.domain.TotpMfaService
 import com.mozgobolt.feature.user.domain.UserService
 import com.mozgobolt.feature.user.domain.UserSessionService
 import com.mozgobolt.feature.user.routing.authRoutes
+import com.mozgobolt.feature.user.routing.mfaRoutes
 import com.mozgobolt.feature.vehicle.domain.LiveVehicleQueryService
 import com.mozgobolt.feature.vehicle.domain.VehicleService
 import com.mozgobolt.feature.vehicle.routing.VehicleRouteDependencies
@@ -116,7 +119,10 @@ private fun Route.configureAccountAndCatalogRoutes(
             wiring.appConfig.jwt.refreshTokenExpiration
                 .minutes
                 .inWholeSeconds,
+        dpopVerifier = wiring.dpopVerifier,
+        isDpopRequired = wiring.appConfig.security.isDpopRequired,
     )
+    mfaRoutes(totpMfaService = wiring.totpMfaService)
     companyRoutes(
         companyService = wiring.companyService,
         companyExportService = wiring.companyExportService,
@@ -216,6 +222,8 @@ private data class AccountAndCatalogWiring(
     val appConfig: AppConfig,
     val userService: UserService,
     val userSessionService: UserSessionService,
+    val totpMfaService: TotpMfaService,
+    val dpopVerifier: DpopVerifier,
     val preparedAccountOperations: PreparedAccountOperations,
     val companyService: CompanyService,
     val companyExportService: CompanyExportService,
@@ -270,6 +278,8 @@ private fun Application.resolveAccountAndCatalogWiring(
 ): AccountAndCatalogWiring {
     val appConfig: AppConfig by dependencies
     val userSessionService: UserSessionService by dependencies
+    val totpMfaService: TotpMfaService by dependencies
+    val dpopVerifier: DpopVerifier by dependencies
     val preparedAccountOperations: PreparedAccountOperations by dependencies
     val companyService: CompanyService by dependencies
     val companyExportService: CompanyExportService by dependencies
@@ -283,6 +293,8 @@ private fun Application.resolveAccountAndCatalogWiring(
         appConfig = appConfig,
         userService = userService,
         userSessionService = userSessionService,
+        totpMfaService = totpMfaService,
+        dpopVerifier = dpopVerifier,
         preparedAccountOperations = preparedAccountOperations,
         companyService = companyService,
         companyExportService = companyExportService,

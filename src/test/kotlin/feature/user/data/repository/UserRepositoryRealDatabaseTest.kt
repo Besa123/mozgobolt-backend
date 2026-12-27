@@ -650,8 +650,8 @@ class UserRepositoryRealDatabaseTest {
         withRealDatabase { _, tx ->
             val repository = UserRepositoryI()
             val (emptyMapResult, emptySql) =
-                captureExecutedSql {
-                    tx.transactional { repository.findContactInfosByIds(emptyList()) }
+                tx.transactional {
+                    captureExecutedSql { repository.findContactInfosByIds(emptyList()) }
                 }
             assertEquals(emptyMap(), emptyMapResult)
             assertEquals(0, emptySql.size)

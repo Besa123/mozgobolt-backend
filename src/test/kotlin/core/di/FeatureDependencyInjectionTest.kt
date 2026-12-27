@@ -13,9 +13,12 @@ import com.mozgobolt.core.domain.media.MediaDeletionOutboxRepository
 import com.mozgobolt.core.domain.messaging.MessageRelay
 import com.mozgobolt.core.domain.pagination.PaginationCursorCodec
 import com.mozgobolt.core.domain.push.PushNotificationSender
+import com.mozgobolt.core.domain.security.DpopReplayCache
+import com.mozgobolt.core.domain.security.DpopVerifier
 import com.mozgobolt.core.domain.security.PasswordBreachChecker
 import com.mozgobolt.core.domain.security.PasswordService
 import com.mozgobolt.core.domain.security.TokenManager
+import com.mozgobolt.core.domain.security.TotpSecretCipher
 import com.mozgobolt.core.domain.security.VirusScanner
 import com.mozgobolt.core.domain.validation.EmailValidator
 import com.mozgobolt.core.domain.validation.PasswordValidator
@@ -86,6 +89,14 @@ class FeatureDependencyInjectionTest {
                 assertIs<EmailValidator>(dependencies.resolve<EmailValidator>())
                 assertIs<TokenManager>(dependencies.resolve<TokenManager>())
                 assertIs<JWTVerifier>(dependencies.resolve<JWTVerifier>())
+                assertIs<DpopReplayCache>(dependencies.resolve<DpopReplayCache>())
+                assertIs<DpopVerifier>(dependencies.resolve<DpopVerifier>())
+                val totpCipher = assertIs<TotpSecretCipher>(dependencies.resolve<TotpSecretCipher>())
+                val ephemeralTotpSecret = "TOTP-${UUID.randomUUID()}"
+                assertEquals(
+                    ephemeralTotpSecret,
+                    totpCipher.decrypt(userId = 42L, ciphertext = totpCipher.encrypt(42L, ephemeralTotpSecret)),
+                )
                 assertIs<PaginationCursorCodec>(dependencies.resolve<PaginationCursorCodec>())
                 assertIs<EmailService>(dependencies.resolve<EmailService>())
                 assertIs<ImageStorage>(dependencies.resolve<ImageStorage>())

@@ -16,6 +16,18 @@ interface TokenManager {
         issuedAt: Instant,
     ): String
 
+    /**
+     * Creates an access token for a user, role, and refresh-token family at [issuedAt],
+     * optionally sender-constrained to [dpopJkt] via `cnf.jkt`.
+     */
+    fun generateAccessToken(
+        userId: Long,
+        role: String,
+        familyId: String,
+        issuedAt: Instant,
+        dpopJkt: String?,
+    ): String = generateAccessToken(userId = userId, role = role, familyId = familyId, issuedAt = issuedAt)
+
     /** Creates a refresh token at [issuedAt], capped by [familyExpiresAt] when supplied. */
     fun generateRefreshToken(
         userId: Long,

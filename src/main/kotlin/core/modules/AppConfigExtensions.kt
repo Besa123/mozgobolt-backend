@@ -24,19 +24,29 @@ fun AppConfig.Cors.hosts(): List<String> =
         .filter { it.isNotBlank() }
 
 /** Parses the comma-separated `kid=secret` entries of [AppConfig.Security.emailOutboxPreviousKeys]. */
-fun AppConfig.Security.parsedEmailOutboxPreviousKeys(): Map<String, String> {
-    if (emailOutboxPreviousKeys.isBlank()) return emptyMap()
+fun AppConfig.Security.parsedEmailOutboxPreviousKeys(): Map<String, String> =
+    parseKidSecretMap(raw = emailOutboxPreviousKeys, envName = "EMAIL_OUTBOX_PREVIOUS_KEYS")
+
+/** Parses the comma-separated `kid=secret` entries of [AppConfig.Security.totpEncryptionPreviousKeys]. */
+fun AppConfig.Security.parsedTotpPreviousKeys(): Map<String, String> =
+    parseKidSecretMap(raw = totpEncryptionPreviousKeys, envName = "TOTP_ENCRYPTION_PREVIOUS_KEYS")
+
+private fun parseKidSecretMap(
+    raw: String,
+    envName: String,
+): Map<String, String> {
+    if (raw.isBlank()) return emptyMap()
     val keys = linkedMapOf<String, String>()
-    for (rawEntry in emailOutboxPreviousKeys.split(',')) {
+    for (rawEntry in raw.split(',')) {
         val entry = rawEntry.trim()
-        require(entry.isNotBlank()) { "EMAIL_OUTBOX_PREVIOUS_KEYS entry must not be blank" }
+        require(entry.isNotBlank()) { "$envName entry must not be blank" }
         val separatorIndex = entry.indexOf('=')
-        require(separatorIndex > 0) { "Invalid EMAIL_OUTBOX_PREVIOUS_KEYS entry; expected kid=secret" }
+        require(separatorIndex > 0) { "Invalid $envName entry; expected kid=secret" }
         val kid = entry.substring(0, separatorIndex).trim()
         val secret = entry.substring(separatorIndex + 1).trim()
-        require(kid.isNotBlank() && ':' !in kid) { "Invalid EMAIL_OUTBOX_PREVIOUS_KEYS key ID '$kid'" }
-        require(secret.isNotBlank()) { "EMAIL_OUTBOX_PREVIOUS_KEYS secret for '$kid' must not be blank" }
-        require(kid !in keys) { "Duplicate EMAIL_OUTBOX_PREVIOUS_KEYS key ID '$kid'" }
+        require(kid.isNotBlank() && ':' !in kid) { "Invalid $envName key ID '$kid'" }
+        require(secret.isNotBlank()) { "$envName secret for '$kid' must not be blank" }
+        require(kid !in keys) { "Duplicate $envName key ID '$kid'" }
         keys[kid] = secret
     }
     return keys.toMap()

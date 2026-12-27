@@ -7,12 +7,13 @@
 
 ---
 
-## 1. Table-by-Table Retention Matrix (All 29 `V1__init_schema.sql` Tables)
+## 1. Table-by-Table Retention Matrix (All 30 `V1__init_schema.sql` Tables)
 
 | Table | Owner / Domain | Legal Basis | Retention Window | Enforcement Mechanism | Legal Hold / Pause | Deletion / Erasure Behavior on Account Delete |
 |---|---|---|---|---|---|---|
-| `users` | User / Auth | Contract / GDPR Art. 18 | Account lifetime | User-initiated `DELETE` (`UserSessionServiceI.deleteAccount`); `processing_restriction_state` | `legal_hold_records` (`Infotv. § 61(6)–(7)`) returns `409 LEGAL_HOLD_ACTIVE`; `users_last_company_admin_delete` CHECK (`23514`) blocks deleting last admin | Hard delete inside `tx.transactional` under `FOR UPDATE` lock + appends zero-PII HMAC entry to `erasure_tombstone_ledger` |
-| `refresh_tokens` | User / Auth | Security / Contract | Token expiry + sweep | `UserSecurityDataRetentionPurger` (`1h` interval, `purgeExpiredAuthenticationTokens`) | Pause via purger stop/config | Revoked + FK cascade on user delete; `revocationBus.notifyUserRevoked` post-commit |
+| `users` | User / Auth | Contract / GDPR Art. 18 | Account lifetime (includes encrypted TOTP columns `totp_secret_encrypted`, `totp_pending_secret_encrypted`, `totp_enabled_at`, `last_used_totp_step`) | User-initiated `DELETE` (`UserSessionServiceI.deleteAccount`); `processing_restriction_state`; TOTP secrets cleared on disable/delete | `legal_hold_records` (`Infotv. § 61(6)–(7)`) returns `409 LEGAL_HOLD_ACTIVE`; `users_last_company_admin_delete` CHECK (`23514`) blocks deleting last admin | Hard delete inside `tx.transactional` under `FOR UPDATE` lock + appends zero-PII HMAC entry to `erasure_tombstone_ledger` |
+| `user_mfa_recovery_codes` | User / Auth | Security / Contract | Until used or TOTP disabled / account deleted | Consumed atomically on recovery login; deleted on `POST /auth/mfa/totp/disable` or new TOTP confirm | Pause via account legal hold | FK `ON DELETE CASCADE` on `users` delete (stores keyed HMAC digests only; zero raw codes) |
+| `refresh_tokens` | User / Auth | Security / Contract | Token expiry + sweep (includes non-PII `dpop_jkt`, `user_agent_summary`, `last_used_at`) | `UserSecurityDataRetentionPurger` (`1h` interval, `purgeExpiredAuthenticationTokens`) | Pause via purger stop/config | Revoked + FK cascade on user delete; `revocationBus.notifyUserRevoked` post-commit |
 | `email_verification_tokens` | User / Auth | Security | `7d` post-expiry (`ONE_TIME_TOKEN_RETENTION_PERIOD`) | `UserSecurityDataRetentionPurger` (`1h`) | Pause via purger stop/config | FK cascade on user delete |
 | `password_reset_tokens` | User / Auth | Security | `7d` post-expiry (`ONE_TIME_TOKEN_RETENTION_PERIOD`) | `UserSecurityDataRetentionPurger` (`1h`) | Pause via purger stop/config | FK cascade on user delete |
 | `user_email_outbox` | User / Outbox | Security / Delivery | Expired rows purged (`purgeExpired`) | `UserSecurityDataRetentionPurger` (`1h`); `claimBatch()` skips expired rows without deleting them | `legal_hold_records` checked by purger | FK cascade on user delete; never stores raw email (re-reads `UsersTable.email` on claim); `scheduleRetry`/`markFailed` lease-fenced with `leaseUntil > now` |

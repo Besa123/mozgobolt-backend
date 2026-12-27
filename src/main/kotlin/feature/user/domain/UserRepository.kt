@@ -4,6 +4,7 @@
 
 package com.mozgobolt.feature.user.domain
 
+import com.mozgobolt.feature.user.domain.model.ActiveSessionSummary
 import com.mozgobolt.feature.user.domain.model.DriverContactInfo
 import com.mozgobolt.feature.user.domain.model.PasswordResetToken
 import com.mozgobolt.feature.user.domain.model.TokenValidationResult
@@ -103,6 +104,26 @@ interface UserRepository {
         familyExpiresAt: Instant,
     ): Long
 
+    /** Stores a refresh token along with optional DPoP key binding and sanitized client metadata. */
+    @Suppress("LongParameterList")
+    suspend fun saveRefreshToken(
+        userId: Long,
+        token: String,
+        familyId: String,
+        tokenExpiresAt: Instant,
+        familyExpiresAt: Instant,
+        dpopJkt: String?,
+        userAgentSummary: String?,
+        lastUsedAt: Instant,
+    ): Long =
+        saveRefreshToken(
+            userId = userId,
+            token = token,
+            familyId = familyId,
+            tokenExpiresAt = tokenExpiresAt,
+            familyExpiresAt = familyExpiresAt,
+        )
+
     /** Links an explicitly rotated refresh token [tokenId] to its replacement [rotatedToTokenId] at [rotatedAt]. */
     suspend fun markRefreshTokenRotated(
         tokenId: Long,
@@ -135,6 +156,29 @@ interface UserRepository {
         }
         return TokenValidationResult.NotFound
     }
+
+    /**
+     * Validates candidate refresh token hashes against an optional DPoP thumbprint [callerDpopJkt]
+     * without revoking an active row on DPoP mismatch.
+     */
+    suspend fun validateAndRevokeRefreshToken(
+        userId: Long,
+        candidateTokenHashes: List<String>,
+        callerDpopJkt: String?,
+    ): TokenValidationResult = validateAndRevokeRefreshToken(userId, candidateTokenHashes)
+
+    /** Lists active (unrevoked, unexpired) refresh-token families for [userId], ordered by `lastUsedAt DESC`. */
+    suspend fun listActiveSessions(
+        userId: Long,
+        databaseNow: Instant,
+        limit: Int = 100,
+    ): List<ActiveSessionSummary> = emptyList()
+
+    /** Revokes an active refresh-token family owned by [userId], returning `true` if any active row was revoked. */
+    suspend fun revokeSessionFamilyForUser(
+        userId: Long,
+        familyId: String,
+    ): Boolean = false
 
     /**
      * Returns the fixed expiry of [familyId] when it has an active refresh token at [databaseNow],

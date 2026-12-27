@@ -17,6 +17,7 @@ import com.mozgobolt.feature.user.data.database.UserEntity
 import com.mozgobolt.feature.user.data.database.UsersTable
 import com.mozgobolt.feature.user.data.mapper.toUser
 import com.mozgobolt.feature.user.domain.UserRepository
+import com.mozgobolt.feature.user.domain.model.ActiveSessionSummary
 import com.mozgobolt.feature.user.domain.model.DriverContactInfo
 import com.mozgobolt.feature.user.domain.model.PasswordResetToken
 import com.mozgobolt.feature.user.domain.model.TokenValidationResult
@@ -28,10 +29,8 @@ import org.jetbrains.exposed.v1.core.Op
 import org.jetbrains.exposed.v1.core.ResultRow
 import org.jetbrains.exposed.v1.core.SortOrder
 import org.jetbrains.exposed.v1.core.and
-import org.jetbrains.exposed.v1.core.booleanLiteral
 import org.jetbrains.exposed.v1.core.dao.id.LongIdTable
 import org.jetbrains.exposed.v1.core.eq
-import org.jetbrains.exposed.v1.core.greater
 import org.jetbrains.exposed.v1.core.inList
 import org.jetbrains.exposed.v1.core.less
 import org.jetbrains.exposed.v1.core.lessEq
@@ -40,7 +39,6 @@ import org.jetbrains.exposed.v1.core.notInList
 import org.jetbrains.exposed.v1.core.plus
 import org.jetbrains.exposed.v1.core.vendors.ForUpdateOption
 import org.jetbrains.exposed.v1.jdbc.deleteWhere
-import org.jetbrains.exposed.v1.jdbc.insertAndGetId
 import org.jetbrains.exposed.v1.jdbc.insertIgnore
 import org.jetbrains.exposed.v1.jdbc.select
 import org.jetbrains.exposed.v1.jdbc.update
@@ -104,6 +102,23 @@ private val DRIVER_CONTACT_INFO_COLUMNS =
     )
 
 @Suppress("TooManyFunctions")
+internal data class NewRefreshTokenRecord(
+    val userId: Long,
+    val token: String,
+    val familyId: String,
+    val tokenExpiresAt: Instant,
+    val familyExpiresAt: Instant,
+    val dpopJkt: String?,
+    val userAgentSummary: String?,
+    val lastUsedAt: Instant,
+) {
+    override fun toString(): String =
+        "NewRefreshTokenRecord(userId=$userId, token=<redacted>, familyId=$familyId, " +
+            "tokenExpiresAt=$tokenExpiresAt, familyExpiresAt=$familyExpiresAt, " +
+            "dpopJkt=${dpopJkt ?: "<none>"}, userAgentSummary=${userAgentSummary ?: "<none>"}, " +
+            "lastUsedAt=$lastUsedAt)"
+}
+
 class UserRepositoryI : UserRepository {
     override suspend fun findUser(email: String): User? =
         UsersTable
@@ -231,48 +246,54 @@ class UserRepositoryI : UserRepository {
         familyId: String,
         tokenExpiresAt: Instant,
         familyExpiresAt: Instant,
-    ): Long {
-        require(tokenExpiresAt <= familyExpiresAt) {
-            "Refresh-token expiry must not exceed its family expiry"
-        }
+    ): Long =
+        saveRefreshToken(
+            userId = userId,
+            token = token,
+            familyId = familyId,
+            tokenExpiresAt = tokenExpiresAt,
+            familyExpiresAt = familyExpiresAt,
+            dpopJkt = null,
+            userAgentSummary = null,
+            lastUsedAt = PostgresDatabaseClock.now(),
+        )
 
-        return RefreshTokensTable
-            .insertAndGetId {
-                it[RefreshTokensTable.userId] = userId
-                it[RefreshTokensTable.token] = token
-                it[RefreshTokensTable.familyId] = familyId
-                it[RefreshTokensTable.createdAt] = PostgresDatabaseClock.now()
-                it[RefreshTokensTable.expiresAt] = tokenExpiresAt
-                it[RefreshTokensTable.familyExpiresAt] = familyExpiresAt
-            }.value
-    }
+    @Suppress("LongParameterList")
+    override suspend fun saveRefreshToken(
+        userId: Long,
+        token: String,
+        familyId: String,
+        tokenExpiresAt: Instant,
+        familyExpiresAt: Instant,
+        dpopJkt: String?,
+        userAgentSummary: String?,
+        lastUsedAt: Instant,
+    ): Long =
+        insertRefreshTokenDsl(
+            NewRefreshTokenRecord(
+                userId = userId,
+                token = token,
+                familyId = familyId,
+                tokenExpiresAt = tokenExpiresAt,
+                familyExpiresAt = familyExpiresAt,
+                dpopJkt = dpopJkt,
+                userAgentSummary = userAgentSummary,
+                lastUsedAt = lastUsedAt,
+            ),
+        )
 
     override suspend fun markRefreshTokenRotated(
         tokenId: Long,
         rotatedToTokenId: Long,
         rotatedAt: Instant,
     ) {
-        RefreshTokensTable.update(
-            where = { RefreshTokensTable.id eq tokenId },
-        ) {
-            it[RefreshTokensTable.rotatedAt] = rotatedAt
-            it[RefreshTokensTable.rotatedToTokenId] = rotatedToTokenId
-        }
+        markRefreshTokenRotatedDsl(tokenId, rotatedToTokenId, rotatedAt)
     }
 
     override suspend fun isRefreshTokenActive(
         tokenId: Long,
         databaseNow: Instant,
-    ): Boolean =
-        RefreshTokensTable
-            .select(RefreshTokensTable.id)
-            .where {
-                (RefreshTokensTable.id eq tokenId) and
-                    (RefreshTokensTable.isRevoked eq booleanLiteral(false)) and
-                    (RefreshTokensTable.expiresAt greater databaseNow) and
-                    (RefreshTokensTable.familyExpiresAt greater databaseNow)
-            }.limit(1)
-            .singleOrNull() != null
+    ): Boolean = isRefreshTokenActiveDsl(tokenId, databaseNow)
 
     override suspend fun validateAndRevokeRefreshToken(
         userId: Long,
@@ -282,24 +303,30 @@ class UserRepositoryI : UserRepository {
     override suspend fun validateAndRevokeRefreshToken(
         userId: Long,
         candidateTokenHashes: List<String>,
-    ): TokenValidationResult = validateAndRevokeRefreshTokenDsl(userId, candidateTokenHashes)
+    ): TokenValidationResult = validateAndRevokeRefreshTokenDsl(userId, candidateTokenHashes, callerDpopJkt = null)
+
+    override suspend fun validateAndRevokeRefreshToken(
+        userId: Long,
+        candidateTokenHashes: List<String>,
+        callerDpopJkt: String?,
+    ): TokenValidationResult = validateAndRevokeRefreshTokenDsl(userId, candidateTokenHashes, callerDpopJkt)
+
+    override suspend fun listActiveSessions(
+        userId: Long,
+        databaseNow: Instant,
+        limit: Int,
+    ): List<ActiveSessionSummary> = listActiveSessionsDsl(userId, databaseNow, limit)
+
+    override suspend fun revokeSessionFamilyForUser(
+        userId: Long,
+        familyId: String,
+    ): Boolean = revokeSessionFamilyForUserDsl(userId, familyId)
 
     override suspend fun activeTokenFamilyExpiresAt(
         userId: Long,
         familyId: String,
         databaseNow: Instant,
-    ): Instant? =
-        RefreshTokensTable
-            .select(RefreshTokensTable.familyExpiresAt)
-            .where {
-                (RefreshTokensTable.userId eq userId) and
-                    (RefreshTokensTable.familyId eq familyId) and
-                    (RefreshTokensTable.isRevoked eq booleanLiteral(false)) and
-                    (RefreshTokensTable.expiresAt greater databaseNow) and
-                    (RefreshTokensTable.familyExpiresAt greater databaseNow)
-            }.limit(1)
-            .singleOrNull()
-            ?.get(RefreshTokensTable.familyExpiresAt)
+    ): Instant? = activeTokenFamilyExpiresAtDsl(userId, familyId, databaseNow)
 
     override suspend fun recordFailedLogin(
         userId: Long,
@@ -558,69 +585,6 @@ private fun purgeExpiredAuthenticationTokensInChunks(
         totalDeleted += deleteChunkedBatchByLongId(table = table, batchLimit = remaining, condition = condition)
     }
     return totalDeleted
-}
-
-private fun validateAndRevokeRefreshTokenDsl(
-    userId: Long,
-    candidateTokenHashes: List<String>,
-): TokenValidationResult {
-    val distinctHashes = candidateTokenHashes.distinct()
-    if (distinctHashes.isEmpty()) return TokenValidationResult.NotFound
-
-    val now = PostgresDatabaseClock.now()
-    val tokenCondition =
-        if (distinctHashes.size == 1) {
-            RefreshTokensTable.token eq distinctHashes.single()
-        } else {
-            RefreshTokensTable.token inList distinctHashes
-        }
-    val tokenRow =
-        RefreshTokensTable
-            .select(
-                RefreshTokensTable.id,
-                RefreshTokensTable.familyId,
-                RefreshTokensTable.expiresAt,
-                RefreshTokensTable.familyExpiresAt,
-                RefreshTokensTable.isRevoked,
-                RefreshTokensTable.rotatedAt,
-                RefreshTokensTable.rotatedToTokenId,
-            ).where { (RefreshTokensTable.userId eq userId) and tokenCondition }
-            .limit(1)
-            .singleOrNull()
-            ?: return TokenValidationResult.NotFound
-
-    return claimOrReportRevokedRefreshToken(tokenRow, now)
-}
-
-private fun claimOrReportRevokedRefreshToken(
-    tokenRow: ResultRow,
-    now: Instant,
-): TokenValidationResult {
-    val tokenId = tokenRow[RefreshTokensTable.id].value
-    val familyExpiresAt = tokenRow[RefreshTokensTable.familyExpiresAt]
-    val familyId = tokenRow[RefreshTokensTable.familyId]
-    val isUnexpired = tokenRow[RefreshTokensTable.expiresAt].isAfter(now) && familyExpiresAt.isAfter(now)
-    if (!isUnexpired) return TokenValidationResult.NotFound
-
-    val alreadyRevoked =
-        TokenValidationResult.AlreadyRevoked(
-            familyId = familyId,
-            rotatedAt = tokenRow[RefreshTokensTable.rotatedAt],
-            rotatedToTokenId = tokenRow[RefreshTokensTable.rotatedToTokenId],
-        )
-    if (tokenRow[RefreshTokensTable.isRevoked]) return alreadyRevoked
-
-    val updated =
-        RefreshTokensTable.update(
-            where = { (RefreshTokensTable.id eq tokenId) and (RefreshTokensTable.isRevoked eq false) },
-        ) {
-            it[RefreshTokensTable.isRevoked] = true
-        }
-    return if (updated == 0) {
-        alreadyRevoked
-    } else {
-        TokenValidationResult.Valid(familyId = familyId, familyExpiresAt = familyExpiresAt, tokenId = tokenId)
-    }
 }
 
 private fun ResultRow.toDriverContactInfo(): DriverContactInfo =

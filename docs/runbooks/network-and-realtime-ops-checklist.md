@@ -67,13 +67,7 @@ This checklist covers infrastructure, reverse-proxy, TLS, OS kernel, Valkey, and
   `1..2147483647` (`Int.MAX_VALUE`; invalid values fail startup validation before the socket-timeout cast). The value
   bounds the ClamAV socket connect/read timeout and the overall Resilience4j scan deadline/cancellation; timeouts still
   fail closed to `Unavailable`. Ensure proxy/NAT idle timeouts do not close a scan earlier than this configured bound.
-- **Client identity, proxying and CGNAT:** Trusted forwarded addresses are canonicalized before matching and before
-  storing the forwarded client origin: IPv4-mapped IPv6 (`::ffff:a.b.c.d`, including expanded forms) becomes native
-  canonical IPv4. Mapped trusted CIDRs such as `::ffff:10.0.0.0/104` canonicalize to IPv4 `/8` (raw prefixes
-  `96..128` subtract 96; mapped prefixes below `/96` are ignored; exact mapped entries become `/32`). Non-mapped IPv6
-  and hostname matching/extraction keep their existing behavior (non-mapped forwarded client text is returned as
-  sent), and the right-to-left trusted-chain walk still ignores left-side spoofing. Configure both native and mapped
-  forms in `app.security.trustedProxies` wherever the front proxy can emit them.
+- **Client identity, proxying and CGNAT (RFC 7239 `Forwarded` & `X-Forwarded-*`):** `ForwardedHeadersConfig.kt` supports both standardized **RFC 7239 `Forwarded`** (`for=`, `proto=`, `host=`) and legacy `X-Forwarded-For` / `X-Forwarded-Proto`. When `Forwarded` is present, the parser walks its `for=` entries right-to-left against `app.security.trustedProxies` and **fails closed** (does not fall back to `X-Forwarded-For` if `Forwarded` is malformed or untrusted, preventing header-disagreement spoofing). Trusted forwarded addresses are canonicalized before matching and before storing the forwarded client origin: IPv4-mapped IPv6 (`::ffff:a.b.c.d`, including expanded forms) becomes native canonical IPv4. Mapped trusted CIDRs such as `::ffff:10.0.0.0/104` canonicalize to IPv4 `/8` (raw prefixes `96..128` subtract 96; mapped prefixes below `/96` are ignored; exact mapped entries become `/32`). Non-mapped IPv6 and hostname matching/extraction keep their existing behavior, and the right-to-left trusted-chain walk ignores left-side spoofing. Configure your edge proxy to strip untrusted client `Forwarded` / `X-Forwarded-*` headers and emit a single canonical `Forwarded: for=...;proto=https` (or `X-Forwarded-For`/`X-Forwarded-Proto`) hop; DPoP `htu` validation (`DpopRequestSupport.kt`) relies on the resolved `proto` and `Host` matching the public origin.
 - **Rate-limit identity under CGNAT:** Keys are type-prefixed (`ip:` / `user:`). The global limit (150/min) and
   `AUTH_LIMIT` (5/min) remain per canonical source IP. `API_LIMIT` (60/min) and `UPLOAD_LIMIT` (10/min) key by
   authenticated user ID when a JWT principal exists and fall back to the canonical source IP only when unauthenticated.

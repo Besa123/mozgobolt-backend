@@ -14,6 +14,10 @@ CREATE INDEX IF NOT EXISTS refresh_tokens_active_user_family_idx
     ON refresh_tokens (user_id, family_id)
     WHERE is_revoked = FALSE;
 
+CREATE INDEX IF NOT EXISTS user_mfa_recovery_codes_unused_user_idx
+    ON user_mfa_recovery_codes (user_id)
+    WHERE used_at IS NULL;
+
 CREATE INDEX IF NOT EXISTS vehicles_company_id_active_id_idx
     ON vehicles (company_id, id)
     WHERE archived_at IS NULL;

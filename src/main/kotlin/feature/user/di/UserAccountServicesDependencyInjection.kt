@@ -7,8 +7,10 @@ package com.mozgobolt.feature.user.di
 import com.mozgobolt.core.data.audit.ExposedSecurityAuditLog
 import com.mozgobolt.core.data.idempotency.deleteIdempotencyKeysForPrincipalInCurrentTransaction
 import com.mozgobolt.core.data.idempotency.userPrincipalScope
+import com.mozgobolt.core.data.security.TotpGeneratorVerifier
 import com.mozgobolt.core.database.TransactionalRunner
 import com.mozgobolt.core.domain.audit.SecurityAuditLog
+import com.mozgobolt.core.domain.security.TotpSecretCipher
 import com.mozgobolt.core.modules.AppConfig
 import com.mozgobolt.feature.company.domain.CompanyMembershipRepository
 import com.mozgobolt.feature.compliance.domain.ErasureTombstoneRecorder
@@ -16,13 +18,17 @@ import com.mozgobolt.feature.compliance.domain.LegalHoldChecker
 import com.mozgobolt.feature.deviceInstallation.domain.DeviceInstallationRepository
 import com.mozgobolt.feature.moderation.domain.ModerationRepository
 import com.mozgobolt.feature.sync.domain.SyncService
+import com.mozgobolt.feature.user.data.repository.UserMfaRepositoryI
 import com.mozgobolt.feature.user.domain.PreparedAccountOperations
+import com.mozgobolt.feature.user.domain.TotpMfaService
+import com.mozgobolt.feature.user.domain.UserMfaRepository
 import com.mozgobolt.feature.user.domain.UserRepository
 import com.mozgobolt.feature.user.domain.UserService
 import com.mozgobolt.feature.user.domain.UserSessionService
 import com.mozgobolt.feature.user.service.AccountDeletionSyncChangePlannerI
 import com.mozgobolt.feature.user.service.PreparedAccountOperationsI
 import com.mozgobolt.feature.user.service.SessionRevocationBus
+import com.mozgobolt.feature.user.service.TotpMfaServiceI
 import com.mozgobolt.feature.user.service.UserServiceI
 import com.mozgobolt.feature.user.service.UserSessionServiceI
 import com.mozgobolt.feature.vehicle.domain.VehicleRepository
@@ -32,6 +38,19 @@ import io.ktor.server.plugins.di.DependencyRegistry
 
 internal fun DependencyRegistry.registerAccountServices() {
     provide<SecurityAuditLog> { ExposedSecurityAuditLog() }
+    provide<UserMfaRepository> { UserMfaRepositoryI() }
+    provide<TotpMfaService> {
+        TotpMfaServiceI(
+            userRepository = resolve<UserRepository>(),
+            userMfaRepository = resolve<UserMfaRepository>(),
+            passwordService = resolve(),
+            tokenManager = resolve(),
+            totpSecretCipher = resolve<TotpSecretCipher>(),
+            totpGeneratorVerifier = TotpGeneratorVerifier(),
+            tx = resolve<TransactionalRunner>(),
+            auditLog = resolve<SecurityAuditLog>(),
+        )
+    }
     registerPreparedAccountOperations()
     registerUserSessionService()
     registerUserService()
@@ -107,6 +126,7 @@ private fun DependencyRegistry.registerUserService() {
             revocationBus = resolve<SessionRevocationBus>(),
             auditLog = resolve<SecurityAuditLog>(),
             vehicleAssignmentSessionTerminator = resolve<VehicleAssignmentSessionTerminator>(),
+            totpMfaService = resolve<TotpMfaService>(),
             preparedAccountOperations = resolve(),
         )
     }

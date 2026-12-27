@@ -7,8 +7,10 @@
 
 package com.mozgobolt.core.modules.plugin
 
+import com.mozgobolt.core.data.ratelimit.RedisDpopReplayCache
 import com.mozgobolt.core.data.ratelimit.RedisRateLimitStore
 import com.mozgobolt.core.data.ratelimit.RedisSseConnectionLeaseStore
+import com.mozgobolt.core.domain.security.DpopReplayCache
 import com.mozgobolt.core.modules.appEnvironment
 import com.mozgobolt.core.utility.functions.currentUserIdOrNull
 import io.ktor.http.HttpHeaders
@@ -41,6 +43,7 @@ private const val MILLIS_PER_SECOND_LONG = 1000L
 internal val RATE_LIMIT_STORE_ATTRIBUTE = AttributeKey<RedisRateLimitStore>("shared-rate-limit-store")
 internal val SSE_CONNECTION_LEASE_STORE_ATTRIBUTE =
     AttributeKey<SseConnectionLeaseStore>("shared-sse-connection-lease-store")
+internal val DPOP_REPLAY_CACHE_ATTRIBUTE = AttributeKey<DpopReplayCache>("shared-dpop-replay-cache")
 private val RATE_LIMIT_SNAPSHOT_ATTRIBUTE = AttributeKey<RateLimitHeaderSnapshot>("ietf-rate-limit-snapshot")
 
 internal fun ApplicationCall.sourceIpRateLimitKey(): String {
@@ -153,12 +156,16 @@ private fun Application.configureRedisRateLimitAndSseStores(): RedisRateLimitSto
     val namespace = "$issuer:$audience"
     val rateLimitStore = RedisRateLimitStore(redisUrl, namespace, rateLimitKeySecret)
     val sseLeaseStore = RedisSseConnectionLeaseStore(redisUrl, namespace, rateLimitKeySecret)
+    val dpopReplayCache = RedisDpopReplayCache(redisUrl, namespace, rateLimitKeySecret)
     monitor.subscribe(ApplicationStopped) { rateLimitStore.stop() }
     rateLimitStore.start()
     attributes.put(RATE_LIMIT_STORE_ATTRIBUTE, rateLimitStore)
     monitor.subscribe(ApplicationStopped) { sseLeaseStore.stop() }
     sseLeaseStore.start()
     attributes.put(SSE_CONNECTION_LEASE_STORE_ATTRIBUTE, sseLeaseStore)
+    monitor.subscribe(ApplicationStopped) { dpopReplayCache.stop() }
+    dpopReplayCache.start()
+    attributes.put(DPOP_REPLAY_CACHE_ATTRIBUTE, dpopReplayCache)
     return rateLimitStore
 }
 

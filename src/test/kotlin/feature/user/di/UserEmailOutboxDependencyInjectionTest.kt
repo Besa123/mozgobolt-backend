@@ -7,6 +7,7 @@ package com.mozgobolt.feature.user.di
 import com.mozgobolt.core.configureTestEnvironment
 import com.mozgobolt.core.data.email.LoggingEmailService
 import com.mozgobolt.core.data.security.PasswordServiceImpl
+import com.mozgobolt.core.data.security.TotpSecretCipherI
 import com.mozgobolt.core.data.validator.StandardEmailValidator
 import com.mozgobolt.core.data.validator.StandardPasswordValidator
 import com.mozgobolt.core.database.TransactionalRunner
@@ -14,6 +15,7 @@ import com.mozgobolt.core.domain.AppResult
 import com.mozgobolt.core.domain.email.EmailService
 import com.mozgobolt.core.domain.security.PasswordBreachChecker
 import com.mozgobolt.core.domain.security.PasswordService
+import com.mozgobolt.core.domain.security.TotpSecretCipher
 import com.mozgobolt.core.domain.validation.EmailValidator
 import com.mozgobolt.core.domain.validation.PasswordValidator
 import com.mozgobolt.core.installTestModules
@@ -66,6 +68,9 @@ class UserEmailOutboxDependencyInjectionTest {
                     provide<ApplicationBackgroundScope> { ApplicationBackgroundScope() }
                     provide<TransactionalRunner> { NoopTransactionalRunner() }
                     provide<PasswordService> { PasswordServiceImpl("outbox-di-test-pepper") }
+                    provide<TotpSecretCipher> {
+                        TotpSecretCipherI(masterKeyMaterial = java.util.UUID.randomUUID().toString())
+                    }
                     provide<PasswordBreachChecker> { PasswordBreachChecker { AppResult.Success(false) } }
                     provide<PasswordValidator> { StandardPasswordValidator(resolve()) }
                     provide<EmailValidator> { StandardEmailValidator() }

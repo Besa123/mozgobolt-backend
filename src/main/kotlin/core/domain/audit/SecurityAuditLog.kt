@@ -23,6 +23,24 @@ enum class SecurityAuditEventType {
     /** Explicit user or device logout. */
     LOGOUT,
 
+    /** Explicit revocation of a specific refresh session by the user or system. */
+    SESSION_REVOKED,
+
+    /** TOTP multi-factor enrollment started and pending secret stored. */
+    MFA_SETUP_STARTED,
+
+    /** TOTP multi-factor authentication confirmed and enabled for the account. */
+    MFA_ENABLED,
+
+    /** TOTP multi-factor authentication disabled for the account. */
+    MFA_DISABLED,
+
+    /** Multi-factor verification failed during challenge or enrollment confirmation. */
+    MFA_VERIFICATION_FAILED,
+
+    /** Single-use MFA recovery code consumed to complete authentication. */
+    MFA_RECOVERY_CODE_USED,
+
     /** Password reset requested. */
     PASSWORD_RESET_REQUESTED,
 

@@ -69,6 +69,48 @@ class JwtTokenManagerTest {
         assertEquals("VENDOR", decoded.getClaim(AuthConstants.CLAIM_USER_ROLE).asString())
         assertEquals("family-42", decoded.getClaim(AuthConstants.CLAIM_TOKEN_FAMILY_ID).asString())
         assertEquals(AuthConstants.TOKEN_TYPE_ACCESS, decoded.getClaim(AuthConstants.CLAIM_TOKEN_TYPE).asString())
+        assertTrue(decoded.getClaim(AuthConstants.CLAIM_CNF).isMissing)
+    }
+
+    @Test
+    fun `access token embeds cnf jkt when dpopJkt is supplied and omits cnf when null`() {
+        val issuedAt = Instant.now().truncatedTo(ChronoUnit.SECONDS)
+        val manager = newManager(clock = Clock.fixed(issuedAt, ZoneOffset.UTC))
+        val expectedJkt = "jkt-${UUID.randomUUID()}"
+
+        val boundToken =
+            manager.generateAccessToken(
+                userId = 42,
+                role = "BUYER",
+                familyId = "family-42",
+                issuedAt = issuedAt,
+                dpopJkt = expectedJkt,
+            )
+        val unboundToken =
+            manager.generateAccessToken(
+                userId = 42,
+                role = "BUYER",
+                familyId = "family-42",
+                issuedAt = issuedAt,
+                dpopJkt = null,
+            )
+
+        val decodedBound = manager.accessTokenVerifier.verify(boundToken)
+        val cnfMap = decodedBound.getClaim(AuthConstants.CLAIM_CNF).asMap()
+        assertEquals(mapOf(AuthConstants.CLAIM_JKT to expectedJkt), cnfMap)
+
+        val decodedUnbound = manager.accessTokenVerifier.verify(unboundToken)
+        assertTrue(decodedUnbound.getClaim(AuthConstants.CLAIM_CNF).isMissing)
+
+        assertFailsWith<IllegalArgumentException> {
+            manager.generateAccessToken(
+                userId = 42,
+                role = "BUYER",
+                familyId = "family-42",
+                issuedAt = issuedAt,
+                dpopJkt = "   ",
+            )
+        }
     }
 
     @Test

@@ -2,7 +2,7 @@
   "openapi": "3.1.0",
   "info": {
     "title": "MozgoBolt API",
-    "description": "Backend API for MozgoBolt â€” real-time GPS tracking for mobile vendors (e.g. moving food trucks/bakeries) so buyers can see nearby vendor vehicles on a live map, ping a vehicle they're interested in, and get notified when a favorited company's vehicle enters an area they've saved.\n\nDomain model: a vendor's first company creation makes them its admin; other vendors join via invite code. A company owns vehicles; a vendor links themself to a vehicle for a driving session (an active `VehicleAssignment`) and unlinks at the end of it. An active shift is bound to the authenticated login session that started it, so a second login for the same account cannot submit GPS or start another shift until the active one is explicitly ended. Telemetry is tied to that active assignment, never directly to the vendor. A buyer favorites companies (not individual vehicles) and can save named locations to be notified about.\n\nErrors: All HTTP 4xx/5xx responses use RFC 9457 Problem Details with media type `application/problem+json; charset=UTF-8` and JSON body `{type,title,status,detail?,instance?,code,errors?}`. `code` is the stable machine-readable identifier to switch on; `type` is `urn:mozgobolt:problem:<code>` with the code lowercased and `_` replaced by `-`. `errors[]` is an array of `{pointer,code,detail}` using RFC 6901 JSON pointers and appears only on field-validation failures (`400 VALIDATION_FAILED`). `detail`, `instance` and `errors` are omitted when absent/empty. Unexpected server errors use the locked `InternalServerErrorProblem` shape (exactly type, title, status, detail, instance, code; no errors, no internal details). The same ProblemDetails body is used for cached idempotent error replays and for SSE `error` event data.\n\nHTTP semantics: Strict JSON deserialization rejects unknown object properties (`400 INVALID_BODY`); malformed or missing bodies are `400 MALFORMED_REQUEST`/`INVALID_BODY`. PATCH accepts `application/json` and `application/merge-patch+json`. An unsupported request media type returns `415 UNSUPPORTED_MEDIA_TYPE` with `Accept-Post` (application/json, or multipart/form-data for vehicle picture upload) or `Accept-Patch` (application/json, application/merge-patch+json). An unacceptable `Accept` returns `406 NOT_ACCEPTABLE`. An unsupported method on an existing path returns `405 METHOD_NOT_ALLOWED` with an `Allow` header (see components.responses.MethodNotAllowed). Unsafe methods carrying `Early-Data: 1` (TLS 1.3 0-RTT) return `425 TOO_EARLY`. Oversize request bodies return `413`; server-side timeouts return `504 REQUEST_TIMEOUT`; a rate-limit store outage returns `503 RATE_LIMIT_STORE_UNAVAILABLE` with `Retry-After: 5`.\n\nIdempotency: Retry-sensitive POSTs accept `Idempotency-Key` (1-64 chars from `[A-Za-z0-9_-]`). `POST /api/v1/companies`, `POST /api/v1/companies/{id}/vehicles`, `POST /api/v1/saved-locations` and `POST /api/v1/vehicles/{id}/ping` require it; other idempotent POSTs deduplicate only when it is supplied. Keys are scoped by authenticated principal, HTTP method, route template and key, with 24-hour completed-result retention and stored status, headers and body. Replays return the stored response with `X-Idempotency-Replayed: true`; in-flight reuse returns `409 REQUEST_IN_PROGRESS` with `Retry-After: 1`; reuse with a different payload returns `422 IDEMPOTENCY_KEY_REUSED_WITH_DIFFERENT_PAYLOAD`; a missing key on a required POST is `400 MISSING_IDEMPOTENCY_KEY`; blank, malformed or duplicated keys are `400 INVALID_IDEMPOTENCY_KEY`.\n\nConditional requests: Mutable resources expose strong quoted version ETags (\"v<n>\"). The three PATCH routes require `If-Match` (missing => `428 PRECONDITION_REQUIRED`; malformed or stale => `412 PRECONDITION_FAILED`). `GET /api/v1/auth/me` and `GET /api/v1/companies/{id}` honour `If-None-Match` (strong, weak or `*`; match => `304 Not Modified`). `GET /api/v1/vehicles/{id}` emits an `ETag` but does not evaluate `If-None-Match` (no 304) because its driver fields are derived per request. `GET /api/v1/vehicles/{id}/picture` emits a strong `ETag` and `Cache-Control: private, no-cache`, supports `If-None-Match` => `304 Not Modified`, and attaches `Content-Disposition: attachment; filename=vehicle-<id>.jpg`.\n\nPagination and sync: The five list endpoints return `{data, nextPageToken}` (nextPageToken absent/null on the last page) with opaque, AEAD-sealed, endpoint/principal/scope-bound keyset tokens. `maxPageSize` defaults to 50 (effective max 100) and tokens expire after 60 minutes. Invalid maxPageSize => `400 INVALID_PAGINATION_PARAM`; blank or malformed token => `400 INVALID_PAGE_TOKEN`; expired token => `400 EXPIRED_PAGE_TOKEN`. `GET /api/v1/sync` returns `{events,nextCursor,hasMore}`; invalid, negative or duplicate `since` => `400 INVALID_SYNC_CURSOR`; invalid, non-positive or duplicate `limit` => `400 INVALID_SYNC_LIMIT`.\n\nRate limits: a global 150 requests/minute keyed by trusted client/source IP; public authentication endpoints use `AUTH_LIMIT` (5 requests/minute per source IP); authenticated API endpoints, including protected auth endpoints and sync, use `API_LIMIT` (60 requests/minute keyed by authenticated user ID with source-IP fallback); vehicle picture upload uses `UPLOAD_LIMIT` (10 requests/minute keyed by authenticated user ID across source IPs, with source-IP fallback only when no principal exists). Limiter responses are `429 RATE_LIMITED` with delta-seconds `Retry-After` and RFC 9651 `RateLimit` / `RateLimit-Policy` headers (also legacy `X-RateLimit-Limit`, `X-RateLimit-Remaining`, `X-RateLimit-Reset`); these headers are exposed in CORS and `RateLimit`/`RateLimit-Policy` are also sent on successful responses of rate-limited routes. Domain 429s retain their specific codes, such as `ACCOUNT_LOCKED`, `COOLDOWN_ACTIVE` and `TOO_MANY_SSE_CONNECTIONS`, and do not carry Retry-After unless stated.\n\nThree endpoints are Server-Sent Events (SSE) streams, not typical request/response â€” `GET /api/v1/vehicle-tracking/live`, `GET /api/v1/vehicle-tracking/pings/live`, and `GET /api/v1/sync/live`. Each `200 text/event-stream` response sets one combined `Cache-Control: no-store, private, no-cache, no-transform`, `X-Accel-Buffering: no`, and `Connection: keep-alive` on HTTP/1.x. Streams send a heartbeat comment every 30 seconds, open with a `retry:` field jittered to 3000â€“6000 ms (on a retry-only event for pings/sync, and on the initial `snapshot` event for vehicle locations), and emit a no-data `reconnect` event 60â€“75 seconds before access-token expiry or when resubscription is required. Invalid vehicle-tracking query params return HTTP 400 ProblemDetails (code: INVALID_REQUEST) without opening a stream. `/api/v1/sync/live` validates the optional `X-Device-Id` header before upgrade (`400 INVALID_DEVICE_ID`). HTTP-level errors before upgrade are ProblemDetails. More than 6 concurrent streams per user or 10,000 total returns `429 TOO_MANY_SSE_CONNECTIONS`; if the cluster-wide SSE lease store is unavailable, connection upgrade fails closed with `503 SSE_LEASE_STORE_UNAVAILABLE` and `Retry-After: 5`; session checks are repeated while streaming.\n\nInfrastructure: `GET /metrics` is only registered when metrics are enabled (otherwise the path returns 404 ProblemDetails) and requires `Authorization: Bearer <METRICS_AUTH_TOKEN>` in production or whenever the token is configured; `401` carries `WWW-Authenticate: Bearer realm=\"metrics\"`. `GET /.well-known/security.txt` serves the RFC 9116 policy. Swagger UI and `/openapi.json` are not part of this API contract.",
+    "description": "Backend API for MozgoBolt \u00e2\u20ac\u201d real-time GPS tracking for mobile vendors (e.g. moving food trucks/bakeries) so buyers can see nearby vendor vehicles on a live map, ping a vehicle they're interested in, and get notified when a favorited company's vehicle enters an area they've saved.\n\nDomain model: a vendor's first company creation makes them its admin; other vendors join via invite code. A company owns vehicles; a vendor links themself to a vehicle for a driving session (an active `VehicleAssignment`) and unlinks at the end of it. An active shift is bound to the authenticated login session that started it, so a second login for the same account cannot submit GPS or start another shift until the active one is explicitly ended. Telemetry is tied to that active assignment, never directly to the vendor. A buyer favorites companies (not individual vehicles) and can save named locations to be notified about.\n\nErrors: All HTTP 4xx/5xx responses use RFC 9457 Problem Details with media type `application/problem+json; charset=UTF-8` and JSON body `{type,title,status,detail?,instance?,code,errors?}`. `code` is the stable machine-readable identifier to switch on; `type` is `urn:mozgobolt:problem:<code>` with the code lowercased and `_` replaced by `-`. `errors[]` is an array of `{pointer,code,detail}` using RFC 6901 JSON pointers and appears only on field-validation failures (`400 VALIDATION_FAILED`). `detail`, `instance` and `errors` are omitted when absent/empty. Unexpected server errors use the locked `InternalServerErrorProblem` shape (exactly type, title, status, detail, instance, code; no errors, no internal details). The same ProblemDetails body is used for cached idempotent error replays and for SSE `error` event data.\n\nHTTP semantics: Strict JSON deserialization rejects unknown object properties (`400 INVALID_BODY`); malformed or missing bodies are `400 MALFORMED_REQUEST`/`INVALID_BODY`. PATCH accepts `application/json` and `application/merge-patch+json`. An unsupported request media type returns `415 UNSUPPORTED_MEDIA_TYPE` with `Accept-Post` (application/json, or multipart/form-data for vehicle picture upload) or `Accept-Patch` (application/json, application/merge-patch+json). An unacceptable `Accept` returns `406 NOT_ACCEPTABLE`. An unsupported method on an existing path returns `405 METHOD_NOT_ALLOWED` with an `Allow` header (see components.responses.MethodNotAllowed). Unsafe methods carrying `Early-Data: 1` (TLS 1.3 0-RTT) return `425 TOO_EARLY`. Oversize request bodies return `413`; server-side timeouts return `504 REQUEST_TIMEOUT`; a rate-limit store outage returns `503 RATE_LIMIT_STORE_UNAVAILABLE` with `Retry-After: 5`.\n\nIdempotency: Retry-sensitive POSTs accept `Idempotency-Key` (1-64 chars from `[A-Za-z0-9_-]`). `POST /api/v1/companies`, `POST /api/v1/companies/{id}/vehicles`, `POST /api/v1/saved-locations` and `POST /api/v1/vehicles/{id}/ping` require it; other idempotent POSTs deduplicate only when it is supplied. Keys are scoped by authenticated principal, HTTP method, route template and key, with 24-hour completed-result retention and stored status, headers and body. Replays return the stored response with `X-Idempotency-Replayed: true`; in-flight reuse returns `409 REQUEST_IN_PROGRESS` with `Retry-After: 1`; reuse with a different payload returns `422 IDEMPOTENCY_KEY_REUSED_WITH_DIFFERENT_PAYLOAD`; a missing key on a required POST is `400 MISSING_IDEMPOTENCY_KEY`; blank, malformed or duplicated keys are `400 INVALID_IDEMPOTENCY_KEY`.\n\nConditional requests: Mutable resources expose strong quoted version ETags (\"v<n>\"). The three PATCH routes require `If-Match` (missing => `428 PRECONDITION_REQUIRED`; malformed or stale => `412 PRECONDITION_FAILED`). `GET /api/v1/auth/me` and `GET /api/v1/companies/{id}` honour `If-None-Match` (strong, weak or `*`; match => `304 Not Modified`). `GET /api/v1/vehicles/{id}` emits an `ETag` but does not evaluate `If-None-Match` (no 304) because its driver fields are derived per request. `GET /api/v1/vehicles/{id}/picture` emits a strong `ETag` and `Cache-Control: private, no-cache`, supports `If-None-Match` => `304 Not Modified`, and attaches `Content-Disposition: attachment; filename=vehicle-<id>.jpg`.\n\nPagination and sync: The five list endpoints return `{data, nextPageToken}` (nextPageToken absent/null on the last page) with opaque, AEAD-sealed, endpoint/principal/scope-bound keyset tokens. `maxPageSize` defaults to 50 (effective max 100) and tokens expire after 60 minutes. Invalid maxPageSize => `400 INVALID_PAGINATION_PARAM`; blank or malformed token => `400 INVALID_PAGE_TOKEN`; expired token => `400 EXPIRED_PAGE_TOKEN`. `GET /api/v1/sync` returns `{events,nextCursor,hasMore}`; invalid, negative or duplicate `since` => `400 INVALID_SYNC_CURSOR`; invalid, non-positive or duplicate `limit` => `400 INVALID_SYNC_LIMIT`.\n\nRate limits: a global 150 requests/minute keyed by trusted client/source IP; public authentication endpoints use `AUTH_LIMIT` (5 requests/minute per source IP); authenticated API endpoints, including protected auth endpoints and sync, use `API_LIMIT` (60 requests/minute keyed by authenticated user ID with source-IP fallback); vehicle picture upload uses `UPLOAD_LIMIT` (10 requests/minute keyed by authenticated user ID across source IPs, with source-IP fallback only when no principal exists). Limiter responses are `429 RATE_LIMITED` with delta-seconds `Retry-After` and RFC 9651 `RateLimit` / `RateLimit-Policy` headers (also legacy `X-RateLimit-Limit`, `X-RateLimit-Remaining`, `X-RateLimit-Reset`); these headers are exposed in CORS and `RateLimit`/`RateLimit-Policy` are also sent on successful responses of rate-limited routes. Domain 429s retain their specific codes, such as `ACCOUNT_LOCKED`, `COOLDOWN_ACTIVE` and `TOO_MANY_SSE_CONNECTIONS`, and do not carry Retry-After unless stated.\n\nThree endpoints are Server-Sent Events (SSE) streams, not typical request/response \u00e2\u20ac\u201d `GET /api/v1/vehicle-tracking/live`, `GET /api/v1/vehicle-tracking/pings/live`, and `GET /api/v1/sync/live`. Each `200 text/event-stream` response sets one combined `Cache-Control: no-store, private, no-cache, no-transform`, `X-Accel-Buffering: no`, and `Connection: keep-alive` on HTTP/1.x. Streams send a heartbeat comment every 30 seconds, open with a `retry:` field jittered to 3000\u00e2\u20ac\u201c6000 ms (on a retry-only event for pings/sync, and on the initial `snapshot` event for vehicle locations), and emit a no-data `reconnect` event 60\u00e2\u20ac\u201c75 seconds before access-token expiry or when resubscription is required. Invalid vehicle-tracking query params return HTTP 400 ProblemDetails (code: INVALID_REQUEST) without opening a stream. `/api/v1/sync/live` validates the optional `X-Device-Id` header before upgrade (`400 INVALID_DEVICE_ID`). HTTP-level errors before upgrade are ProblemDetails. More than 6 concurrent streams per user or 10,000 total returns `429 TOO_MANY_SSE_CONNECTIONS`; if the cluster-wide SSE lease store is unavailable, connection upgrade fails closed with `503 SSE_LEASE_STORE_UNAVAILABLE` and `Retry-After: 5`; session checks are repeated while streaming.\n\nInfrastructure: `GET /metrics` is only registered when metrics are enabled (otherwise the path returns 404 ProblemDetails) and requires `Authorization: Bearer <METRICS_AUTH_TOKEN>` in production or whenever the token is configured; `401` carries `WWW-Authenticate: Bearer realm=\"metrics\"`. `GET /.well-known/security.txt` serves the RFC 9116 policy. Swagger UI and `/openapi.json` are not part of this API contract.",
     "version": "1.0.0"
   },
   "servers": [
@@ -17,6 +17,12 @@
         "type": "http",
         "scheme": "bearer",
         "bearerFormat": "JWT"
+      },
+      "dpopAuth": {
+        "type": "http",
+        "scheme": "DPoP",
+        "bearerFormat": "JWT",
+        "description": "RFC 9449 DPoP-bound Ed25519 access token paired with a fresh DPoP proof header (ES256 or EdDSA)."
       }
     },
     "schemas": {
@@ -220,7 +226,7 @@
               "null"
             ],
             "maxLength": 32,
-            "description": "Tax number (adószám) under 210/2009. Korm. r."
+            "description": "Tax number (ad\u00f3sz\u00e1m) under 210/2009. Korm. r."
           },
           "registrationNumber": {
             "type": [
@@ -228,7 +234,7 @@
               "null"
             ],
             "maxLength": 64,
-            "description": "Mozgóbolt municipal registration number under 210/2009. Korm. r."
+            "description": "Mozg\u00f3bolt municipal registration number under 210/2009. Korm. r."
           },
           "commercialRegisterNumber": {
             "type": [
@@ -1494,7 +1500,7 @@
       },
       "SubmitContentReportRequest": {
         "type": "object",
-        "description": "DSA Art. 16 / Ekertv. § 13 notice-and-action report payload. Strict JSON; unknown properties are rejected.",
+        "description": "DSA Art. 16 / Ekertv. \u00a7 13 notice-and-action report payload. Strict JSON; unknown properties are rejected.",
         "properties": {
           "track": {
             "$ref": "#/components/schemas/ModerationTrack",
@@ -2116,7 +2122,7 @@
       },
       "UpdateCompanyRequestDto": {
         "type": "object",
-        "description": "Strict JSON object; unknown properties are rejected. Omitted fields are preserved; explicit null clears nullable mozgóbolt metadata fields.",
+        "description": "Strict JSON object; unknown properties are rejected. Omitted fields are preserved; explicit null clears nullable mozg\u00f3bolt metadata fields.",
         "properties": {
           "name": {
             "type": "string",
@@ -2153,7 +2159,7 @@
               "null"
             ],
             "maxLength": 64,
-            "description": "Mozgóbolt municipal registration number (210/2009. Korm. r.). Pass null to clear."
+            "description": "Mozg\u00f3bolt municipal registration number (210/2009. Korm. r.). Pass null to clear."
           },
           "commercialRegisterNumber": {
             "type": [
@@ -2400,6 +2406,96 @@
           "shiftSummaries"
         ],
         "additionalProperties": false
+      },
+      "ActiveSession": {
+        "type": "object",
+        "properties": {
+          "familyId": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "createdAt": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "lastUsedAt": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "expiresAt": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "userAgentSummary": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "maxLength": 120
+          },
+          "isDpopBound": {
+            "type": "boolean"
+          },
+          "isCurrent": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "familyId",
+          "createdAt",
+          "lastUsedAt",
+          "expiresAt",
+          "isDpopBound",
+          "isCurrent"
+        ],
+        "additionalProperties": false
+      },
+      "ActiveSessionsResponse": {
+        "type": "object",
+        "properties": {
+          "sessions": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ActiveSession"
+            }
+          }
+        },
+        "required": [
+          "sessions"
+        ],
+        "additionalProperties": false
+      },
+      "TotpSetupResponse": {
+        "type": "object",
+        "properties": {
+          "secret": {
+            "type": "string"
+          },
+          "otpauthUri": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "secret",
+          "otpauthUri"
+        ],
+        "additionalProperties": false
+      },
+      "TotpConfirmResponse": {
+        "type": "object",
+        "properties": {
+          "recoveryCodes": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "pattern": "^[A-Z2-7]{4}-[A-Z2-7]{4}-[A-Z2-7]{4}-[A-Z2-7]{4}$"
+            }
+          }
+        },
+        "required": [
+          "recoveryCodes"
+        ],
+        "additionalProperties": false
       }
     },
     "parameters": {
@@ -2606,6 +2702,32 @@
               "status": 503,
               "detail": "Live stream capacity check is temporarily unavailable",
               "code": "SSE_LEASE_STORE_UNAVAILABLE"
+            }
+          }
+        }
+      },
+      "DpopReplayStoreUnavailable": {
+        "description": "DPoP replay protection store is temporarily unavailable",
+        "headers": {
+          "Retry-After": {
+            "description": "Seconds to wait before retrying.",
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "example": 5
+            }
+          }
+        },
+        "content": {
+          "application/problem+json": {
+            "schema": {
+              "$ref": "#/components/schemas/ProblemDetails"
+            },
+            "example": {
+              "type": "urn:mozgobolt:problem:dpop-replay-store-unavailable",
+              "title": "Service Unavailable",
+              "status": 503,
+              "code": "DPOP_REPLAY_STORE_UNAVAILABLE"
             }
           }
         }
@@ -3086,6 +3208,21 @@
                   },
                   "password": {
                     "type": "string"
+                  },
+                  "totpCode": {
+                    "type": [
+                      "string",
+                      "null"
+                    ],
+                    "pattern": "^[0-9]{6}$"
+                  },
+                  "recoveryCode": {
+                    "type": [
+                      "string",
+                      "null"
+                    ],
+                    "minLength": 1,
+                    "maxLength": 32
                   }
                 },
                 "required": [
@@ -3121,7 +3258,7 @@
             }
           },
           "401": {
-            "description": "Invalid credentials",
+            "description": "Invalid credentials (INVALID_CREDENTIALS), invalid DPoP proof (INVALID_DPOP_PROOF), MFA second factor required (MFA_REQUIRED), or invalid/replayed MFA code (INVALID_MFA_CODE).",
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -3184,6 +3321,9 @@
           },
           "500": {
             "$ref": "#/components/responses/InternalServerError"
+          },
+          "503": {
+            "$ref": "#/components/responses/DpopReplayStoreUnavailable"
           }
         }
       }
@@ -3324,7 +3464,7 @@
     "/api/v1/auth/refresh": {
       "post": {
         "summary": "Refresh an access token",
-        "description": "Rotates the refresh token family. A concurrent duplicate refresh within the active rotation grace window returns `409 REFRESH_ALREADY_ROTATED` with `Retry-After: 1` without revoking the session family or clearing the `__Host-refresh_token` cookie. Reusing an already-rotated (stale) refresh token outside the grace window invalidates the whole family (`401 TOKEN_REUSE_DETECTED`), forcing re-login on every device — see ADR 0004.",
+        "description": "Rotates the refresh token family. A concurrent duplicate refresh within the active rotation grace window returns `409 REFRESH_ALREADY_ROTATED` with `Retry-After: 1` without revoking the session family or clearing the `__Host-refresh_token` cookie. Reusing an already-rotated (stale) refresh token outside the grace window invalidates the whole family (`401 TOKEN_REUSE_DETECTED`), forcing re-login on every device \u2014 see ADR 0004.",
         "tags": [
           "Auth"
         ],
@@ -3395,7 +3535,7 @@
             }
           },
           "401": {
-            "description": "Invalid credentials (`INVALID_CREDENTIALS`), or reuse of an already-rotated token detected (`TOKEN_REUSE_DETECTED`)",
+            "description": "Invalid refresh token (INVALID_CREDENTIALS), reused refresh token family revoked (TOKEN_REUSE_DETECTED), or missing/mismatched DPoP proof (INVALID_DPOP_PROOF).",
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -3450,6 +3590,9 @@
           },
           "500": {
             "$ref": "#/components/responses/InternalServerError"
+          },
+          "503": {
+            "$ref": "#/components/responses/DpopReplayStoreUnavailable"
           }
         }
       }
@@ -3987,7 +4130,7 @@
     "/api/v1/auth/logout-all": {
       "post": {
         "summary": "Log out everywhere",
-        "description": "Revokes every refresh token for the caller — all devices — and clears the __Host-refresh_token cookie when cookie transport is active.",
+        "description": "Revokes every refresh token for the caller \u2014 all devices \u2014 and clears the __Host-refresh_token cookie when cookie transport is active.",
         "tags": [
           "Auth"
         ],
@@ -4305,7 +4448,7 @@
     "/api/v1/users/me/contact-info": {
       "patch": {
         "summary": "Update my contact info",
-        "description": "Full-replace, not a partial patch — omitted contact values default to null and omitted visibility flags default to false. Setting a field to `null` removes it entirely; setting its matching `*Visible` flag to `false` hides an already-set value from buyers without deleting it (independent controls). `phoneNumber` validates as Hungary-only; `whatsappNumber`/`viberNumber` validate as any valid international number. A successful change records a private `USER_PROFILE` sync event for this account's other devices; the event contains no contact value.",
+        "description": "Full-replace, not a partial patch \u2014 omitted contact values default to null and omitted visibility flags default to false. Setting a field to `null` removes it entirely; setting its matching `*Visible` flag to `false` hides an already-set value from buyers without deleting it (independent controls). `phoneNumber` validates as Hungary-only; `whatsappNumber`/`viberNumber` validate as any valid international number. A successful change records a private `USER_PROFILE` sync event for this account's other devices; the event contains no contact value.",
         "tags": [
           "Auth",
           "Users"
@@ -5074,7 +5217,7 @@
       },
       "patch": {
         "summary": "Update a company",
-        "description": "Admin-of-this-company only. Partially updates company display name and 210/2009. Korm. r. mozgóbolt metadata.",
+        "description": "Admin-of-this-company only. Partially updates company display name and 210/2009. Korm. r. mozg\u00f3bolt metadata.",
         "tags": [
           "Companies"
         ],
@@ -5573,7 +5716,7 @@
     "/api/v1/companies/{id}/invite-code/regenerate": {
       "post": {
         "summary": "Regenerate the invite code",
-        "description": "Admin-only. The previous invite code stops working immediately. Idempotent — a retried request replays the one new code already generated rather than minting a second one.",
+        "description": "Admin-only. The previous invite code stops working immediately. Idempotent \u2014 a retried request replays the one new code already generated rather than minting a second one.",
         "tags": [
           "Companies"
         ],
@@ -6193,7 +6336,7 @@
     "/api/v1/companies/{id}/members/me": {
       "delete": {
         "summary": "Leave a company",
-        "description": "Self-service — any member. Same active-session and last-admin handling as removal by an admin.",
+        "description": "Self-service \u2014 any member. Same active-session and last-admin handling as removal by an admin.",
         "tags": [
           "Companies"
         ],
@@ -6293,7 +6436,7 @@
     "/api/v1/companies/{id}/favorite": {
       "post": {
         "summary": "Favorite a company",
-        "description": "Company-level only, by design — a buyer cares about \"any vehicle of this company nearby\", not one specific vehicle. Idempotent: favoriting twice is a no-op success.",
+        "description": "Company-level only, by design \u2014 a buyer cares about \"any vehicle of this company nearby\", not one specific vehicle. Idempotent: favoriting twice is a no-op success.",
         "tags": [
           "Company Favorites"
         ],
@@ -6601,7 +6744,7 @@
                       "string",
                       "null"
                     ],
-                    "description": "Must be omitted or null on vehicle creation; external URLs are rejected (400 VALIDATION_FAILED). Upload vehicle photos via POST /api/v1/companies/{companyId}/vehicles/{id}/picture so ClamAV, EXIF stripping, and Ptk. § 2:48 consent attestation are enforced."
+                    "description": "Must be omitted or null on vehicle creation; external URLs are rejected (400 VALIDATION_FAILED). Upload vehicle photos via POST /api/v1/companies/{companyId}/vehicles/{id}/picture so ClamAV, EXIF stripping, and Ptk. \u00a7 2:48 consent attestation are enforced."
                   }
                 },
                 "required": [
@@ -6893,7 +7036,7 @@
     "/api/v1/companies/{companyId}/vehicles/{id}": {
       "patch": {
         "summary": "Update a vehicle's plate/picture URL",
-        "description": "Admin-only partial update with three-state PatchField semantics. `licensePlate`: omitted preserves; a non-blank string (max 20 chars) replaces; explicit null is rejected (400 VALIDATION_FAILED). `pictureUrl`: omitted preserves; explicit null clears the current URL; a valid non-null string replaces it. There is no separate clear flag â€” send `pictureUrl: null` to clear. No property is required. Requires If-Match; returns the updated Vehicle with a new ETag; 412 for stale/malformed If-Match, 428 when If-Match is missing. Rejected for an already-archived vehicle (treated as not-found). Strict JSON: unknown properties are rejected. Rate limit: API_LIMIT 60/min.",
+        "description": "Admin-only partial update with three-state PatchField semantics. `licensePlate`: omitted preserves; a non-blank string (max 20 chars) replaces; explicit null is rejected (400 VALIDATION_FAILED). `pictureUrl`: omitted preserves; explicit null clears the current URL; a valid non-null string replaces it. There is no separate clear flag \u00e2\u20ac\u201d send `pictureUrl: null` to clear. No property is required. Requires If-Match; returns the updated Vehicle with a new ETag; 412 for stale/malformed If-Match, 428 when If-Match is missing. Rejected for an already-archived vehicle (treated as not-found). Strict JSON: unknown properties are rejected. Rate limit: API_LIMIT 60/min.",
         "tags": [
           "Vehicles"
         ],
@@ -7105,7 +7248,7 @@
     "/api/v1/companies/{companyId}/vehicles/{id}/archive": {
       "post": {
         "summary": "Archive (soft-delete) a vehicle",
-        "description": "Admin-only. Not a hard delete — the vehicle's driving history is preserved (still governed by the normal 30-day retention purge). Force-ends any active driving session on it first (clearing it from the live map). Excluded from the fleet list and buyer-facing lookup afterward. Idempotent: archiving an already-archived vehicle is a clean no-op success.",
+        "description": "Admin-only. Not a hard delete \u2014 the vehicle's driving history is preserved (still governed by the normal 30-day retention purge). Force-ends any active driving session on it first (clearing it from the live map). Excluded from the fleet list and buyer-facing lookup afterward. Idempotent: archiving an already-archived vehicle is a clean no-op success.",
         "tags": [
           "Vehicles"
         ],
@@ -7210,7 +7353,7 @@
     "/api/v1/companies/{companyId}/vehicles/{id}/picture": {
       "post": {
         "summary": "Upload a vehicle picture",
-        "description": "Admin-only. Requires header `X-Photo-Consent-Attested: true` under Ptk. § 2:48 (missing or non-true => 400 PHOTO_CONSENT_ATTESTATION_REQUIRED) and persists attestation metadata. Rate limit: UPLOAD_LIMIT 10/min keyed by authenticated user ID (source-IP fallback only for anonymous). Multipart/form-data with exactly one `file` part (JPEG or PNG, max 5 MB); accepted images are re-encoded to JPEG. ClamAV scanning is required in production and fails closed; scanner unavailability returns 503 with Retry-After: 5 (VIRUS_SCANNER_UNAVAILABLE). A vehicle has at most one current picture; each upload stores a versioned object and atomically switches the private storage key. Rejected for an already-archived vehicle. Path: `/api/v1/companies/{companyId}/vehicles/{id}/picture`; both companyId and id are required path parameters.",
+        "description": "Admin-only. Requires header `X-Photo-Consent-Attested: true` under Ptk. \u00a7 2:48 (missing or non-true => 400 PHOTO_CONSENT_ATTESTATION_REQUIRED) and persists attestation metadata. Rate limit: UPLOAD_LIMIT 10/min keyed by authenticated user ID (source-IP fallback only for anonymous). Multipart/form-data with exactly one `file` part (JPEG or PNG, max 5 MB); accepted images are re-encoded to JPEG. ClamAV scanning is required in production and fails closed; scanner unavailability returns 503 with Retry-After: 5 (VIRUS_SCANNER_UNAVAILABLE). A vehicle has at most one current picture; each upload stores a versioned object and atomically switches the private storage key. Rejected for an already-archived vehicle. Path: `/api/v1/companies/{companyId}/vehicles/{id}/picture`; both companyId and id are required path parameters.",
         "tags": [
           "Vehicles"
         ],
@@ -7225,7 +7368,7 @@
             "name": "X-Photo-Consent-Attested",
             "in": "header",
             "required": true,
-            "description": "Mandatory Ptk. § 2:48 consent attestation confirming that any recognizable third-party person depicted in the vehicle photo has consented. Must be `true`.",
+            "description": "Mandatory Ptk. \u00a7 2:48 consent attestation confirming that any recognizable third-party person depicted in the vehicle photo has consented. Must be `true`.",
             "schema": {
               "type": "string",
               "const": "true"
@@ -8143,7 +8286,7 @@
     "/api/v1/vehicles/{id}/link": {
       "post": {
         "summary": "Start a driving session",
-        "description": "Vendor-only. The backend binds each new shift to the authenticated access-token family that starts it; the family is server-issued and is never accepted from the request body. Another login session for the same account cannot reuse or replace the active shift. It may explicitly end the shift, but must start a new one afterward. Only the starter session may submit GPS. `expectedCurrentAssignmentId` must match the caller session's active assignment before a different vehicle is linked; send null when there is no active assignment. A mismatch returns `STALE_ASSIGNMENT` without changing assignments. Linking to the already-active target in the same session is an unchanged success that preserves its original sharing consent. Otherwise, the previous assignment is ended atomically with starting this one — losing a race for the target never costs the vendor their prior session. Rejected for an archived vehicle.",
+        "description": "Vendor-only. The backend binds each new shift to the authenticated access-token family that starts it; the family is server-issued and is never accepted from the request body. Another login session for the same account cannot reuse or replace the active shift. It may explicitly end the shift, but must start a new one afterward. Only the starter session may submit GPS. `expectedCurrentAssignmentId` must match the caller session's active assignment before a different vehicle is linked; send null when there is no active assignment. A mismatch returns `STALE_ASSIGNMENT` without changing assignments. Linking to the already-active target in the same session is an unchanged success that preserves its original sharing consent. Otherwise, the previous assignment is ended atomically with starting this one \u2014 losing a race for the target never costs the vendor their prior session. Rejected for an archived vehicle.",
         "tags": [
           "Vehicle Assignments"
         ],
@@ -8385,7 +8528,7 @@
     "/api/v1/vehicles/{id}/unlink": {
       "post": {
         "summary": "End my driving session",
-        "description": "Vendor-only — ends the caller's own active session on this vehicle.",
+        "description": "Vendor-only \u2014 ends the caller's own active session on this vehicle.",
         "tags": [
           "Vehicle Assignments"
         ],
@@ -8469,7 +8612,7 @@
     "/api/v1/vehicles/{id}/assignments/end-active": {
       "post": {
         "summary": "Force-end a vehicle's active session",
-        "description": "Admin-only — the caller must be a VENDOR and an admin of this vehicle's company. Ends only the active assignment on this vehicle, records a vendor-scoped VEHICLE_ASSIGNMENT UPSERT in the same transaction, and marks the vehicle offline after commit.",
+        "description": "Admin-only \u2014 the caller must be a VENDOR and an admin of this vehicle's company. Ends only the active assignment on this vehicle, records a vendor-scoped VEHICLE_ASSIGNMENT UPSERT in the same transaction, and marks the vehicle offline after commit.",
         "tags": [
           "Vehicle Assignments"
         ],
@@ -8603,7 +8746,7 @@
     "/api/v1/vehicle-tracking/telemetry": {
       "post": {
         "summary": "Submit a GPS telemetry batch",
-        "description": "Vendor-only. Tied to the caller's currently active vehicle assignment and the authenticated login session that started that shift — there is no vehicle or device id parameter. A different login session for the same account cannot submit GPS for the active shift. Points recorded before shift start or implausible relative to the previous accepted point (e.g. faster than 200 km/h, allowing ~500m of GPS jitter for ambiguously-ordered timestamps) are silently dropped, not rejected. Points surviving those filters are staged in the PostgreSQL history outbox in the same transaction as their assignment sequence before the response. A worker copies staged points into vehicle history and retries transient database failures; permanent row failures remain marked in the outbox. The 202 response has no per-point outcome and does not guarantee every submitted point passed filtering or was published to live subscribers. Live-map and proximity delivery are separate best-effort post-commit paths. Max 100 points per batch. For an uncertain network retry, an optional Idempotency-Key replays the accepted response without publishing the batch twice.",
+        "description": "Vendor-only. Tied to the caller's currently active vehicle assignment and the authenticated login session that started that shift \u2014 there is no vehicle or device id parameter. A different login session for the same account cannot submit GPS for the active shift. Points recorded before shift start or implausible relative to the previous accepted point (e.g. faster than 200 km/h, allowing ~500m of GPS jitter for ambiguously-ordered timestamps) are silently dropped, not rejected. Points surviving those filters are staged in the PostgreSQL history outbox in the same transaction as their assignment sequence before the response. A worker copies staged points into vehicle history and retries transient database failures; permanent row failures remain marked in the outbox. The 202 response has no per-point outcome and does not guarantee every submitted point passed filtering or was published to live subscribers. Live-map and proximity delivery are separate best-effort post-commit paths. Max 100 points per batch. For an uncertain network retry, an optional Idempotency-Key replays the accepted response without publishing the batch twice.",
         "tags": [
           "Vehicle Tracking"
         ],
@@ -8830,7 +8973,7 @@
     "/api/v1/vehicle-tracking/live": {
       "get": {
         "summary": "Live vehicle positions (SSE)",
-        "description": "Server-Sent Events stream. Buyer-only and verified-BUYER email required. Only `scope=nearby` is supported (the default); there is no nationwide `scope=all` mode. `lat` ([-90,90]) and `lon` ([-180,180]) are required; `radiusKm` defaults to 5 and must be greater than 0 and no more than 15. The search snaps the supplied center to the H3 resolution-7 cell center and uses the effective straight-line distance tier (5, 10, or 15 km, rounded up).\n\nResponse headers: `Content-Type: text/event-stream`, a single combined `Cache-Control: no-store, private, no-cache, no-transform`, `X-Accel-Buffering: no`, and `Connection: keep-alive` on HTTP/1.x. The initial snapshot carries a jittered `retry:` of 3000â€“6000 ms; heartbeat comments are sent every 30 seconds.\n\nOn connect, sends one `snapshot` event and then `updates` events. Both use the `VehicleLocationBatch` shape; snapshots additionally include `area` (`{latitude, longitude, radiusKm}`) where `latitude` and `longitude` are snapped to the H3 resolution-7 cell center and `radiusKm` is the effective tier. Example using the shared fields: `{\"positions\":[{\"vehicleAlias\":\"a1b2c3d4e5f60708\",\"latitude\":47.498,\"longitude\":19.04,\"recordedAt\":\"<ISO-8601 instant>\"}],\"offlineVehicleAliases\":[]}`. Initialize/replace visible state from `snapshot.positions`; for each `updates` event, upsert `positions` and remove every alias in `offlineVehicleAliases`. No separate `location` or `offline` SSE events are sent. Only vehicle assignments with customer-sharing consent are included. Intermediate positions may be coalesced to the final state for each vehicle. A position is removed when it leaves the effective circle, has no GPS fix recent enough to be live (five-minute limit), its shift ends, or customer sharing stops. Use `recordedAt` to show update age while the pin is visible. Event types:\n- `snapshot`: data is `VehicleLocationBatch` â€” the current nearby positions with an empty `offlineVehicleAliases` list; also carries the initial `retry`.\n- `updates`: data is `VehicleLocationBatch` â€” new positions and/or offline vehicle aliases.\n- `reconnect`: no data â€” sent 60â€“75 seconds before token expiry or when a slow subscriber exceeds the 512-distinct-vehicle pending-state capacity; reopen the stream and apply the fresh snapshot (refresh the token first if expired).\n\nErrors before upgrade are ProblemDetails: 400 for invalid search parameters, 401 for a missing/invalid access token, 403 for a non-buyer or unverified buyer. Opening more than 6 concurrent streams per user, 24 per source IP, or 10,000 total returns `429 TOO_MANY_SSE_CONNECTIONS`; the global/API rate limits can also return `429 RATE_LIMITED` with Retry-After; a cluster SSE lease store outage returns `503 SSE_LEASE_STORE_UNAVAILABLE` with `Retry-After: 5`.",
+        "description": "Server-Sent Events stream. Buyer-only and verified-BUYER email required. Only `scope=nearby` is supported (the default); there is no nationwide `scope=all` mode. `lat` ([-90,90]) and `lon` ([-180,180]) are required; `radiusKm` defaults to 5 and must be greater than 0 and no more than 15. The search snaps the supplied center to the H3 resolution-7 cell center and uses the effective straight-line distance tier (5, 10, or 15 km, rounded up).\n\nResponse headers: `Content-Type: text/event-stream`, a single combined `Cache-Control: no-store, private, no-cache, no-transform`, `X-Accel-Buffering: no`, and `Connection: keep-alive` on HTTP/1.x. The initial snapshot carries a jittered `retry:` of 3000\u00e2\u20ac\u201c6000 ms; heartbeat comments are sent every 30 seconds.\n\nOn connect, sends one `snapshot` event and then `updates` events. Both use the `VehicleLocationBatch` shape; snapshots additionally include `area` (`{latitude, longitude, radiusKm}`) where `latitude` and `longitude` are snapped to the H3 resolution-7 cell center and `radiusKm` is the effective tier. Example using the shared fields: `{\"positions\":[{\"vehicleAlias\":\"a1b2c3d4e5f60708\",\"latitude\":47.498,\"longitude\":19.04,\"recordedAt\":\"<ISO-8601 instant>\"}],\"offlineVehicleAliases\":[]}`. Initialize/replace visible state from `snapshot.positions`; for each `updates` event, upsert `positions` and remove every alias in `offlineVehicleAliases`. No separate `location` or `offline` SSE events are sent. Only vehicle assignments with customer-sharing consent are included. Intermediate positions may be coalesced to the final state for each vehicle. A position is removed when it leaves the effective circle, has no GPS fix recent enough to be live (five-minute limit), its shift ends, or customer sharing stops. Use `recordedAt` to show update age while the pin is visible. Event types:\n- `snapshot`: data is `VehicleLocationBatch` \u00e2\u20ac\u201d the current nearby positions with an empty `offlineVehicleAliases` list; also carries the initial `retry`.\n- `updates`: data is `VehicleLocationBatch` \u00e2\u20ac\u201d new positions and/or offline vehicle aliases.\n- `reconnect`: no data \u00e2\u20ac\u201d sent 60\u00e2\u20ac\u201c75 seconds before token expiry or when a slow subscriber exceeds the 512-distinct-vehicle pending-state capacity; reopen the stream and apply the fresh snapshot (refresh the token first if expired).\n\nErrors before upgrade are ProblemDetails: 400 for invalid search parameters, 401 for a missing/invalid access token, 403 for a non-buyer or unverified buyer. Opening more than 6 concurrent streams per user, 24 per source IP, or 10,000 total returns `429 TOO_MANY_SSE_CONNECTIONS`; the global/API rate limits can also return `429 RATE_LIMITED` with Retry-After; a cluster SSE lease store outage returns `503 SSE_LEASE_STORE_UNAVAILABLE` with `Retry-After: 5`.",
         "tags": [
           "Vehicle Tracking"
         ],
@@ -9011,7 +9154,7 @@
     "/api/v1/vehicles/{id}/ping": {
       "post": {
         "summary": "Ping a vehicle's driver",
-        "description": "Buyer-only. Signals \"I'd like to buy something\" to whoever's currently driving. Rate-limited by a per-(buyer, vehicle) cooldown (409/429-shaped as COOLDOWN_ACTIVE) independent of the standard API rate limit. The buyer's location is privacy-coarsened to an H3 cell center before it's stored or delivered anywhere — the exact coordinate never persists.",
+        "description": "Buyer-only. Signals \"I'd like to buy something\" to whoever's currently driving. Rate-limited by a per-(buyer, vehicle) cooldown (409/429-shaped as COOLDOWN_ACTIVE) independent of the standard API rate limit. The buyer's location is privacy-coarsened to an H3 cell center before it's stored or delivered anywhere \u2014 the exact coordinate never persists.",
         "tags": [
           "Vehicle Pings"
         ],
@@ -9245,7 +9388,7 @@
     "/api/v1/vehicle-tracking/pings/live": {
       "get": {
         "summary": "Live pings for the driving vendor (SSE)",
-        "description": "Server-Sent Events stream. Vendor-only. Response headers: `Content-Type: text/event-stream`, a single combined `Cache-Control: no-store, private, no-cache, no-transform`, `X-Accel-Buffering: no`, and `Connection: keep-alive` on HTTP/1.x. Opens with a retry-only event whose jittered `retry:` is 3000â€“6000 ms; heartbeat comments every 30 seconds.\n\nEvents:\n- `ping`: data is `VehiclePingNotification` `{vehicleId,sentAt,latitude,longitude}`; latitude/longitude are privacy-coarsened to an H3 cell center. Delivered to the vendor for whichever vehicle the session is currently driving.\n- `reconnect`: no data â€” sent 60â€“75 seconds before token expiry; reconnect with a fresh token.\n\nA ping while the vendor isn't connected here is still delivered via push notification separately â€” this stream is the real-time-while-open complement, not the only delivery path. Errors before upgrade are ProblemDetails: 401 for a missing/invalid access token, 403 for a non-vendor. More than 6 concurrent streams per user or 10,000 total returns `429 TOO_MANY_SSE_CONNECTIONS`; the global/API rate limits can also return `429 RATE_LIMITED` with Retry-After; a cluster SSE lease store outage returns `503 SSE_LEASE_STORE_UNAVAILABLE` with `Retry-After: 5`.",
+        "description": "Server-Sent Events stream. Vendor-only. Response headers: `Content-Type: text/event-stream`, a single combined `Cache-Control: no-store, private, no-cache, no-transform`, `X-Accel-Buffering: no`, and `Connection: keep-alive` on HTTP/1.x. Opens with a retry-only event whose jittered `retry:` is 3000\u00e2\u20ac\u201c6000 ms; heartbeat comments every 30 seconds.\n\nEvents:\n- `ping`: data is `VehiclePingNotification` `{vehicleId,sentAt,latitude,longitude}`; latitude/longitude are privacy-coarsened to an H3 cell center. Delivered to the vendor for whichever vehicle the session is currently driving.\n- `reconnect`: no data \u00e2\u20ac\u201d sent 60\u00e2\u20ac\u201c75 seconds before token expiry; reconnect with a fresh token.\n\nA ping while the vendor isn't connected here is still delivered via push notification separately \u00e2\u20ac\u201d this stream is the real-time-while-open complement, not the only delivery path. Errors before upgrade are ProblemDetails: 401 for a missing/invalid access token, 403 for a non-vendor. More than 6 concurrent streams per user or 10,000 total returns `429 TOO_MANY_SSE_CONNECTIONS`; the global/API rate limits can also return `429 RATE_LIMITED` with Retry-After; a cluster SSE lease store outage returns `503 SSE_LEASE_STORE_UNAVAILABLE` with `Retry-After: 5`.",
         "tags": [
           "Vehicle Pings"
         ],
@@ -9921,7 +10064,7 @@
     "/api/v1/saved-locations/{id}": {
       "delete": {
         "summary": "Delete a saved location",
-        "description": "Only the owning user can delete their own — deleting someone else's returns not-found, never a permission-leak.",
+        "description": "Only the owning user can delete their own \u2014 deleting someone else's returns not-found, never a permission-leak.",
         "tags": [
           "Saved Locations"
         ],
@@ -10200,7 +10343,7 @@
     "/api/v1/sync/live": {
       "get": {
         "summary": "Live sync hint stream (SSE)",
-        "description": "Server-Sent Events stream. Any authenticated user. Response headers: `Content-Type: text/event-stream`, a single combined `Cache-Control: no-store, private, no-cache, no-transform`, `X-Accel-Buffering: no`, and `Connection: keep-alive` on HTTP/1.x. Opens with a retry-only event whose jittered `retry:` is 3000â€“6000 ms; heartbeat comments every 30 seconds. The optional `X-Device-Id` request header identifies this device (max 300 chars, no ISO control chars; blank = absent); an invalid value returns `400 INVALID_DEVICE_ID` ProblemDetails before upgrade.\n\nEvents:\n- `changed`: SSE `id` and `data` are the same durable sync event id (decimal string), delivered as a hint to re-pull via `GET /api/v1/sync` â€” never the changed data itself. A hint is suppressed when its recorded origin device ID matches the connecting device's X-Device-Id; most current mutations do not supply an origin device ID, so clients must still deduplicate by cursor/event ID.\n- `reconnect`: no data â€” sent 60â€“75 seconds before token expiry; reconnect with a fresh token.\n\nBacked by Postgres LISTEN/NOTIFY, so this works across multiple backend instances without needing Redis. Errors before upgrade are ProblemDetails: 400 INVALID_DEVICE_ID, 401 for a missing/invalid access token. More than 6 concurrent streams per user or 10,000 total returns `429 TOO_MANY_SSE_CONNECTIONS`; the API/global rate limits can also return `429 RATE_LIMITED` with Retry-After; a cluster SSE lease store outage returns `503 SSE_LEASE_STORE_UNAVAILABLE` with `Retry-After: 5`.",
+        "description": "Server-Sent Events stream. Any authenticated user. Response headers: `Content-Type: text/event-stream`, a single combined `Cache-Control: no-store, private, no-cache, no-transform`, `X-Accel-Buffering: no`, and `Connection: keep-alive` on HTTP/1.x. Opens with a retry-only event whose jittered `retry:` is 3000\u00e2\u20ac\u201c6000 ms; heartbeat comments every 30 seconds. The optional `X-Device-Id` request header identifies this device (max 300 chars, no ISO control chars; blank = absent); an invalid value returns `400 INVALID_DEVICE_ID` ProblemDetails before upgrade.\n\nEvents:\n- `changed`: SSE `id` and `data` are the same durable sync event id (decimal string), delivered as a hint to re-pull via `GET /api/v1/sync` \u00e2\u20ac\u201d never the changed data itself. A hint is suppressed when its recorded origin device ID matches the connecting device's X-Device-Id; most current mutations do not supply an origin device ID, so clients must still deduplicate by cursor/event ID.\n- `reconnect`: no data \u00e2\u20ac\u201d sent 60\u00e2\u20ac\u201c75 seconds before token expiry; reconnect with a fresh token.\n\nBacked by Postgres LISTEN/NOTIFY, so this works across multiple backend instances without needing Redis. Errors before upgrade are ProblemDetails: 400 INVALID_DEVICE_ID, 401 for a missing/invalid access token. More than 6 concurrent streams per user or 10,000 total returns `429 TOO_MANY_SSE_CONNECTIONS`; the API/global rate limits can also return `429 RATE_LIMITED` with Retry-After; a cluster SSE lease store outage returns `503 SSE_LEASE_STORE_UNAVAILABLE` with `Retry-After: 5`.",
         "tags": [
           "Sync"
         ],
@@ -10329,7 +10472,7 @@
     "/api/v1/legal/impresszum": {
       "get": {
         "summary": "Get public service-provider impresszum",
-        "description": "Returns mandatory Ekertv. § 4(a)–(h) provider and hosting disclosures alongside DSA Arts. 11–12 non-automated single points of contact. Rate limit: API_LIMIT 60/min.",
+        "description": "Returns mandatory Ekertv. \u00a7 4(a)\u2013(h) provider and hosting disclosures alongside DSA Arts. 11\u201312 non-automated single points of contact. Rate limit: API_LIMIT 60/min.",
         "tags": [
           "Compliance"
         ],
@@ -11222,8 +11365,8 @@
     },
     "/api/v1/moderation/reports": {
       "post": {
-        "summary": "Submit a DSA Art. 16 / Ekertv. § 13 content report",
-        "description": "Notice-and-action intake endpoint (`DSA Art. 16`, `Ekertv. §§ 12-13`). Supports optional Bearer authentication (attributes `submittedByUserId` when a valid access token is presented, while invalid/expired/revoked tokens degrade to anonymous) as well as anonymous reporting (`EDPB 3/2025 § 31`); strips reporter PII and `submittedByUserId` automatically when `isCsamReport` is `true` (`DSA Art. 16(2)(c)`); enforces `isReporterIdentitySecret = true` for `EKERTV_13_MINOR` (`Ekertv. § 13(14)(d)`); computes track SLA automatically (`12h` IP, `24h` minor/authority, `72h` general DSA). Supports optional `Idempotency-Key`. Rate limit: AUTH_LIMIT 5/min per source IP.",
+        "summary": "Submit a DSA Art. 16 / Ekertv. \u00a7 13 content report",
+        "description": "Notice-and-action intake endpoint (`DSA Art. 16`, `Ekertv. \u00a7\u00a7 12-13`). Supports optional Bearer authentication (attributes `submittedByUserId` when a valid access token is presented, while invalid/expired/revoked tokens degrade to anonymous) as well as anonymous reporting (`EDPB 3/2025 \u00a7 31`); strips reporter PII and `submittedByUserId` automatically when `isCsamReport` is `true` (`DSA Art. 16(2)(c)`); enforces `isReporterIdentitySecret = true` for `EKERTV_13_MINOR` (`Ekertv. \u00a7 13(14)(d)`); computes track SLA automatically (`12h` IP, `24h` minor/authority, `72h` general DSA). Supports optional `Idempotency-Key`. Rate limit: AUTH_LIMIT 5/min per source IP.",
         "tags": [
           "Moderation"
         ],
@@ -11313,6 +11456,428 @@
           },
           "500": {
             "$ref": "#/components/responses/InternalServerError"
+          }
+        }
+      }
+    },
+    "/api/v1/auth/sessions": {
+      "get": {
+        "tags": [
+          "Auth"
+        ],
+        "summary": "List active sessions",
+        "description": "Lists active (unrevoked, unexpired) refresh-token families owned by the authenticated user.",
+        "operationId": "listActiveSessions",
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "dpopAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Active sessions for the authenticated user",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ActiveSessionsResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or invalid credentials / token",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "429": {
+            "$ref": "#/components/responses/TooManyRequests"
+          },
+          "500": {
+            "$ref": "#/components/responses/InternalServerError"
+          },
+          "503": {
+            "$ref": "#/components/responses/DpopReplayStoreUnavailable"
+          }
+        }
+      }
+    },
+    "/api/v1/auth/sessions/{familyId}": {
+      "delete": {
+        "tags": [
+          "Auth"
+        ],
+        "summary": "Revoke an active session",
+        "description": "Revokes the specified session family owned by the caller, ends any active vehicle shift on that session, and clears the refresh cookie if revoking the current session.",
+        "operationId": "revokeActiveSession",
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "dpopAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "familyId",
+            "in": "path",
+            "required": true,
+            "description": "Canonical UUID of the session family to revoke.",
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Session revoked"
+          },
+          "400": {
+            "description": "Request validation failed",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or invalid credentials / token",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Resource not found",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "425": {
+            "$ref": "#/components/responses/TooEarly"
+          },
+          "429": {
+            "$ref": "#/components/responses/TooManyRequests"
+          },
+          "500": {
+            "$ref": "#/components/responses/InternalServerError"
+          },
+          "503": {
+            "$ref": "#/components/responses/DpopReplayStoreUnavailable"
+          }
+        }
+      }
+    },
+    "/api/v1/auth/mfa/totp/setup": {
+      "post": {
+        "tags": [
+          "Auth"
+        ],
+        "summary": "Start TOTP MFA enrollment",
+        "description": "Verifies currentPassword and stages a new encrypted RFC 6238 TOTP secret, returning the Base32 secret and otpauth URI once.",
+        "operationId": "setupTotpMfa",
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "dpopAuth": []
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "currentPassword": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "currentPassword"
+                ],
+                "additionalProperties": false
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Pending TOTP secret and otpauth URI",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TotpSetupResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Request validation failed",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or invalid credentials / token",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "State conflict",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "425": {
+            "$ref": "#/components/responses/TooEarly"
+          },
+          "429": {
+            "description": "Rate limit exceeded (RATE_LIMITED) or account locked after repeated password failures (ACCOUNT_LOCKED).",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "500": {
+            "$ref": "#/components/responses/InternalServerError"
+          },
+          "503": {
+            "$ref": "#/components/responses/DpopReplayStoreUnavailable"
+          }
+        }
+      }
+    },
+    "/api/v1/auth/mfa/totp/confirm": {
+      "post": {
+        "tags": [
+          "Auth"
+        ],
+        "summary": "Confirm and enable TOTP MFA",
+        "description": "Verifies a 6-digit TOTP code against the staged secret, activates MFA, and returns 8 single-use recovery codes once.",
+        "operationId": "confirmTotpMfa",
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "dpopAuth": []
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "totpCode": {
+                    "type": "string",
+                    "pattern": "^[0-9]{6}$"
+                  }
+                },
+                "required": [
+                  "totpCode"
+                ],
+                "additionalProperties": false
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "MFA enabled; 8 single-use recovery codes returned once",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TotpConfirmResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Request validation failed",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or invalid credentials / token",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "State conflict",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "425": {
+            "$ref": "#/components/responses/TooEarly"
+          },
+          "429": {
+            "$ref": "#/components/responses/TooManyRequests"
+          },
+          "500": {
+            "$ref": "#/components/responses/InternalServerError"
+          },
+          "503": {
+            "$ref": "#/components/responses/DpopReplayStoreUnavailable"
+          }
+        }
+      }
+    },
+    "/api/v1/auth/mfa/totp/disable": {
+      "post": {
+        "tags": [
+          "Auth"
+        ],
+        "summary": "Disable TOTP MFA",
+        "description": "Verifies currentPassword and either a 6-digit totpCode or a single-use recoveryCode, then disables MFA and removes all recovery codes.",
+        "operationId": "disableTotpMfa",
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "dpopAuth": []
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "currentPassword": {
+                    "type": "string"
+                  },
+                  "totpCode": {
+                    "type": [
+                      "string",
+                      "null"
+                    ],
+                    "pattern": "^[0-9]{6}$"
+                  },
+                  "recoveryCode": {
+                    "type": [
+                      "string",
+                      "null"
+                    ],
+                    "minLength": 1,
+                    "maxLength": 32
+                  }
+                },
+                "required": [
+                  "currentPassword"
+                ],
+                "additionalProperties": false
+              }
+            }
+          }
+        },
+        "responses": {
+          "204": {
+            "description": "MFA disabled"
+          },
+          "400": {
+            "description": "Request validation failed",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or invalid credentials / token",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "State conflict",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "425": {
+            "$ref": "#/components/responses/TooEarly"
+          },
+          "429": {
+            "description": "Rate limit exceeded (RATE_LIMITED) or account locked after repeated password failures (ACCOUNT_LOCKED).",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "500": {
+            "$ref": "#/components/responses/InternalServerError"
+          },
+          "503": {
+            "$ref": "#/components/responses/DpopReplayStoreUnavailable"
           }
         }
       }

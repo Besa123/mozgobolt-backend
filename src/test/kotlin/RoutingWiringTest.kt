@@ -7,6 +7,8 @@ package com.mozgobolt
 import com.mozgobolt.core.configureTestEnvironment
 import com.mozgobolt.core.data.idempotency.FakeIdempotencyStore
 import com.mozgobolt.core.data.idempotency.IdempotencyStore
+import com.mozgobolt.core.data.security.DpopProofVerifier
+import com.mozgobolt.core.data.security.InMemoryDpopReplayCache
 import com.mozgobolt.core.database.TransactionOutcome
 import com.mozgobolt.core.database.TransactionalRunner
 import com.mozgobolt.core.domain.AppResult
@@ -14,6 +16,7 @@ import com.mozgobolt.core.domain.pagination.IdKeysetCursor
 import com.mozgobolt.core.domain.pagination.JoinedAtIdKeysetCursor
 import com.mozgobolt.core.domain.pagination.PageResult
 import com.mozgobolt.core.domain.pagination.PaginationCursorCodec
+import com.mozgobolt.core.domain.security.DpopVerifier
 import com.mozgobolt.core.installTestModules
 import com.mozgobolt.core.modules.AppConfig
 import com.mozgobolt.core.modules.RuntimeExecutionDispatchers
@@ -61,11 +64,16 @@ import com.mozgobolt.feature.sync.domain.SyncService
 import com.mozgobolt.feature.sync.domain.model.SyncHint
 import com.mozgobolt.feature.sync.routing.FakeSyncService
 import com.mozgobolt.feature.user.domain.PreparedAccountOperations
+import com.mozgobolt.feature.user.domain.TotpMfaService
 import com.mozgobolt.feature.user.domain.UserService
 import com.mozgobolt.feature.user.domain.UserSessionService
 import com.mozgobolt.feature.user.domain.model.CurrentUserProfile
+import com.mozgobolt.feature.user.domain.model.MfaError
 import com.mozgobolt.feature.user.domain.model.ProcessingRestrictionState
 import com.mozgobolt.feature.user.domain.model.ProcessingRestrictionStatus
+import com.mozgobolt.feature.user.domain.model.SecondFactorVerificationResult
+import com.mozgobolt.feature.user.domain.model.TotpConfirmResult
+import com.mozgobolt.feature.user.domain.model.TotpSetupResult
 import com.mozgobolt.feature.user.domain.model.UserContactInfo
 import com.mozgobolt.feature.user.domain.model.UserRole
 import com.mozgobolt.feature.user.routing.FakeUserService
@@ -352,6 +360,34 @@ internal fun ApplicationTestBuilder.configureWiredTestApplication(
             provide<UserService> { fakeUserService }
             provide<PreparedAccountOperations> { fakeUserService }
             provide<UserSessionService> { FakeUserSessionService() }
+            provide<DpopVerifier> { DpopProofVerifier(InMemoryDpopReplayCache()) }
+            provide<TotpMfaService> {
+                object : TotpMfaService {
+                    override suspend fun setupTotp(
+                        userId: Long,
+                        currentPassword: String,
+                    ): AppResult<TotpSetupResult, MfaError> = AppResult.Error(MfaError.INVALID_CREDENTIALS)
+
+                    override suspend fun confirmTotp(
+                        userId: Long,
+                        totpCode: String,
+                    ): AppResult<TotpConfirmResult, MfaError> = AppResult.Error(MfaError.MFA_SETUP_NOT_STARTED)
+
+                    override suspend fun disableTotp(
+                        userId: Long,
+                        currentPassword: String,
+                        totpCode: String?,
+                        recoveryCode: String?,
+                    ): AppResult<Unit, MfaError> = AppResult.Error(MfaError.MFA_NOT_ENABLED)
+
+                    override suspend fun verifySecondFactorInActiveTx(
+                        userId: Long,
+                        totpCode: String?,
+                        recoveryCode: String?,
+                        databaseNow: java.time.Instant,
+                    ): SecondFactorVerificationResult = SecondFactorVerificationResult.NotRequired
+                }
+            }
             provide<SyncService> { FakeSyncService() }
             provide<SyncEventHub> { FakeSyncEventHub() }
             provide<PubNubSyncService> { DisabledPubNubSyncService() }
@@ -431,6 +467,11 @@ private val IMPLEMENTED_API_OPERATIONS =
         "post /api/v1/auth/password-reset/confirm",
         "post /api/v1/auth/logout",
         "post /api/v1/auth/logout-all",
+        "get /api/v1/auth/sessions",
+        "delete /api/v1/auth/sessions/{familyId}",
+        "post /api/v1/auth/mfa/totp/setup",
+        "post /api/v1/auth/mfa/totp/confirm",
+        "post /api/v1/auth/mfa/totp/disable",
         "post /api/v1/auth/delete-account",
         "post /api/v1/auth/resend-verification",
         "patch /api/v1/users/me/contact-info",
