@@ -17,7 +17,10 @@ description: >-
    - Check `git status -s` first; preserve untouched user work (never stage, commit, or revert).
    - Scope `find`/`grep` strictly to `src/`, `config/`, `.agents/`, or `docs/` — NEVER scan bare
      `.` without `--exclude-dir=build` or scan `build/` / `.gradle/` (enforced by
-     `.agents/.hooks/token-hygiene-guard.py`).
+     `.agents/.hooks/token-hygiene-guard.py`). When the `idea` MCP server is connected, prefer
+     `idea.execute_tool` (`search_symbol`, `get_symbol_info`, `analyze_calls`, `get_file_problems`,
+     `rename_refactoring`) for compiler-accurate Kotlin K2 lookups and live inspections, falling
+     back to `grep`/`read_file` if IntelliJ is closed.
    - Run **one Gradle process at a time**; NEVER delegate Gradle, tests, Flyway generation, or
      linting to subagents.
 2. **Scope, Risk Tier, Specialist & Model Routing:** Restate the observable behavior/invariant

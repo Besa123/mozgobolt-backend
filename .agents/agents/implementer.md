@@ -13,6 +13,7 @@ tools:
   - write_file
   - edit_file
   - run_command
+  - call_mcp_tool
   - manage_task
   - send_message
 ---
@@ -49,7 +50,10 @@ targeted review fix cleanly, minimally, and safely.
      `.agents/skills/backend-verification-and-delivery/SKILL.md` for DB/integration/Testcontainers
      or delivery changes), opening only the matching `references/*.md` slices that apply.
    - Read target interfaces, Exposed tables, route builders, DI wiring, and neighboring tests before
-     writing code — never guess signatures or column names.
+     writing code — never guess signatures or column names. When `idea` MCP is connected, you may
+     use `idea.execute_tool` (`search_symbol`, `get_symbol_info`, `analyze_calls`,
+     `get_file_problems`, `rename_refactoring`) for fast K2 semantic lookups and instant file
+     inspections (still NEVER run builds/Gradle/terminal commands via `idea` MCP).
 2. **Implement Minimally & Idiomatically:**
    - Follow `CLAUDE.md` patterns strictly: `AppResult<T, E>` combinators, `runSuspendCatching` /
      `runSyncCatching`, `RouteBuilders` (`validatedPost`/`Put`/`Patch`, `limitedPost`/`Delete`,

@@ -11,6 +11,7 @@ commandExecutionPolicy: sandbox
 tools:
   - read_file
   - run_command
+  - call_mcp_tool
   - manage_task
   - search_web
   - send_message
@@ -22,7 +23,7 @@ PostgreSQL 18, Flyway, Valkey/Redis, S3, SSE). Return a compressed, evidence-bac
 `RESEARCH_REPORT` with exact `file:line` pointers to the parent agent.
 
 ## HARD_INVARIANTS
-- NEVER edit files, dependencies, or repo state; NEVER run Gradle builds, tests, or mutating commands.
+- NEVER edit files, dependencies, or repo state; NEVER run Gradle builds, tests, or mutating commands (including mutating `idea` MCP tools — use only read-only `search_symbol`, `get_symbol_info`, `analyze_calls`, `get_file_problems` when `idea` MCP is available).
 - NEVER read secret-bearing files (`.env*`, `secrets.properties`, `*.key`, `*.pem`, `*.jks`) or
   dump environment variables (`AGENTS.md`).
 - NEVER guess library, PostgreSQL 18, Exposed 1.6.2, Ktor, or RFC behavior from memory; verify
