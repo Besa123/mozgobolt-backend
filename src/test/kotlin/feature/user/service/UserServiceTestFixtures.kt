@@ -31,6 +31,7 @@ import com.mozgobolt.feature.user.domain.model.UserEmailOutboxDelivery
 import com.mozgobolt.feature.user.domain.model.UserEmailType
 import com.mozgobolt.feature.user.domain.model.UserRole
 import com.mozgobolt.feature.user.domain.model.VerificationTokenRecord
+import com.mozgobolt.feature.user.domain.model.isDpopBindingMatch
 import com.mozgobolt.feature.vehicleAssignment.domain.VehicleAssignmentSessionTerminator
 import com.mozgobolt.feature.vehicleAssignment.domain.model.VehicleAssignment
 import kotlinx.coroutines.delay
@@ -365,6 +366,7 @@ class FakeUserRepository : UserRepository {
         val isRevoked: Boolean,
         val rotatedAt: Instant? = null,
         val rotatedToTokenId: Long? = null,
+        val dpopJkt: String? = null,
     )
 
     private val usersById = mutableMapOf<Long, User>()
@@ -537,6 +539,28 @@ class FakeUserRepository : UserRepository {
         familyId: String,
         tokenExpiresAt: Instant,
         familyExpiresAt: Instant,
+    ): Long =
+        saveRefreshToken(
+            userId = userId,
+            token = token,
+            familyId = familyId,
+            tokenExpiresAt = tokenExpiresAt,
+            familyExpiresAt = familyExpiresAt,
+            dpopJkt = null,
+            userAgentSummary = null,
+            lastUsedAt = currentDatabaseTime(),
+        )
+
+    @Suppress("LongParameterList")
+    override suspend fun saveRefreshToken(
+        userId: Long,
+        token: String,
+        familyId: String,
+        tokenExpiresAt: Instant,
+        familyExpiresAt: Instant,
+        dpopJkt: String?,
+        userAgentSummary: String?,
+        lastUsedAt: Instant,
     ): Long {
         require(tokenExpiresAt <= familyExpiresAt) {
             "Refresh-token expiry must not exceed its family expiry"
@@ -552,6 +576,7 @@ class FakeUserRepository : UserRepository {
                 expiresAt = tokenExpiresAt,
                 familyExpiresAt = familyExpiresAt,
                 isRevoked = false,
+                dpopJkt = dpopJkt,
             )
         return id
     }
@@ -582,36 +607,52 @@ class FakeUserRepository : UserRepository {
     override suspend fun validateAndRevokeRefreshToken(
         userId: Long,
         token: String,
+    ): TokenValidationResult = validateAndRevokeRefreshToken(userId, listOf(token), callerDpopJkt = null)
+
+    override suspend fun validateAndRevokeRefreshToken(
+        userId: Long,
+        candidateTokenHashes: List<String>,
+        callerDpopJkt: String?,
     ): TokenValidationResult {
+        val candidateSet = candidateTokenHashes.toSet()
         val entry =
-            refreshTokens.entries.find { (_, record) -> record.userId == userId && record.token == token }
+            refreshTokens.entries.find { (_, record) -> record.userId == userId && record.token in candidateSet }
                 ?: return TokenValidationResult.NotFound
         val record = entry.value
-
         val now = currentDatabaseTime()
-        val tokenAndFamilyAreUnexpired = record.expiresAt.isAfter(now) && record.familyExpiresAt.isAfter(now)
-        if (!tokenAndFamilyAreUnexpired) {
-            return TokenValidationResult.NotFound
-        }
+        val isUnexpired = record.expiresAt.isAfter(now) && record.familyExpiresAt.isAfter(now)
+        return when {
+            !isUnexpired -> {
+                TokenValidationResult.NotFound
+            }
 
-        if (record.isRevoked) {
-            return TokenValidationResult.AlreadyRevoked(
-                familyId = record.familyId,
-                rotatedAt = record.rotatedAt,
-                rotatedToTokenId = record.rotatedToTokenId,
-            )
-        }
+            record.isRevoked -> {
+                TokenValidationResult.AlreadyRevoked(
+                    familyId = record.familyId,
+                    rotatedAt = record.rotatedAt,
+                    rotatedToTokenId = record.rotatedToTokenId,
+                    dpopJkt = record.dpopJkt,
+                )
+            }
 
-        refreshTokens[entry.key] = record.copy(isRevoked = true)
-        databaseNowAfterNextRefreshTokenClaim?.let {
-            databaseNow = it
-            databaseNowAfterNextRefreshTokenClaim = null
+            !isDpopBindingMatch(record.dpopJkt, callerDpopJkt) -> {
+                TokenValidationResult.DpopMismatch
+            }
+
+            else -> {
+                refreshTokens[entry.key] = record.copy(isRevoked = true)
+                databaseNowAfterNextRefreshTokenClaim?.let {
+                    databaseNow = it
+                    databaseNowAfterNextRefreshTokenClaim = null
+                }
+                TokenValidationResult.Valid(
+                    familyId = record.familyId,
+                    familyExpiresAt = record.familyExpiresAt,
+                    tokenId = record.id,
+                    dpopJkt = record.dpopJkt,
+                )
+            }
         }
-        return TokenValidationResult.Valid(
-            familyId = record.familyId,
-            familyExpiresAt = record.familyExpiresAt,
-            tokenId = record.id,
-        )
     }
 
     override suspend fun activeTokenFamilyExpiresAt(
