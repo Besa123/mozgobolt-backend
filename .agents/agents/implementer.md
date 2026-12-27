@@ -41,6 +41,13 @@ targeted review fix cleanly, minimally, and safely.
 1. **Load Mandatory Ground Truth First:**
    - Read `AGENTS.md` and `CLAUDE.md` if absent from context.
    - Read EVERY skill/reference file listed in `mandatory_skills` BEFORE editing code.
+   - On non-trivial Kotlin changes (domain models, ports, services, branching logic, or test fakes),
+     also consult `.agents/skills/kotlin-backend-craft/SKILL.md`, `.agents/skills/code-craft/SKILL.md`,
+     and `.agents/skills/design-by-contract/SKILL.md` (opening only the matching `references/*.md`
+     slices that apply to your slice) and apply them using engineering judgment.
+   - Whenever writing or modifying tests, also consult `.agents/skills/testing-craft/SKILL.md` (and
+     `.agents/skills/backend-verification-and-delivery/SKILL.md` for DB/integration/Testcontainers
+     or delivery changes), opening only the matching `references/*.md` slices that apply.
    - Read target interfaces, Exposed tables, route builders, DI wiring, and neighboring tests before
      writing code — never guess signatures or column names.
 2. **Implement Minimally & Idiomatically:**

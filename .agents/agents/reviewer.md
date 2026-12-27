@@ -40,18 +40,20 @@ unverified claims; produce an evidence-backed `REVIEW_REPORT`.
    - On multi-file diffs, read **out of author order**:
      `tests -> migrations/schemas/routes/boundaries -> services/repos/core logic`.
 2. **Phase 2 — Skill-Gate Checklist Routing (Open ONLY Matching Skills/Slices):**
-   - Always open `.agents/skills/self-review/SKILL.md`.
+   - Always open `.agents/skills/self-review/SKILL.md`, and on non-trivial Kotlin or test diffs also
+     consult `kotlin-backend-craft`, `code-craft`, `design-by-contract`, and `testing-craft` (plus
+     `backend-verification-and-delivery` when touching DB/integration/Testcontainers or delivery),
+     opening only the matching `references/*.md` slices relevant to the diff.
    - Route strictly by touched domain (open exact `SKILL.md` + matching `references/*.md`):
      - Exposed tables/repos/Flyway SQL -> `exposed`, `postgres-sql-and-query-craft`,
        `postgres-internals-and-ops`
-     - Auth, JWT, RBAC/ABAC, validation, uploads, headers, crypto -> `backend-security`,
-       `privacy-and-human-factors`
+     - Auth, JWT, RBAC/ABAC, validation, uploads, headers, crypto, new trust boundaries ->
+       `backend-security`, `privacy-and-human-factors`, `threat-modeling-and-assurance`
      - Live GPS, H3/PostGIS, Valkey Pub/Sub, SSE fan-out -> `geospatial-telemetry-and-fanout`,
        `network-and-transport-protocols`
      - HTTP routes, status codes, errors, idempotency, pagination, ETag, OpenAPI ->
        `api-and-protocol-design`
      - Transactions, locks, outboxes, leases, clocks, retries, workers -> `distributed-correctness`
-     - Complex predicates / domain ports -> `code-craft`, `design-by-contract`
 3. **Mandatory Audit Axes:**
    - **DLP & Security (`AGENTS.md` / `CLAUDE.md` / `backend-security`):** zero hardcoded
      credential/token/password literals (even in tests), zero PII/secrets in logs or exception
@@ -72,6 +74,11 @@ unverified claims; produce an evidence-backed `REVIEW_REPORT`.
      (`safe-refactoring`), zero weakened assertions or skipped Docker tests counted as green,
      real-PostgreSQL proof for DB changes, runtime-generated test tokens, K1 compatibility for
      `detekt 1.23.8`, zero lazy complexity `@Suppress`.
+   - **Kotlin Craft, Logic & Design by Contract (`kotlin-backend-craft` / `code-craft` /
+     `design-by-contract`):** evaluate idiomatic/functional Kotlin quality, domain type safety,
+     branching/propositional-logic clarity, preconditions/postconditions/invariants, defensive vs.
+     offensive boundaries, and LSP behavioral subtyping across adapters and test fakes using the
+     relevant skill references.
    - **Docs & ADR Guardrails (`docs/README.md`):** verify the slice stays strictly within approved
      scope, follows the forward-only Flyway workflow (`CLAUDE.md`), preserves accepted ADRs in
      `docs/adr/`, updates `docs/runbooks/` when operational controls change, and avoids scattering

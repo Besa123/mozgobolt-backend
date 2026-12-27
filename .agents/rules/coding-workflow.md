@@ -39,7 +39,11 @@ description: >-
      `protectedApi`/`publicRateLimitedApi`, `tx.transactional { }`, `SyncService.recordChange`,
      no wildcard imports, SPDX Apache-2.0 header).
    - Load ONLY the directly relevant skills and targeted `references/*.md` slices (typically 1–3
-     skills). Read target interfaces, tables, and tests BEFORE editing — never guess signatures.
+     domain skills). On non-trivial Kotlin or test changes, also consult `kotlin-backend-craft`,
+     `code-craft`, `design-by-contract`, and `testing-craft` (plus
+     `backend-verification-and-delivery` for DB/integration/Testcontainers or delivery changes),
+     opening only relevant `references/*.md` slices. Read target interfaces, tables, and tests
+     BEFORE editing — never guess signatures.
    - **Schema & Migrations:** Follow `CLAUDE.md`'s 4-step workflow ("Exposed first word ->
      PostgreSQL skills final word"): model in `*.data.database` `object : Table(...)` singletons ->
      `generateMigrations` (or clean-slate `V1__init_schema.sql` while in greenfield reset phase) ->
@@ -57,7 +61,8 @@ description: >-
      tests + `detektMain detektTest` (with `BypassSandbox: true` on macOS). Catching compile,
      Detekt, and unit/DB test failures at 0 AI tokens before review avoids wasting review tokens.
 5. **Post-Gradle Self-Review & Independent Review:**
-   - Run `self-review` on your diff once fast-core checks pass.
+   - Run `self-review` (alongside `kotlin-backend-craft`, `code-craft`, and `design-by-contract`
+     where applicable) on your diff once fast-core checks pass.
    - Invoke **one** independent **`reviewer`** pass on Tier 3 or multi-feature/security/schema
      diffs (pass compressed context only: `goal + risk tier + git diff + untracked files`, max 2
      rounds). Skip separate reviewer subagent on trivial Tier 1 tweaks.
