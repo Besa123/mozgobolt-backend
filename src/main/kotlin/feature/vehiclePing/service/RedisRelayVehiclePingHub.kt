@@ -7,6 +7,7 @@ package com.mozgobolt.feature.vehiclePing.service
 import com.mozgobolt.core.domain.messaging.MessageRelay
 import com.mozgobolt.core.utility.ApplicationBackgroundScope
 import com.mozgobolt.core.utility.functions.runSuspendCatching
+import com.mozgobolt.core.utility.functions.runSyncCatching
 import com.mozgobolt.feature.vehiclePing.domain.VehiclePingHub
 import com.mozgobolt.feature.vehiclePing.domain.model.VehiclePingNotification
 import com.mozgobolt.feature.vehicleTracking.domain.model.GeoBounds
@@ -93,41 +94,43 @@ class RedisRelayVehiclePingHub(
         job =
             backgroundScope.launch(CoroutineName("vehicle-ping-relay-subscriber")) {
                 pings.collect { raw ->
-                    val decodeResult =
-                        runSuspendCatching {
-                            val message = Json.decodeFromString<VehiclePingRelayMessage>(raw)
-                            require(message.vendorUserId > 0L && message.vehicleId > 0L) {
-                                "Invalid relayed ping IDs"
-                            }
-                            require(
-                                message.latitude.isFinite() &&
-                                    message.latitude in GeoBounds.MIN_LATITUDE..GeoBounds.MAX_LATITUDE,
-                            ) {
-                                "Malformed relayed ping latitude"
-                            }
-                            require(
-                                message.longitude.isFinite() &&
-                                    message.longitude in GeoBounds.MIN_LONGITUDE..GeoBounds.MAX_LONGITUDE,
-                            ) {
-                                "Malformed relayed ping longitude"
-                            }
-                            message.vendorUserId to
-                                VehiclePingNotification(
-                                    vehicleId = message.vehicleId,
-                                    sentAt = Instant.parse(message.sentAt),
-                                    latitude = message.latitude,
-                                    longitude = message.longitude,
-                                )
-                        }
-                    decodeResult.onSuccess { (vendorUserId, notification) ->
+                    val parsed = parseVehiclePingRelayMessage(raw)
+                    if (parsed != null) {
+                        val (vendorUserId, notification) = parsed
                         delegate.publish(vendorUserId, notification)
-                    }
-                    decodeResult.onError { failure ->
-                        logger.warn(failure) { "Failed to process a relayed ping; skipping" }
+                    } else {
+                        logger.warn { "Failed to process a relayed ping; skipping" }
                     }
                 }
             }
     }
+
+    internal fun parseVehiclePingRelayMessage(raw: String): Pair<Long, VehiclePingNotification>? {
+        val message = decodeRelayMessageOrNull(raw) ?: return null
+        val hasValidIds = message.vendorUserId > 0L && message.vehicleId > 0L
+        val hasValidLatitude =
+            message.latitude.isFinite() && message.latitude in GeoBounds.MIN_LATITUDE..GeoBounds.MAX_LATITUDE
+        val hasValidLongitude =
+            message.longitude.isFinite() && message.longitude in GeoBounds.MIN_LONGITUDE..GeoBounds.MAX_LONGITUDE
+        val hasValidCoords = hasValidLatitude && hasValidLongitude
+        val sentAt = parseInstantOrNull(message.sentAt) ?: return null
+        return if (hasValidIds && hasValidCoords) {
+            message.vendorUserId to
+                VehiclePingNotification(
+                    vehicleId = message.vehicleId,
+                    sentAt = sentAt,
+                    latitude = message.latitude,
+                    longitude = message.longitude,
+                )
+        } else {
+            null
+        }
+    }
+
+    private fun decodeRelayMessageOrNull(raw: String): VehiclePingRelayMessage? =
+        runSyncCatching { Json.decodeFromString<VehiclePingRelayMessage>(raw) }.getOrNull()
+
+    private fun parseInstantOrNull(raw: String): Instant? = runSyncCatching { Instant.parse(raw) }.getOrNull()
 
     suspend fun awaitSubscriptionReady() {
         if (relay.isCrossInstanceRelaySupported) {

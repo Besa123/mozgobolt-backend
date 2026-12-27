@@ -372,6 +372,39 @@ class ComplianceServiceTest {
                     effectiveAt = fixedNow,
                 )
             assertFalse(service.hasAcknowledgedCurrentTrackingNotice(userId = 7L, companyId = 5L))
+
+            // Requesting an older-only language still checks acknowledgement against global latest v2.
+            val enStatus =
+                (
+                    service.getTrackingNoticeStatus(
+                        userId = 7L,
+                        companyId = 5L,
+                        language = "en",
+                    ) as AppResult.Success
+                ).data
+            assertFalse(enStatus.acknowledged)
+            assertEquals("2.0", enStatus.documentVersion?.version)
+
+            // Future-effective tracking notices cannot be acknowledged before effectiveAt.
+            val futureNotice =
+                trackingNoticeV1.copy(
+                    id = 22L,
+                    version = "3.0",
+                    contentSha256 = "f".repeat(64),
+                    effectiveAt = fixedNow.plusSeconds(300),
+                )
+            repo.documents += futureNotice
+            assertEquals(
+                AppResult.Error(ComplianceError.INVALID_CONSENT_REQUEST),
+                service.acknowledgeTrackingNotice(
+                    AcknowledgeTrackingNoticeCommand(
+                        userId = 7L,
+                        companyId = 5L,
+                        legalDocumentVersionId = futureNotice.id,
+                        actorCapacity = "EMPLOYEE",
+                    ),
+                ),
+            )
         }
 
     @Test

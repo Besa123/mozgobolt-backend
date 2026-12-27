@@ -290,8 +290,7 @@ class VehicleAssignmentServiceI(
 
             val activeAssignments =
                 vehicleAssignmentRepository
-                    .findAllForCompany(companyId)
-                    .filter(VehicleAssignment::isActive)
+                    .findActiveForCompany(companyId)
                     .sortedBy(VehicleAssignment::vehicleId)
             if (activeAssignments.isEmpty()) return@transactional emptyList()
             val endedAt = vehicleAssignmentRepository.currentDatabaseTime()

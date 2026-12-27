@@ -9,11 +9,8 @@ import com.mozgobolt.feature.company.domain.model.CompanyConstraints
 import com.mozgobolt.feature.company.domain.model.CompanyRole
 import com.mozgobolt.feature.user.data.database.UsersTable
 import org.jetbrains.exposed.v1.core.ReferenceOption
-import org.jetbrains.exposed.v1.core.dao.id.EntityID
 import org.jetbrains.exposed.v1.core.dao.id.LongIdTable
 import org.jetbrains.exposed.v1.core.inList
-import org.jetbrains.exposed.v1.dao.LongEntity
-import org.jetbrains.exposed.v1.dao.LongEntityClass
 
 // Exposed mappings define the current schema; Flyway migrations evolve the deployed schema.
 data object CompanyMembershipsTable : LongIdTable("company_memberships") {
@@ -41,15 +38,4 @@ data object CompanyMembershipsTable : LongIdTable("company_memberships") {
             role inList CompanyRole.entries
         }
     }
-}
-
-class CompanyMembershipEntity(
-    id: EntityID<Long>,
-) : LongEntity(id) {
-    var companyId by CompanyMembershipsTable.companyId
-    var userId by CompanyMembershipsTable.userId
-    var role by CompanyMembershipsTable.role
-    var joinedAt by CompanyMembershipsTable.joinedAt
-
-    companion object : LongEntityClass<CompanyMembershipEntity>(CompanyMembershipsTable)
 }

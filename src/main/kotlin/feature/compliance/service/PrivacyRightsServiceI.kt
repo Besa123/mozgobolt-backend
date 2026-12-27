@@ -92,11 +92,16 @@ class PrivacyRightsServiceI(
         if (state == ProcessingRestrictionState.NONE) {
             return AppResult.Error(PrivacyRightsError.INVALID_RESTRICTION_STATE)
         }
-        val reasonValidation = validateRestrictionReason(reason)
-        if (reasonValidation is ReasonValidationResult.TooLong) {
-            return AppResult.Error(PrivacyRightsError.INVALID_RESTRICTION_REASON)
-        }
-        val normalizedReason = (reasonValidation as ReasonValidationResult.Valid).value
+        val normalizedReason =
+            when (val reasonValidation = validateRestrictionReason(reason)) {
+                ReasonValidationResult.TooLong -> {
+                    return AppResult.Error(PrivacyRightsError.INVALID_RESTRICTION_REASON)
+                }
+
+                is ReasonValidationResult.Valid -> {
+                    reasonValidation.value
+                }
+            }
         val restrictedAt = clock.instant()
         val (result, activeAssignment) =
             tx.transactional {

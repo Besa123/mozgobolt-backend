@@ -220,17 +220,22 @@ internal class PreparedAccountOperationsI(
             ) {
                 AppResult.Error(PasswordResetError.WEAK_PASSWORD)
             } else {
-                val isSameAsOld = passwordService.verifyPassword(password = newPassword, hash = user.passwordHash)
-                val newHashedPassword = if (isSameAsOld) null else passwordService.hashPassword(newPassword)
-                AppResult.Success(
-                    PreparedPasswordReset(
-                        userId = record.userId,
-                        hashedToken = record.token,
-                        expectedPasswordHash = user.passwordHash,
-                        isSameAsOld = isSameAsOld,
-                        newPasswordHash = newHashedPassword,
-                    ),
-                )
+                val prepared =
+                    if (passwordService.verifyPassword(password = newPassword, hash = user.passwordHash)) {
+                        PreparedPasswordReset.SameAsOld(
+                            userId = record.userId,
+                            hashedToken = record.token,
+                            expectedPasswordHash = user.passwordHash,
+                        )
+                    } else {
+                        PreparedPasswordReset.NewPassword(
+                            userId = record.userId,
+                            hashedToken = record.token,
+                            expectedPasswordHash = user.passwordHash,
+                            newPasswordHash = passwordService.hashPassword(newPassword),
+                        )
+                    }
+                AppResult.Success(prepared)
             }
         }
     }
@@ -253,9 +258,16 @@ internal class PreparedAccountOperationsI(
                 if (user.passwordHash != prepared.expectedPasswordHash) {
                     return@transactional PasswordResetOutcome(AppResult.Error(PasswordResetError.INVALID_TOKEN))
                 }
-                if (prepared.isSameAsOld) {
-                    return@transactional PasswordResetOutcome(AppResult.Error(PasswordResetError.SAME_AS_OLD))
-                }
+                val newPasswordReset =
+                    when (prepared) {
+                        is PreparedPasswordReset.SameAsOld -> {
+                            return@transactional PasswordResetOutcome(AppResult.Error(PasswordResetError.SAME_AS_OLD))
+                        }
+
+                        is PreparedPasswordReset.NewPassword -> {
+                            prepared
+                        }
+                    }
 
                 val usedAt = userRepository.currentDatabaseTime()
                 currentRecord.validationErrorAt(usedAt)?.let {
@@ -266,7 +278,7 @@ internal class PreparedAccountOperationsI(
                 }
 
                 val terminatedAssignment =
-                    applyCompletedPasswordReset(user, checkNotNull(prepared.newPasswordHash), usedAt)
+                    applyCompletedPasswordReset(user, newPasswordReset.newPasswordHash, usedAt)
                 PasswordResetOutcome(AppResult.Success(Unit), endedAssignment = terminatedAssignment)
             }
         if (outcome.result is AppResult.Success) {

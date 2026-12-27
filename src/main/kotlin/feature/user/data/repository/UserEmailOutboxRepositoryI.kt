@@ -34,7 +34,6 @@ import org.jetbrains.exposed.v1.core.vendors.ForUpdateOption
 import org.jetbrains.exposed.v1.jdbc.deleteWhere
 import org.jetbrains.exposed.v1.jdbc.insertIgnore
 import org.jetbrains.exposed.v1.jdbc.select
-import org.jetbrains.exposed.v1.jdbc.selectAll
 import org.jetbrains.exposed.v1.jdbc.update
 import java.time.Instant
 import java.util.UUID
@@ -169,8 +168,16 @@ class UserEmailOutboxRepositoryI(
         limit: Int,
     ): List<ResultRow> =
         UserEmailOutboxTable
-            .selectAll()
-            .where {
+            .select(
+                UserEmailOutboxTable.id,
+                UserEmailOutboxTable.userId,
+                UserEmailOutboxTable.type,
+                UserEmailOutboxTable.tokenHash,
+                UserEmailOutboxTable.encryptedToken,
+                UserEmailOutboxTable.expiresAt,
+                UserEmailOutboxTable.attemptCount,
+                UserEmailOutboxTable.correlationId,
+            ).where {
                 UserEmailOutboxTable.failedAt.isNull() and
                     (UserEmailOutboxTable.expiresAt greaterEq now) and
                     (UserEmailOutboxTable.nextAttemptAt lessEq now) and
@@ -196,8 +203,11 @@ class UserEmailOutboxRepositoryI(
     ): Boolean {
         val row =
             UserEmailOutboxTable
-                .selectAll()
-                .where {
+                .select(
+                    UserEmailOutboxTable.userId,
+                    UserEmailOutboxTable.type,
+                    UserEmailOutboxTable.tokenHash,
+                ).where {
                     (UserEmailOutboxTable.id eq id) and
                         (UserEmailOutboxTable.leaseToken eq leaseToken) and
                         (UserEmailOutboxTable.leaseUntil greater now) and
@@ -287,27 +297,27 @@ class UserEmailOutboxRepositoryI(
     ): Boolean =
         when (type) {
             UserEmailType.VERIFICATION -> {
-                EmailVerificationTokensTable
-                    .selectAll()
+                !EmailVerificationTokensTable
+                    .select(EmailVerificationTokensTable.id)
                     .where {
                         (EmailVerificationTokensTable.userId eq userId) and
                             (EmailVerificationTokensTable.token eq tokenHash) and
                             (EmailVerificationTokensTable.used eq false) and
                             (EmailVerificationTokensTable.expiresAt greaterEq now)
                     }.limit(1)
-                    .singleOrNull() != null
+                    .empty()
             }
 
             UserEmailType.PASSWORD_RESET -> {
-                PasswordResetTokensTable
-                    .selectAll()
+                !PasswordResetTokensTable
+                    .select(PasswordResetTokensTable.id)
                     .where {
                         (PasswordResetTokensTable.userId eq userId) and
                             (PasswordResetTokensTable.token eq tokenHash) and
                             (PasswordResetTokensTable.used eq false) and
                             (PasswordResetTokensTable.expiresAt greaterEq now)
                     }.limit(1)
-                    .singleOrNull() != null
+                    .empty()
             }
         }
 }

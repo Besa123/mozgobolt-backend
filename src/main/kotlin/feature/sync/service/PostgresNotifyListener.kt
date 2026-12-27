@@ -5,6 +5,7 @@
 package com.mozgobolt.feature.sync.service
 
 import com.mozgobolt.core.utility.ApplicationBackgroundScope
+import com.mozgobolt.core.utility.functions.bracket
 import com.mozgobolt.core.utility.functions.runSyncCatching
 import com.mozgobolt.feature.sync.data.repository.SYNC_NOTIFY_CHANNEL
 import com.mozgobolt.feature.sync.domain.SyncEventHub
@@ -108,8 +109,11 @@ class PostgresNotifyListener(
 
     private fun connect(): Flow<String> =
         flow {
-            val connection = runInterruptible(ioDispatcher) { openConnection() }
-            try {
+            bracket(
+                acquire = { runInterruptible(ioDispatcher) { openConnection() } },
+                // runSuspendCatching checks ensureActive() before running, which would leak the socket on cancel.
+                release = { connection -> runSyncCatching { connection.close() } },
+            ) { connection ->
                 runInterruptible(ioDispatcher) {
                     connection.createStatement().use { it.execute("LISTEN $SYNC_NOTIFY_CHANNEL") }
                 }
@@ -122,9 +126,6 @@ class PostgresNotifyListener(
                         runInterruptible(ioDispatcher) { pgConnection.getNotifications(POLL_TIMEOUT_MILLIS) }
                     notifications?.forEach { emit(it.parameter) }
                 }
-            } finally {
-                // runSuspendCatching checks ensureActive() before running, which would leak the socket on cancel.
-                runSyncCatching { connection.close() }
             }
         }
 

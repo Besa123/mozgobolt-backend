@@ -8,7 +8,10 @@ import com.mozgobolt.feature.user.data.database.UsersTable
 import com.mozgobolt.feature.user.domain.UserPrivacyRestrictionRepository
 import com.mozgobolt.feature.user.domain.model.ProcessingRestrictionState
 import com.mozgobolt.feature.user.domain.model.ProcessingRestrictionStatus
+import org.jetbrains.exposed.v1.core.and
 import org.jetbrains.exposed.v1.core.eq
+import org.jetbrains.exposed.v1.core.inList
+import org.jetbrains.exposed.v1.core.neq
 import org.jetbrains.exposed.v1.core.plus
 import org.jetbrains.exposed.v1.jdbc.select
 import org.jetbrains.exposed.v1.jdbc.update
@@ -53,5 +56,15 @@ class UserPrivacyRestrictionRepositoryI : UserPrivacyRestrictionRepository {
                 .singleOrNull()
                 ?.get(UsersTable.processingRestrictionState)
         return state != null && state != ProcessingRestrictionState.NONE
+    }
+
+    override suspend fun findRestrictedUserIds(userIds: Set<Long>): Set<Long> {
+        if (userIds.isEmpty()) return emptySet()
+        return UsersTable
+            .select(UsersTable.id)
+            .where {
+                (UsersTable.id inList userIds) and
+                    (UsersTable.processingRestrictionState neq ProcessingRestrictionState.NONE)
+            }.mapTo(LinkedHashSet()) { it[UsersTable.id].value }
     }
 }

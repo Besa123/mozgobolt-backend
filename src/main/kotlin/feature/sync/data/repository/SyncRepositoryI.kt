@@ -8,12 +8,15 @@ import com.mozgobolt.core.database.PostgresDatabaseClock
 import com.mozgobolt.feature.sync.data.database.SyncEventsTable
 import com.mozgobolt.feature.sync.data.mapper.toSyncEvent
 import com.mozgobolt.feature.sync.domain.SyncRepository
+import com.mozgobolt.feature.sync.domain.model.SyncChange
 import com.mozgobolt.feature.sync.domain.model.SyncEntityType
 import com.mozgobolt.feature.sync.domain.model.SyncEvent
 import com.mozgobolt.feature.sync.domain.model.SyncOperation
 import com.mozgobolt.feature.sync.domain.model.SyncPage
+import org.jetbrains.exposed.v1.core.ArrayColumnType
 import org.jetbrains.exposed.v1.core.LongColumnType
 import org.jetbrains.exposed.v1.core.SortOrder
+import org.jetbrains.exposed.v1.core.TextColumnType
 import org.jetbrains.exposed.v1.core.VarCharColumnType
 import org.jetbrains.exposed.v1.core.and
 import org.jetbrains.exposed.v1.core.eq
@@ -22,10 +25,10 @@ import org.jetbrains.exposed.v1.core.inSubQuery
 import org.jetbrains.exposed.v1.core.less
 import org.jetbrains.exposed.v1.core.notInList
 import org.jetbrains.exposed.v1.core.statements.StatementType
+import org.jetbrains.exposed.v1.jdbc.batchInsert
 import org.jetbrains.exposed.v1.jdbc.deleteWhere
 import org.jetbrains.exposed.v1.jdbc.insert
 import org.jetbrains.exposed.v1.jdbc.select
-import org.jetbrains.exposed.v1.jdbc.selectAll
 import org.jetbrains.exposed.v1.jdbc.transactions.TransactionManager
 import java.time.Instant
 
@@ -75,6 +78,102 @@ class SyncRepositoryI : SyncRepository {
         )
     }
 
+    @Suppress("CommandInjection", "SqlInjection")
+    override suspend fun recordAll(changes: List<SyncChange>): List<SyncEvent> {
+        if (changes.isEmpty()) return emptyList()
+        if (changes.size == 1) {
+            val single = changes.single()
+            return listOf(
+                record(
+                    userId = single.userId,
+                    entityType = single.entityType,
+                    entityId = single.entityId,
+                    operation = single.operation,
+                    originDeviceId = single.originDeviceId,
+                ),
+            )
+        }
+
+        val sorted = changes.sortedBy(SyncChange::userId)
+        val distinctUserIds = sorted.map(SyncChange::userId).distinct()
+        lockUsersSyncEvents(distinctUserIds)
+        val occurredAt = PostgresDatabaseClock.now()
+
+        val events =
+            buildList(sorted.size) {
+                sorted.chunked(BATCH_INSERT_CHUNK_SIZE).forEach { chunk ->
+                    val insertedRows =
+                        SyncEventsTable.batchInsert(
+                            data = chunk,
+                            shouldReturnGeneratedValues = true,
+                            useMultiRowValues = true,
+                        ) { change ->
+                            this[SyncEventsTable.userId] = change.userId
+                            this[SyncEventsTable.entityType] = change.entityType.name
+                            this[SyncEventsTable.entityId] = change.entityId
+                            this[SyncEventsTable.operation] = change.operation.name
+                            this[SyncEventsTable.occurredAt] = occurredAt
+                        }
+                    chunk.zip(insertedRows).forEach { (change, row) ->
+                        add(
+                            SyncEvent(
+                                id = row[SyncEventsTable.id],
+                                userId = change.userId,
+                                entityType = change.entityType,
+                                entityId = change.entityId,
+                                operation = change.operation,
+                                occurredAt = occurredAt,
+                            ),
+                        )
+                    }
+                }
+            }
+
+        val payloads =
+            sorted
+                .zip(events)
+                .map { (change, event) -> "${event.userId}:${event.id}:${change.originDeviceId.orEmpty()}" }
+        notifyBatch(payloads)
+        return events
+    }
+
+    @Suppress("CommandInjection")
+    private fun lockUsersSyncEvents(sortedDistinctUserIds: List<Long>) {
+        TransactionManager.current().exec(
+            stmt =
+                "SELECT pg_advisory_xact_lock(hashtextextended('sync_events:' || u::text, ?)) " +
+                    "FROM unnest(?::bigint[]) AS u ORDER BY u",
+            args =
+                listOf(
+                    LongColumnType() to SYNC_USER_LOCK_NAMESPACE,
+                    ArrayColumnType<Long, List<Long>>(LongColumnType()) to sortedDistinctUserIds,
+                ),
+            explicitStatementType = StatementType.SELECT,
+        ) { resultSet ->
+            while (resultSet.next()) {
+                // Drain every lock row so PostgreSQL acquires all advisory locks in sorted order.
+            }
+        }
+    }
+
+    @Suppress("CommandInjection")
+    private fun notifyBatch(payloads: List<String>) {
+        if (payloads.isEmpty()) return
+        TransactionManager.current().exec(
+            stmt = "SELECT pg_notify(?, payload) FROM unnest(?::text[]) AS payload",
+            args =
+                listOf(
+                    VarCharColumnType() to SYNC_NOTIFY_CHANNEL,
+                    ArrayColumnType<String, List<String>>(TextColumnType()) to payloads,
+                ),
+            explicitStatementType = StatementType.SELECT,
+        ) { resultSet ->
+            while (resultSet.next()) {
+                // Drain every notification row.
+            }
+        }
+    }
+
     // The transaction-level lock is held through commit, keeping each user's sequence IDs commit-ordered.
     @Suppress("CommandInjection")
     private fun lockUserSyncEvents(userId: Long) {
@@ -99,7 +198,7 @@ class SyncRepositoryI : SyncRepository {
         require(limit >= 1) { "Sync page limit must be positive, got $limit" }
         val rows =
             SyncEventsTable
-                .selectAll()
+                .select(SYNC_EVENT_COLUMNS)
                 .where { (SyncEventsTable.userId eq userId) and (SyncEventsTable.id greater cursor) }
                 .orderBy(SyncEventsTable.id to SortOrder.ASC)
                 .limit(limit + 1)
@@ -129,7 +228,21 @@ class SyncRepositoryI : SyncRepository {
                 .where {
                     val base = SyncEventsTable.occurredAt less cutoff
                     if (excludeUserIds.isEmpty()) base else base and (SyncEventsTable.userId notInList excludeUserIds)
-                }.limit(limit)
+                }.orderBy(SyncEventsTable.id to SortOrder.ASC)
+                .limit(limit)
         return SyncEventsTable.deleteWhere { SyncEventsTable.id inSubQuery batchIds }
+    }
+
+    private companion object {
+        private const val BATCH_INSERT_CHUNK_SIZE = 1_000
+        private val SYNC_EVENT_COLUMNS =
+            listOf(
+                SyncEventsTable.id,
+                SyncEventsTable.userId,
+                SyncEventsTable.entityType,
+                SyncEventsTable.entityId,
+                SyncEventsTable.operation,
+                SyncEventsTable.occurredAt,
+            )
     }
 }

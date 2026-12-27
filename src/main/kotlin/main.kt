@@ -8,6 +8,7 @@ import ch.qos.logback.classic.LoggerContext
 import com.mozgobolt.core.database.DatabaseFactory.runFlywayMigration
 import com.mozgobolt.core.modules.AppConfig
 import com.mozgobolt.core.modules.validateForMigration
+import com.mozgobolt.core.utility.functions.runWithCleanup
 import io.github.cdimascio.dotenv.dotenv
 import io.ktor.server.netty.EngineMain
 import org.slf4j.LoggerFactory
@@ -31,10 +32,8 @@ fun main(args: Array<String>) {
         return
     }
 
-    try {
+    runWithCleanup(cleanup = { (LoggerFactory.getILoggerFactory() as? LoggerContext)?.stop() }) {
         EngineMain.main(args)
-    } finally {
-        (LoggerFactory.getILoggerFactory() as? LoggerContext)?.stop()
     }
 }
 

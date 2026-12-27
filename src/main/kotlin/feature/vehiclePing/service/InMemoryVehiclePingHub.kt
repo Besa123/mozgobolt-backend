@@ -4,6 +4,7 @@
 
 package com.mozgobolt.feature.vehiclePing.service
 
+import com.mozgobolt.core.utility.functions.bracket
 import com.mozgobolt.feature.vehiclePing.domain.VehiclePingHub
 import com.mozgobolt.feature.vehiclePing.domain.model.VehiclePingNotification
 import kotlinx.coroutines.channels.BufferOverflow
@@ -57,22 +58,24 @@ class InMemoryVehiclePingHub : VehiclePingHub {
 
     override fun subscribe(vendorUserId: Long): Flow<VehiclePingNotification> =
         flow {
-            val channel =
-                synchronized(channelsLock) {
-                    channels
-                        .getOrPut(vendorUserId) { VendorChannel() }
-                        .also { it.subscriberCount++ }
-                }
-
-            try {
-                channel.flow.collect { emit(it) }
-            } finally {
-                synchronized(channelsLock) {
-                    channel.subscriberCount--
-                    if (channel.subscriberCount == 0 && channels[vendorUserId] === channel) {
-                        channels.remove(vendorUserId)
+            bracket(
+                acquire = {
+                    synchronized(channelsLock) {
+                        channels
+                            .getOrPut(vendorUserId) { VendorChannel() }
+                            .also { it.subscriberCount++ }
                     }
-                }
+                },
+                release = { channel ->
+                    synchronized(channelsLock) {
+                        channel.subscriberCount--
+                        if (channel.subscriberCount == 0 && channels[vendorUserId] === channel) {
+                            channels.remove(vendorUserId)
+                        }
+                    }
+                },
+            ) { channel ->
+                channel.flow.collect { emit(it) }
             }
         }
 

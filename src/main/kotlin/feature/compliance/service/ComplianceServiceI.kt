@@ -155,7 +155,7 @@ class ComplianceServiceI(
             val currentDocs =
                 complianceRepository.findCurrentDocumentsByType(
                     docType = LegalDocumentType.WORKPLACE_TRACKING_NOTICE,
-                    language = normalizedLanguage,
+                    language = null,
                 )
             if (currentDocs.isEmpty()) {
                 return@transactional AppResult.Success(
@@ -168,7 +168,12 @@ class ComplianceServiceI(
                 )
             }
             val latestDoc = currentDocs.maxWith(compareBy<LegalDocumentVersion> { it.effectiveAt }.thenBy { it.id })
-            val latestVersionIds = currentDocs.filter { it.version == latestDoc.version }.map { it.id }
+            val latestVersionDocs = currentDocs.filter { it.version == latestDoc.version }
+            val latestVersionIds = latestVersionDocs.map { it.id }
+            val displayDoc =
+                normalizedLanguage?.let { lang ->
+                    latestVersionDocs.firstOrNull { it.language.equals(lang, ignoreCase = true) }
+                } ?: latestDoc
             val latestAck =
                 complianceRepository
                     .findAcknowledgementsForDocumentIds(
@@ -180,7 +185,7 @@ class ComplianceServiceI(
             AppResult.Success(
                 TrackingNoticeStatus(
                     companyId = companyId,
-                    documentVersion = latestDoc,
+                    documentVersion = displayDoc,
                     acknowledged = latestAck != null,
                     acknowledgedAt = latestAck?.acknowledgedAt,
                 ),
@@ -210,6 +215,10 @@ class ComplianceServiceI(
                     AppResult.Error(ComplianceError.INVALID_DOCUMENT_TYPE)
                 }
 
+                document.effectiveAt.isAfter(acknowledgedAt) -> {
+                    AppResult.Error(ComplianceError.INVALID_CONSENT_REQUEST)
+                }
+
                 else -> {
                     val acknowledgement =
                         complianceRepository.insertAcknowledgementIfAbsent(
@@ -233,6 +242,7 @@ class ComplianceServiceI(
         companyId: Long,
     ): Boolean =
         tx.transactional {
+            setTenantCompanyIdInCurrentTransaction(companyId)
             val currentDocs =
                 complianceRepository.findCurrentDocumentsByType(
                     docType = LegalDocumentType.WORKPLACE_TRACKING_NOTICE,

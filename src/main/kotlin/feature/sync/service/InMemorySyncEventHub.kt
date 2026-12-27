@@ -4,6 +4,7 @@
 
 package com.mozgobolt.feature.sync.service
 
+import com.mozgobolt.core.utility.functions.bracket
 import com.mozgobolt.feature.sync.domain.SyncEventHub
 import com.mozgobolt.feature.sync.domain.model.SyncHint
 import kotlinx.coroutines.channels.Channel
@@ -63,21 +64,26 @@ class InMemorySyncEventHub : SyncEventHub {
 
     override fun subscribe(userId: Long): Flow<SyncHint> =
         flow {
-            val slot = SubscriberSlot()
-            synchronized(channelsLock) {
-                subscribersByUser.getOrPut(userId) { LinkedHashSet() }.add(slot)
-            }
-            try {
-                slot.drain { hint -> emit(hint) }
-            } finally {
-                slot.close()
-                synchronized(channelsLock) {
-                    val userSlots = subscribersByUser[userId]
-                    if (userSlots != null) {
-                        userSlots.remove(slot)
-                        if (userSlots.isEmpty()) subscribersByUser.remove(userId)
+            bracket(
+                acquire = {
+                    SubscriberSlot().also { slot ->
+                        synchronized(channelsLock) {
+                            subscribersByUser.getOrPut(userId) { LinkedHashSet() }.add(slot)
+                        }
                     }
-                }
+                },
+                release = { slot ->
+                    slot.close()
+                    synchronized(channelsLock) {
+                        val userSlots = subscribersByUser[userId]
+                        if (userSlots != null) {
+                            userSlots.remove(slot)
+                            if (userSlots.isEmpty()) subscribersByUser.remove(userId)
+                        }
+                    }
+                },
+            ) { slot ->
+                slot.drain { hint -> emit(hint) }
             }
         }
 }

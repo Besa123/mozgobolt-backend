@@ -103,7 +103,8 @@ internal class TrustedProxyMatcher(
                 if (candidateBytes[index] != networkBytes[index]) return false
             }
             if (remainingBits > 0) {
-                val mask = FULL_BYTE_MASK shl BITS_PER_BYTE - remainingBits
+                val shiftBits = BITS_PER_BYTE - remainingBits
+                val mask = (FULL_BYTE_MASK shl shiftBits) and FULL_BYTE_MASK
                 if (candidateBytes[fullBytes].toInt() and mask != networkBytes[fullBytes].toInt() and mask) {
                     return false
                 }

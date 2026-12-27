@@ -7,10 +7,12 @@ package com.mozgobolt.core.database
 import org.jetbrains.exposed.v1.core.IColumnType
 import org.jetbrains.exposed.v1.core.IntegerColumnType
 import org.jetbrains.exposed.v1.core.Op
+import org.jetbrains.exposed.v1.core.SortOrder
 import org.jetbrains.exposed.v1.core.and
 import org.jetbrains.exposed.v1.core.dao.id.LongIdTable
 import org.jetbrains.exposed.v1.core.inSubQuery
 import org.jetbrains.exposed.v1.core.statements.StatementType
+import org.jetbrains.exposed.v1.core.vendors.ForUpdateOption
 import org.jetbrains.exposed.v1.jdbc.deleteWhere
 import org.jetbrains.exposed.v1.jdbc.select
 import org.jetbrains.exposed.v1.jdbc.transactions.TransactionManager
@@ -35,7 +37,9 @@ internal fun deleteChunkedBatchByLongId(
         table
             .select(table.id)
             .where { condition() }
+            .orderBy(table.id to SortOrder.ASC)
             .limit(batchLimit)
+            .forUpdate(ForUpdateOption.PostgreSQL.ForUpdate(mode = ForUpdateOption.PostgreSQL.MODE.SKIP_LOCKED))
     // Repeat condition() on outer DELETE so concurrent MVCC EvalPlanQual rechecks cannot delete updated rows.
     return table.deleteWhere { (table.id inSubQuery batchIds) and condition() }
 }

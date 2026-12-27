@@ -182,7 +182,10 @@ class VehicleLocationHistoryOutboxWorker(
                         persistClaimedPoints(reClaimed, now, SavepointBudget())
                     }
                 }
-            combined += microSummary.copy(deferredPointIds = emptyList())
+            check(microSummary.deferredPointIds.isEmpty()) {
+                "Micro-batch exceeded savepoint budget; deferred points remained"
+            }
+            combined += microSummary
         }
         return combined
     }

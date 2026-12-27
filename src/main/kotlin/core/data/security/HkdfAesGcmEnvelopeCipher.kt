@@ -4,6 +4,7 @@
 
 package com.mozgobolt.core.data.security
 
+import com.mozgobolt.core.utility.functions.useAndZero
 import java.nio.charset.StandardCharsets
 import java.security.SecureRandom
 import java.util.Base64
@@ -118,20 +119,13 @@ class HkdfAesGcmEnvelopeCipher(
         salt: ByteArray,
         keyId: String,
         context: String,
-    ): SecretKeySpec {
-        val messageKey =
-            deriveMessageKey(
-                masterKeyBytes = masterKeyBytes,
-                salt = salt,
-                keyId = keyId,
-                context = context,
-            )
-        return try {
-            SecretKeySpec(messageKey, "AES")
-        } finally {
-            messageKey.fill(0)
-        }
-    }
+    ): SecretKeySpec =
+        deriveMessageKey(
+            masterKeyBytes = masterKeyBytes,
+            salt = salt,
+            keyId = keyId,
+            context = context,
+        ).useAndZero { messageKey -> SecretKeySpec(messageKey, "AES") }
 
     private fun deriveMessageKey(
         masterKeyBytes: ByteArray,
@@ -141,14 +135,11 @@ class HkdfAesGcmEnvelopeCipher(
     ): ByteArray {
         val extractMac = Mac.getInstance(HMAC_ALGORITHM)
         extractMac.init(SecretKeySpec(salt, HMAC_ALGORITHM))
-        val prk = extractMac.doFinal(masterKeyBytes)
-        return try {
+        return extractMac.doFinal(masterKeyBytes).useAndZero { prk ->
             val info = "$hkdfInfoPrefix:$keyId:$context".toByteArray(StandardCharsets.UTF_8)
             val expandMac = Mac.getInstance(HMAC_ALGORITHM)
             expandMac.init(SecretKeySpec(prk, HMAC_ALGORITHM))
             expandMac.doFinal(info + byteArrayOf(HKDF_EXPAND_COUNTER))
-        } finally {
-            prk.fill(0)
         }
     }
 

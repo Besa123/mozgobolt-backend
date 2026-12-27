@@ -50,24 +50,21 @@ internal class VehiclePatchUpdater(
             validatePatchPictureUrl(update.pictureUrl, vehicleId)
                 ?: return AppResult.Error(VehicleError.INVALID_IMAGE)
 
-        val (result, _) =
-            tx.transactional {
-                setTenantCompanyIdInCurrentTransaction(companyId)
-                findEditableVehicle(adminUserId, companyId, vehicleId).fold(
-                    onError = { AppResult.Error<VehicleError>(it) to null },
-                    onSuccess = { existing ->
-                        applyValidatedUpdate(
-                            existing = existing,
-                            companyId = companyId,
-                            validatedPlate = validatedPlate,
-                            pictureUrl = validatedPictureUrl,
-                            expectedVersion = expectedVersion,
-                        )
-                    },
-                )
-            }
-
-        return result
+        return tx.transactional {
+            setTenantCompanyIdInCurrentTransaction(companyId)
+            findEditableVehicle(adminUserId, companyId, vehicleId).fold(
+                onError = { AppResult.Error(it) },
+                onSuccess = { existing ->
+                    applyValidatedUpdate(
+                        existing = existing,
+                        companyId = companyId,
+                        validatedPlate = validatedPlate,
+                        pictureUrl = validatedPictureUrl,
+                        expectedVersion = expectedVersion,
+                    )
+                },
+            )
+        }
     }
 
     private suspend fun findEditableVehicle(
@@ -93,11 +90,11 @@ internal class VehiclePatchUpdater(
         validatedPlate: PatchField<String>,
         pictureUrl: PatchField<String>,
         expectedVersion: Long,
-    ): Pair<AppResult<Vehicle, VehicleError>, String?> {
+    ): AppResult<Vehicle, VehicleError> {
         val nextLicensePlate = validatedPlate.applyNonNullTo(existing.licensePlate)
         val pictureUpdate =
             existing.resolvePictureUpdate(pictureUrl)
-                ?: return AppResult.Error<VehicleError>(VehicleError.INVALID_IMAGE) to null
+                ?: return AppResult.Error(VehicleError.INVALID_IMAGE)
         val isPlateTaken =
             nextLicensePlate != existing.licensePlate &&
                 vehicleRepository.findByCompanyAndPlate(companyId, nextLicensePlate)?.run { id != existing.id } == true
@@ -107,14 +104,14 @@ internal class VehiclePatchUpdater(
                 isPlateTaken -> VehicleError.LICENSE_PLATE_TAKEN
                 else -> null
             }
-        if (failure != null) return AppResult.Error<VehicleError>(failure) to null
+        if (failure != null) return AppResult.Error(failure)
 
         val isPlateUnchanged = existing.licensePlate == nextLicensePlate
         val isPictureUnchanged =
             existing.pictureUrl == pictureUpdate.url &&
                 existing.pictureStorageKey == pictureUpdate.storageKey
         return if (isPlateUnchanged && isPictureUnchanged) {
-            AppResult.Success(existing) to null
+            AppResult.Success(existing)
         } else {
             persistUpdate(
                 existing = existing,
@@ -132,7 +129,7 @@ internal class VehiclePatchUpdater(
         licensePlate: String,
         pictureUpdate: PictureUpdate,
         expectedVersion: Long,
-    ): Pair<AppResult<Vehicle, VehicleError>, String?> {
+    ): AppResult<Vehicle, VehicleError> {
         val updated =
             vehicleRepository.updateDetails(
                 vehicleId = existing.id,
@@ -141,7 +138,7 @@ internal class VehiclePatchUpdater(
                 pictureUrl = pictureUpdate.url,
                 pictureStorageKey = pictureUpdate.storageKey,
                 expectedVersion = expectedVersion,
-            ) ?: return AppResult.Error<VehicleError>(VehicleError.PRECONDITION_FAILED) to null
+            ) ?: return AppResult.Error(VehicleError.PRECONDITION_FAILED)
         if (pictureUpdate.storageKeyToDelete != null) {
             mediaDeletionOutboxRepository.enqueue(listOf(pictureUpdate.storageKeyToDelete))
         }
@@ -153,7 +150,7 @@ internal class VehiclePatchUpdater(
                 operation = SyncOperation.UPSERT,
             ),
         )
-        return AppResult.Success(updated) to pictureUpdate.storageKeyToDelete
+        return AppResult.Success(updated)
     }
 }
 

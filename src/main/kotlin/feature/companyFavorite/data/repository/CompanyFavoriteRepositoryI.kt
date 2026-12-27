@@ -21,7 +21,6 @@ import org.jetbrains.exposed.v1.jdbc.andWhere
 import org.jetbrains.exposed.v1.jdbc.deleteWhere
 import org.jetbrains.exposed.v1.jdbc.insertIgnore
 import org.jetbrains.exposed.v1.jdbc.select
-import org.jetbrains.exposed.v1.jdbc.selectAll
 import java.time.Instant
 
 class CompanyFavoriteRepositoryI : CompanyFavoriteRepository {
@@ -53,7 +52,7 @@ class CompanyFavoriteRepositoryI : CompanyFavoriteRepository {
 
     override suspend fun findAllForUser(userId: Long): List<CompanyFavorite> =
         CompanyFavoritesTable
-            .selectAll()
+            .select(COMPANY_FAVORITE_COLUMNS)
             .where { CompanyFavoritesTable.userId eq userId }
             .orderBy(CompanyFavoritesTable.companyId to SortOrder.ASC)
             .map { it.toCompanyFavorite() }
@@ -65,7 +64,7 @@ class CompanyFavoriteRepositoryI : CompanyFavoriteRepository {
     ): PageResult<CompanyFavorite> {
         val query =
             CompanyFavoritesTable
-                .selectAll()
+                .select(COMPANY_FAVORITE_COLUMNS)
                 .where { CompanyFavoritesTable.userId eq userId }
         cursor?.let { seek ->
             query.andWhere { CompanyFavoritesTable.companyId greater seek.id }
@@ -82,12 +81,18 @@ class CompanyFavoriteRepositoryI : CompanyFavoriteRepository {
         CompanyFavoritesTable
             .select(CompanyFavoritesTable.userId)
             .where { CompanyFavoritesTable.companyId eq companyId }
+            .orderBy(CompanyFavoritesTable.userId to SortOrder.ASC)
             .map { it[CompanyFavoritesTable.userId] }
 
     override suspend fun exists(
         userId: Long,
         companyId: Long,
-    ): Boolean = find(userId, companyId) != null
+    ): Boolean =
+        !CompanyFavoritesTable
+            .select(CompanyFavoritesTable.companyId)
+            .where { (CompanyFavoritesTable.userId eq userId) and (CompanyFavoritesTable.companyId eq companyId) }
+            .limit(1)
+            .empty()
 
     override suspend fun countForUserForUpdate(userId: Long): Long {
         val lockedUser =
@@ -108,8 +113,17 @@ class CompanyFavoriteRepositoryI : CompanyFavoriteRepository {
         companyId: Long,
     ): CompanyFavorite? =
         CompanyFavoritesTable
-            .selectAll()
+            .select(COMPANY_FAVORITE_COLUMNS)
             .where { (CompanyFavoritesTable.userId eq userId) and (CompanyFavoritesTable.companyId eq companyId) }
             .singleOrNull()
             ?.toCompanyFavorite()
+
+    private companion object {
+        private val COMPANY_FAVORITE_COLUMNS =
+            listOf(
+                CompanyFavoritesTable.userId,
+                CompanyFavoritesTable.companyId,
+                CompanyFavoritesTable.createdAt,
+            )
+    }
 }

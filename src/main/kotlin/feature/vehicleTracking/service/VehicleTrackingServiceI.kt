@@ -7,7 +7,7 @@ package com.mozgobolt.feature.vehicleTracking.service
 import com.mozgobolt.core.database.TransactionalRunner
 import com.mozgobolt.core.database.setSystemRlsScopeInCurrentTransaction
 import com.mozgobolt.core.domain.AppResult
-import com.mozgobolt.core.utility.functions.runSuspendCatching
+import com.mozgobolt.core.utility.functions.runWithCleanup
 import com.mozgobolt.feature.compliance.domain.UserRestrictionChecker
 import com.mozgobolt.feature.proximityNotification.domain.ProximityAlertService
 import com.mozgobolt.feature.proximityNotification.domain.model.ProximityAlertBatch
@@ -295,17 +295,14 @@ class VehicleTrackingServiceI(
         } == true
 }
 
-private suspend fun <T> measureTelemetryStage(
+private inline fun <T> measureTelemetryStage(
     recordDuration: (Long) -> Unit,
-    block: suspend () -> T,
+    block: () -> T,
 ): T {
     val startedAt = TimeSource.Monotonic.markNow()
-    return runSuspendCatching(
-        onFinally = { recordDuration(startedAt.elapsedNow().inWholeNanoseconds) },
+    return runWithCleanup(
+        cleanup = { recordDuration(startedAt.elapsedNow().inWholeNanoseconds) },
         block = block,
-    ).fold(
-        onSuccess = { it },
-        onError = { throw it },
     )
 }
 

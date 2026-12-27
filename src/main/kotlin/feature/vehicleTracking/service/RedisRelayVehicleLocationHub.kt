@@ -467,47 +467,83 @@ class RedisRelayVehicleLocationHub(
             }
     }
 
+    private sealed interface DecodedRelayAction {
+        data class Batch(
+            val positions: List<VehicleLocationUpdate>,
+        ) : DecodedRelayAction
+
+        data class Offline(
+            val vehicleId: Long,
+            val assignmentId: Long?,
+        ) : DecodedRelayAction
+
+        data class Resume(
+            val vehicleId: Long,
+            val assignmentId: Long,
+        ) : DecodedRelayAction
+    }
+
     private suspend fun processVersion1Message(raw: String) {
-        val processResult =
+        val decodeResult =
             runSuspendCatching {
                 when (val message = Json.decodeFromString<VehicleLocationRelayMessageV1>(raw)) {
                     is VehicleLocationRelayMessageV1.Batch -> {
-                        delegate.publishBatchIfCurrent(message.positions.map(VehicleLocationRelayPositionV1::toDomain))
+                        DecodedRelayAction.Batch(message.positions.map(VehicleLocationRelayPositionV1::toDomain))
                     }
 
                     is VehicleLocationRelayMessageV1.Offline -> {
-                        message.assignmentId?.let { assignmentId ->
-                            delegate.markOffline(message.vehicleId, assignmentId)
-                        } ?: delegate.markOffline(message.vehicleId)
+                        DecodedRelayAction.Offline(message.vehicleId, message.assignmentId)
                     }
                 }
             }
-        processResult.onError { failure ->
-            logger.warn(failure) { "Failed to process a legacy relayed vehicle location update; skipping" }
-        }
+        decodeResult.fold(
+            onSuccess = ::applyDecodedAction,
+            onError = { failure ->
+                logger.warn(failure) { "Failed to process a legacy relayed vehicle location update; skipping" }
+            },
+        )
     }
 
     private suspend fun processVersion2Message(raw: String) {
-        val processResult =
+        val decodeResult =
             runSuspendCatching {
                 when (val message = Json.decodeFromString<VehicleLocationRelayMessage>(raw)) {
                     is VehicleLocationRelayMessage.Batch -> {
-                        delegate.publishBatchIfCurrent(message.positions.map(VehicleLocationRelayPosition::toDomain))
+                        DecodedRelayAction.Batch(message.positions.map(VehicleLocationRelayPosition::toDomain))
                     }
 
                     is VehicleLocationRelayMessage.Offline -> {
-                        message.assignmentId?.let { assignmentId ->
-                            delegate.markOffline(message.vehicleId, assignmentId)
-                        } ?: delegate.markOffline(message.vehicleId)
+                        DecodedRelayAction.Offline(message.vehicleId, message.assignmentId)
                     }
 
                     is VehicleLocationRelayMessage.Resume -> {
-                        delegate.resumeAssignment(message.vehicleId, message.assignmentId)
+                        DecodedRelayAction.Resume(message.vehicleId, message.assignmentId)
                     }
                 }
             }
-        processResult.onError { failure ->
-            logger.warn(failure) { "Failed to process a versioned relayed vehicle location update; skipping" }
+        decodeResult.fold(
+            onSuccess = ::applyDecodedAction,
+            onError = { failure ->
+                logger.warn(failure) { "Failed to process a versioned relayed vehicle location update; skipping" }
+            },
+        )
+    }
+
+    private fun applyDecodedAction(action: DecodedRelayAction) {
+        when (action) {
+            is DecodedRelayAction.Batch -> {
+                delegate.publishBatchIfCurrent(action.positions)
+            }
+
+            is DecodedRelayAction.Offline -> {
+                action.assignmentId?.let { assignmentId ->
+                    delegate.markOffline(action.vehicleId, assignmentId)
+                } ?: delegate.markOffline(action.vehicleId)
+            }
+
+            is DecodedRelayAction.Resume -> {
+                delegate.resumeAssignment(action.vehicleId, action.assignmentId)
+            }
         }
     }
 

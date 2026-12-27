@@ -111,6 +111,7 @@ internal fun runFinally(
 
 internal fun rethrowUncapturable(failure: Throwable): Nothing = throw failure
 
-private fun Throwable.addSuppressedIfDistinct(failure: Throwable) {
+@PublishedApi
+internal fun Throwable.addSuppressedIfDistinct(failure: Throwable) {
     if (this !== failure) addSuppressed(failure)
 }

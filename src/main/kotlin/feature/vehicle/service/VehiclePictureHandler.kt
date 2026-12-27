@@ -14,7 +14,9 @@ import com.mozgobolt.core.domain.media.MediaDeletionOutboxRepository
 import com.mozgobolt.core.domain.media.SanitizedImage
 import com.mozgobolt.core.domain.security.VirusScanResult
 import com.mozgobolt.core.domain.security.VirusScanner
+import com.mozgobolt.core.utility.functions.runNonCancellableCleanup
 import com.mozgobolt.core.utility.functions.runSuspendCatching
+import com.mozgobolt.core.utility.functions.runSuspendWithFailureCleanup
 import com.mozgobolt.feature.company.domain.CompanyMembershipRepository
 import com.mozgobolt.feature.company.domain.MembershipCheck
 import com.mozgobolt.feature.company.domain.requireAdminMembership
@@ -30,13 +32,13 @@ import com.mozgobolt.feature.vehicle.domain.model.VehicleError
 import com.mozgobolt.feature.vehicle.domain.model.VehiclePicture
 import com.mozgobolt.feature.vehicle.domain.model.VehiclePictureResult
 import io.github.oshai.kotlinlogging.KotlinLogging
-import kotlinx.coroutines.NonCancellable
-import kotlinx.coroutines.withContext
 import java.nio.file.Path
 import java.time.Clock
 import java.util.UUID
+import kotlin.time.Duration.Companion.seconds
 
 private val logger = KotlinLogging.logger {}
+private val ORPHAN_CLEANUP_TIMEOUT = 5.seconds
 
 private fun pictureStorageKey(
     vehicleId: Long,
@@ -124,38 +126,54 @@ internal class VehiclePictureHandler(
             return AppResult.Error(failure.toVehicleStorageErrorOrThrow())
         }
 
-        // Keep the new key if the transaction throws: a lost commit response makes it impossible
-        // to know whether the database now points at this object.
         val result =
-            runSuspendCatching {
-                persistUploadedPicture(
-                    adminUserId = adminUserId,
-                    companyId = companyId,
-                    vehicleId = vehicleId,
-                    newStorageKey = newStorageKey,
-                    expectedVersion = expectedVersion,
-                )
-            }.foldSuspend(
-                onSuccess = { it },
-                onError = { failure ->
-                    withContext(NonCancellable) {
-                        deletePictureKeyIfUnreferenced(
-                            companyId = companyId,
-                            vehicleId = vehicleId,
-                            storageKey = newStorageKey,
-                        )
-                    }
-                    throw failure
-                },
+            persistUploadedPictureOrCleanup(
+                adminUserId = adminUserId,
+                companyId = companyId,
+                vehicleId = vehicleId,
+                newStorageKey = newStorageKey,
+                expectedVersion = expectedVersion,
             )
 
         if (result is AppResult.Error) {
-            withContext(NonCancellable) {
+            runNonCancellableCleanup(
+                timeout = ORPHAN_CLEANUP_TIMEOUT,
+                onTimeout = { logger.warn { "Timed out cleaning up orphaned picture key=$newStorageKey" } },
+            ) {
                 deleteOrEnqueueOrphan(companyId = companyId, storageKey = newStorageKey)
             }
         }
         return result
     }
+
+    private suspend fun persistUploadedPictureOrCleanup(
+        adminUserId: Long,
+        companyId: Long,
+        vehicleId: Long,
+        newStorageKey: String,
+        expectedVersion: Long?,
+    ): AppResult<Vehicle, VehicleError> =
+        // Keep the new key if the transaction throws: a lost commit response makes it impossible
+        // to know whether the database now points at this object.
+        runSuspendWithFailureCleanup(
+            cleanupTimeout = ORPHAN_CLEANUP_TIMEOUT,
+            onCleanupTimeout = { logger.warn { "Timed out cleaning up orphaned picture key=$newStorageKey" } },
+            onFailureOrCancellation = {
+                deletePictureKeyIfUnreferenced(
+                    companyId = companyId,
+                    vehicleId = vehicleId,
+                    storageKey = newStorageKey,
+                )
+            },
+        ) {
+            persistUploadedPicture(
+                adminUserId = adminUserId,
+                companyId = companyId,
+                vehicleId = vehicleId,
+                newStorageKey = newStorageKey,
+                expectedVersion = expectedVersion,
+            )
+        }
 
     private suspend fun prepareUploadImage(
         adminUserId: Long,

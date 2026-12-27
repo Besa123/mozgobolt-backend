@@ -101,6 +101,9 @@ class UserServiceLogoutTest {
             val harness = newHarness()
 
             harness.sessionService.logoutUser(userId = 1, familyId = "unknown-family")
+
+            assertEquals(emptyList(), harness.assignmentTerminator.endedForUsers)
+            assertEquals(emptyList(), harness.assignmentTerminator.notifiedAssignments)
         }
     }
 

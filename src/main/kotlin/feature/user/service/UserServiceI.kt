@@ -420,24 +420,15 @@ class UserServiceI(
 
     override suspend fun validatePasswordResetToken(token: String): AppResult<String, PasswordResetError> {
         val candidateHashes = tokenManager.candidateTokenHashesForLookup(token)
-        val recordAndNow =
-            tx.transactional {
-                val record =
-                    userRepository.findPasswordResetToken(candidateHashes)
-                        ?: return@transactional null
-                record to userRepository.currentDatabaseTime()
-            }
-        if (recordAndNow == null) return AppResult.Error(PasswordResetError.INVALID_TOKEN)
-        val (record, now) = recordAndNow
-
-        val validationError = record.validationErrorAt(now)
-        if (validationError != null) return AppResult.Error(validationError)
-
-        val user =
-            tx.transactional { userRepository.findUserById(record.userId) }
-        return if (user == null) {
-            AppResult.Error(PasswordResetError.USER_NOT_FOUND)
-        } else {
+        return tx.transactional {
+            val record =
+                userRepository.findPasswordResetToken(candidateHashes)
+                    ?: return@transactional AppResult.Error(PasswordResetError.INVALID_TOKEN)
+            val now = userRepository.currentDatabaseTime()
+            record.validationErrorAt(now)?.let { return@transactional AppResult.Error(it) }
+            val user =
+                userRepository.findUserById(record.userId)
+                    ?: return@transactional AppResult.Error(PasswordResetError.USER_NOT_FOUND)
             AppResult.Success(user.email)
         }
     }

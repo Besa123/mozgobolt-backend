@@ -4,6 +4,7 @@
 
 package com.mozgobolt.feature.sync.domain
 
+import com.mozgobolt.feature.sync.domain.model.SyncChange
 import com.mozgobolt.feature.sync.domain.model.SyncEntityType
 import com.mozgobolt.feature.sync.domain.model.SyncEvent
 import com.mozgobolt.feature.sync.domain.model.SyncOperation
@@ -23,6 +24,18 @@ interface SyncRepository {
         operation: SyncOperation,
         originDeviceId: String? = null,
     ): SyncEvent
+
+    /** Persists a batch of entity changes in commit-ordered sequence and returns the generated events. */
+    suspend fun recordAll(changes: List<SyncChange>): List<SyncEvent> =
+        changes.map { change ->
+            record(
+                userId = change.userId,
+                entityType = change.entityType,
+                entityId = change.entityId,
+                operation = change.operation,
+                originDeviceId = change.originDeviceId,
+            )
+        }
 
     /** Loads a page of events after [cursor], returning at most [limit] rows. */
     suspend fun findSince(
@@ -45,5 +58,10 @@ interface SyncRepository {
         cutoff: Instant,
         limit: Int,
         excludeUserIds: Set<Long>,
-    ): Int = purgeOlderThan(cutoff = cutoff, limit = limit)
+    ): Int =
+        if (excludeUserIds.isEmpty()) {
+            purgeOlderThan(cutoff = cutoff, limit = limit)
+        } else {
+            throw UnsupportedOperationException("This SyncRepository does not support legal-hold user exclusions")
+        }
 }

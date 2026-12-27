@@ -125,7 +125,12 @@ internal class VehicleAssignmentLinker(
                 is AppResult.Success -> result.data
             }
 
-        return existingTargetResult(vehicle, vendorUserId, sessionFamilyId)
+        return existingTargetResult(
+            vehicle = vehicle,
+            vendorUserId = vendorUserId,
+            sessionFamilyId = sessionFamilyId,
+            expectedCurrentAssignmentId = expectedCurrentAssignmentId,
+        )
             ?: buildReadyLinkPreparation(
                 vehicle = vehicle,
                 vendorUserId = vendorUserId,
@@ -216,6 +221,7 @@ internal class VehicleAssignmentLinker(
         vehicle: Vehicle,
         vendorUserId: Long,
         sessionFamilyId: String,
+        expectedCurrentAssignmentId: Long?,
     ): LinkPreparation.Finished? {
         val active = assignmentRepository.findActiveForVehicle(vehicle.id) ?: return null
         val result =
@@ -226,6 +232,14 @@ internal class VehicleAssignmentLinker(
 
                 active.sessionFamilyId != sessionFamilyId -> {
                     AppResult.Error(VehicleAssignmentError.SHIFT_OWNED_BY_ANOTHER_SESSION)
+                }
+
+                !trackingNoticeChecker.hasAcknowledgedCurrentTrackingNotice(vendorUserId, vehicle.companyId) -> {
+                    AppResult.Error(VehicleAssignmentError.TRACKING_NOTICE_REQUIRED)
+                }
+
+                expectedCurrentAssignmentId != null && active.id != expectedCurrentAssignmentId -> {
+                    AppResult.Error(VehicleAssignmentError.STALE_ASSIGNMENT)
                 }
 
                 else -> {

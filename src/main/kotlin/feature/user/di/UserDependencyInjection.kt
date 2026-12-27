@@ -68,8 +68,16 @@ private fun DependencyRegistry.registerSessionValidatorDependencies() {
     provide<UserRestrictionChecker> {
         val restrictionRepository = resolve<UserPrivacyRestrictionRepository>()
         val tx = resolve<TransactionalRunner>()
-        UserRestrictionChecker { userId ->
-            tx.transactional { restrictionRepository.isProcessingRestricted(userId) }
+        object : UserRestrictionChecker {
+            override suspend fun isProcessingRestricted(userId: Long): Boolean =
+                tx.transactional { restrictionRepository.isProcessingRestricted(userId) }
+
+            override suspend fun findRestrictedUserIds(userIds: Set<Long>): Set<Long> =
+                if (userIds.isEmpty()) {
+                    emptySet()
+                } else {
+                    tx.transactional { restrictionRepository.findRestrictedUserIds(userIds) }
+                }
         }
     }
     provide<SessionRevocationBus> { SessionRevocationBus(resolve()) }

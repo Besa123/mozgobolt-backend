@@ -830,6 +830,33 @@ class VehicleAssignmentServiceITest {
     }
 
     @Test
+    fun `relinking to the same vehicle rejects a mismatched expectedCurrentAssignmentId`() {
+        runBlocking {
+            val fx = Fixture()
+            val vendorId = fx.seedVendor(companyId = 1)
+            fx.vehicleRepository.seed(id = 10, companyId = 1)
+            val first =
+                fx.service
+                    .link(
+                        vendorUserId = vendorId,
+                        vehicleId = 10,
+                        shareLocationWithCustomers = true,
+                        expectedCurrentAssignmentId = null,
+                    ).fold(onSuccess = { it }, onError = { fail("$it") })
+
+            val result =
+                fx.service.link(
+                    vendorUserId = vendorId,
+                    vehicleId = 10,
+                    shareLocationWithCustomers = true,
+                    expectedCurrentAssignmentId = first.id + 999L,
+                )
+
+            assertEquals(AppResult.Error(VehicleAssignmentError.STALE_ASSIGNMENT), result)
+        }
+    }
+
+    @Test
     fun `a stale expected assignment cannot replace a newer active shift`() {
         runBlocking {
             val fx = Fixture()

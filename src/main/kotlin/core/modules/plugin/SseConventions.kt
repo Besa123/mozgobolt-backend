@@ -9,6 +9,8 @@ import com.mozgobolt.core.di.ApplicationLifecycleState
 import com.mozgobolt.core.routing.dto.response.respondProblem
 import com.mozgobolt.core.utility.functions.currentUserIdOrNull
 import com.mozgobolt.core.utility.functions.runSuspendCatching
+import com.mozgobolt.core.utility.functions.runSuspendWithCleanup
+import com.mozgobolt.core.utility.functions.runWithCleanup
 import io.ktor.http.ContentType
 import io.ktor.http.HttpHeaders
 import io.ktor.http.HttpMethod
@@ -33,7 +35,9 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -54,6 +58,7 @@ internal const val DEFAULT_SOURCE_IP_KEY = "unknown"
 private const val SSE_LEASE_STORE_RETRY_AFTER_SECONDS = "5"
 internal val DEFAULT_SSE_LEASE_TTL = 90.seconds
 internal val DEFAULT_SSE_LEASE_RENEWAL_INTERVAL = 30.seconds
+private val SSE_LEASE_RELEASE_TIMEOUT = 5.seconds
 internal const val MAX_CONSECUTIVE_SSE_LEASE_RENEWAL_FAILURES = 3
 
 /** Outcome of attempting to acquire a cluster-wide SSE connection lease. */
@@ -132,6 +137,14 @@ class SseConnectionLimiter(
     private val leaseTtl: Duration = DEFAULT_SSE_LEASE_TTL,
     internal val leaseRenewalInterval: Duration = DEFAULT_SSE_LEASE_RENEWAL_INTERVAL,
 ) {
+    init {
+        require(maxPerUser >= 0) { "maxPerUser must be non-negative" }
+        require(maxPerIp >= 0) { "maxPerIp must be non-negative" }
+        require(maxTotal >= 0) { "maxTotal must be non-negative" }
+        require(leaseTtl > Duration.ZERO) { "leaseTtl must be positive" }
+        require(leaseRenewalInterval > Duration.ZERO) { "leaseRenewalInterval must be positive" }
+    }
+
     private val totalActive = AtomicInteger(0)
     private val perUserActive = ConcurrentHashMap<Long, Int>()
     private val perIpActive = ConcurrentHashMap<String, Int>()
@@ -165,7 +178,7 @@ class SseConnectionLimiter(
     ) {
         val wasUserReleased = decrementBucket(perUserActive, userId)
         val wasIpReleased = decrementBucket(perIpActive, sourceIpKey)
-        if (wasUserReleased || wasIpReleased) {
+        if (wasUserReleased && wasIpReleased) {
             decrementTotalSafely()
         }
     }
@@ -251,7 +264,7 @@ class SseConnectionLimiter(
     }
 
     suspend fun releaseLease(handle: SseConnectionLeaseHandle) {
-        try {
+        runWithCleanup(cleanup = { release(handle.userId, handle.sourceIpKey) }) {
             leaseStore?.let { store ->
                 runSuspendCatching {
                     store.release(
@@ -261,8 +274,6 @@ class SseConnectionLimiter(
                     )
                 }
             }
-        } finally {
-            release(handle.userId, handle.sourceIpKey)
         }
     }
 
@@ -283,17 +294,18 @@ class SseConnectionLimiter(
                     } else {
                         null
                     }
-                try {
-                    proceedBlock()
-                } finally {
-                    renewalJob?.cancel()
-                    withContext(NonCancellable) {
+                runSuspendWithCleanup(
+                    cleanupTimeout = SSE_LEASE_RELEASE_TIMEOUT,
+                    cleanup = {
+                        renewalJob?.cancel()
                         releaseLease(lease)
-                    }
-                }
+                    },
+                    block = proceedBlock,
+                )
             }
         } catch (_: SseClusterLeaseLostException) {
-            // Cluster lease expired or was evicted; stream closed cleanly and slots released above.
+            // Cluster lease expired or was evicted; ensure parent cancellation still propagates.
+            currentCoroutineContext().ensureActive()
         }
     }
 
@@ -399,14 +411,12 @@ internal fun Route.guardedSseWithConventions(handler: suspend GuardedSseSession.
                                 delay(SSE_HEARTBEAT_PERIOD)
                             }
                         }
-                    try {
+                    runWithCleanup(cleanup = heartbeat::cancel) {
                         if (lifecycle == null) {
                             session.handler()
                         } else {
                             runSseUntilDrain(session, lifecycle) { session.handler() }
                         }
-                    } finally {
-                        heartbeat.cancel()
                     }
                 }
             }
@@ -448,18 +458,14 @@ private suspend fun runSseUntilDrain(
         val drainWatcher =
             launch {
                 lifecycle.drainingFlow.first { it }
-                try {
+                runWithCleanup(cleanup = sessionJob::cancel) {
                     withTimeoutOrNull(DRAIN_RECONNECT_TIMEOUT) {
                         sendDrainReconnectBestEffort(session)
                     }
-                } finally {
-                    sessionJob.cancel()
                 }
             }
-        try {
+        runWithCleanup(cleanup = drainWatcher::cancel) {
             sessionJob.join()
-        } finally {
-            drainWatcher.cancel()
         }
     }
 }
@@ -611,10 +617,8 @@ suspend fun runSseCollectionWithReconnectWarning(
                     delay(delayDuration)
                     sendReconnectEvent()
                 }
-            try {
+            runWithCleanup(cleanup = reconnectWarning::cancel) {
                 collect()
-            } finally {
-                reconnectWarning.cancel()
             }
         }
     }

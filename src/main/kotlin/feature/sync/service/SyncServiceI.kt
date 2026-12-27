@@ -50,30 +50,18 @@ class SyncServiceI(
                 } else {
                     checkNotNull(syncHintOutboxRepository)
                 }
-            val latestEventByUser = outbox?.let { mutableMapOf<Long, SyncEvent>() }
 
-            changes
-                .sortedBy(SyncChange::userId)
-                .forEach { change ->
-                    val event =
-                        syncRepository.record(
-                            userId = change.userId,
-                            entityType = change.entityType,
-                            entityId = change.entityId,
-                            operation = change.operation,
-                            originDeviceId = change.originDeviceId,
-                        )
-                    latestEventByUser?.let { latestEvents ->
-                        val latestForUser = latestEvents[event.userId]
-                        if (latestForUser == null || event.id > latestForUser.id) {
-                            latestEvents[event.userId] = event
-                        }
-                    }
-                }
+            val recordedEvents = syncRepository.recordAll(changes.sortedBy(SyncChange::userId))
 
-            if (outbox != null) {
+            if (outbox != null && recordedEvents.isNotEmpty()) {
+                val latestEvents =
+                    recordedEvents
+                        .groupingBy(SyncEvent::userId)
+                        .reduce { _, acc, event -> if (event.id > acc.id) event else acc }
+                        .values
+                        .toList()
                 outbox.enqueue(
-                    events = checkNotNull(latestEventByUser).values.toList(),
+                    events = latestEvents,
                     targets = syncHintDeliveryTargets,
                 )
             }

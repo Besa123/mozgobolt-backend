@@ -13,14 +13,14 @@ import com.mozgobolt.core.database.SessionTimeouts
 import com.mozgobolt.core.database.applyInCurrentTransaction
 import com.mozgobolt.core.database.deleteChunkedBatchByCtid
 import com.mozgobolt.core.database.drainChunkedBatchesAcrossTransactions
+import com.mozgobolt.core.utility.functions.runNonCancellableCleanup
 import com.mozgobolt.core.utility.functions.runSuspendCatching
+import com.mozgobolt.core.utility.functions.runSuspendWithFailureCleanup
 import io.github.oshai.kotlinlogging.KotlinLogging
 import io.ktor.http.HttpStatusCode
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.withContext
-import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.Json
 import org.jetbrains.exposed.v1.core.ArrayColumnType
 import org.jetbrains.exposed.v1.core.LongColumnType
@@ -50,6 +50,7 @@ import kotlin.time.Duration.Companion.seconds
 import kotlin.time.toJavaDuration
 
 private val logger = KotlinLogging.logger {}
+private const val CLAIM_RELEASE_TIMEOUT_WARNING = "Timed out releasing prepared idempotency claim"
 
 internal const val IDEMPOTENCY_LOCK_TIMEOUT_SECONDS = 300L
 internal val IDEMPOTENCY_RESPONSE_RETENTION = 24.hours
@@ -160,7 +161,13 @@ interface IdempotencyStore {
      * [excludePrincipalScopes] (used to honor active user legal holds).
      */
     suspend fun purgeExpiredRecords(excludePrincipalScopes: Set<String>): Int =
-        if (excludePrincipalScopes.isEmpty()) purgeExpiredRecords() else 0
+        if (excludePrincipalScopes.isEmpty()) {
+            purgeExpiredRecords()
+        } else {
+            throw UnsupportedOperationException(
+                "This IdempotencyStore does not support legal-hold principal exclusions",
+            )
+        }
 
     /**
      * Runs [handler] in the same transaction. Cacheable replay responses are stored atomically with
@@ -337,38 +344,47 @@ class ExposedIdempotencyStore(
                 is PreparedClaimResult.Claimed -> claim.claimToken
             }
 
-        var isClaimResolved = false
-        try {
-            val prepared = prepare()
-            val execution =
-                when (val outcome = completeClaimedExecution(scope, fingerprint, claimToken) { handler(prepared) }) {
-                    is ClaimCompletionOutcome.Resolved -> {
-                        isClaimResolved = true
-                        outcome.execution
-                    }
+        val outcome =
+            runSuspendWithFailureCleanup(
+                cleanupTimeout = CLAIM_RELEASE_TIMEOUT,
+                onCleanupTimeout = { logger.warn { CLAIM_RELEASE_TIMEOUT_WARNING } },
+                onFailureOrCancellation = { releasePreparedClaimQuietly(scope, claimToken) },
+            ) {
+                val prepared = prepare()
+                completeClaimedExecution(scope, fingerprint, claimToken) { handler(prepared) }
+            }
+        return when (outcome) {
+            is ClaimCompletionOutcome.Resolved -> {
+                outcome.execution
+            }
 
-                    is ClaimCompletionOutcome.RolledBack -> {
-                        outcome.execution
-                    }
+            is ClaimCompletionOutcome.RolledBack -> {
+                runNonCancellableCleanup(
+                    timeout = CLAIM_RELEASE_TIMEOUT,
+                    onTimeout = { logger.warn { CLAIM_RELEASE_TIMEOUT_WARNING } },
+                ) { releasePreparedClaimQuietly(scope, claimToken) }
+                outcome.execution
+            }
 
-                    ClaimCompletionOutcome.LockNotAcquired -> {
-                        inProgressRejection()
-                    }
-                }
-            return execution
-        } finally {
-            if (!isClaimResolved) {
-                withContext(NonCancellable) {
-                    runSuspendCatching {
-                        withTimeoutOrNull(CLAIM_RELEASE_TIMEOUT) {
-                            releasePreparedClaim(scope, claimToken)
-                        } ?: logger.warn { "Timed out releasing prepared idempotency claim" }
-                    }.onError { failure ->
-                        logger.warn {
-                            "Failed to release prepared idempotency claim (${failure.javaClass.simpleName})"
-                        }
-                    }
-                }
+            ClaimCompletionOutcome.LockNotAcquired -> {
+                runNonCancellableCleanup(
+                    timeout = CLAIM_RELEASE_TIMEOUT,
+                    onTimeout = { logger.warn { CLAIM_RELEASE_TIMEOUT_WARNING } },
+                ) { releasePreparedClaimQuietly(scope, claimToken) }
+                inProgressRejection()
+            }
+        }
+    }
+
+    private suspend fun releasePreparedClaimQuietly(
+        scope: IdempotencyScope,
+        claimToken: String,
+    ) {
+        runSuspendCatching {
+            releasePreparedClaim(scope, claimToken)
+        }.onError { failure ->
+            logger.warn {
+                "Failed to release prepared idempotency claim (${failure.javaClass.simpleName})"
             }
         }
     }
@@ -494,6 +510,9 @@ class ExposedIdempotencyStore(
 
     private suspend fun <T> withDatabaseTransaction(block: suspend () -> T): T =
         withContext(transactionDispatcher) {
+            check(TransactionManager.currentOrNull() == null) {
+                "ExposedIdempotencyStore must run at the outer transaction boundary"
+            }
             suspendTransaction(db = database) {
                 sessionTimeouts.applyInCurrentTransaction()
                 block()

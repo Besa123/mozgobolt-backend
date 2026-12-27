@@ -13,15 +13,16 @@ import java.time.Instant
 import java.util.UUID
 import kotlin.time.toJavaDuration
 
-class FakeIdempotencyStore : IdempotencyStore {
+class FakeIdempotencyStore(
+    private val hmacKey: String = PROCESS_HMAC_KEY,
+) : IdempotencyStore {
     private val mutex = Mutex()
     private val records = mutableMapOf<IdempotencyScope, IdempotencyRecord>()
 
-    override fun hashFingerprint(requestFingerprint: String): String =
-        keyedFingerprintHash("test-idempotency-fingerprint-secret", requestFingerprint)
+    override fun hashFingerprint(requestFingerprint: String): String = keyedFingerprintHash(hmacKey, requestFingerprint)
 
     override fun hashAnonPrincipal(canonicalSourceIpKey: String): String =
-        keyedHash("test-idempotency-fingerprint-secret", "idempotency-anon-principal-v1:", canonicalSourceIpKey)
+        keyedHash(hmacKey, "idempotency-anon-principal-v1:", canonicalSourceIpKey)
 
     override suspend fun find(scope: IdempotencyScope): IdempotencyRecord? = mutex.withLock { records[scope] }
 
@@ -188,5 +189,9 @@ class FakeIdempotencyStore : IdempotencyStore {
                 responseHeaders = result.responseHeaders,
                 expiresAt = Instant.now().plus(IDEMPOTENCY_RESPONSE_RETENTION.toJavaDuration()),
             )
+    }
+
+    private companion object {
+        private val PROCESS_HMAC_KEY: String = UUID.randomUUID().toString()
     }
 }

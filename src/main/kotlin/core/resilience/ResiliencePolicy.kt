@@ -47,16 +47,16 @@ class ResiliencePolicy(
     /** Executes [block] under the configured concurrency, circuit, deadline, and retry controls. */
     suspend fun <T> execute(block: suspend () -> T): T {
         val retrying: suspend () -> T = {
-            retry?.executeSuspendFunction(block) ?: block()
+            if (retry != null) retry.executeSuspendFunction(block) else block()
         }
         val timeLimited: suspend () -> T = {
-            timeLimiter?.let { limiter -> executeTimeLimited(limiter, retrying) } ?: retrying()
+            if (timeLimiter != null) executeTimeLimited(timeLimiter, retrying) else retrying()
         }
         val circuitProtected: suspend () -> T = {
             circuitBreaker.executeSuspendFunction(timeLimited)
         }
 
-        return bulkhead?.executeSuspendFunction(circuitProtected) ?: circuitProtected()
+        return if (bulkhead != null) bulkhead.executeSuspendFunction(circuitProtected) else circuitProtected()
     }
 }
 

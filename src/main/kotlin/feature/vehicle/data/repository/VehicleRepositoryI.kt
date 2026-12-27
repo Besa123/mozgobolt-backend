@@ -25,6 +25,7 @@ import org.jetbrains.exposed.v1.jdbc.andWhere
 import org.jetbrains.exposed.v1.jdbc.insertIgnore
 import org.jetbrains.exposed.v1.jdbc.select
 import org.jetbrains.exposed.v1.jdbc.update
+import org.jetbrains.exposed.v1.jdbc.updateReturning
 import java.time.Instant
 
 private val VEHICLE_COLUMNS =
@@ -130,6 +131,7 @@ class VehicleRepositoryI : VehicleRepository {
         VehiclesTable
             .select(VehiclesTable.pictureStorageKey)
             .where { (VehiclesTable.companyId eq companyId) and VehiclesTable.pictureStorageKey.isNotNull() }
+            .orderBy(VehiclesTable.id to SortOrder.ASC)
             .mapNotNull { it[VehiclesTable.pictureStorageKey] }
 
     override suspend fun findByCompanyAndPlate(
@@ -149,9 +151,10 @@ class VehicleRepositoryI : VehicleRepository {
         pictureUrl: String?,
         pictureStorageKey: String?,
         expectedVersion: Long,
-    ): Vehicle? {
-        val updated =
-            VehiclesTable.update(
+    ): Vehicle? =
+        VehiclesTable
+            .updateReturning(
+                returning = VEHICLE_COLUMNS,
                 where = {
                     (VehiclesTable.id eq vehicleId) and
                         (VehiclesTable.companyId eq companyId) and
@@ -163,9 +166,8 @@ class VehicleRepositoryI : VehicleRepository {
                 it[VehiclesTable.pictureUrl] = pictureUrl
                 it[VehiclesTable.pictureStorageKey] = pictureStorageKey
                 it[VehiclesTable.version] = expectedVersion + 1L
-            }
-        return updated.takeIf { it > 0 }?.let { findById(vehicleId) }
-    }
+            }.singleOrNull()
+            ?.toVehicle()
 
     override suspend fun archive(vehicleId: Long): Boolean {
         val updated =
@@ -182,9 +184,10 @@ class VehicleRepositoryI : VehicleRepository {
         pictureUrl: String?,
         pictureStorageKey: String?,
         expectedVersion: Long?,
-    ): Vehicle? {
-        val updated =
-            VehiclesTable.update(
+    ): Vehicle? =
+        VehiclesTable
+            .updateReturning(
+                returning = VEHICLE_COLUMNS,
                 where = {
                     val byId = VehiclesTable.id eq vehicleId
                     if (expectedVersion != null) {
@@ -197,13 +200,13 @@ class VehicleRepositoryI : VehicleRepository {
                 it[VehiclesTable.pictureUrl] = pictureUrl
                 it[VehiclesTable.pictureStorageKey] = pictureStorageKey
                 it[VehiclesTable.version] = VehiclesTable.version + 1L
-            }
-        return updated.takeIf { it > 0 }?.let { findById(vehicleId) }
-    }
+            }.singleOrNull()
+            ?.toVehicle()
 
-    override suspend fun updatePictureWithConsent(update: UpdateVehiclePictureWithConsent): Vehicle? {
-        val updated =
-            VehiclesTable.update(
+    override suspend fun updatePictureWithConsent(update: UpdateVehiclePictureWithConsent): Vehicle? =
+        VehiclesTable
+            .updateReturning(
+                returning = VEHICLE_COLUMNS,
                 where = {
                     val byId = VehiclesTable.id eq update.vehicleId
                     if (update.expectedVersion != null) {
@@ -218,9 +221,8 @@ class VehicleRepositoryI : VehicleRepository {
                 it[VehiclesTable.photoConsentAttestedAt] = update.photoConsentAttestedAt
                 it[VehiclesTable.photoConsentAttestedByUserId] = update.photoConsentAttestedByUserId
                 it[VehiclesTable.version] = VehiclesTable.version + 1L
-            }
-        return updated.takeIf { it > 0 }?.let { findById(update.vehicleId) }
-    }
+            }.singleOrNull()
+            ?.toVehicle()
 
     override suspend fun clearPhotoConsentAttestedBy(userId: Long): Int =
         VehiclesTable.update(

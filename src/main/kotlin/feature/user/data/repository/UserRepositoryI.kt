@@ -8,12 +8,9 @@ import com.mozgobolt.core.database.DEFAULT_PURGE_BATCH_SIZE
 import com.mozgobolt.core.database.PostgresDatabaseClock
 import com.mozgobolt.core.database.deleteChunkedBatchByLongId
 import com.mozgobolt.core.database.drainChunkedDeletes
-import com.mozgobolt.feature.user.data.database.EmailVerificationTokenEntity
 import com.mozgobolt.feature.user.data.database.EmailVerificationTokensTable
-import com.mozgobolt.feature.user.data.database.PasswordResetTokenEntity
 import com.mozgobolt.feature.user.data.database.PasswordResetTokensTable
 import com.mozgobolt.feature.user.data.database.RefreshTokensTable
-import com.mozgobolt.feature.user.data.database.UserEntity
 import com.mozgobolt.feature.user.data.database.UsersTable
 import com.mozgobolt.feature.user.data.mapper.toUser
 import com.mozgobolt.feature.user.domain.UserRepository
@@ -39,6 +36,7 @@ import org.jetbrains.exposed.v1.core.notInList
 import org.jetbrains.exposed.v1.core.plus
 import org.jetbrains.exposed.v1.core.vendors.ForUpdateOption
 import org.jetbrains.exposed.v1.jdbc.deleteWhere
+import org.jetbrains.exposed.v1.jdbc.insert
 import org.jetbrains.exposed.v1.jdbc.insertIgnore
 import org.jetbrains.exposed.v1.jdbc.select
 import org.jetbrains.exposed.v1.jdbc.update
@@ -101,7 +99,6 @@ private val DRIVER_CONTACT_INFO_COLUMNS =
         UsersTable.messengerVisible,
     )
 
-@Suppress("TooManyFunctions")
 internal data class NewRefreshTokenRecord(
     val userId: Long,
     val token: String,
@@ -123,7 +120,7 @@ class UserRepositoryI : UserRepository {
     override suspend fun findUser(email: String): User? =
         UsersTable
             .select(USER_COLUMNS)
-            .where { UsersTable.email eq email }
+            .where { UsersTable.email.lowerCase() eq email.lowercase(Locale.ROOT) }
             .singleOrNull()
             ?.toUser()
 
@@ -388,11 +385,12 @@ class UserRepositoryI : UserRepository {
         token: String,
         expiresAt: Instant,
     ) {
-        EmailVerificationTokenEntity.new {
-            this.user = UserEntity[userId]
-            this.token = token
-            this.expiresAt = expiresAt
-            this.createdAt = PostgresDatabaseClock.now()
+        val createdAt = PostgresDatabaseClock.now()
+        EmailVerificationTokensTable.insert {
+            it[EmailVerificationTokensTable.userId] = userId
+            it[EmailVerificationTokensTable.token] = token
+            it[EmailVerificationTokensTable.expiresAt] = expiresAt
+            it[EmailVerificationTokensTable.createdAt] = createdAt
         }
     }
 
@@ -456,11 +454,12 @@ class UserRepositoryI : UserRepository {
         token: String,
         expiresAt: Instant,
     ) {
-        PasswordResetTokenEntity.new {
-            this.user = UserEntity[userId]
-            this.token = token
-            this.expiresAt = expiresAt
-            this.createdAt = PostgresDatabaseClock.now()
+        val createdAt = PostgresDatabaseClock.now()
+        PasswordResetTokensTable.insert {
+            it[PasswordResetTokensTable.userId] = userId
+            it[PasswordResetTokensTable.token] = token
+            it[PasswordResetTokensTable.expiresAt] = expiresAt
+            it[PasswordResetTokensTable.createdAt] = createdAt
         }
     }
 

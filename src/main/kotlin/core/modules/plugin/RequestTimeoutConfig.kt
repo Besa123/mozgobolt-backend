@@ -12,6 +12,8 @@ import io.ktor.server.application.ApplicationCallPipeline
 import io.ktor.server.application.call
 import io.ktor.server.request.path
 import kotlinx.coroutines.TimeoutCancellationException
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withTimeout
 import java.util.concurrent.ConcurrentHashMap
 import kotlin.time.Duration
@@ -50,17 +52,20 @@ internal fun Application.configureRequestTimeout(globalSafetyNet: Duration) {
                     proceed()
                 }
             } catch (e: TimeoutCancellationException) {
-                val request = call.request
-                val method = request.local.method.value
-                val path = request.path()
-                logger.error {
-                    "Request exceeded safety net: $method $path"
+                currentCoroutineContext().ensureActive()
+                if (!call.response.isCommitted) {
+                    val request = call.request
+                    val method = request.local.method.value
+                    val path = request.path()
+                    logger.error {
+                        "Request exceeded safety net: $method $path"
+                    }
+                    call.respondProblem(
+                        status = HttpStatusCode.GatewayTimeout,
+                        code = "REQUEST_TIMEOUT",
+                        detail = "Request exceeded the global safety net timeout",
+                    )
                 }
-                call.respondProblem(
-                    status = HttpStatusCode.GatewayTimeout,
-                    code = "REQUEST_TIMEOUT",
-                    detail = "Request exceeded the global safety net timeout",
-                )
             }
         }
     }

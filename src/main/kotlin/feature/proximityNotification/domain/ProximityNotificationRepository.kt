@@ -122,7 +122,14 @@ interface ProximityNotificationRepository {
         cutoff: Instant,
         limit: Int,
         excludeUserIds: Set<Long>,
-    ): Int = purgeOlderThan(cutoff = cutoff, limit = limit)
+    ): Int =
+        if (excludeUserIds.isEmpty()) {
+            purgeOlderThan(cutoff = cutoff, limit = limit)
+        } else {
+            throw UnsupportedOperationException(
+                "This ProximityNotificationRepository does not support legal-hold user exclusions",
+            )
+        }
 }
 
 /** A sequence-fence token scoped to one caller-owned transaction. */

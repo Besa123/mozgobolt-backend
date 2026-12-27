@@ -60,13 +60,15 @@ class DeviceInstallationServiceI(
         val overflowCount = installations.size - DeviceInstallationConstraints.MAX_INSTALLATIONS_PER_USER
         if (overflowCount <= 0) return
 
-        installations
-            .filter { it.id != keepInstallationId }
-            .sortedWith(compareBy<DeviceInstallation> { it.updatedAt }.thenBy { it.id })
-            .take(overflowCount)
-            .forEach { oldest ->
-                deviceInstallationRepository.deleteByIdForUser(userId, oldest.id)
-            }
+        val overflowIds =
+            installations
+                .filter { it.id != keepInstallationId }
+                .sortedWith(compareBy<DeviceInstallation> { it.updatedAt }.thenBy { it.id })
+                .take(overflowCount)
+                .map(DeviceInstallation::id)
+        if (overflowIds.isNotEmpty()) {
+            deviceInstallationRepository.deleteByIdsForUser(userId, overflowIds)
+        }
     }
 
     override suspend fun unregisterInstallation(

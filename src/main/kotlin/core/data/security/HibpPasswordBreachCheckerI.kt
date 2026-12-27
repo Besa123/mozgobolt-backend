@@ -15,6 +15,8 @@ import io.github.resilience4j.circuitbreaker.CallNotPermittedException
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.runInterruptible
 import java.io.IOException
 import java.net.URI
@@ -100,6 +102,7 @@ class HibpPasswordBreachCheckerI internal constructor(
                 initCause(interrupted)
             }
         } catch (failure: IOException) {
+            currentCoroutineContext().ensureActive()
             throw TransientPasswordBreachException(failure)
         }
 

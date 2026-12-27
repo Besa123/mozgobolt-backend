@@ -18,8 +18,7 @@ import org.jetbrains.exposed.v1.core.and
 import org.jetbrains.exposed.v1.core.eq
 import org.jetbrains.exposed.v1.core.greater
 import org.jetbrains.exposed.v1.jdbc.select
-import org.jetbrains.exposed.v1.jdbc.selectAll
-import org.jetbrains.exposed.v1.jdbc.upsert
+import org.jetbrains.exposed.v1.jdbc.upsertReturning
 import java.time.Instant
 
 class VehiclePingRepositoryI : VehiclePingRepository {
@@ -52,26 +51,21 @@ class VehiclePingRepositoryI : VehiclePingRepository {
         vehicleId: Long,
         buyerUserId: Long,
         sentAt: Instant,
-    ): VehiclePing {
-        VehiclePingsTable.upsert(
-            VehiclePingsTable.vehicleId,
-            VehiclePingsTable.buyerUserId,
-            onUpdate = { update ->
-                update[VehiclePingsTable.sentAt] = insertValue(VehiclePingsTable.sentAt)
-            },
-        ) {
-            it[VehiclePingsTable.vehicleId] = vehicleId
-            it[VehiclePingsTable.buyerUserId] = buyerUserId
-            it[VehiclePingsTable.sentAt] = sentAt
-        }
-
-        return VehiclePingsTable
-            .selectAll()
-            .where {
-                (VehiclePingsTable.vehicleId eq vehicleId) and (VehiclePingsTable.buyerUserId eq buyerUserId)
+    ): VehiclePing =
+        VehiclePingsTable
+            .upsertReturning(
+                VehiclePingsTable.vehicleId,
+                VehiclePingsTable.buyerUserId,
+                returning = VEHICLE_PING_COLUMNS,
+                onUpdate = { update ->
+                    update[VehiclePingsTable.sentAt] = insertValue(VehiclePingsTable.sentAt)
+                },
+            ) {
+                it[VehiclePingsTable.vehicleId] = vehicleId
+                it[VehiclePingsTable.buyerUserId] = buyerUserId
+                it[VehiclePingsTable.sentAt] = sentAt
             }.single()
             .toVehiclePing()
-    }
 
     override suspend fun purgeOlderThanBatch(
         cutoff: Instant,
@@ -88,4 +82,13 @@ class VehiclePingRepositoryI : VehiclePingRepository {
         drainChunkedDeletes(DEFAULT_PURGE_BATCH_SIZE) {
             purgeOlderThanBatch(cutoff = cutoff, limit = DEFAULT_PURGE_BATCH_SIZE)
         }
+
+    private companion object {
+        private val VEHICLE_PING_COLUMNS =
+            listOf(
+                VehiclePingsTable.vehicleId,
+                VehiclePingsTable.buyerUserId,
+                VehiclePingsTable.sentAt,
+            )
+    }
 }

@@ -9,6 +9,7 @@ import com.mozgobolt.core.modules.plugin.SseLeaseAcquireResult
 import com.mozgobolt.core.modules.plugin.SseLeaseRequest
 import com.mozgobolt.core.utility.functions.closeAllResources
 import com.mozgobolt.core.utility.functions.runSuspendCatching
+import com.mozgobolt.core.utility.functions.runWithFailureCleanup
 import io.github.oshai.kotlinlogging.KotlinLogging
 import io.lettuce.core.ClientOptions
 import io.lettuce.core.ExperimentalLettuceCoroutinesApi
@@ -17,8 +18,6 @@ import io.lettuce.core.RedisException
 import io.lettuce.core.RedisNoScriptException
 import io.lettuce.core.RedisURI
 import io.lettuce.core.ScriptOutputType
-import io.lettuce.core.SocketOptions
-import io.lettuce.core.TimeoutOptions
 import io.lettuce.core.api.StatefulRedisConnection
 import io.lettuce.core.api.coroutines
 import io.lettuce.core.api.coroutines.RedisCoroutinesCommands
@@ -36,11 +35,6 @@ import java.time.Duration as JavaDuration
 
 private val logger = KotlinLogging.logger {}
 private val REDIS_COMMAND_TIMEOUT = 2.seconds
-private const val CONNECT_TIMEOUT_SECONDS = 2L
-private const val KEEP_ALIVE_IDLE_SECONDS = 30L
-private const val KEEP_ALIVE_INTERVAL_SECONDS = 10L
-private const val KEEP_ALIVE_COUNT = 3
-private const val TCP_USER_TIMEOUT_SECONDS = 30L
 private const val MAX_REQUEST_QUEUE_SIZE = 2_048
 private val BASE64_URL_ENCODER: Base64.Encoder = Base64.getUrlEncoder().withoutPadding()
 private const val SSE_LEASE_KEY_PREFIX = "mozgobolt:sse-leases:v1:"
@@ -147,16 +141,11 @@ class RedisSseConnectionLeaseStore(
     @Synchronized
     fun start() {
         check(client == null) { "RedisSseConnectionLeaseStore.start() may only be called once" }
-        val newClient = RedisClient.create(redisUri)
-        newClient.options = createClientOptions()
-        var isConnected = false
-        try {
+        val newClient = RedisClient.create(redisUri).apply { options = createClientOptions() }
+        runWithFailureCleanup(onFailure = newClient::shutdown) {
             val newConnection = newClient.connect()
             client = newClient
             connection = newConnection
-            isConnected = true
-        } finally {
-            if (!isConnected) newClient.shutdown()
         }
     }
 
@@ -308,37 +297,10 @@ class RedisSseConnectionLeaseStore(
 
     private fun createClientOptions(
         isNativeTransportAvailable: Boolean = EpollProvider.isAvailable() || IOUringProvider.isAvailable(),
-    ): ClientOptions {
-        val socketOptionsBuilder =
-            SocketOptions
-                .builder()
-                .tcpNoDelay(true)
-                .connectTimeout(JavaDuration.ofSeconds(CONNECT_TIMEOUT_SECONDS))
-                .keepAlive(
-                    SocketOptions.KeepAliveOptions
-                        .builder()
-                        .enable(true)
-                        .idle(JavaDuration.ofSeconds(KEEP_ALIVE_IDLE_SECONDS))
-                        .interval(JavaDuration.ofSeconds(KEEP_ALIVE_INTERVAL_SECONDS))
-                        .count(KEEP_ALIVE_COUNT)
-                        .build(),
-                )
-        if (isNativeTransportAvailable) {
-            socketOptionsBuilder.tcpUserTimeout(
-                SocketOptions.TcpUserTimeoutOptions
-                    .builder()
-                    .enable(true)
-                    .tcpUserTimeout(JavaDuration.ofSeconds(TCP_USER_TIMEOUT_SECONDS))
-                    .build(),
-            )
-        }
-        val timeoutOptions = TimeoutOptions.enabled(JavaDuration.ofMillis(REDIS_COMMAND_TIMEOUT.inWholeMilliseconds))
-        return ClientOptions
-            .builder()
-            .autoReconnect(true)
-            .requestQueueSize(MAX_REQUEST_QUEUE_SIZE)
-            .socketOptions(socketOptionsBuilder.build())
-            .timeoutOptions(timeoutOptions)
-            .build()
-    }
+    ): ClientOptions =
+        buildRedisClientOptions(
+            commandTimeout = JavaDuration.ofMillis(REDIS_COMMAND_TIMEOUT.inWholeMilliseconds),
+            maxRequestQueueSize = MAX_REQUEST_QUEUE_SIZE,
+            isNativeTransportAvailable = isNativeTransportAvailable,
+        )
 }

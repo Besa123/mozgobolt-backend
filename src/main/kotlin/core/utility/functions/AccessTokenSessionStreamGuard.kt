@@ -43,7 +43,7 @@ suspend fun <T> Flow<T>.collectWhileAccessSessionActive(
                     collectorJob.get()?.cancel()
                 }
             }
-        try {
+        runWithCleanup(cleanup = revocationWatcher::cancel) {
             if (!revoked.get() && validator.isActive(userId, familyId, accessTokenExpiresAt)) {
                 val collector = launch { collect(action) }
                 collectorJob.set(collector)
@@ -54,8 +54,6 @@ suspend fun <T> Flow<T>.collectWhileAccessSessionActive(
                     isStillActive = { validator.isActive(userId, familyId, accessTokenExpiresAt) },
                 )
             }
-        } finally {
-            revocationWatcher.cancel()
         }
     }
 }

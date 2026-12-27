@@ -22,6 +22,7 @@ import com.mozgobolt.core.utility.functions.currentUserIdOrNull
 import com.mozgobolt.core.utility.functions.parseDeviceIdHeader
 import com.mozgobolt.core.utility.functions.protectedApi
 import com.mozgobolt.core.utility.functions.respondUnauthorized
+import com.mozgobolt.core.utility.functions.runWithCleanup
 import com.mozgobolt.feature.sync.domain.PubNubSyncService
 import com.mozgobolt.feature.sync.domain.SyncEventHub
 import com.mozgobolt.feature.sync.domain.SyncService
@@ -190,7 +191,12 @@ private suspend fun streamSyncLiveEvents(
                 }
                 incomingHints.close()
             }
-        try {
+        runWithCleanup(
+            cleanup = {
+                collectorJob.cancel()
+                incomingHints.close()
+            },
+        ) {
             val lastEventId = context.lastEventId
             if (lastEventId != null) {
                 emitCatchUpChangedIfNeeded(syncService, context.userId, lastEventId) { session.send(it) }
@@ -200,9 +206,6 @@ private suspend fun streamSyncLiveEvents(
                 incomingHints = incomingHints,
                 remainingTokenValidity = context.remainingTokenValidity,
             )
-        } finally {
-            collectorJob.cancel()
-            incomingHints.close()
         }
     }
 }

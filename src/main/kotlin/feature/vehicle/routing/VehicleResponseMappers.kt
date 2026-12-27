@@ -20,6 +20,9 @@ import com.mozgobolt.feature.vehicle.routing.dto.response.toCompanyVehicleRespon
 import com.mozgobolt.feature.vehicle.routing.dto.response.toResponseDto
 import com.mozgobolt.feature.vehicleAssignment.domain.VehicleAssignmentService
 import com.mozgobolt.feature.vehicleAssignment.domain.model.VehicleAssignment
+import io.github.oshai.kotlinlogging.KotlinLogging
+
+private val logger = KotlinLogging.logger {}
 
 private fun canViewDriverDetails(
     vendorUserId: Long,
@@ -97,10 +100,15 @@ internal fun Vehicle.toCompanyResponseDto(
         )
     }
     val contactInfo = driverMaps.contactsByUserId[activeAssignment.vendorUserId]
-    if (contactInfo != null) {
-        check(contactInfo.displayName.isNotBlank()) {
-            "An active driver must have a non-blank display name"
+    if (contactInfo != null && contactInfo.displayName.isBlank()) {
+        logger.warn {
+            "Active driver ${activeAssignment.vendorUserId} on vehicle $id has blank displayName; " +
+                "omitting driver details"
         }
+        return toCompanyVehicleResponseDto(
+            currentDriverInfo = null,
+            availabilityOverride = VehicleAvailability.IN_USE,
+        )
     }
     return toCompanyVehicleResponseDto(contactInfo)
 }

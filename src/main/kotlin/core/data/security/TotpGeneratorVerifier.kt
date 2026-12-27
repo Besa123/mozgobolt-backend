@@ -5,6 +5,7 @@
 package com.mozgobolt.core.data.security
 
 import com.mozgobolt.core.utility.functions.runSyncCatching
+import com.mozgobolt.core.utility.functions.useAndZero
 import java.net.URLEncoder
 import java.nio.ByteBuffer
 import java.nio.charset.StandardCharsets
@@ -60,14 +61,7 @@ class TotpGeneratorVerifier(
     private val secureRandom: SecureRandom = SecureRandom(),
 ) {
     /** Generates a 160-bit (20-byte) CSPRNG secret encoded as unpadded RFC 4648 Base32. */
-    fun generateSecret(): String {
-        val raw = ByteArray(SECRET_BYTES).also(secureRandom::nextBytes)
-        return try {
-            encodeBase32(raw)
-        } finally {
-            raw.fill(0)
-        }
-    }
+    fun generateSecret(): String = ByteArray(SECRET_BYTES).also(secureRandom::nextBytes).useAndZero(::encodeBase32)
 
     /** Generates a TOTP code for [base32Secret] at [now] with [digits] length (default 6). */
     fun generateCode(
@@ -78,11 +72,9 @@ class TotpGeneratorVerifier(
         require(digits in MIN_DIGITS..MAX_DIGITS) { "TOTP digits must be between $MIN_DIGITS and $MAX_DIGITS" }
         val secretBytes = decodeBase32(base32Secret)
         require(secretBytes.isNotEmpty()) { "TOTP secret must not be empty" }
-        return try {
+        return secretBytes.useAndZero { bytes ->
             val step = Math.floorDiv(now.epochSecond, PERIOD_SECONDS)
-            generateCodeForStep(secretBytes, step, digits)
-        } finally {
-            secretBytes.fill(0)
+            generateCodeForStep(bytes, step, digits)
         }
     }
 
@@ -107,10 +99,13 @@ class TotpGeneratorVerifier(
 
         val currentStep = Math.floorDiv(now.epochSecond, PERIOD_SECONDS)
         val codeBytes = code.toByteArray(StandardCharsets.US_ASCII)
-        return try {
-            findMatchingTotpStep(secretBytes, codeBytes, currentStep, lastUsedStep)
-        } finally {
-            secretBytes.fill(0)
+        return secretBytes.useAndZero { bytes ->
+            findMatchingTotpStep(
+                secretBytes = bytes,
+                codeBytes = codeBytes,
+                currentStep = currentStep,
+                lastUsedStep = lastUsedStep,
+            )
         }
     }
 
@@ -143,15 +138,12 @@ class TotpGeneratorVerifier(
     fun generateRecoveryCodes(count: Int = DEFAULT_RECOVERY_CODE_COUNT): List<String> {
         require(count > 0) { "Recovery code count must be positive" }
         val codes = LinkedHashSet<String>(count)
-        val raw = ByteArray(RECOVERY_CODE_BYTES)
-        try {
+        ByteArray(RECOVERY_CODE_BYTES).useAndZero { raw ->
             while (codes.size < count) {
                 secureRandom.nextBytes(raw)
                 val formatted = encodeBase32(raw).chunked(RECOVERY_CODE_GROUP_SIZE).joinToString("-")
                 codes.add(formatted)
             }
-        } finally {
-            raw.fill(0)
         }
         return codes.toList()
     }

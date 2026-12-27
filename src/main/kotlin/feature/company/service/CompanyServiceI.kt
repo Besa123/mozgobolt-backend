@@ -325,11 +325,7 @@ class CompanyServiceI(
             if (updated == null) {
                 AppResult.Error(CompanyError.COMPANY_NOT_FOUND)
             } else {
-                val adminUserIds =
-                    membershipRepository
-                        .findAllForCompany(companyId)
-                        .filter { it.role == CompanyRole.ADMIN }
-                        .map(CompanyMemberSummary::userId)
+                val adminUserIds = membershipRepository.findUserIdsForCompany(companyId, CompanyRole.ADMIN)
                 syncService.recordChanges(
                     SyncChange.forUsers(
                         userIds = adminUserIds,

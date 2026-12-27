@@ -471,6 +471,44 @@ class ArchitectureRulesTest {
             packageName == configured || packageName.startsWith("$configured.")
         }
 
+    @Test
+    fun `production code does not use wildcard imports or GlobalScope`() {
+        Konsist
+            .scopeFromProduction()
+            .files
+            .assertFalse { file ->
+                file.imports.any { imported ->
+                    imported.isWildcard || imported.name == "kotlinx.coroutines.GlobalScope"
+                }
+            }
+    }
+
+    @Test
+    fun `test code does not import mocking frameworks or GlobalScope`() {
+        Konsist
+            .scopeFromTest()
+            .files
+            .assertFalse { file ->
+                file.imports.any { imported ->
+                    imported.name.startsWith("io.mockk.") ||
+                        imported.name.startsWith("org.mockito.") ||
+                        imported.name == "kotlinx.coroutines.GlobalScope"
+                }
+            }
+    }
+
+    @Test
+    fun `test code does not use Thread sleep or disabled test annotations`() {
+        Konsist
+            .scopeFromTest()
+            .files
+            .filterNot { it.nameWithExtension == "ArchitectureRulesTest.kt" }
+            .assertFalse { file ->
+                file.text.contains("Thread.sleep(") ||
+                    file.functions().any { fn -> fn.hasAnnotationWithName("Ignore", "Disabled") }
+            }
+    }
+
     private companion object {
         const val HEALTH_ROUTES_FILE = "HealthRoutes.kt"
         const val PROTECTED_API_IMPORT = "com.mozgobolt.core.utility.functions.protectedApi"

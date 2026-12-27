@@ -10,6 +10,7 @@ import com.mozgobolt.core.modules.plugin.RATE_LIMIT_STORE_ATTRIBUTE
 import com.mozgobolt.core.routing.dto.response.ProblemDetails
 import com.mozgobolt.core.routing.dto.response.respondProblem
 import com.mozgobolt.core.utility.functions.runSuspendCatching
+import com.mozgobolt.core.utility.functions.runSuspendWithFailureCleanup
 import io.github.oshai.kotlinlogging.KotlinLogging
 import io.ktor.http.ContentType
 import io.ktor.http.HttpStatusCode
@@ -159,18 +160,18 @@ private class ReadinessProbeCache(
         deferred: CompletableDeferred<Boolean?>,
         probe: suspend () -> Boolean,
     ): Boolean {
-        var isCompletedReady: Boolean? = null
-        try {
-            val isReady = probe()
-            recordProbeOutcome(deferred, isReady)
-            isCompletedReady = isReady
-            return isReady
-        } finally {
-            if (isCompletedReady == null) {
-                clearInFlight(deferred)
+        val isReady: Boolean =
+            runSuspendWithFailureCleanup(
+                cleanupTimeout = DEFAULT_READINESS_CACHE_TTL,
+                onFailureOrCancellation = {
+                    clearInFlight(deferred)
+                    deferred.complete(null)
+                },
+            ) {
+                probe().also { outcome -> recordProbeOutcome(deferred, outcome) }
             }
-            deferred.complete(isCompletedReady)
-        }
+        deferred.complete(isReady)
+        return isReady
     }
 
     @Suppress("RedundantSuspendModifier") // Detekt K1 misses suspend calls inside withContext/mutex.withLock.

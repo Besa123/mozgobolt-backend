@@ -19,8 +19,9 @@ import com.mozgobolt.feature.proximityNotification.domain.model.ProximityNotific
 import com.mozgobolt.feature.proximityNotification.domain.model.ProximityNotificationRecord
 import com.mozgobolt.feature.vehicle.data.database.VehiclesTable
 import com.mozgobolt.feature.vehicleAssignment.data.database.VehicleAssignmentsTable
+import org.jetbrains.exposed.v1.core.ArrayColumnType
+import org.jetbrains.exposed.v1.core.LongColumnType
 import org.jetbrains.exposed.v1.core.ResultRow
-import org.jetbrains.exposed.v1.core.VarCharColumnType
 import org.jetbrains.exposed.v1.core.and
 import org.jetbrains.exposed.v1.core.eq
 import org.jetbrains.exposed.v1.core.greater
@@ -38,13 +39,13 @@ import org.jetbrains.exposed.v1.jdbc.batchInsert
 import org.jetbrains.exposed.v1.jdbc.deleteWhere
 import org.jetbrains.exposed.v1.jdbc.insertIgnore
 import org.jetbrains.exposed.v1.jdbc.select
-import org.jetbrains.exposed.v1.jdbc.selectAll
 import org.jetbrains.exposed.v1.jdbc.transactions.TransactionManager
 import org.jetbrains.exposed.v1.jdbc.update
 import org.jetbrains.exposed.v1.jdbc.updateReturning
 import java.time.Instant
 
 private const val MAX_LOCATION_IDS_PER_CLAIM_UPDATE = 500
+private const val PROXIMITY_COOLDOWN_LOCK_NAMESPACE = 0x50524F58L
 
 /**
  * Telemetry transitions use sequence-fenced batch claims and exits inside the caller's transaction.
@@ -131,7 +132,8 @@ class ProximityNotificationRepositoryI : ProximityNotificationRepository {
                 ProximityNotificationsTable.batchInsert(
                     data = chunk,
                     ignore = true,
-                    shouldReturnGeneratedValues = false,
+                    shouldReturnGeneratedValues = true,
+                    useMultiRowValues = true,
                 ) { candidate ->
                     this[ProximityNotificationsTable.buyerUserId] = candidate.buyerUserId
                     this[ProximityNotificationsTable.savedLocationId] = candidate.savedLocationId
@@ -345,13 +347,23 @@ class ProximityNotificationRepositoryI : ProximityNotificationRepository {
         buyerIds: List<Long>,
         vehicleId: Long,
     ) {
-        buyerIds.sorted().forEach { buyerUserId ->
-            TransactionManager.current().exec(
-                stmt = "SELECT pg_advisory_xact_lock(hashtext('proximity_cooldown'), hashtext(?))",
-                args = listOf(VarCharColumnType() to "$buyerUserId:$vehicleId"),
-                explicitStatementType = StatementType.SELECT,
-            ) { resultSet ->
-                resultSet.next()
+        val sortedBuyerIds = buyerIds.distinct().sorted()
+        if (sortedBuyerIds.isEmpty()) return
+        TransactionManager.current().exec(
+            stmt =
+                "SELECT pg_advisory_xact_lock(" +
+                    "hashtextextended('proximity_cooldown:' || u::text || ':' || ?::text, ?)" +
+                    ") FROM unnest(?::bigint[]) AS u ORDER BY u",
+            args =
+                listOf(
+                    LongColumnType() to vehicleId,
+                    LongColumnType() to PROXIMITY_COOLDOWN_LOCK_NAMESPACE,
+                    ArrayColumnType<Long, List<Long>>(LongColumnType()) to sortedBuyerIds,
+                ),
+            explicitStatementType = StatementType.SELECT,
+        ) { resultSet ->
+            while (resultSet.next()) {
+                // Drain every lock row so PostgreSQL acquires all advisory locks in sorted order.
             }
         }
     }
@@ -379,8 +391,14 @@ class ProximityNotificationRepositoryI : ProximityNotificationRepository {
         forUpdate: Boolean = false,
     ): ResultRow? =
         ProximityNotificationsTable
-            .selectAll()
-            .where {
+            .select(
+                ProximityNotificationsTable.id,
+                ProximityNotificationsTable.buyerUserId,
+                ProximityNotificationsTable.savedLocationId,
+                ProximityNotificationsTable.vehicleId,
+                ProximityNotificationsTable.currentlyInside,
+                ProximityNotificationsTable.lastAttemptedAt,
+            ).where {
                 (ProximityNotificationsTable.buyerUserId eq buyerUserId) and
                     (ProximityNotificationsTable.savedLocationId eq savedLocationId) and
                     (ProximityNotificationsTable.vehicleId eq vehicleId)

@@ -343,8 +343,9 @@ class InMemoryVehicleLocationHub(
 
     override fun lastKnownLocation(vehicleId: Long): VehicleLocationUpdate? =
         synchronized(stateLock) {
-            sweepStaleLocationsLocked(System.nanoTime())
-            latestByVehicleId[vehicleId]?.update
+            val nowNanos = System.nanoTime()
+            val published = latestByVehicleId[vehicleId]
+            if (published != null && published.expiresAtNanos > nowNanos) published.update else null
         }
 
     override fun subscribeNear(

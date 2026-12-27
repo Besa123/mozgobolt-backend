@@ -2,12 +2,11 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-@file:Suppress("PathTraversal")
-
 package com.mozgobolt.core.data.media
 
 import com.mozgobolt.core.domain.media.ImageStorage
 import com.mozgobolt.core.domain.media.validateImageStorageKey
+import com.mozgobolt.core.utility.functions.bracket
 import com.mozgobolt.core.utility.functions.runSuspendCatching
 import io.github.oshai.kotlinlogging.KotlinLogging
 import kotlinx.coroutines.CoroutineDispatcher
@@ -36,6 +35,7 @@ class LocalDiskImageStorage(
     private val root: Path
 
     init {
+        @Suppress("PathTraversal") // Root directory is operator-supplied configuration, normalized before use.
         val created = Files.createDirectories(Path.of(rootDirectory).toAbsolutePath().normalize())
         applyPosixPermissionsBestEffort(created, OWNER_ONLY_DIR_PERMISSIONS)
         root = created.toRealPath()
@@ -51,13 +51,13 @@ class LocalDiskImageStorage(
             applyPosixPermissionsBestEffort(createdParent, OWNER_ONLY_DIR_PERMISSIONS)
             check(createdParent.toRealPath().startsWith(root)) { "Resolved storage parent escaped the storage root" }
             check(!Files.isSymbolicLink(target)) { "Refusing to overwrite symbolic link in image storage" }
-            val tempFile = Files.createTempFile(root, "upload-", ".tmp")
-            try {
+            bracket(
+                acquire = { Files.createTempFile(root, "upload-", ".tmp") },
+                release = { tempFile -> Files.deleteIfExists(tempFile) },
+            ) { tempFile ->
                 applyPosixPermissionsBestEffort(tempFile, OWNER_ONLY_FILE_PERMISSIONS)
                 Files.write(tempFile, bytes)
                 Files.move(tempFile, target, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
-            } finally {
-                Files.deleteIfExists(tempFile)
             }
         }
     }
@@ -117,29 +117,31 @@ class LocalDiskImageStorage(
         }
     }
 
+    @Suppress("RedundantSuspendModifier") // Detekt K1 does not resolve withContext(ioDispatcher).
     private suspend fun deleteOneOrNullFailedKey(key: String): String? =
-        runSuspendCatching {
-            withContext(ioDispatcher) {
-                val target = resolveWithinRoot(key)
-                val parent = target.parent
-                if (parent != null && Files.exists(parent, LinkOption.NOFOLLOW_LINKS)) {
-                    check(parent.toRealPath().startsWith(root)) {
-                        "Resolved storage parent escaped the storage root"
-                    }
-                }
-                check(!Files.isSymbolicLink(target)) {
-                    "Refusing to delete symbolic link in image storage"
-                }
-                Files.deleteIfExists(target)
+        withContext(ioDispatcher) {
+            val target = resolveWithinRoot(key)
+            val parent = target.parent
+            val isParentEscapingRoot =
+                parent != null &&
+                    Files.exists(parent, LinkOption.NOFOLLOW_LINKS) &&
+                    !parent.toRealPath().startsWith(root)
+            if (isParentEscapingRoot || Files.isSymbolicLink(target)) {
+                logger.warn { "Refusing to remove unsafe or symlinked image path for key=$key" }
+                return@withContext key
             }
-        }.fold(
-            onSuccess = { null },
-            onError = { error ->
-                logger.warn(error) { "Failed to remove orphaned image file for key=$key — leaving it in place" }
-                key
-            },
-        )
+            runSuspendCatching {
+                Files.deleteIfExists(target)
+            }.fold(
+                onSuccess = { null },
+                onError = { error ->
+                    logger.warn(error) { "Failed to remove orphaned image file for key=$key — leaving it in place" }
+                    key
+                },
+            )
+        }
 
+    @Suppress("PathTraversal") // Key is validated by validateImageStorageKey and checked against root.
     private fun resolveWithinRoot(key: String): Path {
         validateImageStorageKey(key)
         val resolved = root.resolve(key).normalize()

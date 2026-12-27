@@ -4,6 +4,7 @@
 
 package com.mozgobolt.core.database
 
+import com.mozgobolt.core.utility.functions.runWithCleanup
 import kotlinx.coroutines.delay
 import java.sql.Connection
 import java.sql.ResultSet
@@ -161,15 +162,9 @@ internal object PartitionMaintenanceSupport {
         dataSource.connection.use { connection ->
             val previousAutoCommit = connection.autoCommit
             connection.autoCommit = true
-            var primaryFailure: SQLException? = null
-            try {
+            runWithCleanup(cleanup = { restoreConnectionState(connection, previousAutoCommit) }) {
                 executeStatement(connection, SET_PARTITION_TIMEOUTS_SQL)
                 block(connection)
-            } catch (failure: SQLException) {
-                primaryFailure = failure
-                throw failure
-            } finally {
-                restoreConnectionState(connection, previousAutoCommit, primaryFailure)
             }
         }
 }
@@ -200,7 +195,6 @@ private fun SQLException.isLockNotAvailable(): Boolean =
 private fun restoreConnectionState(
     connection: Connection,
     previousAutoCommit: Boolean,
-    primaryFailure: SQLException?,
 ) {
     if (connection.isClosed) return
 
@@ -212,12 +206,7 @@ private fun restoreConnectionState(
             null
         }
     val cleanupFailure = mergeFailures(resetFailure, autoCommitFailure) ?: return
-    if (primaryFailure == null) {
-        throw cleanupFailure
-    }
-    if (primaryFailure !== cleanupFailure) {
-        primaryFailure.addSuppressed(cleanupFailure)
-    }
+    throw cleanupFailure
 }
 
 private inline fun runJdbcCleanup(action: () -> Unit): SQLException? =

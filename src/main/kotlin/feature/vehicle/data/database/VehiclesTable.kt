@@ -10,12 +10,9 @@ import com.mozgobolt.core.domain.validation.DISPLAY_NAME_MAX_LENGTH
 import com.mozgobolt.feature.company.data.database.CompaniesTable
 import com.mozgobolt.feature.vehicle.domain.model.VehicleConstraints
 import org.jetbrains.exposed.v1.core.ReferenceOption
-import org.jetbrains.exposed.v1.core.dao.id.EntityID
 import org.jetbrains.exposed.v1.core.dao.id.LongIdTable
 import org.jetbrains.exposed.v1.core.greaterEq
 import org.jetbrains.exposed.v1.core.isNull
-import org.jetbrains.exposed.v1.dao.LongEntity
-import org.jetbrains.exposed.v1.dao.LongEntityClass
 
 data object VehiclesTable : LongIdTable("vehicles") {
     val companyId =
@@ -53,24 +50,4 @@ data object VehiclesTable : LongIdTable("vehicles") {
             version greaterEq 1L
         }
     }
-}
-
-class VehicleEntity(
-    id: EntityID<Long>,
-) : LongEntity(id) {
-    var companyId by VehiclesTable.companyId
-    var label by VehiclesTable.label
-    var licensePlate by VehiclesTable.licensePlate
-    var pictureUrl by VehiclesTable.pictureUrl
-    var pictureStorageKey by VehiclesTable.pictureStorageKey
-    var createdAt by VehiclesTable.createdAt
-    var archivedAt by VehiclesTable.archivedAt
-    var version by VehiclesTable.version
-    var quarantinedAt by VehiclesTable.quarantinedAt
-    var quarantineReasonCode by VehiclesTable.quarantineReasonCode
-    var quarantineAuthorityRef by VehiclesTable.quarantineAuthorityRef
-    var photoConsentAttestedAt by VehiclesTable.photoConsentAttestedAt
-    var photoConsentAttestedByUserId by VehiclesTable.photoConsentAttestedByUserId
-
-    companion object : LongEntityClass<VehicleEntity>(VehiclesTable)
 }

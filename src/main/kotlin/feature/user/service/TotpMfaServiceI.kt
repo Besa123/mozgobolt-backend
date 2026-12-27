@@ -62,7 +62,8 @@ private sealed interface SecondFactorInput {
                 cleanTotp == null && cleanRecovery == null -> Missing
                 cleanTotp != null && cleanRecovery != null -> Ambiguous
                 cleanTotp != null -> Totp(cleanTotp)
-                else -> Recovery(checkNotNull(cleanRecovery))
+                cleanRecovery != null -> Recovery(cleanRecovery)
+                else -> Missing
             }
         }
     }

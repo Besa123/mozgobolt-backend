@@ -592,4 +592,22 @@ class ResiliencePolicyTest {
             assertEquals(State.CLOSED, policy.circuitBreaker.state)
         }
     }
+
+    @Test
+    fun `execute invokes block exactly once when block returns null with retry, timeLimiter, and bulkhead`() {
+        runBlocking {
+            val policy =
+                policies.push.withTimeLimiter("test-null-result", Duration.ofSeconds(5))
+            var invocations = 0
+
+            val result: String? =
+                policy.execute {
+                    invocations += 1
+                    null
+                }
+
+            assertEquals(null, result)
+            assertEquals(1, invocations)
+        }
+    }
 }

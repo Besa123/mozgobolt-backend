@@ -9,7 +9,9 @@ import com.mozgobolt.core.domain.media.ImageSanitizationError
 import com.mozgobolt.core.domain.media.ImageSanitizer
 import com.mozgobolt.core.domain.media.SanitizedImage
 import com.mozgobolt.core.modules.AppConfig
+import com.mozgobolt.core.utility.functions.bracket
 import com.mozgobolt.core.utility.functions.runSyncCatching
+import com.mozgobolt.core.utility.functions.runWithCleanup
 import io.github.oshai.kotlinlogging.KotlinLogging
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
@@ -41,6 +43,14 @@ class JavaImageSanitizer(
     private val config: AppConfig.Media,
     private val processingDispatcher: CoroutineDispatcher = Dispatchers.Default,
 ) : ImageSanitizer {
+    init {
+        require(config.maxImageDimensionPixels > 0) { "maxImageDimensionPixels must be positive" }
+        require(config.maxImagePixelCount > 0L) { "maxImagePixelCount must be positive" }
+        require(config.jpegQuality.isFinite() && config.jpegQuality > 0.0f && config.jpegQuality <= 1.0f) {
+            "jpegQuality must be in (0.0, 1.0]"
+        }
+    }
+
     override suspend fun sanitize(file: Path): AppResult<SanitizedImage, ImageSanitizationError> =
         withContext(processingDispatcher) {
             if (!Files.isRegularFile(file)) {
@@ -63,16 +73,12 @@ class JavaImageSanitizer(
 
     private suspend fun sanitizeImageInputStream(
         stream: ImageInputStream,
-    ): AppResult<SanitizedImage, ImageSanitizationError> {
-        val readerResult = openImageReader(stream)
-        if (readerResult is AppResult.Error) return readerResult
-        val reader = (readerResult as AppResult.Success).data
-        return try {
-            sanitizeWithReader(reader)
-        } finally {
-            reader.dispose()
+    ): AppResult<SanitizedImage, ImageSanitizationError> =
+        openImageReader(stream).flatMap { reader ->
+            runWithCleanup(cleanup = reader::dispose) {
+                sanitizeWithReader(reader)
+            }
         }
-    }
 
     private fun openImageReader(stream: ImageInputStream): AppResult<ImageReader, ImageSanitizationError> {
         var reader: ImageReader? = null
@@ -194,48 +200,53 @@ class JavaImageSanitizer(
         val targetWidth = (decoded.width * scale).roundToInt().coerceAtLeast(1)
         val targetHeight = (decoded.height * scale).roundToInt().coerceAtLeast(1)
 
-        var resized: BufferedImage? = null
-        var normalized: BufferedImage? = null
-        return try {
-            resized =
-                Thumbnails
-                    .of(decoded)
-                    .size(targetWidth, targetHeight)
-                    .asBufferedImage()
-            if (resized !== decoded) decoded.flush()
-            normalized = flattenToOpaqueRgb(resized)
+        return runWithCleanup(cleanup = decoded::flush) {
+            bracket(
+                acquire = {
+                    Thumbnails
+                        .of(decoded)
+                        .size(targetWidth, targetHeight)
+                        .asBufferedImage()
+                },
+                release = { resized -> if (resized !== decoded) resized.flush() },
+            ) { resized ->
+                if (resized !== decoded) decoded.flush()
+                encodeNormalizedImage(resized)
+            }
+        }
+    }
+
+    private fun encodeNormalizedImage(resized: BufferedImage): SanitizedImage =
+        bracket(
+            acquire = { flattenToOpaqueRgb(resized) },
+            release = { normalized -> if (normalized !== resized) normalized.flush() },
+        ) { normalized ->
             SanitizedImage(
                 bytes = encodeAsJpeg(normalized, config.jpegQuality),
                 width = normalized.width,
                 height = normalized.height,
                 contentType = "image/jpeg",
             )
-        } finally {
-            if (normalized != null && normalized !== resized) normalized.flush()
-            if (resized != null && resized !== decoded) resized.flush()
-            decoded.flush()
         }
-    }
 
     private fun encodeAsJpeg(
         image: BufferedImage,
         quality: Float,
     ): ByteArray {
-        val writer = ImageIO.getImageWritersByFormatName("jpg").next()
-        val writeParam =
-            writer.defaultWriteParam.apply {
-                compressionMode = ImageWriteParam.MODE_EXPLICIT
-                compressionQuality = quality
-            }
-
         val output = ByteArrayOutputStream()
-        try {
+        bracket(
+            acquire = { ImageIO.getImageWritersByFormatName("jpg").next() },
+            release = { writer -> writer.dispose() },
+        ) { writer ->
+            val writeParam =
+                writer.defaultWriteParam.apply {
+                    compressionMode = ImageWriteParam.MODE_EXPLICIT
+                    compressionQuality = quality
+                }
             MemoryCacheImageOutputStream(output).use { imageOutputStream ->
                 writer.output = imageOutputStream
                 writer.write(null, IIOImage(image, null, null), writeParam)
             }
-        } finally {
-            writer.dispose()
         }
         return output.toByteArray()
     }
@@ -244,13 +255,13 @@ class JavaImageSanitizer(
         if (image.type == BufferedImage.TYPE_INT_RGB && !image.colorModel.hasAlpha()) return image
 
         val flattened = BufferedImage(image.width, image.height, BufferedImage.TYPE_INT_RGB)
-        val graphics = flattened.createGraphics()
-        try {
+        bracket(
+            acquire = flattened::createGraphics,
+            release = { graphics -> graphics.dispose() },
+        ) { graphics ->
             graphics.color = Color.WHITE
             graphics.fillRect(0, 0, image.width, image.height)
             graphics.drawImage(image, 0, 0, null)
-        } finally {
-            graphics.dispose()
         }
         return flattened
     }

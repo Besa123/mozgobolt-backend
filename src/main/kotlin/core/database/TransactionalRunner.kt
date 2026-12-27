@@ -212,13 +212,15 @@ class ExposedTransactionalRunner(
 
     override suspend fun <T> transactionalReadOnlySnapshot(block: suspend () -> T): T =
         withContext(databaseDispatcher) {
-            val isOuterTransaction = TransactionManager.currentOrNull() == null
+            check(TransactionManager.currentOrNull() == null) {
+                "transactionalReadOnlySnapshot must be called at the outer transaction boundary"
+            }
             suspendTransaction(
                 db = database,
                 transactionIsolation = Connection.TRANSACTION_REPEATABLE_READ,
                 readOnly = true,
             ) {
-                if (isOuterTransaction) sessionTimeouts.applyInCurrentTransaction()
+                sessionTimeouts.applyInCurrentTransaction()
                 block()
             }
         }

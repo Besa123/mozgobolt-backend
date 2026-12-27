@@ -11,12 +11,9 @@ import com.mozgobolt.feature.user.data.database.UsersTable
 import com.mozgobolt.feature.vehicleTracking.domain.model.GeoBounds
 import org.jetbrains.exposed.v1.core.ReferenceOption
 import org.jetbrains.exposed.v1.core.and
-import org.jetbrains.exposed.v1.core.dao.id.EntityID
 import org.jetbrains.exposed.v1.core.dao.id.LongIdTable
 import org.jetbrains.exposed.v1.core.greaterEq
 import org.jetbrains.exposed.v1.core.lessEq
-import org.jetbrains.exposed.v1.dao.LongEntity
-import org.jetbrains.exposed.v1.dao.LongEntityClass
 import java.math.BigDecimal
 
 private const val LATITUDE_LONGITUDE_PRECISION = 9
@@ -54,17 +51,4 @@ data object UserSavedLocationsTable : LongIdTable("user_saved_locations") {
         uniqueIndex(id, userId)
         index(false, userId, id)
     }
-}
-
-class UserSavedLocationEntity(
-    id: EntityID<Long>,
-) : LongEntity(id) {
-    var userId by UserSavedLocationsTable.userId
-    var label by UserSavedLocationsTable.label
-    var latitude by UserSavedLocationsTable.latitude
-    var longitude by UserSavedLocationsTable.longitude
-    var radiusKm by UserSavedLocationsTable.radiusKm
-    var createdAt by UserSavedLocationsTable.createdAt
-
-    companion object : LongEntityClass<UserSavedLocationEntity>(UserSavedLocationsTable)
 }

@@ -156,6 +156,8 @@ class JwtTokenManager(
         issuedAt: Instant,
         dpopJkt: String?,
     ): String {
+        require(userId > 0L) { "userId must be positive" }
+        require(role.isNotBlank()) { "role must not be blank" }
         require(dpopJkt == null || dpopJkt.isNotBlank()) { "dpopJkt must not be blank when provided" }
         val issuedAtTruncated = issuedAt.truncatedTo(ChronoUnit.SECONDS)
         val expirationDate =
@@ -189,6 +191,7 @@ class JwtTokenManager(
         issuedAt: Instant,
         familyExpiresAt: Instant?,
     ): GeneratedRefreshToken {
+        require(userId > 0L) { "userId must be positive" }
         val issuedAtTruncated = issuedAt.truncatedTo(ChronoUnit.SECONDS)
         val rollingExpiration =
             issuedAt

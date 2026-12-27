@@ -7,7 +7,6 @@ package com.mozgobolt.feature.savedLocation.data.repository
 import com.mozgobolt.core.domain.pagination.IdKeysetCursor
 import com.mozgobolt.core.domain.pagination.PageResult
 import com.mozgobolt.core.domain.pagination.pageResultFromOversized
-import com.mozgobolt.feature.savedLocation.data.database.UserSavedLocationEntity
 import com.mozgobolt.feature.savedLocation.data.database.UserSavedLocationsTable
 import com.mozgobolt.feature.savedLocation.data.mapper.toUserSavedLocation
 import com.mozgobolt.feature.savedLocation.domain.SavedLocationRepository
@@ -20,8 +19,8 @@ import org.jetbrains.exposed.v1.core.inList
 import org.jetbrains.exposed.v1.core.vendors.ForUpdateOption
 import org.jetbrains.exposed.v1.jdbc.andWhere
 import org.jetbrains.exposed.v1.jdbc.deleteWhere
+import org.jetbrains.exposed.v1.jdbc.insertAndGetId
 import org.jetbrains.exposed.v1.jdbc.select
-import org.jetbrains.exposed.v1.jdbc.selectAll
 import java.math.BigDecimal
 import java.time.Instant
 
@@ -33,27 +32,42 @@ class SavedLocationRepositoryI : SavedLocationRepository {
         longitude: Double,
         radiusKm: Double,
     ): UserSavedLocation {
-        val entity =
-            UserSavedLocationEntity.new {
-                this.userId = userId
-                this.label = label
-                this.latitude = BigDecimal.valueOf(latitude)
-                this.longitude = BigDecimal.valueOf(longitude)
-                this.radiusKm = BigDecimal.valueOf(radiusKm)
-                this.createdAt = Instant.now()
+        val createdAt = Instant.now()
+        val id =
+            UserSavedLocationsTable.insertAndGetId {
+                it[UserSavedLocationsTable.userId] = userId
+                it[UserSavedLocationsTable.label] = label
+                it[UserSavedLocationsTable.latitude] = BigDecimal.valueOf(latitude)
+                it[UserSavedLocationsTable.longitude] = BigDecimal.valueOf(longitude)
+                it[UserSavedLocationsTable.radiusKm] = BigDecimal.valueOf(radiusKm)
+                it[UserSavedLocationsTable.createdAt] = createdAt
             }
-        return entity.toUserSavedLocation()
+        return UserSavedLocation(
+            id = id.value,
+            userId = userId,
+            label = label,
+            latitude = latitude,
+            longitude = longitude,
+            radiusKm = radiusKm,
+            createdAt = createdAt,
+        )
     }
 
     override suspend fun findById(id: Long): UserSavedLocation? =
-        UserSavedLocationEntity.findById(id)?.toUserSavedLocation()
+        UserSavedLocationsTable
+            .select(SAVED_LOCATION_COLUMNS)
+            .where { UserSavedLocationsTable.id eq id }
+            .singleOrNull()
+            ?.toUserSavedLocation()
 
     override suspend fun findAllForUser(userId: Long): List<UserSavedLocation> =
-        UserSavedLocationEntity
-            .find { UserSavedLocationsTable.userId eq userId }
+        UserSavedLocationsTable
+            .select(SAVED_LOCATION_COLUMNS)
+            .where { UserSavedLocationsTable.userId eq userId }
+            .orderBy(UserSavedLocationsTable.id to SortOrder.ASC)
             .map { it.toUserSavedLocation() }
 
-    override suspend fun countForUser(userId: Long): Long {
+    override suspend fun countForUserForUpdate(userId: Long): Long {
         UsersTable
             .select(UsersTable.id)
             .where { UsersTable.id eq userId }
@@ -72,7 +86,7 @@ class SavedLocationRepositoryI : SavedLocationRepository {
     ): PageResult<UserSavedLocation> {
         val query =
             UserSavedLocationsTable
-                .selectAll()
+                .select(SAVED_LOCATION_COLUMNS)
                 .where { UserSavedLocationsTable.userId eq userId }
         cursor?.let { seek ->
             query.andWhere { UserSavedLocationsTable.id greater seek.id }
@@ -90,8 +104,23 @@ class SavedLocationRepositoryI : SavedLocationRepository {
 
     override suspend fun findAllForUsers(userIds: Collection<Long>): List<UserSavedLocation> {
         if (userIds.isEmpty()) return emptyList()
-        return UserSavedLocationEntity
-            .find { UserSavedLocationsTable.userId inList userIds }
+        return UserSavedLocationsTable
+            .select(SAVED_LOCATION_COLUMNS)
+            .where { UserSavedLocationsTable.userId inList userIds }
+            .orderBy(UserSavedLocationsTable.id to SortOrder.ASC)
             .map { it.toUserSavedLocation() }
+    }
+
+    private companion object {
+        private val SAVED_LOCATION_COLUMNS =
+            listOf(
+                UserSavedLocationsTable.id,
+                UserSavedLocationsTable.userId,
+                UserSavedLocationsTable.label,
+                UserSavedLocationsTable.latitude,
+                UserSavedLocationsTable.longitude,
+                UserSavedLocationsTable.radiusKm,
+                UserSavedLocationsTable.createdAt,
+            )
     }
 }

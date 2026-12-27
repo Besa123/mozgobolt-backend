@@ -39,13 +39,29 @@ data class PreparedUserRegistration internal constructor(
 }
 
 /** Reset-token and password checks completed before the short mutation transaction. */
-@ConsistentCopyVisibility
-data class PreparedPasswordReset internal constructor(
-    internal val userId: Long,
-    internal val hashedToken: String,
-    internal val expectedPasswordHash: String,
-    internal val isSameAsOld: Boolean,
-    internal val newPasswordHash: String?,
-) {
-    override fun toString(): String = "PreparedPasswordReset(userId=$userId, secrets=<redacted>)"
+sealed interface PreparedPasswordReset {
+    val userId: Long
+    val hashedToken: String
+    val expectedPasswordHash: String
+
+    /** Prepared reset whose candidate password matched the user's current password hash. */
+    @ConsistentCopyVisibility
+    data class SameAsOld internal constructor(
+        override val userId: Long,
+        override val hashedToken: String,
+        override val expectedPasswordHash: String,
+    ) : PreparedPasswordReset {
+        override fun toString(): String = "PreparedPasswordReset.SameAsOld(userId=$userId, secrets=<redacted>)"
+    }
+
+    /** Prepared reset carrying a newly hashed replacement password. */
+    @ConsistentCopyVisibility
+    data class NewPassword internal constructor(
+        override val userId: Long,
+        override val hashedToken: String,
+        override val expectedPasswordHash: String,
+        internal val newPasswordHash: String,
+    ) : PreparedPasswordReset {
+        override fun toString(): String = "PreparedPasswordReset.NewPassword(userId=$userId, secrets=<redacted>)"
+    }
 }

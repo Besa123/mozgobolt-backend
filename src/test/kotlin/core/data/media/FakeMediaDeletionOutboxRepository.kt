@@ -5,6 +5,7 @@
 package com.mozgobolt.core.data.media
 
 import com.mozgobolt.core.domain.media.ClaimedMediaDeletionBatch
+import com.mozgobolt.core.domain.media.IMAGE_STORAGE_KEY_MAX_LENGTH
 import com.mozgobolt.core.domain.media.MediaDeletionFailure
 import com.mozgobolt.core.domain.media.MediaDeletionOutboxItem
 import com.mozgobolt.core.domain.media.MediaDeletionOutboxRepository
@@ -37,15 +38,21 @@ internal class FakeMediaDeletionOutboxRepository(
     override suspend fun currentDatabaseTime(): Instant = currentTime
 
     override suspend fun enqueue(storageKeys: List<String>) {
-        storageKeys
-            .map(String::trim)
-            .filter(String::isNotBlank)
-            .distinct()
-            .forEach { key ->
-                val id = nextId++
-                enqueuedKeys += key
-                entries[id] = Entry(id = id, storageKey = key, nextAttemptAt = currentTime)
+        val cleaned =
+            storageKeys
+                .map(String::trim)
+                .filter(String::isNotBlank)
+                .distinct()
+        cleaned.forEach { key ->
+            require(key.length <= IMAGE_STORAGE_KEY_MAX_LENGTH) {
+                "Media deletion storage key exceeds max length ($IMAGE_STORAGE_KEY_MAX_LENGTH)"
             }
+        }
+        cleaned.forEach { key ->
+            val id = nextId++
+            enqueuedKeys += key
+            entries[id] = Entry(id = id, storageKey = key, nextAttemptAt = currentTime)
+        }
     }
 
     override suspend fun claimBatch(
@@ -53,6 +60,10 @@ internal class FakeMediaDeletionOutboxRepository(
         now: Instant,
         leaseDuration: Duration,
     ): ClaimedMediaDeletionBatch {
+        require(limit > 0) { "Media deletion claim limit must be positive" }
+        require(!leaseDuration.isZero && !leaseDuration.isNegative) {
+            "Media deletion leaseDuration must be positive"
+        }
         val candidates =
             entries.values
                 .asSequence()
@@ -104,6 +115,7 @@ internal class FakeMediaDeletionOutboxRepository(
         now: Instant,
         maxAttempts: Int,
     ) {
+        require(maxAttempts > 0) { "Media deletion maxAttempts must be positive" }
         if (leaseToken.isBlank()) return
         failures.forEach { failure ->
             val entry = entries[failure.id] ?: return@forEach

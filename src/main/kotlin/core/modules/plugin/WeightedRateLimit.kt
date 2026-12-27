@@ -10,6 +10,7 @@ import io.ktor.http.HttpStatusCode
 import io.ktor.server.application.ApplicationCall
 import io.ktor.server.plugins.ratelimit.RateLimiter
 import io.ktor.util.AttributeKey
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.nio.file.Files
@@ -47,9 +48,12 @@ data class WeightedRateLimitPolicy(
 fun bytesToRateLimitKib(byteCount: Long): Int =
     ceil(byteCount.coerceAtLeast(1L) / BYTES_PER_KIB).toLong().coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
 
-/** Reads the staged upload file size on the IO dispatcher. */
-@Suppress("InjectDispatcher", "RedundantSuspendModifier")
-suspend fun readFileSizeBytes(file: Path): Long = withContext(Dispatchers.IO) { Files.size(file) }
+/** Reads the staged upload file size on [ioDispatcher]. */
+@Suppress("RedundantSuspendModifier")
+suspend fun readFileSizeBytes(
+    file: Path,
+    ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
+): Long = withContext(ioDispatcher) { Files.size(file) }
 
 /**
  * Atomically consumes [weight] tokens from [policy] for the current caller (user ID or source IP).
@@ -62,7 +66,8 @@ suspend fun consumeWeightedRateLimit(
     weight: Int,
     requestKey: String = call.userOrSourceIpRateLimitKey(),
 ): Boolean {
-    val safeWeight = weight.coerceAtLeast(1)
+    require(weight > 0) { "Rate-limit weight must be positive" }
+    val safeWeight = weight
     val store = call.application.attributes.getOrNull(RATE_LIMIT_STORE_ATTRIBUTE)
     val state =
         if (store != null) {

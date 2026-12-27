@@ -71,6 +71,24 @@ class SphericalRadiusTest {
     }
 
     @Test
+    fun `contains matches independently precomputed geodesic distances without calling haversine`() {
+        // Equator 1 degree of longitude on WGS84 mean sphere (R = 6371.0 km) is pi/180 * 6371.0 = 111.1949 km.
+        val equatorOneDegree = SphericalPoint.fromDegrees(0.0, 1.0)
+        assertTrue(SphericalRadius(0.0, 0.0, 111.3).contains(equatorOneDegree))
+        assertFalse(SphericalRadius(0.0, 0.0, 111.1).contains(equatorOneDegree))
+
+        // Budapest Deak Ferenc ter (47.4979, 19.0540) to Heroes' Square (47.5149, 19.0778) is ~2.60 km.
+        val heroesSquare = SphericalPoint.fromDegrees(47.5149, 19.0778)
+        assertTrue(SphericalRadius(47.4979, 19.0540, 2.7).contains(heroesSquare))
+        assertFalse(SphericalRadius(47.4979, 19.0540, 2.5).contains(heroesSquare))
+
+        // Antimeridian crossing: (0.0, 179.9) to (0.0, -179.9) is 0.2 degrees = ~22.24 km.
+        val acrossDateLine = SphericalPoint.fromDegrees(0.0, -179.9)
+        assertTrue(SphericalRadius(0.0, 179.9, 22.4).contains(acrossDateLine))
+        assertFalse(SphericalRadius(0.0, 179.9, 22.1).contains(acrossDateLine))
+    }
+
+    @Test
     fun `invalid and globe-sized radii preserve haversine comparison behavior`() {
         val point = SphericalPoint.fromDegrees(47.4979, 19.0402)
 

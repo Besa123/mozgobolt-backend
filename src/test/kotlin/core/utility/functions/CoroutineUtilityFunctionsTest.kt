@@ -14,12 +14,16 @@ import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.test.runTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertSame
 import kotlin.test.assertTrue
+import kotlin.time.Duration
+import kotlin.time.Duration.Companion.milliseconds
+import kotlin.time.Duration.Companion.seconds
 
 class CoroutineUtilityFunctionsTest {
     @Test
@@ -226,5 +230,255 @@ class CoroutineUtilityFunctionsTest {
             }
 
         assertSame(cleanupFailure, propagated)
+    }
+
+    @Test
+    fun `runNonCancellableCleanup invokes onTimeout without throwing when cleanup stalls`() {
+        runTest {
+            var timedOut = false
+
+            runNonCancellableCleanup(
+                timeout = 50.milliseconds,
+                onTimeout = { timedOut = true },
+            ) {
+                delay(5.seconds)
+            }
+
+            assertTrue(timedOut)
+            assertFailsWith<IllegalArgumentException> {
+                runNonCancellableCleanup(timeout = Duration.ZERO) {}
+            }
+        }
+    }
+
+    @Test
+    fun `runSuspendWithFailureCleanup skips cleanup on success and runs on failure`() {
+        runBlocking {
+            var cleanedUp = false
+
+            val value =
+                runSuspendWithFailureCleanup(
+                    cleanupTimeout = 1.seconds,
+                    onFailureOrCancellation = { cleanedUp = true },
+                ) {
+                    "ok"
+                }
+
+            assertEquals("ok", value)
+            assertFalse(cleanedUp)
+
+            val primary = IllegalStateException("primary")
+            val secondary = IllegalArgumentException("cleanup")
+            val thrown =
+                assertFailsWith<IllegalStateException> {
+                    runSuspendWithFailureCleanup(
+                        cleanupTimeout = 1.seconds,
+                        onFailureOrCancellation = {
+                            cleanedUp = true
+                            throw secondary
+                        },
+                    ) {
+                        throw primary
+                    }
+                }
+
+            assertEquals(primary.message, thrown.message)
+            assertEquals(secondary.message, thrown.suppressed.single().message)
+            assertTrue(cleanedUp)
+        }
+    }
+
+    @Test
+    fun `runSuspendWithFailureCleanup runs cleanup under NonCancellable on caller cancellation`() {
+        runBlocking {
+            val entered = CompletableDeferred<Unit>()
+            var cleanedUp = false
+
+            val job =
+                launch {
+                    runSuspendWithFailureCleanup(
+                        cleanupTimeout = 1.seconds,
+                        onFailureOrCancellation = {
+                            delay(10)
+                            cleanedUp = true
+                        },
+                    ) {
+                        entered.complete(Unit)
+                        awaitCancellation()
+                    }
+                }
+
+            entered.await()
+            job.cancelAndJoin()
+
+            assertTrue(cleanedUp)
+        }
+    }
+
+    @Test
+    fun `runWithCleanup always runs cleanup and preserves primary failure with suppressed secondary`() {
+        var cleanedUp = false
+        val value = runWithCleanup(cleanup = { cleanedUp = true }) { 99 }
+        assertEquals(99, value)
+        assertTrue(cleanedUp)
+
+        val primary = IllegalStateException("primary")
+        val secondary = IllegalArgumentException("cleanup")
+        val thrown =
+            assertFailsWith<IllegalStateException> {
+                runWithCleanup(cleanup = { throw secondary }) { throw primary }
+            }
+        assertSame(primary, thrown)
+        assertSame(secondary, thrown.suppressed.single())
+    }
+
+    @Test
+    fun `runWithFailureCleanup skips cleanup on success and preserves primary failure`() {
+        var cleanedUp = false
+        val value = runWithFailureCleanup(onFailure = { cleanedUp = true }) { "ok" }
+        assertEquals("ok", value)
+        assertFalse(cleanedUp)
+
+        val primary = IllegalStateException("primary")
+        val secondary = IllegalArgumentException("cleanup")
+        val thrown =
+            assertFailsWith<IllegalStateException> {
+                runWithFailureCleanup(
+                    onFailure = {
+                        cleanedUp = true
+                        throw secondary
+                    },
+                ) {
+                    throw primary
+                }
+            }
+        assertTrue(cleanedUp)
+        assertSame(primary, thrown)
+        assertSame(secondary, thrown.suppressed.single())
+    }
+
+    @Test
+    fun `bracket skips release when acquire fails and always releases once acquired`() {
+        var released = false
+        assertFailsWith<IllegalStateException> {
+            bracket(
+                acquire = { throw IllegalStateException("acquire failed") },
+                release = { released = true },
+            ) {
+                "unreachable"
+            }
+        }
+        assertFalse(released)
+
+        var releasedValue: String? = null
+        val output =
+            bracket(
+                acquire = { "resource" },
+                release = { releasedValue = it },
+            ) { resource ->
+                "$resource-used"
+            }
+        assertEquals("resource-used", output)
+        assertEquals("resource", releasedValue)
+    }
+
+    @Test
+    fun `useAndZero clears byte array on normal return and exception`() {
+        val secret = byteArrayOf(1, 2, 3, 4)
+        val sum = secret.useAndZero { bytes -> bytes.sum() }
+        assertEquals(10, sum)
+        assertTrue(secret.all { it == 0.toByte() })
+
+        val failingSecret = byteArrayOf(9, 8, 7)
+        assertFailsWith<IllegalStateException> {
+            failingSecret.useAndZero { throw IllegalStateException("boom") }
+        }
+        assertTrue(failingSecret.all { it == 0.toByte() })
+    }
+
+    @Test
+    fun `runSuspendWithCleanup runs bounded NonCancellable cleanup on success, failure, and cancellation`() {
+        runBlocking {
+            var cleanedUp = false
+            val result =
+                runSuspendWithCleanup(
+                    cleanupTimeout = 1.seconds,
+                    cleanup = { cleanedUp = true },
+                ) {
+                    "done"
+                }
+            assertEquals("done", result)
+            assertTrue(cleanedUp)
+
+            val primary = IllegalStateException("primary")
+            val secondary = IllegalArgumentException("cleanup")
+            val thrown =
+                assertFailsWith<IllegalStateException> {
+                    runSuspendWithCleanup(
+                        cleanupTimeout = 1.seconds,
+                        cleanup = { throw secondary },
+                    ) {
+                        throw primary
+                    }
+                }
+            assertEquals(primary.message, thrown.message)
+            assertEquals(secondary.message, thrown.suppressed.single().message)
+
+            val entered = CompletableDeferred<Unit>()
+            var cancelledCleanupRan = false
+            val job =
+                launch {
+                    runSuspendWithCleanup(
+                        cleanupTimeout = 1.seconds,
+                        cleanup = {
+                            delay(10)
+                            cancelledCleanupRan = true
+                        },
+                    ) {
+                        entered.complete(Unit)
+                        awaitCancellation()
+                    }
+                }
+            entered.await()
+            job.cancelAndJoin()
+            assertTrue(cancelledCleanupRan)
+        }
+    }
+
+    @Test
+    fun `bracketSuspend skips release when acquire fails and releases under NonCancellable on cancel`() {
+        runBlocking {
+            var released = false
+            assertFailsWith<IllegalStateException> {
+                bracketSuspend(
+                    acquire = { throw IllegalStateException("acquire failed") },
+                    release = { released = true },
+                    cleanupTimeout = 1.seconds,
+                ) {
+                    "unreachable"
+                }
+            }
+            assertFalse(released)
+
+            val entered = CompletableDeferred<Unit>()
+            var releasedResource: String? = null
+            val job =
+                launch {
+                    bracketSuspend(
+                        acquire = { "stream" },
+                        release = { resource ->
+                            delay(10)
+                            releasedResource = resource
+                        },
+                        cleanupTimeout = 1.seconds,
+                    ) {
+                        entered.complete(Unit)
+                        awaitCancellation()
+                    }
+                }
+            entered.await()
+            job.cancelAndJoin()
+            assertEquals("stream", releasedResource)
+        }
     }
 }

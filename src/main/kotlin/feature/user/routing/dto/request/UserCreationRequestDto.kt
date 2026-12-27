@@ -59,6 +59,8 @@ data class UserCreationRequestDto(
             addAll(validateDisplayNameIssues(name = name, maxLength = DISPLAY_NAME_MAX_LENGTH, pointer = "/name"))
             addAll(validateRegistrationContactInfoIssues(this@UserCreationRequestDto))
         }
+
+    override fun toString(): String = "UserCreationRequestDto(role=$role, REDACTED)"
 }
 
 private fun validatePasswordIssues(password: String): List<ValidationIssue> =

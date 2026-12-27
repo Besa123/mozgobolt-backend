@@ -33,7 +33,9 @@ class SavedLocationServiceI(
         val trimmedLabel = label.trim()
 
         return tx.transactional {
-            if (savedLocationRepository.countForUser(userId) >= SavedLocationConstraints.MAX_SAVED_LOCATIONS_PER_USER) {
+            if (savedLocationRepository.countForUserForUpdate(userId) >=
+                SavedLocationConstraints.MAX_SAVED_LOCATIONS_PER_USER
+            ) {
                 return@transactional AppResult.Error(SavedLocationError.LIMIT_REACHED)
             }
             val savedLocation =

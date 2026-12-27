@@ -75,17 +75,17 @@ class LegalHoldRepositoryI(
     override suspend fun hasAnyActiveHold(): Boolean =
         inTransaction {
             val now = PostgresDatabaseClock.now()
-            LegalHoldRecordsTable
+            !LegalHoldRecordsTable
                 .select(LegalHoldRecordsTable.id)
                 .where { activeHoldCondition(now) }
                 .limit(1)
-                .singleOrNull() != null
+                .empty()
         }
 
     override suspend fun hasGlobalActiveHold(): Boolean =
         inTransaction {
             val now = PostgresDatabaseClock.now()
-            LegalHoldRecordsTable
+            !LegalHoldRecordsTable
                 .select(LegalHoldRecordsTable.id)
                 .where {
                     activeHoldCondition(now) and
@@ -93,7 +93,7 @@ class LegalHoldRepositoryI(
                         LegalHoldRecordsTable.companyId.isNull() and
                         LegalHoldRecordsTable.vehicleId.isNull()
                 }.limit(1)
-                .singleOrNull() != null
+                .empty()
         }
 
     override suspend fun findActiveHoldState(): ActiveLegalHoldState =
@@ -128,9 +128,9 @@ class LegalHoldRepositoryI(
             } else {
                 ActiveLegalHoldState.Scoped(
                     ScopedLegalHolds(
-                        userIds = userIds,
-                        companyIds = companyIds,
-                        vehicleIds = vehicleIds,
+                        userIds = userIds.toSet(),
+                        companyIds = companyIds.toSet(),
+                        vehicleIds = vehicleIds.toSet(),
                     ),
                 )
             }
@@ -142,11 +142,11 @@ class LegalHoldRepositoryI(
     ): Boolean =
         inTransaction {
             val now = PostgresDatabaseClock.now()
-            LegalHoldRecordsTable
+            !LegalHoldRecordsTable
                 .select(LegalHoldRecordsTable.id)
                 .where { activeHoldCondition(now) and (column eq targetId) }
                 .limit(1)
-                .singleOrNull() != null
+                .empty()
         }
 
     private suspend fun findActiveHeldIds(column: Column<Long?>): Set<Long> =

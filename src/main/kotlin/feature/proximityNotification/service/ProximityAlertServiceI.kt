@@ -14,6 +14,7 @@ import com.mozgobolt.core.domain.push.PUSH_DATA_KEY_TYPE
 import com.mozgobolt.core.domain.push.PUSH_DATA_KEY_VEHICLE_ID
 import com.mozgobolt.core.domain.push.PushEventType
 import com.mozgobolt.core.utility.functions.runSuspendCatching
+import com.mozgobolt.core.utility.functions.runWithCleanup
 import com.mozgobolt.feature.compliance.domain.UserRestrictionChecker
 import com.mozgobolt.feature.deviceInstallation.domain.DeviceInstallationService
 import com.mozgobolt.feature.proximityNotification.domain.ProximityAlertCandidateRepository
@@ -266,12 +267,8 @@ class ProximityAlertServiceI(
 
     private suspend fun filterUnrestrictedCandidates(candidates: List<UserSavedLocation>): List<UserSavedLocation> {
         if (candidates.isEmpty()) return emptyList()
-        val restrictedBuyerIds =
-            candidates
-                .map(UserSavedLocation::userId)
-                .distinct()
-                .filter { buyerUserId -> userRestrictionChecker.isProcessingRestricted(buyerUserId) }
-                .toSet()
+        val buyerUserIds = candidates.mapTo(LinkedHashSet(), UserSavedLocation::userId)
+        val restrictedBuyerIds = userRestrictionChecker.findRestrictedUserIds(buyerUserIds)
         return if (restrictedBuyerIds.isEmpty()) {
             candidates
         } else {
@@ -460,14 +457,13 @@ private fun UserSavedLocation.covers(point: GeoPoint): Boolean =
             lon2 = longitude,
         ) <= radiusKm
 
-private suspend fun <T> measureProximityPhase(
+private inline fun <T> measureProximityPhase(
     recordDuration: (Long) -> Unit,
-    block: suspend () -> T,
+    block: () -> T,
 ): T {
     val startedAt = TimeSource.Monotonic.markNow()
-    return try {
-        block()
-    } finally {
-        recordDuration(startedAt.elapsedNow().inWholeNanoseconds)
-    }
+    return runWithCleanup(
+        cleanup = { recordDuration(startedAt.elapsedNow().inWholeNanoseconds) },
+        block = block,
+    )
 }

@@ -10,4 +10,8 @@ package com.mozgobolt.feature.compliance.domain
 fun interface UserRestrictionChecker {
     /** Returns `true` when [userId] has an active processing restriction. */
     suspend fun isProcessingRestricted(userId: Long): Boolean
+
+    /** Returns the subset of [userIds] that currently have an active processing restriction. */
+    suspend fun findRestrictedUserIds(userIds: Set<Long>): Set<Long> =
+        userIds.filterTo(LinkedHashSet()) { isProcessingRestricted(it) }
 }

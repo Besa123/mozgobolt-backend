@@ -16,6 +16,7 @@ import org.jetbrains.exposed.v1.core.and
 import org.jetbrains.exposed.v1.core.eq
 import org.jetbrains.exposed.v1.core.greater
 import org.jetbrains.exposed.v1.core.inList
+import org.jetbrains.exposed.v1.core.inSubQuery
 import org.jetbrains.exposed.v1.core.isNull
 import org.jetbrains.exposed.v1.core.less
 import org.jetbrains.exposed.v1.core.lessEq
@@ -68,6 +69,7 @@ class SyncHintOutboxRepositoryI : SyncHintOutboxRepository {
                 data = batch,
                 ignore = true,
                 shouldReturnGeneratedValues = false,
+                useMultiRowValues = true,
             ) { write ->
                 this[SyncHintOutboxTable.userId] = write.userId
                 this[SyncHintOutboxTable.eventId] = write.eventId
@@ -216,8 +218,19 @@ class SyncHintOutboxRepositoryI : SyncHintOutboxRepository {
             it[SyncHintOutboxTable.lastFailureType] = failureType
         } == 1
 
-    override suspend fun purgeFailedBefore(cutoff: Instant): Int =
-        SyncHintOutboxTable.deleteWhere {
-            SyncHintOutboxTable.failedAt less cutoff
+    override suspend fun purgeFailedBefore(cutoff: Instant): Int {
+        val batchIds =
+            SyncHintOutboxTable
+                .select(SyncHintOutboxTable.id)
+                .where { SyncHintOutboxTable.failedAt less cutoff }
+                .orderBy(SyncHintOutboxTable.id to SortOrder.ASC)
+                .limit(FAILED_PURGE_BATCH_LIMIT)
+        return SyncHintOutboxTable.deleteWhere {
+            SyncHintOutboxTable.id inSubQuery batchIds
         }
+    }
+
+    private companion object {
+        private const val FAILED_PURGE_BATCH_LIMIT = 500
+    }
 }

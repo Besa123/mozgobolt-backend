@@ -25,7 +25,14 @@ interface SecurityAuditLogPartitionManager {
     suspend fun dropExpiredPartitions(
         retentionCutoff: Instant,
         holdScope: ScopedLegalHolds,
-    ): List<String> = if (holdScope.isEmpty) dropExpiredPartitions(retentionCutoff) else emptyList()
+    ): List<String> =
+        if (holdScope.isEmpty) {
+            dropExpiredPartitions(retentionCutoff)
+        } else {
+            throw UnsupportedOperationException(
+                "This SecurityAuditLogPartitionManager does not support scoped legal holds",
+            )
+        }
 }
 
 /** No-op implementation for unit tests that do not exercise partition DDL. */

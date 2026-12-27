@@ -8,6 +8,7 @@ import com.mozgobolt.core.domain.AppResult
 import com.mozgobolt.core.domain.pagination.PaginationCursorCodec
 import com.mozgobolt.core.domain.pagination.PaginationCursorContext
 import com.mozgobolt.core.domain.pagination.PaginationCursorError
+import com.mozgobolt.core.utility.functions.useAndZero
 import java.nio.ByteBuffer
 import java.nio.charset.StandardCharsets
 import java.security.GeneralSecurityException
@@ -113,20 +114,13 @@ class AesGcmPaginationCursorCodec(
     private fun deriveAesKeySpec(salt: ByteArray): SecretKeySpec {
         val extractMac = Mac.getInstance(HMAC_ALGORITHM)
         extractMac.init(SecretKeySpec(salt, HMAC_ALGORITHM))
-        val prk = extractMac.doFinal(masterKeyBytes)
         val messageKey =
-            try {
+            extractMac.doFinal(masterKeyBytes).useAndZero { prk ->
                 val expandMac = Mac.getInstance(HMAC_ALGORITHM)
                 expandMac.init(SecretKeySpec(prk, HMAC_ALGORITHM))
                 expandMac.doFinal(HKDF_INFO_BYTES + byteArrayOf(HKDF_EXPAND_COUNTER))
-            } finally {
-                prk.fill(0)
             }
-        return try {
-            SecretKeySpec(messageKey, "AES")
-        } finally {
-            messageKey.fill(0)
-        }
+        return messageKey.useAndZero { SecretKeySpec(it, "AES") }
     }
 
     private fun authenticatedData(context: PaginationCursorContext): ByteArray {

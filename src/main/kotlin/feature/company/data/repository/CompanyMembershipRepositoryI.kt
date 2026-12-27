@@ -31,7 +31,6 @@ import org.jetbrains.exposed.v1.jdbc.andWhere
 import org.jetbrains.exposed.v1.jdbc.deleteWhere
 import org.jetbrains.exposed.v1.jdbc.insertIgnore
 import org.jetbrains.exposed.v1.jdbc.select
-import org.jetbrains.exposed.v1.jdbc.selectAll
 import org.jetbrains.exposed.v1.jdbc.update
 
 class CompanyMembershipRepositoryI : CompanyMembershipRepository {
@@ -61,8 +60,13 @@ class CompanyMembershipRepositoryI : CompanyMembershipRepository {
         userId: Long,
     ): CompanyMembership? =
         CompanyMembershipsTable
-            .selectAll()
-            .where {
+            .select(
+                CompanyMembershipsTable.id,
+                CompanyMembershipsTable.companyId,
+                CompanyMembershipsTable.userId,
+                CompanyMembershipsTable.role,
+                CompanyMembershipsTable.joinedAt,
+            ).where {
                 (CompanyMembershipsTable.companyId eq companyId) and (CompanyMembershipsTable.userId eq userId)
             }.singleOrNull()
             ?.toCompanyMembership()
@@ -131,7 +135,9 @@ class CompanyMembershipRepositoryI : CompanyMembershipRepository {
         if (role != null) {
             query.andWhere { CompanyMembershipsTable.role eq role }
         }
-        return query.map { it[CompanyMembershipsTable.userId] }
+        return query
+            .orderBy(CompanyMembershipsTable.userId to SortOrder.ASC)
+            .map { it[CompanyMembershipsTable.userId] }
     }
 
     override suspend fun findUserIdsForCompanies(
@@ -148,11 +154,15 @@ class CompanyMembershipRepositoryI : CompanyMembershipRepository {
         if (role != null) {
             query.andWhere { CompanyMembershipsTable.role eq role }
         }
-        query.forEach { row ->
-            userIdsByCompanyId
-                .getValue(row[CompanyMembershipsTable.companyId])
-                .add(row[CompanyMembershipsTable.userId])
-        }
+        query
+            .orderBy(
+                CompanyMembershipsTable.companyId to SortOrder.ASC,
+                CompanyMembershipsTable.userId to SortOrder.ASC,
+            ).forEach { row ->
+                userIdsByCompanyId
+                    .getValue(row[CompanyMembershipsTable.companyId])
+                    .add(row[CompanyMembershipsTable.userId])
+            }
 
         return userIdsByCompanyId.mapValues { (_, userIds) -> userIds.toList() }
     }

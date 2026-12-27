@@ -433,7 +433,7 @@ class PrivacyRightsServiceTest {
                     vehicleLocationHub = hub,
                 )
 
-            runCatching {
+            kotlin.test.assertFailsWith<IllegalStateException> {
                 service.requestRestriction(
                     userId = 10L,
                     state = ProcessingRestrictionState.RESTRICTED_LEGAL_CLAIM,
@@ -533,7 +533,7 @@ class PrivacyRightsServiceTest {
                         ),
                     vehicleLocationHub = hub,
                 )
-            runCatching { failingService.liftRestriction(10L) }
+            kotlin.test.assertFailsWith<IllegalStateException> { failingService.liftRestriction(10L) }
             assertTrue(hub.resumedAssignmentPairs.isEmpty())
         }
 }

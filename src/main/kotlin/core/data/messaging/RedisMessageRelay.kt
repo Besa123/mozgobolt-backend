@@ -4,14 +4,14 @@
 
 package com.mozgobolt.core.data.messaging
 
+import com.mozgobolt.core.data.ratelimit.buildRedisClientOptions
 import com.mozgobolt.core.domain.messaging.MessageRelay
 import com.mozgobolt.core.utility.functions.closeAllResources
+import com.mozgobolt.core.utility.functions.runWithFailureCleanup
 import io.lettuce.core.ClientOptions
 import io.lettuce.core.ExperimentalLettuceCoroutinesApi
 import io.lettuce.core.RedisClient
 import io.lettuce.core.RedisException
-import io.lettuce.core.SocketOptions
-import io.lettuce.core.TimeoutOptions
 import io.lettuce.core.api.StatefulRedisConnection
 import io.lettuce.core.api.coroutines
 import io.lettuce.core.pubsub.StatefulRedisPubSubConnection
@@ -43,10 +43,6 @@ import kotlin.time.Duration.Companion.seconds
 private const val RELAY_BUFFER_CAPACITY = 64
 private val SUBSCRIPTION_ACK_TIMEOUT = 10.seconds
 private const val CONNECT_TIMEOUT_SECONDS = 5L
-private const val KEEP_ALIVE_IDLE_SECONDS = 30L
-private const val KEEP_ALIVE_INTERVAL_SECONDS = 10L
-private const val KEEP_ALIVE_COUNT = 3
-private const val TCP_USER_TIMEOUT_SECONDS = 30L
 private const val COMMAND_TIMEOUT_SECONDS = 5L
 private const val MAX_REQUEST_QUEUE_SIZE = 2_048
 
@@ -81,24 +77,21 @@ class RedisMessageRelay(
     @Synchronized
     override fun start() {
         check(client == null) { "RedisMessageRelay.start() may only be called once" }
-        val newClient = RedisClient.create(redisUri)
-        newClient.options = createClientOptions()
+        val newClient = RedisClient.create(redisUri).apply { options = createClientOptions() }
         var newPublishConnection: StatefulRedisConnection<String, String>? = null
-        var isConnected = false
-        try {
+        runWithFailureCleanup(
+            onFailure = {
+                closeAllResources(
+                    { newPublishConnection?.close() },
+                    { newClient.shutdown() },
+                )
+            },
+        ) {
             newPublishConnection = newClient.connect()
             val newSubscribeConnection = newClient.connectPubSub()
             client = newClient
             publishConnection = newPublishConnection
             subscribeConnection = newSubscribeConnection
-            isConnected = true
-        } finally {
-            if (!isConnected) {
-                closeAllResources(
-                    { newPublishConnection?.close() },
-                    { newClient.shutdown() },
-                )
-            }
         }
     }
 
@@ -176,11 +169,14 @@ class RedisMessageRelay(
         } catch (failure: CancellationException) {
             throw failure
         } catch (failure: RedisException) {
+            subscribedChannels.remove(channel)
+            subscriptionReadiness.remove(channel, readiness)
             readiness.completeExceptionally(failure)
             throw failure
         }
     }
 
+    @Suppress("TooGenericExceptionCaught") // Any failure must clear readiness so future subscribers can retry.
     private suspend fun ensureChannelSubscribed(
         channel: String,
         commands: RedisPubSubReactiveCommands<String, String>,
@@ -197,7 +193,7 @@ class RedisMessageRelay(
             subscribedChannels.remove(channel)
             subscriptionReadiness.remove(channel, readiness)
             throw failure
-        } catch (failure: RedisException) {
+        } catch (failure: Throwable) {
             subscribedChannels.remove(channel)
             subscriptionReadiness.remove(channel, readiness)
             readiness.completeExceptionally(failure)
@@ -215,37 +211,11 @@ class RedisMessageRelay(
 
     internal fun createClientOptions(
         isNativeTransportAvailable: Boolean = EpollProvider.isAvailable() || IOUringProvider.isAvailable(),
-    ): ClientOptions {
-        val socketOptionsBuilder =
-            SocketOptions
-                .builder()
-                .tcpNoDelay(true)
-                .connectTimeout(Duration.ofSeconds(CONNECT_TIMEOUT_SECONDS))
-                .keepAlive(
-                    SocketOptions.KeepAliveOptions
-                        .builder()
-                        .enable(true)
-                        .idle(Duration.ofSeconds(KEEP_ALIVE_IDLE_SECONDS))
-                        .interval(Duration.ofSeconds(KEEP_ALIVE_INTERVAL_SECONDS))
-                        .count(KEEP_ALIVE_COUNT)
-                        .build(),
-                )
-        if (isNativeTransportAvailable) {
-            socketOptionsBuilder.tcpUserTimeout(
-                SocketOptions.TcpUserTimeoutOptions
-                    .builder()
-                    .enable(true)
-                    .tcpUserTimeout(Duration.ofSeconds(TCP_USER_TIMEOUT_SECONDS))
-                    .build(),
-            )
-        }
-        val timeoutOptions = TimeoutOptions.enabled(Duration.ofSeconds(COMMAND_TIMEOUT_SECONDS))
-        return ClientOptions
-            .builder()
-            .autoReconnect(true)
-            .requestQueueSize(MAX_REQUEST_QUEUE_SIZE)
-            .socketOptions(socketOptionsBuilder.build())
-            .timeoutOptions(timeoutOptions)
-            .build()
-    }
+    ): ClientOptions =
+        buildRedisClientOptions(
+            commandTimeout = Duration.ofSeconds(COMMAND_TIMEOUT_SECONDS),
+            connectTimeoutSeconds = CONNECT_TIMEOUT_SECONDS,
+            maxRequestQueueSize = MAX_REQUEST_QUEUE_SIZE,
+            isNativeTransportAvailable = isNativeTransportAvailable,
+        )
 }

@@ -51,7 +51,9 @@ internal fun purgeVehicleLocationsOlderThanBatch(
             FROM vehicle_locations
             WHERE assignment_id IN (SELECT id FROM stale_assignments)
                OR (assignment_id IS NULL AND recorded_at < ?)
+            ORDER BY received_at ASC, id ASC
             LIMIT ?
+            FOR UPDATE SKIP LOCKED
         ),
         deleted AS (
             DELETE FROM vehicle_locations AS vl
@@ -118,7 +120,10 @@ internal fun purgeVehicleLocationsOlderThanBatchExcluding(
         VehicleLocationsTable
             .select(VehicleLocationsTable.id, VehicleLocationsTable.receivedAt)
             .where { condition }
-            .limit(limit)
+            .orderBy(
+                VehicleLocationsTable.receivedAt to SortOrder.ASC,
+                VehicleLocationsTable.id to SortOrder.ASC,
+            ).limit(limit)
             .map { row -> row[VehicleLocationsTable.id].value to row[VehicleLocationsTable.receivedAt] }
     return deleteVehicleLocationTargets(targets)
 }
@@ -132,7 +137,10 @@ internal fun deleteVehicleLocationsByAssignmentBatch(
         VehicleLocationsTable
             .select(VehicleLocationsTable.id, VehicleLocationsTable.receivedAt)
             .where { VehicleLocationsTable.assignmentId eq assignmentId }
-            .limit(limit)
+            .orderBy(
+                VehicleLocationsTable.receivedAt to SortOrder.ASC,
+                VehicleLocationsTable.id to SortOrder.ASC,
+            ).limit(limit)
             .map { row -> row[VehicleLocationsTable.id].value to row[VehicleLocationsTable.receivedAt] }
     return deleteVehicleLocationTargets(targets)
 }
@@ -162,7 +170,9 @@ internal fun eraseNextQueuedUserLocationsBatchInTx(
             SELECT id, received_at
             FROM vehicle_locations
             WHERE vendor_user_id = ?
+            ORDER BY received_at ASC, id ASC
             LIMIT ?
+            FOR UPDATE SKIP LOCKED
         ),
         deleted AS (
             DELETE FROM vehicle_locations AS vl
@@ -213,8 +223,8 @@ private fun claimNextQueuedErasureUserId(excludeUserIds: Set<Long>): Long? {
 }
 
 private fun hasRemainingLocationsForVendor(vendorUserId: Long): Boolean =
-    VehicleLocationsTable
+    !VehicleLocationsTable
         .select(VehicleLocationsTable.id)
         .where { VehicleLocationsTable.vendorUserId eq vendorUserId }
         .limit(1)
-        .singleOrNull() != null
+        .empty()

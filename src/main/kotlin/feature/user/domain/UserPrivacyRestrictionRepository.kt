@@ -23,4 +23,8 @@ interface UserPrivacyRestrictionRepository {
 
     /** Returns `true` when [userId] has a processing restriction other than [ProcessingRestrictionState.NONE]. */
     suspend fun isProcessingRestricted(userId: Long): Boolean
+
+    /** Returns the subset of [userIds] with a processing restriction other than [ProcessingRestrictionState.NONE]. */
+    suspend fun findRestrictedUserIds(userIds: Set<Long>): Set<Long> =
+        userIds.filterTo(LinkedHashSet()) { isProcessingRestricted(it) }
 }

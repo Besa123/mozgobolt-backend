@@ -6,6 +6,7 @@ package com.mozgobolt.core.observability
 
 import com.mozgobolt.core.utility.ApplicationBackgroundScope
 import com.mozgobolt.core.utility.functions.runSuspendCatching
+import com.mozgobolt.core.utility.functions.runWithCleanup
 import io.github.oshai.kotlinlogging.KotlinLogging
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineName
@@ -82,10 +83,8 @@ class DatabaseRecoveryHealthCollector(
     private fun queryArchiverState(): WalArchiveState =
         dataSource.connection.use { connection ->
             connection.isReadOnly = true
-            try {
+            runWithCleanup(cleanup = { rollbackIfManualCommit(connection) }) {
                 queryArchiverState(connection)
-            } finally {
-                rollbackIfManualCommit(connection)
             }
         }
 

@@ -28,6 +28,12 @@ class ClamAvVirusScanner(
     private val resilience: ResiliencePolicy,
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
 ) : VirusScanner {
+    init {
+        require(config.timeoutMs in 1L..Int.MAX_VALUE.toLong()) {
+            "ClamAV timeoutMs must be within 1..Int.MAX_VALUE"
+        }
+    }
+
     private val client = ClamavClient(config.host, config.port, timeoutMillis = config.timeoutMs.toInt())
     private val scanResilience = resilience.withTimeLimiter("clamAvScan", Duration.ofMillis(config.timeoutMs))
 

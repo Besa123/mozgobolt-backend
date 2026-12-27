@@ -10,12 +10,14 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.flow.onCompletion
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import java.time.Duration
 import java.time.Instant
 import kotlin.test.Test
+import kotlin.test.assertEquals
 import kotlin.test.assertTrue
 import kotlin.time.Duration.Companion.minutes
 
@@ -71,6 +73,7 @@ class AccessTokenSessionStreamGuardTest {
     fun `watcher coroutine is cancelled cleanly when stream completes normally`() =
         runBlocking {
             val bus = SessionRevocationBus()
+            var isWatcherCancelled = false
             val validator =
                 object : AccessTokenSessionValidator {
                     override suspend fun remainingValidity(
@@ -82,9 +85,10 @@ class AccessTokenSessionStreamGuardTest {
                     override fun revocationEventsFor(
                         userId: Long,
                         familyId: String,
-                    ): Flow<Unit> = bus.eventsFor(userId, familyId)
+                    ): Flow<Unit> = bus.eventsFor(userId, familyId).onCompletion { isWatcherCancelled = true }
                 }
 
+            val received = mutableListOf<Int>()
             withTimeout(2_000) {
                 flowOf(1, 2, 3).collectWhileAccessSessionActive(
                     userId = 7,
@@ -92,7 +96,10 @@ class AccessTokenSessionStreamGuardTest {
                     accessTokenExpiresAt = Instant.now().plusSeconds(900),
                     validator = validator,
                     recheckInterval = Duration.ofSeconds(30),
-                ) {}
+                ) { received += it }
             }
+
+            assertEquals(listOf(1, 2, 3), received)
+            assertTrue(isWatcherCancelled)
         }
 }

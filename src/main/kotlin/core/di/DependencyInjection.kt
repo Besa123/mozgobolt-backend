@@ -266,7 +266,12 @@ private fun Application.configureDpopAndTotpDependencies(
         provide<DpopReplayCache> {
             appAttributes.getOrNull(DPOP_REPLAY_CACHE_ATTRIBUTE)
                 ?: if (appConfig.redis.url.isNotBlank()) {
-                    DpopReplayCache { _, _, _ -> DpopReplayResult.StoreUnavailable }
+                    DpopReplayCache { jkt, jti, ttl ->
+                        require(jkt.isNotBlank()) { "DPoP JWK thumbprint must not be blank" }
+                        require(jti.isNotBlank()) { "DPoP jti must not be blank" }
+                        require(ttl > kotlin.time.Duration.ZERO) { "DPoP replay TTL must be positive" }
+                        DpopReplayResult.StoreUnavailable
+                    }
                 } else {
                     InMemoryDpopReplayCache()
                 }

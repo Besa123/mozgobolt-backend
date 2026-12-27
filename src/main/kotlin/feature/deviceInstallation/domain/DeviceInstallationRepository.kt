@@ -60,6 +60,12 @@ interface DeviceInstallationRepository {
         id: Long,
     ): Boolean
 
+    /** Deletes all installations in [ids] owned by [userId] in one batch and returns the number removed. */
+    suspend fun deleteByIdsForUser(
+        userId: Long,
+        ids: Collection<Long>,
+    ): Int = ids.count { id -> deleteByIdForUser(userId, id) }
+
     /** Deletes every device installation currently owned by [userId] and returns the number of rows removed. */
     suspend fun deleteAllForUser(userId: Long): Int
 

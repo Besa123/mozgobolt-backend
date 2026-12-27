@@ -15,6 +15,8 @@ import com.mozgobolt.core.domain.push.PushEventType
 import com.mozgobolt.core.domain.push.PushNotificationSender
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.runInterruptible
 import java.io.IOException
 
@@ -87,6 +89,7 @@ class FcmPushNotificationSender(
         } catch (failure: FirebaseMessagingException) {
             throw failure.toPushDeliveryException()
         } catch (failure: IOException) {
+            currentCoroutineContext().ensureActive()
             throw TransientPushDeliveryException("Network failure sending FCM push", failure)
         }
     }

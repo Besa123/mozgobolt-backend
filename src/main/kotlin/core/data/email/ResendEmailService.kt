@@ -252,7 +252,7 @@ private const val HTTP_SERVER_ERROR_THRESHOLD = 500
 
 private fun Throwable.toEmailDeliveryExceptionOrNull(): EmailDeliveryException? =
     when (this) {
-        is ResendException, is IOException, is IllegalArgumentException -> toEmailDeliveryException()
+        is ResendException, is IOException -> toEmailDeliveryException()
         else -> null
     }
 

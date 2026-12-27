@@ -136,6 +136,7 @@ import javax.sql.DataSource
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertNotEquals
+import kotlin.test.assertTrue
 
 class RoutingWiringTest {
     @Test
@@ -178,6 +179,10 @@ class RoutingWiringTest {
             protectedGetPaths.forEach { path ->
                 val response = client.get(path)
                 assertNotEquals(HttpStatusCode.NotFound, response.status, "expected $path to be a registered route")
+                assertTrue(
+                    response.status.value < HttpStatusCode.InternalServerError.value,
+                    "expected $path not to fail with 5xx, got ${response.status}",
+                )
             }
 
             val protectedPostPaths =
@@ -209,17 +214,29 @@ class RoutingWiringTest {
             protectedPostPaths.forEach { path ->
                 val response = client.post(path)
                 assertNotEquals(HttpStatusCode.NotFound, response.status, "expected $path to be a registered route")
+                assertTrue(
+                    response.status.value < HttpStatusCode.InternalServerError.value,
+                    "expected $path not to fail with 5xx, got ${response.status}",
+                )
             }
 
             val publicPostPaths = listOf("/api/v1/moderation/reports")
             publicPostPaths.forEach { path ->
                 val response = client.post(path)
                 assertNotEquals(HttpStatusCode.NotFound, response.status, "expected $path to be a registered route")
+                assertTrue(
+                    response.status.value < HttpStatusCode.InternalServerError.value,
+                    "expected $path not to fail with 5xx, got ${response.status}",
+                )
             }
 
             protectedDeletePaths.forEach { path ->
                 val response = client.delete(path)
                 assertNotEquals(HttpStatusCode.NotFound, response.status, "expected $path to be a registered route")
+                assertTrue(
+                    response.status.value < HttpStatusCode.InternalServerError.value,
+                    "expected $path not to fail with 5xx, got ${response.status}",
+                )
             }
 
             val openApi =
@@ -258,6 +275,10 @@ class RoutingWiringTest {
                     HttpStatusCode.NotFound,
                     response.status,
                     "OpenAPI documents $methodName $pathTemplate, but no matching route is registered",
+                )
+                assertTrue(
+                    response.status.value < HttpStatusCode.InternalServerError.value,
+                    "OpenAPI route $methodName $pathTemplate failed with ${response.status}",
                 )
             }
 

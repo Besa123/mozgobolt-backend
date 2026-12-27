@@ -55,7 +55,7 @@ internal fun isRefreshTokenActiveDsl(
     tokenId: Long,
     databaseNow: Instant,
 ): Boolean =
-    RefreshTokensTable
+    !RefreshTokensTable
         .select(RefreshTokensTable.id)
         .where {
             (RefreshTokensTable.id eq tokenId) and
@@ -63,7 +63,7 @@ internal fun isRefreshTokenActiveDsl(
                 (RefreshTokensTable.expiresAt greater databaseNow) and
                 (RefreshTokensTable.familyExpiresAt greater databaseNow)
         }.limit(1)
-        .singleOrNull() != null
+        .empty()
 
 internal fun activeTokenFamilyExpiresAtDsl(
     userId: Long,

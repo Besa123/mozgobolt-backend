@@ -54,7 +54,7 @@ class SavedLocationServiceITest {
         override suspend fun findAllForUser(userId: Long): List<UserSavedLocation> =
             locationsById.values.filter { it.userId == userId }
 
-        override suspend fun countForUser(userId: Long): Long =
+        override suspend fun countForUserForUpdate(userId: Long): Long =
             locationsById.values.count { it.userId == userId }.toLong()
 
         override suspend fun findPageForUser(

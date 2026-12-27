@@ -263,4 +263,33 @@ class GpsPlausibilityTest {
             ),
         )
     }
+
+    @Test
+    fun `independent literal golden cases verify highway speed vs impossible teleport without prod formulas`() {
+        // Budapest (47.4979, 19.0402) to Debrecen (47.5316, 21.6273) is ~194.3 km great-circle.
+        val t0 = Instant.parse("2026-11-24T12:00:00Z")
+        val previous = previousAt(47.4979, 19.0402, t0)
+
+        // 194.3 km in 2 hours (~97 km/h) -> plausible.
+        assertTrue(
+            GpsPlausibility.isPlausibleMovement(
+                previous = previous,
+                candidateLatitude = 47.5316,
+                candidateLongitude = 21.6273,
+                candidateRecordedAt = t0.plusSeconds(7_200),
+                candidateReceivedAt = t0.plusSeconds(7_200),
+            ),
+        )
+
+        // 194.3 km in 10 minutes (~1,166 km/h) -> implausible teleport.
+        assertFalse(
+            GpsPlausibility.isPlausibleMovement(
+                previous = previous,
+                candidateLatitude = 47.5316,
+                candidateLongitude = 21.6273,
+                candidateRecordedAt = t0.plusSeconds(600),
+                candidateReceivedAt = t0.plusSeconds(600),
+            ),
+        )
+    }
 }

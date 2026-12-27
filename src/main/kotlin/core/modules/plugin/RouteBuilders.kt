@@ -6,6 +6,9 @@ package com.mozgobolt.core.modules.plugin
 
 import com.mozgobolt.core.domain.validation.ValidatedRequest
 import com.mozgobolt.core.routing.dto.response.respondProblem
+import com.mozgobolt.core.utility.functions.bracketSuspend
+import com.mozgobolt.core.utility.functions.runSuspendWithCleanup
+import com.mozgobolt.core.utility.functions.runWithCleanup
 import io.github.oshai.kotlinlogging.KotlinLogging
 import io.ktor.http.HttpMethod
 import io.ktor.http.HttpStatusCode
@@ -19,10 +22,8 @@ import io.ktor.server.routing.RoutingContext
 import io.ktor.utils.io.readAvailable
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
-import java.io.BufferedOutputStream
 import java.io.IOException
 import java.nio.charset.StandardCharsets
 import java.nio.file.Files
@@ -156,7 +157,11 @@ private suspend fun RoutingContext.handleFileUpload(
     body: suspend RoutingContext.(file: Path) -> Unit,
 ) {
     val state = MultipartUploadState(limit.bytes, ioDispatcher)
-    try {
+    runSuspendWithCleanup(
+        cleanupTimeout = CLEANUP_TIMEOUT,
+        onCleanupTimeout = { logger.warn { "Timed out deleting temporary upload files after $CLEANUP_TIMEOUT" } },
+        cleanup = { withContext(ioDispatcher) { state.cleanupTempFiles() } },
+    ) {
         when (val result = receiveSingleFilePart(state)) {
             is FilePartResult.Ok -> {
                 body(result.file)
@@ -172,12 +177,6 @@ private suspend fun RoutingContext.handleFileUpload(
 
             FilePartResult.Multiple -> {
                 call.respondProblem(status = HttpStatusCode.BadRequest, code = "MULTIPLE_FILES")
-            }
-        }
-    } finally {
-        withContext(NonCancellable) {
-            withTimeout(CLEANUP_TIMEOUT) {
-                withContext(ioDispatcher) { state.cleanupTempFiles() }
             }
         }
     }
@@ -296,10 +295,8 @@ private class MultipartUploadState(
 
 private suspend fun RoutingContext.receiveSingleFilePart(state: MultipartUploadState): FilePartResult {
     call.receiveMultipart().forEachPart { part ->
-        try {
+        runWithCleanup(cleanup = { part.release() }) {
             state.accept(part)
-        } finally {
-            part.release()
         }
     }
 
@@ -315,32 +312,21 @@ private suspend fun streamBoundedFilePart(
 ): Long? {
     val channel = part.provider()
     val chunk = ByteArray(UPLOAD_READ_CHUNK_SIZE)
-    var bytesWritten = 0L
-    var output: BufferedOutputStream? = null
-
-    try {
-        val stream =
-            withContext(ioDispatcher) {
-                val opened = Files.newOutputStream(tempFile).buffered()
-                output = opened
-                opened
-            }
+    return bracketSuspend(
+        acquire = { withContext(ioDispatcher) { Files.newOutputStream(tempFile).buffered() } },
+        release = { stream -> withContext(ioDispatcher) { stream.close() } },
+        cleanupTimeout = CLEANUP_TIMEOUT,
+        onCleanupTimeout = { logger.warn { "Timed out closing temporary upload stream after $CLEANUP_TIMEOUT" } },
+    ) { stream ->
+        var bytesWritten = 0L
         var read = channel.readAvailable(chunk, 0, chunk.size)
         while (read != -1 && bytesWritten + read <= remaining) {
             withContext(ioDispatcher) { stream.write(chunk, 0, read) }
             bytesWritten += read
             read = channel.readAvailable(chunk, 0, chunk.size)
         }
-        if (read != -1) return null
+        if (read != -1) return@bracketSuspend null
         withContext(ioDispatcher) { stream.flush() }
-        return bytesWritten
-    } finally {
-        output?.let { stream ->
-            withContext(NonCancellable) {
-                withTimeout(CLEANUP_TIMEOUT) {
-                    withContext(ioDispatcher) { stream.close() }
-                }
-            }
-        }
+        bytesWritten
     }
 }

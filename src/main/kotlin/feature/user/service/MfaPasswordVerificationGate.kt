@@ -198,7 +198,7 @@ internal class MfaPasswordVerificationGate(
 internal fun SecurityAuditLog?.appendMfaVerificationFailed(
     occurredAt: Instant,
     userId: Long,
-    actorRole: UserRole?,
+    actorRole: UserRole,
 ) {
     appendMfaAudit(
         occurredAt = occurredAt,
@@ -210,13 +210,12 @@ internal fun SecurityAuditLog?.appendMfaVerificationFailed(
     )
 }
 
-@Suppress("CanBeNonNullable") // Optional role for login-path failures before role resolution.
 internal fun SecurityAuditLog?.appendMfaAudit(
     occurredAt: Instant,
     eventType: SecurityAuditEventType,
     outcome: SecurityAuditOutcome,
     userId: Long,
-    actorRole: UserRole? = null,
+    actorRole: UserRole,
     reasonCode: String? = null,
 ) {
     this?.appendInCurrentTransaction(
@@ -225,7 +224,7 @@ internal fun SecurityAuditLog?.appendMfaAudit(
             eventType = eventType,
             outcome = outcome,
             actorUserId = userId,
-            actorRole = actorRole?.name,
+            actorRole = actorRole.name,
             targetType = TARGET_TYPE_USER,
             targetId = userId.toString(),
             reasonCode = reasonCode,

@@ -4,8 +4,9 @@
 
 package com.mozgobolt.core.database
 
+import com.mozgobolt.core.utility.functions.runWithCleanup
+import com.mozgobolt.core.utility.functions.runWithFailureCleanup
 import java.sql.Connection
-import java.sql.SQLException
 
 private const val SET_SYSTEM_RLS_SCOPE_SQL = "SELECT set_config('app.rls_scope', 'system', true)"
 
@@ -72,7 +73,6 @@ internal fun partitionContainsHeldRows(
 }
 
 // JDBC transaction boundary: roll back any non-SQL failure before restoring autoCommit, then rethrow.
-@Suppress("TooGenericExceptionCaught")
 private fun <T> withSystemRlsReadTransaction(
     connection: Connection,
     block: (Connection) -> T,
@@ -82,55 +82,21 @@ private fun <T> withSystemRlsReadTransaction(
         connection.autoCommit = false
     }
     var isCommitted = false
-    var primaryFailure: Throwable? = null
-    try {
-        connection.createStatement().use { statement ->
-            statement.execute(SET_SYSTEM_RLS_SCOPE_SQL)
-        }
-        val result = block(connection)
-        if (wasAutoCommit) {
-            connection.commit()
-            isCommitted = true
-        }
-        return result
-    } catch (failure: Throwable) {
-        primaryFailure = failure
-        if (wasAutoCommit && !isCommitted) {
-            rollbackQuietly(connection, failure)
-        }
-        throw failure
-    } finally {
-        restoreAutoCommitIfChanged(connection, wasAutoCommit, primaryFailure)
-    }
-}
-
-private fun rollbackQuietly(
-    connection: Connection,
-    primaryFailure: Throwable,
-) {
-    try {
-        connection.rollback()
-    } catch (rollbackFailure: SQLException) {
-        if (primaryFailure !== rollbackFailure) {
-            primaryFailure.addSuppressed(rollbackFailure)
-        }
-    }
-}
-
-private fun restoreAutoCommitIfChanged(
-    connection: Connection,
-    previousAutoCommit: Boolean,
-    primaryFailure: Throwable?,
-) {
-    if (!previousAutoCommit || connection.isClosed) return
-    try {
-        connection.autoCommit = true
-    } catch (restoreFailure: SQLException) {
-        if (primaryFailure == null) {
-            throw restoreFailure
-        }
-        if (primaryFailure !== restoreFailure) {
-            primaryFailure.addSuppressed(restoreFailure)
+    return runWithCleanup(
+        cleanup = { if (wasAutoCommit && !connection.isClosed) connection.autoCommit = true },
+    ) {
+        runWithFailureCleanup(
+            onFailure = { if (wasAutoCommit && !isCommitted) connection.rollback() },
+        ) {
+            connection.createStatement().use { statement ->
+                statement.execute(SET_SYSTEM_RLS_SCOPE_SQL)
+            }
+            val result = block(connection)
+            if (wasAutoCommit) {
+                connection.commit()
+                isCommitted = true
+            }
+            result
         }
     }
 }

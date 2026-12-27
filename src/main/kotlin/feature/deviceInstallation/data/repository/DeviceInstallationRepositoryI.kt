@@ -18,6 +18,7 @@ import org.jetbrains.exposed.v1.core.SortOrder
 import org.jetbrains.exposed.v1.core.and
 import org.jetbrains.exposed.v1.core.eq
 import org.jetbrains.exposed.v1.core.greater
+import org.jetbrains.exposed.v1.core.inList
 import org.jetbrains.exposed.v1.core.less
 import org.jetbrains.exposed.v1.core.lessEq
 import org.jetbrains.exposed.v1.core.notInList
@@ -205,6 +206,16 @@ class DeviceInstallationRepositoryI(
         DeviceInstallationsTable.deleteWhere {
             (DeviceInstallationsTable.id eq id) and (DeviceInstallationsTable.userId eq userId)
         } > 0
+
+    override suspend fun deleteByIdsForUser(
+        userId: Long,
+        ids: Collection<Long>,
+    ): Int {
+        if (ids.isEmpty()) return 0
+        return DeviceInstallationsTable.deleteWhere {
+            (DeviceInstallationsTable.id inList ids) and (DeviceInstallationsTable.userId eq userId)
+        }
+    }
 
     override suspend fun deleteAllForUser(userId: Long): Int =
         DeviceInstallationsTable.deleteWhere { DeviceInstallationsTable.userId eq userId }

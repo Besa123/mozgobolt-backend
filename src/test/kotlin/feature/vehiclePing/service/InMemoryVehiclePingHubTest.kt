@@ -53,8 +53,9 @@ class InMemoryVehiclePingHubTest {
         val hub = InMemoryVehiclePingHub()
 
         hub.publish(vendorUserId = 999, notification = notification(vehicleId = 1))
-        // No assertion beyond "this doesn't throw" — nobody has ever subscribed as vendor 999, so
-        // there is no flow to emit into.
+
+        assertEquals(0, hub.activeVendorChannelCount)
+        assertEquals(0, hub.activeSubscriberCountForVendor(vendorUserId = 999))
     }
 
     @Test

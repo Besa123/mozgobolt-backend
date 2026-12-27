@@ -244,12 +244,11 @@ class FakeUserService :
         return confirmPasswordResetResult.fold(
             onSuccess = {
                 AppResult.Success(
-                    PreparedPasswordReset(
+                    PreparedPasswordReset.NewPassword(
                         userId = 1,
                         hashedToken = token,
-                        expectedPasswordHash = "old-password-hash",
-                        isSameAsOld = false,
-                        newPasswordHash = "new-password-hash",
+                        expectedPasswordHash = java.util.UUID.randomUUID().toString(),
+                        newPasswordHash = java.util.UUID.randomUUID().toString(),
                     ),
                 )
             },

@@ -107,7 +107,7 @@ class ProximityAlertServiceITest {
         var findAllForUsersCallCount = 0
             private set
 
-        override suspend fun countForUser(userId: Long): Long =
+        override suspend fun countForUserForUpdate(userId: Long): Long =
             locationsById.values.count { it.userId == userId }.toLong()
 
         fun seed(

@@ -30,6 +30,8 @@ data class LoginRequestDto(
             addAll(validatePasswordIssues(password))
             addAll(validateMfaSecondFactorIssues(totpCode = totpCode, recoveryCode = recoveryCode))
         }
+
+    override fun toString(): String = "LoginRequestDto(REDACTED)"
 }
 
 private fun validatePasswordIssues(password: String): List<ValidationIssue> =
