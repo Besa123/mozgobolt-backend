@@ -5,6 +5,7 @@
 package com.mozgobolt.feature.user.di
 
 import com.mozgobolt.core.database.TransactionalRunner
+import com.mozgobolt.core.di.secretOrFallback
 import com.mozgobolt.core.domain.email.EmailService
 import com.mozgobolt.core.domain.security.AccessTokenSessionValidator
 import com.mozgobolt.core.modules.AppConfig
@@ -25,7 +26,6 @@ import com.mozgobolt.feature.user.domain.NoOpAuthJourneyMetrics
 import com.mozgobolt.feature.user.domain.UserEmailOutboxRepository
 import com.mozgobolt.feature.user.domain.UserPrivacyRestrictionRepository
 import com.mozgobolt.feature.user.domain.UserRepository
-import com.mozgobolt.feature.user.domain.UserService
 import com.mozgobolt.feature.user.routing.AuthJourneyMetricsPlugin
 import com.mozgobolt.feature.user.service.AccessTokenSessionValidatorI
 import com.mozgobolt.feature.user.service.MicrometerAuthJourneyMetrics
@@ -93,23 +93,12 @@ private fun DependencyRegistry.registerSessionValidatorDependencies() {
 private fun DependencyRegistry.registerEmailCipherDependency(appEnv: AppEnvironment) {
     provide<EmailTokenCipher> {
         val security = resolve<AppConfig>().security
-        val configured = security.emailOutboxKey.takeIf(String::isNotBlank)
         val keyMaterial =
-            when {
-                configured != null -> {
-                    configured
+            secretOrFallback(security.emailOutboxKey, "EMAIL_OUTBOX_KEY", appEnv) {
+                logger.warn {
+                    "EMAIL_OUTBOX_KEY is not set; using a deterministic non-production key"
                 }
-
-                appEnv.isProductionHardened -> {
-                    error("EMAIL_OUTBOX_KEY must be configured in production")
-                }
-
-                else -> {
-                    logger.warn {
-                        "EMAIL_OUTBOX_KEY is not set; using a deterministic non-production key"
-                    }
-                    "non-prod-email-outbox-v1:${security.passwordPepper}"
-                }
+                "non-prod-email-outbox-v1:${security.passwordPepper}"
             }
         val activeKeyId = security.emailOutboxKeyId
         val previousKeys = security.parsedEmailOutboxPreviousKeys()
@@ -156,11 +145,8 @@ fun Application.configureSessionRevocationRelay() {
     val revocationBus: SessionRevocationBus by dependencies
     val backgroundScope: ApplicationBackgroundScope by dependencies
     revocationBus.startRelay(backgroundScope)
-    val userService: UserService by dependencies
-    val userServiceImpl = userService as? UserServiceI
-    if (userServiceImpl != null) {
-        backgroundScope.launch { userServiceImpl.warmUpDummyPasswordHash() }
-    }
+    val userService: UserServiceI by dependencies
+    backgroundScope.launch { userService.warmUpDummyPasswordHash() }
 }
 
 fun Application.configureUserSecurityDataRetentionPurger() {

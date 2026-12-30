@@ -32,6 +32,36 @@ class ResiliencePolicy(
     /** Optional deadline covering the complete retry sequence. */
     val timeLimiter: TimeLimiter? = null,
 ) {
+    private val stages: List<ExecutionStage> =
+        buildList {
+            bulkhead?.let { bh ->
+                add(
+                    object : ExecutionStage {
+                        override suspend fun <T> run(next: suspend () -> T): T = bh.executeSuspendFunction(next)
+                    },
+                )
+            }
+            add(
+                object : ExecutionStage {
+                    override suspend fun <T> run(next: suspend () -> T): T = circuitBreaker.executeSuspendFunction(next)
+                },
+            )
+            timeLimiter?.let { limiter ->
+                add(
+                    object : ExecutionStage {
+                        override suspend fun <T> run(next: suspend () -> T): T = executeTimeLimited(limiter, next)
+                    },
+                )
+            }
+            retry?.let { r ->
+                add(
+                    object : ExecutionStage {
+                        override suspend fun <T> run(next: suspend () -> T): T = r.executeSuspendFunction(next)
+                    },
+                )
+            }
+        }
+
     /** Returns a copy of this policy with a newly configured total-call deadline. */
     fun withTimeLimiter(
         name: String,
@@ -45,19 +75,21 @@ class ResiliencePolicy(
         )
 
     /** Executes [block] under the configured concurrency, circuit, deadline, and retry controls. */
-    suspend fun <T> execute(block: suspend () -> T): T {
-        val retrying: suspend () -> T = {
-            if (retry != null) retry.executeSuspendFunction(block) else block()
-        }
-        val timeLimited: suspend () -> T = {
-            if (timeLimiter != null) executeTimeLimited(timeLimiter, retrying) else retrying()
-        }
-        val circuitProtected: suspend () -> T = {
-            circuitBreaker.executeSuspendFunction(timeLimited)
-        }
+    suspend fun <T> execute(block: suspend () -> T): T = runStage(0, block)
 
-        return if (bulkhead != null) bulkhead.executeSuspendFunction(circuitProtected) else circuitProtected()
-    }
+    private suspend fun <T> runStage(
+        index: Int,
+        block: suspend () -> T,
+    ): T =
+        if (index == stages.size) {
+            block()
+        } else {
+            stages[index].run { runStage(index + 1, block) }
+        }
+}
+
+private interface ExecutionStage {
+    suspend fun <T> run(next: suspend () -> T): T
 }
 
 private data class TimeLimiterOutcome<T>(

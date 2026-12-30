@@ -113,7 +113,7 @@ private fun DependencyRegistry.registerUserSessionService() {
 }
 
 private fun DependencyRegistry.registerUserService() {
-    provide<UserService> {
+    provide<UserServiceI> {
         UserServiceI(
             userRepository = resolve<UserRepository>(),
             passwordService = resolve(),
@@ -130,4 +130,5 @@ private fun DependencyRegistry.registerUserService() {
             preparedAccountOperations = resolve(),
         )
     }
+    provide<UserService> { resolve<UserServiceI>() }
 }

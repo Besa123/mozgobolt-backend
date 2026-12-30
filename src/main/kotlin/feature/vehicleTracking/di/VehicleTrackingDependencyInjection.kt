@@ -6,6 +6,7 @@ package com.mozgobolt.feature.vehicleTracking.di
 
 import com.mozgobolt.core.database.TransactionalRunner
 import com.mozgobolt.core.di.MaintenanceDataSource
+import com.mozgobolt.core.di.secretOrFallback
 import com.mozgobolt.core.domain.messaging.MessageRelay
 import com.mozgobolt.core.modules.AppConfig
 import com.mozgobolt.core.modules.AppEnvironment
@@ -185,22 +186,14 @@ fun Application.configureVehicleLocationHubMaintenance() {
 private fun DependencyRegistry.registerLiveVehicleAliasCodec(appEnv: AppEnvironment) {
     provide<LiveVehicleAliasCodec> {
         val security = resolve<AppConfig>().security
-        when {
-            security.liveVehicleAliasKey.isNotBlank() -> {
-                LiveVehicleAliasCodec(security.liveVehicleAliasKey)
-            }
-
-            appEnv.isProductionHardened -> {
-                error("LIVE_VEHICLE_ALIAS_KEY must be configured in production")
-            }
-
-            security.tokenHmacKey.isNotBlank() -> {
-                LiveVehicleAliasCodec.fromParentKey(security.tokenHmacKey)
-            }
-
-            else -> {
-                LiveVehicleAliasCodec.fromParentKey("non-prod-live-vehicle-alias-v1:${security.passwordPepper}")
-            }
+        if (security.liveVehicleAliasKey.isNotBlank()) {
+            LiveVehicleAliasCodec(security.liveVehicleAliasKey)
+        } else {
+            val parentKey =
+                secretOrFallback(security.liveVehicleAliasKey, "LIVE_VEHICLE_ALIAS_KEY", appEnv) {
+                    security.tokenHmacKey.ifBlank { "non-prod-live-vehicle-alias-v1:${security.passwordPepper}" }
+                }
+            LiveVehicleAliasCodec.fromParentKey(parentKey)
         }
     }
 }

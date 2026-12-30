@@ -5,6 +5,7 @@
 package com.mozgobolt.feature.deviceInstallation.di
 
 import com.mozgobolt.core.database.TransactionalRunner
+import com.mozgobolt.core.di.secretOrFallback
 import com.mozgobolt.core.domain.push.PushNotificationSender
 import com.mozgobolt.core.modules.AppConfig
 import com.mozgobolt.core.modules.appEnvironment
@@ -26,20 +27,9 @@ fun Application.configureDeviceInstallationDependencyInjection() {
     dependencies {
         provide<DeviceInstallationRepository> {
             val security = resolve<AppConfig>().security
-            val configured = security.tokenHmacKey.takeIf(String::isNotBlank)
             val installationHashKey =
-                when {
-                    configured != null -> {
-                        configured
-                    }
-
-                    appEnv.isProductionHardened -> {
-                        error("TOKEN_HMAC_KEY must be configured in production")
-                    }
-
-                    else -> {
-                        "non-prod-device-installation-v1:${security.passwordPepper}"
-                    }
+                secretOrFallback(security.tokenHmacKey, "TOKEN_HMAC_KEY", appEnv) {
+                    "non-prod-device-installation-v1:${security.passwordPepper}"
                 }
             DeviceInstallationRepositoryI(installationHashKey = installationHashKey)
         }
