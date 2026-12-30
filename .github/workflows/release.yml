@@ -141,7 +141,7 @@ jobs:
           echo "RELEASE_DIGEST=$DIGEST" >> "$GITHUB_ENV"
 
       - name: Attest build provenance (SLSA v1.2)
-        uses: actions/attest-build-provenance@v2
+        uses: actions/attest-build-provenance@v4
         with:
           subject-name: ${{ steps.push.outputs.subject_name }}
           subject-digest: ${{ steps.push.outputs.digest_sha }}
