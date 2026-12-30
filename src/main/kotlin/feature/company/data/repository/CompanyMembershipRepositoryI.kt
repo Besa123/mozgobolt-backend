@@ -241,12 +241,13 @@ class CompanyMembershipRepositoryI : CompanyMembershipRepository {
     }
 
     override suspend fun countCompaniesForUserForUpdate(userId: Long): Int {
-        UsersTable
-            .select(UsersTable.id)
-            .where { UsersTable.id eq userId }
-            .forUpdate(ForUpdateOption.PostgreSQL.ForNoKeyUpdate())
-            .singleOrNull()
-            ?: return 0
+        val lockedUser =
+            UsersTable
+                .select(UsersTable.id)
+                .where { UsersTable.id eq userId }
+                .forUpdate(ForUpdateOption.PostgreSQL.ForNoKeyUpdate())
+                .singleOrNull()
+        if (lockedUser == null) return 0
         val membershipCount = CompanyMembershipsTable.id.count()
         return CompanyMembershipsTable
             .select(membershipCount)

@@ -1299,15 +1299,6 @@ class VehicleAssignmentServiceITest {
         }
     }
 
-    private fun Fixture.seedVendor(
-        companyId: Long,
-        role: CompanyRole,
-    ): Long {
-        val vendorId = seedVendor(companyId = null)
-        membershipRepository.seed(companyId, vendorId, role)
-        return vendorId
-    }
-
     // --- endActiveAssignmentForVendorInCompany() ---
     // Internal callers own the corresponding sync event and post-commit live-map notification so
     // they can batch both with other effects in the transaction that owns the mutation.

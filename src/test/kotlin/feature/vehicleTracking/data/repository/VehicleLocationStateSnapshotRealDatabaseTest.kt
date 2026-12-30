@@ -379,12 +379,15 @@ class VehicleLocationStateSnapshotRealDatabaseTest {
                 val snapshotRead =
                     async {
                         harness.tx.transactionalReadOnlySnapshot {
-                            VehicleAssignmentsTable
-                                .select(VehicleAssignmentsTable.id)
-                                .where {
-                                    (VehicleAssignmentsTable.vehicleId eq vehicleId) and
-                                        VehicleAssignmentsTable.endedAt.isNull()
-                                }.single()
+                            val activeAssignmentId =
+                                VehicleAssignmentsTable
+                                    .select(VehicleAssignmentsTable.id)
+                                    .where {
+                                        (VehicleAssignmentsTable.vehicleId eq vehicleId) and
+                                            VehicleAssignmentsTable.endedAt.isNull()
+                                    }.single()[VehicleAssignmentsTable.id]
+                                    .value
+                            assertEquals(assignment.id, activeAssignmentId)
                             firstReadCompleted.complete(Unit)
                             resumeSnapshot.await()
                             harness.locationRepository.findLiveStateSnapshot(Duration.ofMinutes(5))

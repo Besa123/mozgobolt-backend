@@ -51,7 +51,7 @@ class ClamAvVirusScannerTest {
         val serverSocket = ServerSocket(0)
         val acceptThread =
             Thread {
-                runCatching { serverSocket.accept() }
+                runCatching { serverSocket.accept() }.fold(onSuccess = {}, onFailure = {})
             }.apply {
                 isDaemon = true
                 start()

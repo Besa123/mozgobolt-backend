@@ -135,6 +135,7 @@ class SentryConfigTest {
                                     email = "$sentinel@example.com"
                                     ipAddress = "203.0.113.10"
                                     username = sentinel
+                                    @Suppress("DEPRECATION")
                                     name = "Test Person"
                                     geo = Geo().apply { city = "Budapest" }
                                     data = mutableMapOf("phone" to "+361234567")

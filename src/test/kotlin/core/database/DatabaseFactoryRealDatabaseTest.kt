@@ -542,11 +542,14 @@ class DatabaseFactoryRealDatabaseTest {
             .value
 
     private fun lockCompanyRow(companyId: Long) {
-        CompaniesTable
-            .select(CompaniesTable.id)
-            .where { CompaniesTable.id eq companyId }
-            .forUpdate(ForUpdateOption.PostgreSQL.ForUpdate())
-            .single()
+        val lockedId =
+            CompaniesTable
+                .select(CompaniesTable.id)
+                .where { CompaniesTable.id eq companyId }
+                .forUpdate(ForUpdateOption.PostgreSQL.ForUpdate())
+                .single()[CompaniesTable.id]
+                .value
+        assertEquals(companyId, lockedId)
     }
 
     private fun hasSqlState(

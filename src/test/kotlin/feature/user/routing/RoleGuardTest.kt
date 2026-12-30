@@ -462,6 +462,7 @@ class RoleGuardTest {
             startApplication()
         }
 
+    @Suppress("DEPRECATION")
     @Test
     fun `requireVerifiedEmail blocks both unverified BUYER and unverified VENDOR and allows verified callers`() =
         testApplication {
@@ -522,6 +523,7 @@ class RoleGuardTest {
             assertEquals(4, emailCheckCalls.get())
         }
 
+    @Suppress("DEPRECATION")
     @Test
     fun `requireVerifiedEmail misconfigured outside protectedApi fails closed with 401`() =
         testApplication {

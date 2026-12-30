@@ -18,6 +18,7 @@ import io.ktor.server.testing.testApplication
 import kotlinx.serialization.json.Json
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertTrue
 
 class PasswordResetRouteTest {
     // --- /password-reset/request ---------------------------------------------------------
@@ -34,7 +35,8 @@ class PasswordResetRouteTest {
 
             assertEquals(HttpStatusCode.OK, response.status)
             assertEquals(listOf("user@example.com"), userService.requestPasswordResetCalls)
-            Json.decodeFromString<MessageResponseDto>(response.bodyAsText())
+            val body = Json.decodeFromString<MessageResponseDto>(response.bodyAsText())
+            assertTrue(body.message.isNotBlank())
         }
 
     @Test
@@ -196,7 +198,8 @@ class PasswordResetRouteTest {
                 FakeUserService.ConfirmPasswordResetCall(token = "some-token", newPassword = "NewPassphrase1x"),
                 userService.lastConfirmPasswordResetCall,
             )
-            Json.decodeFromString<MessageResponseDto>(response.bodyAsText())
+            val body = Json.decodeFromString<MessageResponseDto>(response.bodyAsText())
+            assertTrue(body.message.isNotBlank())
         }
 
     @Test

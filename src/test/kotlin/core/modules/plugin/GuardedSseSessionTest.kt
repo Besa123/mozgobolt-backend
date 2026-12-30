@@ -18,7 +18,6 @@ import io.ktor.sse.ServerSentEvent
 import io.ktor.utils.io.ByteChannel
 import io.ktor.utils.io.ByteWriteChannel
 import io.ktor.utils.io.InternalAPI
-import io.ktor.utils.io.readRemaining
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineStart
@@ -36,6 +35,7 @@ import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 import kotlin.time.Duration.Companion.milliseconds
+import io.ktor.utils.io.readBuffer as readRemainingBuffer
 
 class GuardedSseSessionTest {
     @Test
@@ -83,7 +83,7 @@ class GuardedSseSessionTest {
                             },
                         )
                         session.close()
-                        call.respondText(buffer.readRemaining().readString())
+                        call.respondText(buffer.readRemainingBuffer().readString())
                     }
                 }
             }
@@ -155,7 +155,7 @@ class GuardedSseSessionTest {
                             assertFalse(queued.await())
                             session.close()
                         }
-                        call.respondText(output.readRemaining().readString())
+                        call.respondText(output.readRemainingBuffer().readString())
                     }
                 }
             }

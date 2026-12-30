@@ -68,11 +68,13 @@ class SavedLocationRepositoryI : SavedLocationRepository {
             .map { it.toUserSavedLocation() }
 
     override suspend fun countForUserForUpdate(userId: Long): Long {
-        UsersTable
-            .select(UsersTable.id)
-            .where { UsersTable.id eq userId }
-            .forUpdate(ForUpdateOption.PostgreSQL.ForNoKeyUpdate())
-            .singleOrNull() ?: return 0L
+        val lockedUser =
+            UsersTable
+                .select(UsersTable.id)
+                .where { UsersTable.id eq userId }
+                .forUpdate(ForUpdateOption.PostgreSQL.ForNoKeyUpdate())
+                .singleOrNull()
+        if (lockedUser == null) return 0L
         return UserSavedLocationsTable
             .select(UserSavedLocationsTable.id)
             .where { UserSavedLocationsTable.userId eq userId }

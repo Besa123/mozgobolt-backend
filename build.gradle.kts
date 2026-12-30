@@ -1,3 +1,4 @@
+import com.github.jengelman.gradle.plugins.shadow.tasks.ShadowJar
 import io.gitlab.arturbosch.detekt.Detekt
 import kotlinx.kover.gradle.plugin.dsl.CoverageUnit
 import org.jetbrains.exposed.v1.plugin.core.migration.VersionFormat
@@ -28,9 +29,15 @@ application {
 }
 
 // The fat JAR exceeds the 65,535-entry 16-bit ZIP limit across runtime dependencies; enable ZIP64
-// so `:shadowJar` and `:assemble` succeed (natively supported on JDK 21).
-tasks.named<Jar>("shadowJar") {
+// (natively supported on JDK 21) and merge META-INF/services so SPI providers don't overwrite each other.
+tasks.named<ShadowJar>("shadowJar") {
     isZip64 = true
+    mergeServiceFiles()
+}
+
+tasks.withType<AbstractArchiveTask>().configureEach {
+    isPreserveFileTimestamps = false
+    isReproducibleFileOrder = true
 }
 
 // Stamp the resolved project version into the runtime resource read by AppVersion (the Prometheus
@@ -47,6 +54,13 @@ tasks.processResources {
 
 kotlin {
     jvmToolchain(21)
+    compilerOptions {
+        allWarningsAsErrors.set(true)
+        freeCompilerArgs.addAll(
+            "-Xjsr305=strict",
+            "-Xemit-jvm-type-annotations",
+        )
+    }
 }
 
 ktlint {

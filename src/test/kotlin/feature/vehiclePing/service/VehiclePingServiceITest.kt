@@ -635,13 +635,11 @@ class VehiclePingServiceITest {
 
     private class CommitFailingTransactionalRunner : TransactionalRunner {
         override suspend fun <T> transactional(block: suspend () -> T): T {
-            block()
-            error("synthetic commit failure")
+            block().let { error("synthetic commit failure") }
         }
 
         override suspend fun <T> transactionalWithOutcome(block: suspend () -> TransactionOutcome<T>): T {
-            block()
-            error("synthetic commit failure")
+            block().let { error("synthetic commit failure") }
         }
     }
 

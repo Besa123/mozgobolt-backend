@@ -139,6 +139,7 @@ private fun scrubRequestAndUser(event: SentryEvent) {
         user.email = null
         user.ipAddress = null
         user.username = null
+        @Suppress("DEPRECATION")
         user.name = null
         user.geo = null
         user.data = null

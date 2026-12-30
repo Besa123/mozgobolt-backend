@@ -181,7 +181,7 @@ class S3ImageStorageTest {
         val acceptThread =
             Thread {
                 // Accept and hold the connection open forever — never write a response, never close.
-                runCatching { serverSocket.accept() }
+                runCatching { serverSocket.accept() }.fold(onSuccess = {}, onFailure = {})
             }.apply {
                 isDaemon = true
                 start()
