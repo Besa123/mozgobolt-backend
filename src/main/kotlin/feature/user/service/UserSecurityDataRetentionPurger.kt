@@ -10,6 +10,7 @@ import com.mozgobolt.core.database.TransactionalRunner
 import com.mozgobolt.core.database.drainChunkedBatchesAcrossTransactions
 import com.mozgobolt.core.utility.ApplicationBackgroundScope
 import com.mozgobolt.core.utility.functions.runSuspendCatching
+import com.mozgobolt.feature.compliance.domain.ActiveLegalHoldState
 import com.mozgobolt.feature.compliance.domain.LegalHoldChecker
 import com.mozgobolt.feature.compliance.domain.NoOpLegalHoldChecker
 import com.mozgobolt.feature.user.domain.UserEmailOutboxRepository
@@ -74,17 +75,7 @@ class UserSecurityDataRetentionPurger(
     }
 
     suspend fun purge(): Int {
-        val (databaseNow, firstTokens, firstOutbox) =
-            tx.transactional {
-                val now = userRepository.currentDatabaseTime()
-                val cutoff = now.minus(ONE_TIME_TOKEN_RETENTION_PERIOD.toJavaDuration())
-                val heldUserIds = legalHoldChecker.findActiveHeldUserIds()
-                Triple(
-                    now,
-                    purgeTokensBatchInTx(now, cutoff, heldUserIds),
-                    purgeOutboxBatchInTx(now, heldUserIds),
-                )
-            }
+        val (databaseNow, firstTokens, firstOutbox) = runInitialPurgeBatch() ?: return 0
         val tokenCutoff = databaseNow.minus(ONE_TIME_TOKEN_RETENTION_PERIOD.toJavaDuration())
         val totalTokens =
             drainChunkedBatchesAcrossTransactions(
@@ -92,8 +83,8 @@ class UserSecurityDataRetentionPurger(
                 maxBatches = maxBatchesPerRun,
                 firstBatchCount = firstTokens,
             ) {
-                tx.transactional {
-                    purgeTokensBatchInTx(databaseNow, tokenCutoff, legalHoldChecker.findActiveHeldUserIds())
+                purgeBatchUnlessGlobalHold { heldUserIds ->
+                    purgeTokensBatchInTx(databaseNow, tokenCutoff, heldUserIds)
                 }
             }
         val totalOutbox =
@@ -102,12 +93,43 @@ class UserSecurityDataRetentionPurger(
                 maxBatches = maxBatchesPerRun,
                 firstBatchCount = firstOutbox,
             ) {
-                tx.transactional {
-                    purgeOutboxBatchInTx(databaseNow, legalHoldChecker.findActiveHeldUserIds())
+                purgeBatchUnlessGlobalHold { heldUserIds ->
+                    purgeOutboxBatchInTx(databaseNow, heldUserIds)
                 }
             }
         return totalTokens + totalOutbox
     }
+
+    private suspend fun runInitialPurgeBatch(): Triple<java.time.Instant, Int, Int>? =
+        tx.transactional {
+            when (val holdState = legalHoldChecker.findActiveHoldState()) {
+                ActiveLegalHoldState.Global -> {
+                    logger.warn {
+                        "Deferring user security data retention purge because a global active legal hold exists"
+                    }
+                    null
+                }
+
+                is ActiveLegalHoldState.Scoped -> {
+                    val now = userRepository.currentDatabaseTime()
+                    val cutoff = now.minus(ONE_TIME_TOKEN_RETENTION_PERIOD.toJavaDuration())
+                    val heldUserIds = holdState.holds.userIds
+                    Triple(
+                        now,
+                        purgeTokensBatchInTx(now, cutoff, heldUserIds),
+                        purgeOutboxBatchInTx(now, heldUserIds),
+                    )
+                }
+            }
+        }
+
+    private suspend fun purgeBatchUnlessGlobalHold(block: suspend (heldUserIds: Set<Long>) -> Int): Int =
+        tx.transactional {
+            when (val holdState = legalHoldChecker.findActiveHoldState()) {
+                ActiveLegalHoldState.Global -> 0
+                is ActiveLegalHoldState.Scoped -> block(holdState.holds.userIds)
+            }
+        }
 
     private suspend fun purgeTokensBatchInTx(
         databaseNow: java.time.Instant,

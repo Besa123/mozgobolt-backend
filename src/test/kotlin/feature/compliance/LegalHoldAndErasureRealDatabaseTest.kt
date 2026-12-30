@@ -47,7 +47,12 @@ import com.mozgobolt.feature.moderation.domain.model.ContentReportStatus
 import com.mozgobolt.feature.moderation.domain.model.ModerationTargetType
 import com.mozgobolt.feature.moderation.domain.model.ModerationTrack
 import com.mozgobolt.feature.moderation.domain.model.NewContentReport
+import com.mozgobolt.feature.sync.data.repository.SyncRepositoryI
+import com.mozgobolt.feature.sync.domain.model.SyncChange
+import com.mozgobolt.feature.sync.domain.model.SyncEntityType
+import com.mozgobolt.feature.sync.domain.model.SyncOperation
 import com.mozgobolt.feature.sync.routing.FakeSyncService
+import com.mozgobolt.feature.sync.service.SyncEventRetentionPurger
 import com.mozgobolt.feature.user.data.database.UsersTable
 import com.mozgobolt.feature.user.data.repository.UserRepositoryI
 import com.mozgobolt.feature.user.domain.model.AccountDeletionError
@@ -60,6 +65,9 @@ import com.mozgobolt.feature.vehicleAssignment.data.database.VehicleAssignmentsT
 import com.mozgobolt.feature.vehicleAssignment.data.repository.VehicleAssignmentRepositoryI
 import com.mozgobolt.feature.vehicleAssignment.domain.model.VehicleAssignmentError
 import com.mozgobolt.feature.vehicleAssignment.service.VehicleAssignmentServiceI
+import com.mozgobolt.feature.vehiclePing.data.database.VehiclePingsTable
+import com.mozgobolt.feature.vehiclePing.data.repository.VehiclePingRepositoryI
+import com.mozgobolt.feature.vehiclePing.service.VehiclePingRetentionPurger
 import com.mozgobolt.feature.vehicleTracking.NoOpVehicleLocationHub
 import com.mozgobolt.feature.vehicleTracking.data.database.VehicleLocationsTable
 import com.mozgobolt.feature.vehicleTracking.data.repository.VehicleLocationHistoryOutboxRepositoryI
@@ -1089,6 +1097,164 @@ class LegalHoldAndErasureRealDatabaseTest {
             } finally {
                 (runtimeDataSource as? AutoCloseable)?.close()
             }
+        }
+    }
+
+    @Test
+    fun `global legal hold blocks row-level retention purgers and scoped holds protect vehicle pings until released`() {
+        skipIfNoDocker()
+
+        withRealDatabase { _, tx ->
+            val tokenManager = newTokenManager()
+            val legalHoldRepository = LegalHoldRepositoryI(tokenManager, tx)
+            val companyRepository = CompanyRepositoryI()
+            val vehicleRepository = VehicleRepositoryI()
+            val deviceRepo = DeviceInstallationRepositoryI(installationHashKey = UUID.randomUUID().toString())
+            val syncRepo = SyncRepositoryI()
+            val pingRepo = VehiclePingRepositoryI()
+            val locationRepo = VehicleLocationRepositoryI()
+            val outboxRepo = VehicleLocationHistoryOutboxRepositoryI()
+
+            val (companyId, vehicleId) =
+                tx.transactional {
+                    setSystemRlsScopeInCurrentTransaction()
+                    val company =
+                        companyRepository.create(
+                            name = "Global Hold Co",
+                            inviteCode = SecureTokenGenerator.generate(CompanyConstraints.INVITE_CODE_BYTE_LENGTH),
+                        )
+                    val vehicle = checkNotNull(vehicleRepository.create(company.id, "Hold Van", "HOLD-GLOB"))
+                    val staleInstant = Instant.now().minusSeconds(60L * 60 * 24 * 120)
+
+                    deviceRepo.register(1L, "stale-device", DevicePlatform.ANDROID, staleInstant)
+                    syncRepo.recordAll(listOf(SyncChange(1L, SyncEntityType.USER_PROFILE, 1L, SyncOperation.UPSERT)))
+                    TransactionManager.current().exec(
+                        "UPDATE sync_events SET occurred_at = NOW() - INTERVAL '120 days' WHERE user_id = 1",
+                    )
+                    pingRepo.recordLatest(vehicleId = vehicle.id, buyerUserId = 1L, sentAt = staleInstant)
+                    locationRepo.insertAll(
+                        listOf(
+                            VehicleLocationUpdate(
+                                vehicleId = vehicle.id,
+                                vendorUserId = 1L,
+                                latitude = 47.4979,
+                                longitude = 19.0402,
+                                recordedAt = staleInstant,
+                                receivedAt = Instant.now(),
+                                cellId = CellId("881e229111fffff"),
+                                assignmentId = null,
+                            ),
+                        ),
+                    )
+                    company.id to vehicle.id
+                }
+
+            val backgroundScope = ApplicationBackgroundScope()
+            val globalHoldChecker =
+                object : LegalHoldChecker by legalHoldRepository {
+                    override suspend fun hasGlobalActiveHold(): Boolean = true
+
+                    override suspend fun findActiveHoldState(): ActiveLegalHoldState = ActiveLegalHoldState.Global
+                }
+            assertEquals(
+                0,
+                DeviceInstallationRetentionPurger(
+                    repository = deviceRepo,
+                    tx = tx,
+                    backgroundScope = backgroundScope,
+                    legalHoldChecker = globalHoldChecker,
+                ).purge(),
+            )
+            assertEquals(
+                0,
+                SyncEventRetentionPurger(
+                    repository = syncRepo,
+                    tx = tx,
+                    backgroundScope = backgroundScope,
+                    legalHoldChecker = globalHoldChecker,
+                ).purge(),
+            )
+            assertEquals(
+                0,
+                VehiclePingRetentionPurger(
+                    repository = pingRepo,
+                    tx = tx,
+                    backgroundScope = backgroundScope,
+                    legalHoldChecker = globalHoldChecker,
+                ).purge(),
+            )
+            assertEquals(
+                0,
+                VehicleLocationRetentionPurger(
+                    repository = locationRepo,
+                    outbox = outboxRepo,
+                    tx = tx,
+                    backgroundScope = backgroundScope,
+                    legalHoldChecker = globalHoldChecker,
+                ).purge(),
+            )
+
+            // Scoped company hold protects stale pings for that company's vehicle in real PostgreSQL.
+            val scopedCompanyHoldId =
+                tx.transactional {
+                    LegalHoldRecordsTable
+                        .insertAndGetId {
+                            it[LegalHoldRecordsTable.companyId] = companyId
+                            it[holdType] = LegalHoldType.NAIH_CONTESTED
+                            it[referenceId] = "SCOPED-PING-HOLD-1"
+                            it[createdAt] = Instant.now().minusSeconds(60)
+                        }.value
+                }
+            val pingPurger =
+                VehiclePingRetentionPurger(
+                    repository = pingRepo,
+                    tx = tx,
+                    backgroundScope = backgroundScope,
+                    legalHoldChecker = legalHoldRepository,
+                )
+            assertTrue(legalHoldRepository.hasActiveHoldForCompany(companyId))
+            assertEquals(0, pingPurger.purge())
+            assertEquals(1L, tx.transactional { VehiclePingsTable.selectAll().count() })
+
+            tx.transactional {
+                LegalHoldRecordsTable.update(where = { LegalHoldRecordsTable.id eq scopedCompanyHoldId }) {
+                    it[releasedAt] = Instant.now()
+                }
+            }
+
+            assertFalse(legalHoldRepository.hasActiveHoldForCompany(companyId))
+            assertEquals(
+                1,
+                DeviceInstallationRetentionPurger(
+                    repository = deviceRepo,
+                    tx = tx,
+                    backgroundScope = backgroundScope,
+                    legalHoldChecker = legalHoldRepository,
+                ).purge(),
+            )
+            assertEquals(
+                1,
+                SyncEventRetentionPurger(
+                    repository = syncRepo,
+                    tx = tx,
+                    backgroundScope = backgroundScope,
+                    legalHoldChecker = legalHoldRepository,
+                ).purge(),
+            )
+            assertEquals(1, pingPurger.purge())
+            assertEquals(
+                1,
+                VehicleLocationRetentionPurger(
+                    repository = locationRepo,
+                    outbox = outboxRepo,
+                    tx = tx,
+                    backgroundScope = backgroundScope,
+                    legalHoldChecker = legalHoldRepository,
+                ).purge(),
+            )
+            assertEquals(0L, tx.transactional { VehiclePingsTable.selectAll().count() })
+            assertEquals(0L, tx.transactional { VehicleLocationsTable.selectAll().count() })
+            assertTrue(vehicleId > 0L)
         }
     }
 }

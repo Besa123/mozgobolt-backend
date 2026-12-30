@@ -10,6 +10,7 @@ import com.mozgobolt.core.database.TransactionalRunner
 import com.mozgobolt.core.database.drainChunkedBatchesAcrossTransactions
 import com.mozgobolt.core.utility.ApplicationBackgroundScope
 import com.mozgobolt.core.utility.functions.runSuspendCatching
+import com.mozgobolt.feature.compliance.domain.ActiveLegalHoldState
 import com.mozgobolt.feature.compliance.domain.LegalHoldChecker
 import com.mozgobolt.feature.compliance.domain.NoOpLegalHoldChecker
 import com.mozgobolt.feature.sync.domain.SyncRepository
@@ -82,16 +83,27 @@ class SyncEventRetentionPurger(
             maxBatches = maxBatchesPerRun,
         ) {
             tx.transactional {
-                val cutoff = repository.currentDatabaseTime().minus(retentionPeriod.toJavaDuration())
-                val heldUserIds = legalHoldChecker.findActiveHeldUserIds()
-                if (heldUserIds.isEmpty()) {
-                    repository.purgeOlderThan(cutoff = cutoff, limit = batchSize)
-                } else {
-                    repository.purgeOlderThan(
-                        cutoff = cutoff,
-                        limit = batchSize,
-                        excludeUserIds = heldUserIds,
-                    )
+                when (val holdState = legalHoldChecker.findActiveHoldState()) {
+                    ActiveLegalHoldState.Global -> {
+                        logger.warn {
+                            "Deferring sync_events retention purge because a global active legal hold exists"
+                        }
+                        0
+                    }
+
+                    is ActiveLegalHoldState.Scoped -> {
+                        val cutoff = repository.currentDatabaseTime().minus(retentionPeriod.toJavaDuration())
+                        val heldUserIds = holdState.holds.userIds
+                        if (heldUserIds.isEmpty()) {
+                            repository.purgeOlderThan(cutoff = cutoff, limit = batchSize)
+                        } else {
+                            repository.purgeOlderThan(
+                                cutoff = cutoff,
+                                limit = batchSize,
+                                excludeUserIds = heldUserIds,
+                            )
+                        }
+                    }
                 }
             }
         }

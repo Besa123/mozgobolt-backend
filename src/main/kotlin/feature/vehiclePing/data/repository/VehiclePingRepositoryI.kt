@@ -14,6 +14,9 @@ import com.mozgobolt.feature.vehiclePing.data.database.VehiclePingsTable
 import com.mozgobolt.feature.vehiclePing.data.mapper.toVehiclePing
 import com.mozgobolt.feature.vehiclePing.domain.VehiclePingRepository
 import com.mozgobolt.feature.vehiclePing.domain.model.VehiclePing
+import org.jetbrains.exposed.v1.core.ArrayColumnType
+import org.jetbrains.exposed.v1.core.IColumnType
+import org.jetbrains.exposed.v1.core.LongColumnType
 import org.jetbrains.exposed.v1.core.and
 import org.jetbrains.exposed.v1.core.eq
 import org.jetbrains.exposed.v1.core.greater
@@ -71,12 +74,44 @@ class VehiclePingRepositoryI : VehiclePingRepository {
         cutoff: Instant,
         limit: Int,
     ): Int =
-        deleteChunkedBatchByCtid(
+        purgeOlderThanBatch(
+            cutoff = cutoff,
+            limit = limit,
+            excludeUserIds = emptySet(),
+            excludeVehicleIds = emptySet(),
+            excludeCompanyIds = emptySet(),
+        )
+
+    override suspend fun purgeOlderThanBatch(
+        cutoff: Instant,
+        limit: Int,
+        excludeUserIds: Set<Long>,
+        excludeVehicleIds: Set<Long>,
+        excludeCompanyIds: Set<Long>,
+    ): Int {
+        val predicates = mutableListOf("sent_at < ?")
+        val args = mutableListOf<Pair<IColumnType<*>, Any?>>(InstantTimestamptzColumnType() to cutoff)
+        if (excludeUserIds.isNotEmpty()) {
+            predicates += "NOT (buyer_user_id = ANY(?::bigint[]))"
+            args += ArrayColumnType<Long, List<Long>>(LongColumnType()) to excludeUserIds.toList()
+        }
+        if (excludeVehicleIds.isNotEmpty()) {
+            predicates += "NOT (vehicle_id = ANY(?::bigint[]))"
+            args += ArrayColumnType<Long, List<Long>>(LongColumnType()) to excludeVehicleIds.toList()
+        }
+        if (excludeCompanyIds.isNotEmpty()) {
+            predicates +=
+                "NOT EXISTS (SELECT 1 FROM vehicles v WHERE v.id = vehicle_pings.vehicle_id " +
+                "AND v.company_id = ANY(?::bigint[]))"
+            args += ArrayColumnType<Long, List<Long>>(LongColumnType()) to excludeCompanyIds.toList()
+        }
+        return deleteChunkedBatchByCtid(
             table = ChunkedCtidPurgeTable.VEHICLE_PINGS,
-            wherePredicateSql = "sent_at < ?",
-            args = listOf(InstantTimestamptzColumnType() to cutoff),
+            wherePredicateSql = predicates.joinToString(" AND "),
+            args = args,
             batchLimit = limit,
         )
+    }
 
     override suspend fun purgeOlderThan(cutoff: Instant): Int =
         drainChunkedDeletes(DEFAULT_PURGE_BATCH_SIZE) {

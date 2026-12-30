@@ -87,12 +87,8 @@ class LegalHoldRepositoryI(
             val now = PostgresDatabaseClock.now()
             !LegalHoldRecordsTable
                 .select(LegalHoldRecordsTable.id)
-                .where {
-                    activeHoldCondition(now) and
-                        LegalHoldRecordsTable.subjectUserId.isNull() and
-                        LegalHoldRecordsTable.companyId.isNull() and
-                        LegalHoldRecordsTable.vehicleId.isNull()
-                }.limit(1)
+                .where { activeHoldCondition(now) and globalHoldCondition() }
+                .limit(1)
                 .empty()
         }
 
@@ -144,10 +140,15 @@ class LegalHoldRepositoryI(
             val now = PostgresDatabaseClock.now()
             !LegalHoldRecordsTable
                 .select(LegalHoldRecordsTable.id)
-                .where { activeHoldCondition(now) and (column eq targetId) }
+                .where { activeHoldCondition(now) and ((column eq targetId) or globalHoldCondition()) }
                 .limit(1)
                 .empty()
         }
+
+    private fun globalHoldCondition(): Op<Boolean> =
+        LegalHoldRecordsTable.subjectUserId.isNull() and
+            LegalHoldRecordsTable.companyId.isNull() and
+            LegalHoldRecordsTable.vehicleId.isNull()
 
     private suspend fun findActiveHeldIds(column: Column<Long?>): Set<Long> =
         inTransaction {

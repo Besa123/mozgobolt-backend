@@ -10,6 +10,7 @@ import com.mozgobolt.core.modules.plugin.exemptFromRequestTimeout
 import com.mozgobolt.core.routing.API_V1_PREFIX
 import com.mozgobolt.core.utility.ApplicationBackgroundScope
 import com.mozgobolt.core.utility.IdleSharedFlowSweeper
+import com.mozgobolt.feature.compliance.domain.LegalHoldChecker
 import com.mozgobolt.feature.compliance.domain.UserRestrictionChecker
 import com.mozgobolt.feature.deviceInstallation.domain.DeviceInstallationService
 import com.mozgobolt.feature.vehicle.domain.VehicleRepository
@@ -58,6 +59,7 @@ fun Application.configureVehiclePingDependencyInjection() {
                 repository = resolve<VehiclePingRepository>(),
                 tx = resolve<TransactionalRunner>(),
                 backgroundScope = resolve<ApplicationBackgroundScope>(),
+                legalHoldChecker = resolve<LegalHoldChecker>(),
             )
         }
         provide<VehiclePingService> {

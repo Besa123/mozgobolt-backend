@@ -10,6 +10,9 @@ import com.mozgobolt.core.database.TransactionalRunner
 import com.mozgobolt.core.database.drainChunkedBatchesAcrossTransactions
 import com.mozgobolt.core.utility.ApplicationBackgroundScope
 import com.mozgobolt.core.utility.functions.runSuspendCatching
+import com.mozgobolt.feature.compliance.domain.ActiveLegalHoldState
+import com.mozgobolt.feature.compliance.domain.LegalHoldChecker
+import com.mozgobolt.feature.compliance.domain.NoOpLegalHoldChecker
 import com.mozgobolt.feature.vehiclePing.domain.VehiclePingRepository
 import io.github.oshai.kotlinlogging.KotlinLogging
 import kotlinx.coroutines.CoroutineName
@@ -32,6 +35,7 @@ class VehiclePingRetentionPurger(
     private val retentionPeriod: Duration = PING_COOLDOWN,
     private val batchSize: Int = DEFAULT_PURGE_BATCH_SIZE,
     private val maxBatchesPerRun: Int = DEFAULT_MAX_PURGE_BATCHES_PER_TICK,
+    private val legalHoldChecker: LegalHoldChecker = NoOpLegalHoldChecker,
 ) {
     init {
         require(checkInterval.isFinite() && checkInterval > Duration.ZERO) {
@@ -74,8 +78,30 @@ class VehiclePingRetentionPurger(
             maxBatches = maxBatchesPerRun,
         ) {
             tx.transactional {
-                val cutoff = repository.currentDatabaseTime().minus(retentionPeriod.toJavaDuration())
-                repository.purgeOlderThanBatch(cutoff = cutoff, limit = batchSize)
+                when (val holdState = legalHoldChecker.findActiveHoldState()) {
+                    ActiveLegalHoldState.Global -> {
+                        logger.warn {
+                            "Deferring vehicle_pings retention purge because a global active legal hold exists"
+                        }
+                        0
+                    }
+
+                    is ActiveLegalHoldState.Scoped -> {
+                        val cutoff = repository.currentDatabaseTime().minus(retentionPeriod.toJavaDuration())
+                        val holds = holdState.holds
+                        if (holds.isEmpty) {
+                            repository.purgeOlderThanBatch(cutoff = cutoff, limit = batchSize)
+                        } else {
+                            repository.purgeOlderThanBatch(
+                                cutoff = cutoff,
+                                limit = batchSize,
+                                excludeUserIds = holds.userIds,
+                                excludeVehicleIds = holds.vehicleIds,
+                                excludeCompanyIds = holds.companyIds,
+                            )
+                        }
+                    }
+                }
             }
         }
 }

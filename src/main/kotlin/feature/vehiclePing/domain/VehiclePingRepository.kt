@@ -37,6 +37,15 @@ interface VehiclePingRepository {
         limit: Int = 1_000,
     ): Int = purgeOlderThan(cutoff)
 
+    /** Removes up to [limit] ping-state rows older than [cutoff], skipping rows covered by legal holds. */
+    suspend fun purgeOlderThanBatch(
+        cutoff: Instant,
+        limit: Int,
+        excludeUserIds: Set<Long>,
+        excludeVehicleIds: Set<Long> = emptySet(),
+        excludeCompanyIds: Set<Long> = emptySet(),
+    ): Int = purgeOlderThanBatch(cutoff = cutoff, limit = limit)
+
     /** Removes ping-state rows older than [cutoff] and returns the number removed. */
     suspend fun purgeOlderThan(cutoff: Instant): Int
 }

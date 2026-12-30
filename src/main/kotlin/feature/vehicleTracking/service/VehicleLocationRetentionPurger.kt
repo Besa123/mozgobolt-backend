@@ -107,28 +107,39 @@ class VehicleLocationRetentionPurger(
         val initial =
             tx.transactional {
                 setSystemRlsScopeInCurrentTransaction()
-                val now = outbox.currentDatabaseTime()
-                val cutoff = now.minus(retentionPeriod.toJavaDuration())
-                val holdExclusions = legalHoldChecker.findActiveHoldScope()
-                InitialPurgeBatch(
-                    databaseNow = now,
-                    deletedLocations =
-                        purgeLocationsBatchInTx(
-                            repository = repository,
-                            cutoff = cutoff,
-                            batchSize = batchSize,
-                            exclusions = holdExclusions,
-                        ),
-                    deletedOutbox =
-                        purgeOutboxBatchInTx(
-                            outbox = outbox,
-                            cutoff = cutoff,
-                            batchSize = batchSize,
-                            exclusions = holdExclusions,
-                        ),
-                    firstErasureBatch = eraseQueueBatchInTx(repository, batchSize, holdExclusions.userIds),
-                )
-            }
+                when (val holdState = legalHoldChecker.findActiveHoldState()) {
+                    ActiveLegalHoldState.Global -> {
+                        logger.warn {
+                            "Deferring vehicle_locations retention purge because a global active legal hold exists"
+                        }
+                        null
+                    }
+
+                    is ActiveLegalHoldState.Scoped -> {
+                        val now = outbox.currentDatabaseTime()
+                        val cutoff = now.minus(retentionPeriod.toJavaDuration())
+                        val holdExclusions = holdState.holds
+                        InitialPurgeBatch(
+                            databaseNow = now,
+                            deletedLocations =
+                                purgeLocationsBatchInTx(
+                                    repository = repository,
+                                    cutoff = cutoff,
+                                    batchSize = batchSize,
+                                    exclusions = holdExclusions,
+                                ),
+                            deletedOutbox =
+                                purgeOutboxBatchInTx(
+                                    outbox = outbox,
+                                    cutoff = cutoff,
+                                    batchSize = batchSize,
+                                    exclusions = holdExclusions,
+                                ),
+                            firstErasureBatch = eraseQueueBatchInTx(repository, batchSize, holdExclusions.userIds),
+                        )
+                    }
+                }
+            } ?: return 0
         val cutoff = initial.databaseNow.minus(retentionPeriod.toJavaDuration())
         val totalLocations = drainLocationBatches(cutoff, initial.deletedLocations)
         val totalOutbox = drainOutboxBatches(cutoff, initial.deletedOutbox)
@@ -147,8 +158,19 @@ class VehicleLocationRetentionPurger(
             val batchDeleted =
                 tx.transactional {
                     setSystemRlsScopeInCurrentTransaction()
-                    val heldUserIds = legalHoldChecker.findActiveHeldUserIds()
-                    eraseQueueBatchInTx(repository, batchSize, heldUserIds)
+                    when (val holdState = legalHoldChecker.findActiveHoldState()) {
+                        ActiveLegalHoldState.Global -> {
+                            null
+                        }
+
+                        is ActiveLegalHoldState.Scoped -> {
+                            eraseQueueBatchInTx(
+                                repository,
+                                batchSize,
+                                holdState.holds.userIds,
+                            )
+                        }
+                    }
                 } ?: break
             totalDeleted += batchDeleted
             batches++
@@ -192,12 +214,20 @@ class VehicleLocationRetentionPurger(
         ) {
             tx.transactional {
                 setSystemRlsScopeInCurrentTransaction()
-                purgeLocationsBatchInTx(
-                    repository = repository,
-                    cutoff = cutoff,
-                    batchSize = batchSize,
-                    exclusions = legalHoldChecker.findActiveHoldScope(),
-                )
+                when (val holdState = legalHoldChecker.findActiveHoldState()) {
+                    ActiveLegalHoldState.Global -> {
+                        0
+                    }
+
+                    is ActiveLegalHoldState.Scoped -> {
+                        purgeLocationsBatchInTx(
+                            repository = repository,
+                            cutoff = cutoff,
+                            batchSize = batchSize,
+                            exclusions = holdState.holds,
+                        )
+                    }
+                }
             }
         }
 
@@ -212,12 +242,20 @@ class VehicleLocationRetentionPurger(
         ) {
             tx.transactional {
                 setSystemRlsScopeInCurrentTransaction()
-                purgeOutboxBatchInTx(
-                    outbox = outbox,
-                    cutoff = cutoff,
-                    batchSize = batchSize,
-                    exclusions = legalHoldChecker.findActiveHoldScope(),
-                )
+                when (val holdState = legalHoldChecker.findActiveHoldState()) {
+                    ActiveLegalHoldState.Global -> {
+                        0
+                    }
+
+                    is ActiveLegalHoldState.Scoped -> {
+                        purgeOutboxBatchInTx(
+                            outbox = outbox,
+                            cutoff = cutoff,
+                            batchSize = batchSize,
+                            exclusions = holdState.holds,
+                        )
+                    }
+                }
             }
         }
 
@@ -248,7 +286,19 @@ class VehicleLocationRetentionPurger(
         while (batches < maxBatchesPerRun) {
             tx.transactional {
                 setSystemRlsScopeInCurrentTransaction()
-                eraseQueueBatchInTx(repository, batchSize, legalHoldChecker.findActiveHeldUserIds())
+                when (val holdState = legalHoldChecker.findActiveHoldState()) {
+                    ActiveLegalHoldState.Global -> {
+                        null
+                    }
+
+                    is ActiveLegalHoldState.Scoped -> {
+                        eraseQueueBatchInTx(
+                            repository,
+                            batchSize,
+                            holdState.holds.userIds,
+                        )
+                    }
+                }
             } ?: break
             batches++
         }
