@@ -4,15 +4,14 @@
 
 package com.mozgobolt.core.data.messaging
 
+import com.mozgobolt.core.data.ratelimit.SharedRedisClient
 import com.mozgobolt.core.data.ratelimit.buildRedisClientOptions
 import com.mozgobolt.core.domain.messaging.MessageRelay
 import com.mozgobolt.core.utility.functions.closeAllResources
 import com.mozgobolt.core.utility.functions.runWithFailureCleanup
 import io.lettuce.core.ClientOptions
 import io.lettuce.core.ExperimentalLettuceCoroutinesApi
-import io.lettuce.core.RedisClient
 import io.lettuce.core.RedisException
-import io.lettuce.core.api.StatefulRedisConnection
 import io.lettuce.core.api.coroutines
 import io.lettuce.core.pubsub.StatefulRedisPubSubConnection
 import io.lettuce.core.pubsub.api.reactive.RedisPubSubReactiveCommands
@@ -57,58 +56,52 @@ private const val MAX_REQUEST_QUEUE_SIZE = 2_048
  * `autoReconnect = true`, so a dropped connection is retried with backoff automatically — nothing
  * here needs to detect or handle that itself.
  */
-class RedisMessageRelay(
-    private val redisUri: String,
+class RedisMessageRelay internal constructor(
+    private val sharedClient: SharedRedisClient,
+    private val isClientOwned: Boolean,
 ) : MessageRelay {
-    @Volatile
-    private var client: RedisClient? = null
-
-    @Volatile
-    private var publishConnection: StatefulRedisConnection<String, String>? = null
-
     @Volatile
     private var subscribeConnection: StatefulRedisPubSubConnection<String, String>? = null
     private val subscribedChannels = ConcurrentHashMap.newKeySet<String>()
     private val subscriptionReadiness = ConcurrentHashMap<String, CompletableDeferred<Unit>>()
 
     override val isReady: Boolean
-        get() = publishConnection?.isOpen == true && subscribeConnection?.isOpen == true
+        get() = sharedClient.commandConnection?.isOpen == true && subscribeConnection?.isOpen == true
+
+    constructor(redisUri: String) : this(
+        sharedClient =
+            SharedRedisClient(
+                redisUri = redisUri,
+                commandTimeout = COMMAND_TIMEOUT_SECONDS.seconds,
+                connectTimeoutSeconds = CONNECT_TIMEOUT_SECONDS,
+            ),
+        isClientOwned = true,
+    )
 
     @Synchronized
     override fun start() {
-        check(client == null) { "RedisMessageRelay.start() may only be called once" }
-        val newClient = RedisClient.create(redisUri).apply { options = createClientOptions() }
-        var newPublishConnection: StatefulRedisConnection<String, String>? = null
+        check(subscribeConnection == null) { "RedisMessageRelay.start() may only be called once" }
+        if (isClientOwned) {
+            sharedClient.start()
+        }
         runWithFailureCleanup(
             onFailure = {
-                closeAllResources(
-                    { newPublishConnection?.close() },
-                    { newClient.shutdown() },
-                )
+                if (isClientOwned) sharedClient.stop()
             },
         ) {
-            newPublishConnection = newClient.connect()
-            val newSubscribeConnection = newClient.connectPubSub()
-            client = newClient
-            publishConnection = newPublishConnection
-            subscribeConnection = newSubscribeConnection
+            subscribeConnection = sharedClient.connectPubSub()
         }
     }
 
     @Synchronized
     override fun stop() {
-        val publish = publishConnection
         val subscribe = subscribeConnection
-        val redisClient = client
-        publishConnection = null
         subscribeConnection = null
-        client = null
         subscribedChannels.clear()
         subscriptionReadiness.clear()
         closeAllResources(
-            { publish?.close() },
             { subscribe?.close() },
-            { redisClient?.shutdown() },
+            { if (isClientOwned) sharedClient.stop() },
         )
     }
 
@@ -122,7 +115,10 @@ class RedisMessageRelay(
         channel: String,
         message: String,
     ) {
-        val connection = checkNotNull(publishConnection) { "RedisMessageRelay.start() must be called before publish()" }
+        val connection =
+            checkNotNull(sharedClient.commandConnection) {
+                "RedisMessageRelay.start() must be called before publish()"
+            }
         connection.coroutines().publish(channel, message)
     }
 

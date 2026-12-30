@@ -4,22 +4,14 @@
 
 package com.mozgobolt.core.data.ratelimit
 
-import com.mozgobolt.core.utility.functions.closeAllResources
 import com.mozgobolt.core.utility.functions.runSuspendCatching
-import com.mozgobolt.core.utility.functions.runWithFailureCleanup
 import io.github.oshai.kotlinlogging.KotlinLogging
 import io.ktor.server.plugins.ratelimit.RateLimiter
-import io.lettuce.core.ClientOptions
 import io.lettuce.core.ExperimentalLettuceCoroutinesApi
-import io.lettuce.core.RedisClient
 import io.lettuce.core.RedisException
-import io.lettuce.core.RedisNoScriptException
-import io.lettuce.core.RedisURI
 import io.lettuce.core.ScriptOutputType
 import io.lettuce.core.api.StatefulRedisConnection
 import io.lettuce.core.api.coroutines
-import io.lettuce.core.resource.EpollProvider
-import io.lettuce.core.resource.IOUringProvider
 import kotlinx.coroutines.withTimeoutOrNull
 import java.nio.charset.StandardCharsets
 import java.util.Base64
@@ -28,11 +20,9 @@ import javax.crypto.spec.SecretKeySpec
 import kotlin.time.Duration
 import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.Duration.Companion.seconds
-import java.time.Duration as JavaDuration
 
 private val logger = KotlinLogging.logger {}
 private val REDIS_COMMAND_TIMEOUT = 2.seconds
-private const val MAX_REQUEST_QUEUE_SIZE = 2_048
 private val BASE64_URL_ENCODER: Base64.Encoder = Base64.getUrlEncoder().withoutPadding()
 private const val RATE_LIMIT_KEY_PREFIX = "mozgobolt:rate-limits:v2:"
 private const val RATE_LIMIT_KEY_CONTEXT = "mozgobolt:rate-limits:v2"
@@ -83,15 +73,12 @@ private const val RATE_LIMIT_SCRIPT =
  * Shares atomic GCRA (Generic Cell Rate Algorithm) rate-limit buckets across application instances
  * using one Valkey/Redis script. Request identifiers use keyed hashes before they become Redis keys.
  */
-class RedisRateLimitStore(
-    redisUri: String,
+class RedisRateLimitStore internal constructor(
+    private val sharedClient: SharedRedisClient,
+    private val isClientOwned: Boolean,
     namespace: String,
     keySecret: String,
 ) {
-    private val redisUri =
-        RedisURI
-            .create(redisUri)
-            .apply { timeout = JavaDuration.ofMillis(REDIS_COMMAND_TIMEOUT.inWholeMilliseconds) }
     private val namespace = namespace.takeIf(String::isNotBlank) ?: error("Rate-limit namespace must not be blank")
     private val key =
         keySecret.takeIf(String::isNotBlank)?.let {
@@ -103,37 +90,28 @@ class RedisRateLimitStore(
             Mac.getInstance("HmacSHA256").apply { init(key) }
         }
 
-    @Volatile
-    private var client: RedisClient? = null
+    private val rateLimitScript = CachedLuaScript(RATE_LIMIT_SCRIPT)
 
-    @Volatile
-    private var connection: StatefulRedisConnection<String, String>? = null
-
-    @Volatile
-    private var scriptSha: String? = null
+    constructor(
+        redisUri: String,
+        namespace: String,
+        keySecret: String,
+    ) : this(
+        sharedClient = SharedRedisClient(redisUri, commandTimeout = REDIS_COMMAND_TIMEOUT),
+        isClientOwned = true,
+        namespace = namespace,
+        keySecret = keySecret,
+    )
 
     @Synchronized
     fun start() {
-        check(client == null) { "RedisRateLimitStore.start() may only be called once" }
-        val newClient = RedisClient.create(redisUri).apply { options = createClientOptions() }
-        runWithFailureCleanup(onFailure = newClient::shutdown) {
-            val newConnection = newClient.connect()
-            client = newClient
-            connection = newConnection
-        }
+        if (isClientOwned) sharedClient.start()
     }
 
     @Synchronized
     fun stop() {
-        val redisConnection = connection
-        val redisClient = client
-        connection = null
-        client = null
-        scriptSha = null
-        closeAllResources(
-            { redisConnection?.close() },
-            { redisClient?.shutdown() },
-        )
+        rateLimitScript.sha.set(null)
+        if (isClientOwned) sharedClient.stop()
     }
 
     fun rateLimiter(
@@ -154,7 +132,7 @@ class RedisRateLimitStore(
     @OptIn(ExperimentalLettuceCoroutinesApi::class)
     suspend fun ping() {
         val redisConnection =
-            checkNotNull(connection) {
+            checkNotNull(sharedClient.commandConnection) {
                 "RedisRateLimitStore.start() must be called before ping()"
             }
         executeRedisCommand { redisConnection.coroutines().ping() }
@@ -174,7 +152,7 @@ class RedisRateLimitStore(
         require(refillPeriodMillis > 0) { "Rate-limit refill period must be at least one millisecond" }
 
         val redisConnection =
-            checkNotNull(connection) {
+            checkNotNull(sharedClient.commandConnection) {
                 "RedisRateLimitStore.start() must be called before rate limiting"
             }
         val values =
@@ -208,44 +186,30 @@ class RedisRateLimitStore(
         limitArg: String,
         periodArg: String,
         weightArg: String,
-    ): List<Long>? {
-        val commands = redisConnection.coroutines()
-        val cachedSha = scriptSha
-        if (cachedSha != null) {
-            try {
-                return commands.evalsha<List<Long>>(
-                    cachedSha,
+    ): List<Long>? =
+        evalCachedLuaScript(
+            commands = redisConnection.coroutines(),
+            cachedScript = rateLimitScript,
+            evalBySha = { commands, sha ->
+                commands.evalsha<List<Long>>(
+                    sha,
                     ScriptOutputType.MULTI,
                     arrayOf(redisKey),
                     limitArg,
                     periodArg,
                     weightArg,
                 )
-            } catch (_: RedisNoScriptException) {
-                scriptSha = null
-            }
-        }
-        val loadedSha = commands.scriptLoad(RATE_LIMIT_SCRIPT)
-        if (loadedSha != null) {
-            scriptSha = loadedSha
-        }
-        return commands.eval<List<Long>>(
-            RATE_LIMIT_SCRIPT,
-            ScriptOutputType.MULTI,
-            arrayOf(redisKey),
-            limitArg,
-            periodArg,
-            weightArg,
-        )
-    }
-
-    private fun createClientOptions(
-        isNativeTransportAvailable: Boolean = EpollProvider.isAvailable() || IOUringProvider.isAvailable(),
-    ): ClientOptions =
-        buildRedisClientOptions(
-            commandTimeout = JavaDuration.ofMillis(REDIS_COMMAND_TIMEOUT.inWholeMilliseconds),
-            maxRequestQueueSize = MAX_REQUEST_QUEUE_SIZE,
-            isNativeTransportAvailable = isNativeTransportAvailable,
+            },
+            evalBySource = { commands, source ->
+                commands.eval<List<Long>>(
+                    source,
+                    ScriptOutputType.MULTI,
+                    arrayOf(redisKey),
+                    limitArg,
+                    periodArg,
+                    weightArg,
+                )
+            },
         )
 
     private fun redisKey(

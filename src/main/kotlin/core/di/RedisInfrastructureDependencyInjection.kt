@@ -4,10 +4,14 @@
 
 package com.mozgobolt.core.di
 
+import com.mozgobolt.core.data.messaging.NoOpMessageRelay
+import com.mozgobolt.core.data.messaging.RedisMessageRelay
 import com.mozgobolt.core.data.ratelimit.RedisDpopReplayCache
 import com.mozgobolt.core.data.ratelimit.RedisRateLimitStore
 import com.mozgobolt.core.data.ratelimit.RedisSseConnectionLeaseStore
+import com.mozgobolt.core.data.ratelimit.SharedRedisClient
 import com.mozgobolt.core.data.security.InMemoryDpopReplayCache
+import com.mozgobolt.core.domain.messaging.MessageRelay
 import com.mozgobolt.core.domain.security.DpopReplayCache
 import com.mozgobolt.core.modules.AppConfig
 import com.mozgobolt.core.modules.AppEnvironment
@@ -30,6 +34,7 @@ internal fun Application.configureRedisInfrastructureDependencies(
             provide<RateLimitBackend> { LocalRateLimitBackend() }
             provide<SseConnectionLeaseStore> { NoOpSseConnectionLeaseStore }
             provide<DpopReplayCache> { InMemoryDpopReplayCache() }
+            provide<MessageRelay> { NoOpMessageRelay() }
         }
         return
     }
@@ -39,19 +44,42 @@ internal fun Application.configureRedisInfrastructureDependencies(
         secretOrFallback(appConfig.security.rateLimitHmacKey, "RATE_LIMIT_HMAC_KEY", appEnv) {
             "non-prod-rate-limit-v1:$namespace"
         }
-    val rateLimitStore = RedisRateLimitStore(redisUrl, namespace, rateLimitKeySecret)
-    val sseLeaseStore = RedisSseConnectionLeaseStore(redisUrl, namespace, rateLimitKeySecret)
-    val dpopReplayCache = RedisDpopReplayCache(redisUrl, namespace, rateLimitKeySecret)
-    monitor.subscribe(ApplicationStopped) { rateLimitStore.stop() }
-    rateLimitStore.start()
-    monitor.subscribe(ApplicationStopped) { sseLeaseStore.stop() }
-    sseLeaseStore.start()
-    monitor.subscribe(ApplicationStopped) { dpopReplayCache.stop() }
-    dpopReplayCache.start()
+    val sharedClient = SharedRedisClient(redisUrl)
+    val rateLimitStore =
+        RedisRateLimitStore(
+            sharedClient = sharedClient,
+            isClientOwned = false,
+            namespace = namespace,
+            keySecret = rateLimitKeySecret,
+        )
+    val sseLeaseStore =
+        RedisSseConnectionLeaseStore(
+            sharedClient = sharedClient,
+            isClientOwned = false,
+            namespace = namespace,
+            keySecret = rateLimitKeySecret,
+        )
+    val dpopReplayCache =
+        RedisDpopReplayCache(
+            sharedClient = sharedClient,
+            isClientOwned = false,
+            namespace = namespace,
+            keySecret = rateLimitKeySecret,
+        )
+    val messageRelay = RedisMessageRelay(sharedClient = sharedClient, isClientOwned = false)
+    sharedClient.start()
+    monitor.subscribe(ApplicationStopped) {
+        messageRelay.stop()
+        rateLimitStore.stop()
+        sseLeaseStore.stop()
+        dpopReplayCache.stop()
+        sharedClient.stop()
+    }
 
     dependencies {
         provide<RateLimitBackend> { RedisRateLimitBackend(rateLimitStore) }
         provide<SseConnectionLeaseStore> { sseLeaseStore }
         provide<DpopReplayCache> { dpopReplayCache }
+        provide<MessageRelay> { messageRelay }
     }
 }

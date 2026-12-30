@@ -14,8 +14,6 @@ import com.mozgobolt.core.data.idempotency.IdempotencyStore
 import com.mozgobolt.core.data.media.JavaImageSanitizer
 import com.mozgobolt.core.data.media.MediaDeletionOutboxRepositoryI
 import com.mozgobolt.core.data.media.MediaDeletionOutboxWorker
-import com.mozgobolt.core.data.messaging.NoOpMessageRelay
-import com.mozgobolt.core.data.messaging.RedisMessageRelay
 import com.mozgobolt.core.data.security.AesGcmPaginationCursorCodec
 import com.mozgobolt.core.data.security.DpopProofVerifier
 import com.mozgobolt.core.data.security.HibpPasswordBreachCheckerI
@@ -186,12 +184,6 @@ private fun Application.configureCorePlatformDependencies(
                 tx = resolve<TransactionalRunner>(),
                 backgroundScope = resolve<ApplicationBackgroundScope>(),
             )
-        }
-        provide<MessageRelay> {
-            appConfig.redis.url
-                .takeIf { it.isNotBlank() }
-                ?.let { RedisMessageRelay(it) }
-                ?: NoOpMessageRelay()
         }
     }
 }

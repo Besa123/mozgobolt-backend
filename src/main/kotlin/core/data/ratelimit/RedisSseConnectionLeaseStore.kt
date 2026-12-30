@@ -7,44 +7,27 @@ package com.mozgobolt.core.data.ratelimit
 import com.mozgobolt.core.modules.plugin.SseConnectionLeaseStore
 import com.mozgobolt.core.modules.plugin.SseLeaseAcquireResult
 import com.mozgobolt.core.modules.plugin.SseLeaseRequest
-import com.mozgobolt.core.utility.functions.closeAllResources
 import com.mozgobolt.core.utility.functions.runSuspendCatching
-import com.mozgobolt.core.utility.functions.runWithFailureCleanup
 import io.github.oshai.kotlinlogging.KotlinLogging
-import io.lettuce.core.ClientOptions
 import io.lettuce.core.ExperimentalLettuceCoroutinesApi
-import io.lettuce.core.RedisClient
 import io.lettuce.core.RedisException
-import io.lettuce.core.RedisNoScriptException
-import io.lettuce.core.RedisURI
 import io.lettuce.core.ScriptOutputType
-import io.lettuce.core.api.StatefulRedisConnection
 import io.lettuce.core.api.coroutines
 import io.lettuce.core.api.coroutines.RedisCoroutinesCommands
-import io.lettuce.core.resource.EpollProvider
-import io.lettuce.core.resource.IOUringProvider
 import kotlinx.coroutines.withTimeoutOrNull
 import java.nio.charset.StandardCharsets
 import java.util.Base64
-import java.util.concurrent.atomic.AtomicReference
 import javax.crypto.Mac
 import javax.crypto.spec.SecretKeySpec
 import kotlin.time.Duration
 import kotlin.time.Duration.Companion.seconds
-import java.time.Duration as JavaDuration
 
 private val logger = KotlinLogging.logger {}
 private val REDIS_COMMAND_TIMEOUT = 2.seconds
-private const val MAX_REQUEST_QUEUE_SIZE = 2_048
 private val BASE64_URL_ENCODER: Base64.Encoder = Base64.getUrlEncoder().withoutPadding()
 private const val SSE_LEASE_KEY_PREFIX = "mozgobolt:sse-leases:v1:"
 private const val SSE_LEASE_KEY_CONTEXT = "mozgobolt:sse-leases:v1"
 private const val RELEASE_LEASE_MARKER = "release"
-
-private data class CachedLuaScript(
-    val source: String,
-    val sha: AtomicReference<String?> = AtomicReference(null),
-)
 
 private const val ACQUIRE_LEASE_SCRIPT =
     """
@@ -108,15 +91,12 @@ private const val RELEASE_LEASE_SCRIPT =
  * timestamps driven by Redis `TIME` so crashed replicas expire stale leases automatically while
  * live streams renew periodically.
  */
-class RedisSseConnectionLeaseStore(
-    redisUri: String,
+class RedisSseConnectionLeaseStore internal constructor(
+    private val sharedClient: SharedRedisClient,
+    private val isClientOwned: Boolean,
     namespace: String,
     keySecret: String,
 ) : SseConnectionLeaseStore {
-    private val redisUri =
-        RedisURI
-            .create(redisUri)
-            .apply { timeout = JavaDuration.ofMillis(REDIS_COMMAND_TIMEOUT.inWholeMilliseconds) }
     private val namespace = namespace.takeIf(String::isNotBlank) ?: error("SSE lease namespace must not be blank")
     private val key =
         keySecret.takeIf(String::isNotBlank)?.let {
@@ -128,40 +108,32 @@ class RedisSseConnectionLeaseStore(
             Mac.getInstance("HmacSHA256").apply { init(key) }
         }
 
-    @Volatile
-    private var client: RedisClient? = null
-
-    @Volatile
-    private var connection: StatefulRedisConnection<String, String>? = null
-
     private val acquireScript = CachedLuaScript(ACQUIRE_LEASE_SCRIPT)
     private val renewScript = CachedLuaScript(RENEW_LEASE_SCRIPT)
     private val releaseScript = CachedLuaScript(RELEASE_LEASE_SCRIPT)
 
+    constructor(
+        redisUri: String,
+        namespace: String,
+        keySecret: String,
+    ) : this(
+        sharedClient = SharedRedisClient(redisUri, commandTimeout = REDIS_COMMAND_TIMEOUT),
+        isClientOwned = true,
+        namespace = namespace,
+        keySecret = keySecret,
+    )
+
     @Synchronized
     fun start() {
-        check(client == null) { "RedisSseConnectionLeaseStore.start() may only be called once" }
-        val newClient = RedisClient.create(redisUri).apply { options = createClientOptions() }
-        runWithFailureCleanup(onFailure = newClient::shutdown) {
-            val newConnection = newClient.connect()
-            client = newClient
-            connection = newConnection
-        }
+        if (isClientOwned) sharedClient.start()
     }
 
     @Synchronized
     fun stop() {
-        val redisConnection = connection
-        val redisClient = client
-        connection = null
-        client = null
         acquireScript.sha.set(null)
         renewScript.sha.set(null)
         releaseScript.sha.set(null)
-        closeAllResources(
-            { redisConnection?.close() },
-            { redisClient?.shutdown() },
-        )
+        if (isClientOwned) sharedClient.stop()
     }
 
     @Suppress("GroovyScriptInjection")
@@ -246,10 +218,10 @@ class RedisSseConnectionLeaseStore(
         evalBySha: suspend (RedisCoroutinesCommands<String, String>, String) -> Long?,
         evalBySource: suspend (RedisCoroutinesCommands<String, String>, String) -> Long?,
     ): Long? {
-        val redisConnection = connection ?: return null
+        val redisConnection = sharedClient.commandConnection ?: return null
         return runSuspendCatching {
             withTimeoutOrNull(REDIS_COMMAND_TIMEOUT) {
-                evalIntegerScript(
+                evalCachedLuaScript(
                     commands = redisConnection.coroutines(),
                     cachedScript = cachedScript,
                     evalBySha = evalBySha,
@@ -264,26 +236,6 @@ class RedisSseConnectionLeaseStore(
         }
     }
 
-    @OptIn(ExperimentalLettuceCoroutinesApi::class)
-    private suspend fun evalIntegerScript(
-        commands: RedisCoroutinesCommands<String, String>,
-        cachedScript: CachedLuaScript,
-        evalBySha: suspend (RedisCoroutinesCommands<String, String>, String) -> Long?,
-        evalBySource: suspend (RedisCoroutinesCommands<String, String>, String) -> Long?,
-    ): Long? {
-        val sha = cachedScript.sha.get()
-        if (sha != null) {
-            try {
-                return evalBySha(commands, sha)
-            } catch (_: RedisNoScriptException) {
-                cachedScript.sha.set(null)
-            }
-        }
-        val loadedSha = commands.scriptLoad(cachedScript.source)
-        if (loadedSha != null) cachedScript.sha.set(loadedSha)
-        return evalBySource(commands, cachedScript.source)
-    }
-
     private fun redisKey(
         scope: String,
         subject: String,
@@ -294,13 +246,4 @@ class RedisSseConnectionLeaseStore(
         val digest = macThreadLocal.get().doFinal(identity)
         return SSE_LEASE_KEY_PREFIX + BASE64_URL_ENCODER.encodeToString(digest)
     }
-
-    private fun createClientOptions(
-        isNativeTransportAvailable: Boolean = EpollProvider.isAvailable() || IOUringProvider.isAvailable(),
-    ): ClientOptions =
-        buildRedisClientOptions(
-            commandTimeout = JavaDuration.ofMillis(REDIS_COMMAND_TIMEOUT.inWholeMilliseconds),
-            maxRequestQueueSize = MAX_REQUEST_QUEUE_SIZE,
-            isNativeTransportAvailable = isNativeTransportAvailable,
-        )
 }

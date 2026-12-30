@@ -6,21 +6,14 @@ package com.mozgobolt.core.data.ratelimit
 
 import com.mozgobolt.core.domain.security.DpopReplayCache
 import com.mozgobolt.core.domain.security.DpopReplayResult
-import com.mozgobolt.core.utility.functions.closeAllResources
 import com.mozgobolt.core.utility.functions.runSuspendCatching
-import com.mozgobolt.core.utility.functions.runWithFailureCleanup
 import com.mozgobolt.core.utility.functions.useAndZero
 import io.github.oshai.kotlinlogging.KotlinLogging
-import io.lettuce.core.ClientOptions
 import io.lettuce.core.ExperimentalLettuceCoroutinesApi
-import io.lettuce.core.RedisClient
 import io.lettuce.core.RedisException
-import io.lettuce.core.RedisURI
 import io.lettuce.core.SetArgs
 import io.lettuce.core.api.StatefulRedisConnection
 import io.lettuce.core.api.coroutines
-import io.lettuce.core.resource.EpollProvider
-import io.lettuce.core.resource.IOUringProvider
 import kotlinx.coroutines.withTimeoutOrNull
 import java.nio.charset.StandardCharsets
 import java.util.Base64
@@ -28,11 +21,9 @@ import javax.crypto.Mac
 import javax.crypto.spec.SecretKeySpec
 import kotlin.time.Duration
 import kotlin.time.Duration.Companion.seconds
-import java.time.Duration as JavaDuration
 
 private val logger = KotlinLogging.logger {}
 private val REDIS_COMMAND_TIMEOUT = 2.seconds
-private const val MAX_REQUEST_QUEUE_SIZE = 2_048
 private val BASE64_URL_ENCODER: Base64.Encoder = Base64.getUrlEncoder().withoutPadding()
 private const val DPOP_KEY_PREFIX = "mozgobolt:dpop-jti:v1:"
 private const val DPOP_HKDF_INFO = "mozgobolt-dpop-jti-v1"
@@ -49,15 +40,12 @@ private val DPOP_HKDF_SALT_BYTES = DPOP_HKDF_SALT.toByteArray(StandardCharsets.U
  * Keys are HMAC-SHA256 digests under an HKDF-derived subkey (`mozgobolt-dpop-jti-v1`) so raw
  * `jti` and `jkt` identifiers are never stored in Redis. Fails closed on store unavailability.
  */
-class RedisDpopReplayCache(
-    redisUri: String,
+class RedisDpopReplayCache internal constructor(
+    private val sharedClient: SharedRedisClient,
+    private val isClientOwned: Boolean,
     namespace: String,
     keySecret: String,
 ) : DpopReplayCache {
-    private val redisUri =
-        RedisURI
-            .create(redisUri)
-            .apply { timeout = JavaDuration.ofMillis(REDIS_COMMAND_TIMEOUT.inWholeMilliseconds) }
     private val namespace =
         namespace.also { require(it.isNotBlank()) { "DPoP replay namespace must not be blank" } }
     private val hmacKeySpec: SecretKeySpec =
@@ -71,33 +59,25 @@ class RedisDpopReplayCache(
             Mac.getInstance(HMAC_ALGORITHM).apply { init(hmacKeySpec) }
         }
 
-    @Volatile
-    private var client: RedisClient? = null
-
-    @Volatile
-    private var connection: StatefulRedisConnection<String, String>? = null
+    constructor(
+        redisUri: String,
+        namespace: String,
+        keySecret: String,
+    ) : this(
+        sharedClient = SharedRedisClient(redisUri, commandTimeout = REDIS_COMMAND_TIMEOUT),
+        isClientOwned = true,
+        namespace = namespace,
+        keySecret = keySecret,
+    )
 
     @Synchronized
     fun start() {
-        check(client == null) { "RedisDpopReplayCache.start() may only be called once" }
-        val newClient = RedisClient.create(redisUri).apply { options = createClientOptions() }
-        runWithFailureCleanup(onFailure = newClient::shutdown) {
-            val newConnection = newClient.connect()
-            client = newClient
-            connection = newConnection
-        }
+        if (isClientOwned) sharedClient.start()
     }
 
     @Synchronized
     fun stop() {
-        val redisConnection = connection
-        val redisClient = client
-        connection = null
-        client = null
-        closeAllResources(
-            { redisConnection?.close() },
-            { redisClient?.shutdown() },
-        )
+        if (isClientOwned) sharedClient.stop()
     }
 
     override suspend fun markIfFresh(
@@ -110,7 +90,7 @@ class RedisDpopReplayCache(
         val ttlMillis = ttl.inWholeMilliseconds
         require(ttlMillis > 0L) { "DPoP replay TTL must be at least one millisecond" }
 
-        val redisConnection = connection ?: return DpopReplayResult.StoreUnavailable
+        val redisConnection = sharedClient.commandConnection ?: return DpopReplayResult.StoreUnavailable
         val key = redisKey(jkt, jti)
         return runSuspendCatching {
             withTimeoutOrNull(REDIS_COMMAND_TIMEOUT) {
@@ -155,15 +135,6 @@ class RedisDpopReplayCache(
         val digest = macThreadLocal.get().doFinal(identity)
         return DPOP_KEY_PREFIX + BASE64_URL_ENCODER.encodeToString(digest)
     }
-
-    private fun createClientOptions(
-        isNativeTransportAvailable: Boolean = EpollProvider.isAvailable() || IOUringProvider.isAvailable(),
-    ): ClientOptions =
-        buildRedisClientOptions(
-            commandTimeout = JavaDuration.ofMillis(REDIS_COMMAND_TIMEOUT.inWholeMilliseconds),
-            maxRequestQueueSize = MAX_REQUEST_QUEUE_SIZE,
-            isNativeTransportAvailable = isNativeTransportAvailable,
-        )
 }
 
 private fun deriveHmacKeySpec(masterSecretBytes: ByteArray): SecretKeySpec {
