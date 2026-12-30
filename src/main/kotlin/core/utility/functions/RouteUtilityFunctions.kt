@@ -4,8 +4,6 @@
 
 package com.mozgobolt.core.utility.functions
 
-import com.mozgobolt.core.domain.security.AuthConstants
-import com.mozgobolt.core.domain.security.AuthConstants.CLAIM_TOKEN_FAMILY_ID
 import com.mozgobolt.core.domain.security.AuthConstants.PROTECT_ENDPOINT_JWT
 import com.mozgobolt.core.modules.plugin.API_LIMIT
 import com.mozgobolt.core.modules.plugin.AUTH_LIMIT
@@ -13,23 +11,14 @@ import com.mozgobolt.core.routing.dto.response.respondProblem
 import io.ktor.http.HttpStatusCode
 import io.ktor.server.application.ApplicationCall
 import io.ktor.server.auth.authenticate
-import io.ktor.server.auth.jwt.JWTPrincipal
-import io.ktor.server.auth.principal
 import io.ktor.server.plugins.ratelimit.RateLimitName
 import io.ktor.server.plugins.ratelimit.rateLimit
 import io.ktor.server.request.header
 import io.ktor.server.routing.Route
-import java.time.Instant
 
 /** HTTP header carrying the device installation identifier. */
 const val DEVICE_ID_HEADER = "X-Device-Id"
 private const val MAX_DEVICE_ID_LENGTH = 300
-
-/** Responds with the project's standard machine-readable authentication error envelope. */
-@Suppress("SuspendFunWithCoroutineScopeReceiver")
-suspend fun ApplicationCall.respondUnauthorized() {
-    respondProblem(status = HttpStatusCode.Unauthorized, code = "UNAUTHORIZED")
-}
 
 /** Pure parser for strictly positive (`> 0L`) canonical decimal [Long] identifiers. */
 fun parsePositiveLongOrNull(raw: String?): Long? {
@@ -52,23 +41,6 @@ suspend fun ApplicationCall.requirePositiveLongParam(
     }
     return parsed
 }
-
-/** Returns the authenticated user's identifier from the JWT principal. */
-fun ApplicationCall.currentUserIdOrNull(): Long? =
-    principal<JWTPrincipal>()?.run { payload.getClaim(AuthConstants.CLAIM_USER_ID)?.asLong() }
-
-/** Returns the authenticated refresh-token family identifier, if present. */
-fun ApplicationCall.currentTokenFamilyIdOrNull(): String? =
-    principal<JWTPrincipal>()?.run {
-        payload.getClaim(CLAIM_TOKEN_FAMILY_ID).asString()?.takeIf(String::isNotBlank)
-    }
-
-/** Returns the authenticated JWT's expiry, if present. */
-fun ApplicationCall.currentJwtExpiresAtOrNull(): Instant? = principal<JWTPrincipal>()?.run { expiresAt?.toInstant() }
-
-/** Returns the authenticated user's role claim, if present. */
-fun ApplicationCall.currentUserRoleOrNull(): String? =
-    principal<JWTPrincipal>()?.run { payload.getClaim(AuthConstants.CLAIM_USER_ROLE)?.asString() }
 
 /** Result of parsing and validating the `X-Device-Id` request header. */
 sealed interface DeviceIdHeaderResult {

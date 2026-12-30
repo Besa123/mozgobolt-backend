@@ -14,10 +14,9 @@ import com.mozgobolt.core.modules.plugin.limitedPost
 import com.mozgobolt.core.routing.dto.response.respondProblem
 import com.mozgobolt.core.routing.pagination.parseIdPaginationQueryOrRespond
 import com.mozgobolt.core.routing.pagination.toPaginatedResponseDto
-import com.mozgobolt.core.utility.functions.currentUserIdOrNull
 import com.mozgobolt.core.utility.functions.protectedApi
 import com.mozgobolt.core.utility.functions.requirePositiveLongParam
-import com.mozgobolt.core.utility.functions.respondUnauthorized
+import com.mozgobolt.core.utility.functions.requireUserId
 import com.mozgobolt.feature.companyFavorite.domain.CompanyFavoriteService
 import com.mozgobolt.feature.companyFavorite.domain.model.CompanyFavoriteError
 import com.mozgobolt.feature.companyFavorite.routing.dto.response.toResponseDto
@@ -58,7 +57,7 @@ fun Route.companyFavoriteRoutes(
 
 private fun Route.registerFavoriteCompanyRoutes(companyFavoriteService: CompanyFavoriteService) {
     limitedPost("/companies/{id}/favorite", limit = BodyLimit.TINY, timeout = RequestTimeout.STANDARD) {
-        val userId = call.currentUserIdOrNull() ?: return@limitedPost call.respondUnauthorized()
+        val userId = call.requireUserId() ?: return@limitedPost
         val companyId = call.requirePositiveLongParam("id", INVALID_COMPANY_ID) ?: return@limitedPost
 
         companyFavoriteService.favoriteCompany(userId, companyId).fold(
@@ -68,7 +67,7 @@ private fun Route.registerFavoriteCompanyRoutes(companyFavoriteService: CompanyF
     }
 
     limitedDelete("/companies/{id}/favorite", limit = BodyLimit.TINY, timeout = RequestTimeout.FAST) {
-        val userId = call.currentUserIdOrNull() ?: return@limitedDelete call.respondUnauthorized()
+        val userId = call.requireUserId() ?: return@limitedDelete
         val companyId = call.requirePositiveLongParam("id", INVALID_COMPANY_ID) ?: return@limitedDelete
 
         companyFavoriteService.unfavoriteCompany(userId, companyId).fold(
@@ -83,7 +82,7 @@ private fun Route.registerListFavoritesRoute(
     paginationCursorCodec: PaginationCursorCodec,
 ) {
     get("/favorites") {
-        val userId = call.currentUserIdOrNull() ?: return@get call.respondUnauthorized()
+        val userId = call.requireUserId() ?: return@get
         val context =
             PaginationCursorContext(
                 endpoint = FAVORITES_ENDPOINT,

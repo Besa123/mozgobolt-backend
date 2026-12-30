@@ -16,11 +16,10 @@ import com.mozgobolt.core.modules.plugin.limitedDelete
 import com.mozgobolt.core.modules.plugin.validatedPost
 import com.mozgobolt.core.routing.dto.response.idempotentProblem
 import com.mozgobolt.core.routing.dto.response.respondProblem
-import com.mozgobolt.core.utility.functions.currentUserIdOrNull
 import com.mozgobolt.core.utility.functions.protectedApi
 import com.mozgobolt.core.utility.functions.publicRateLimitedApi
 import com.mozgobolt.core.utility.functions.requirePositiveLongParam
-import com.mozgobolt.core.utility.functions.respondUnauthorized
+import com.mozgobolt.core.utility.functions.requireUserId
 import com.mozgobolt.feature.compliance.domain.ComplianceService
 import com.mozgobolt.feature.compliance.domain.model.AcknowledgeTrackingNoticeCommand
 import com.mozgobolt.feature.compliance.domain.model.ComplianceConstraints
@@ -115,7 +114,7 @@ private fun Route.registerConsentRoutes(
     idempotencyStore: IdempotencyStore,
 ) {
     get("/consents") {
-        val userId = call.currentUserIdOrNull() ?: return@get call.respondUnauthorized()
+        val userId = call.requireUserId() ?: return@get
         val states = complianceService.listUserConsents(userId)
         call.respond(HttpStatusCode.OK, states.map { state -> state.toResponseDto() })
     }
@@ -125,7 +124,7 @@ private fun Route.registerConsentRoutes(
         BodyLimit.TINY,
         RequestTimeout.STANDARD,
     ) { request ->
-        val userId = call.currentUserIdOrNull() ?: return@validatedPost call.respondUnauthorized()
+        val userId = call.requireUserId() ?: return@validatedPost
         val purpose = ConsentPurpose.valueOf(request.purpose)
         val expiresAt = request.expiresAt?.let(Instant::parse)
 
@@ -159,7 +158,7 @@ private fun Route.registerConsentRoutes(
     }
 
     limitedDelete("/consents/{purposeCode}", limit = BodyLimit.TINY, timeout = RequestTimeout.FAST) {
-        val userId = call.currentUserIdOrNull() ?: return@limitedDelete call.respondUnauthorized()
+        val userId = call.requireUserId() ?: return@limitedDelete
         val rawPurpose = call.parameters["purposeCode"]?.trim().orEmpty()
         val purpose = ConsentPurpose.entries.firstOrNull { it.name == rawPurpose }
         if (purpose == null) {
@@ -181,7 +180,7 @@ private fun Route.registerTrackingNoticeRoutes(
     idempotencyStore: IdempotencyStore,
 ) {
     get("/companies/{companyId}/tracking-notice") {
-        val userId = call.currentUserIdOrNull() ?: return@get call.respondUnauthorized()
+        val userId = call.requireUserId() ?: return@get
         val companyId = call.requirePositiveLongParam("companyId", INVALID_COMPANY_ID) ?: return@get
         val languageFilter = parseOptionalLanguageQueryOrRespond(call) ?: return@get
 
@@ -202,7 +201,7 @@ private fun Route.registerTrackingNoticeRoutes(
         BodyLimit.TINY,
         RequestTimeout.STANDARD,
     ) { request ->
-        val userId = call.currentUserIdOrNull() ?: return@validatedPost call.respondUnauthorized()
+        val userId = call.requireUserId() ?: return@validatedPost
         val companyId = call.requirePositiveLongParam("companyId", INVALID_COMPANY_ID) ?: return@validatedPost
 
         idempotent(

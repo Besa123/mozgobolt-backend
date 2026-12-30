@@ -10,11 +10,10 @@ import com.mozgobolt.core.modules.plugin.limitedDelete
 import com.mozgobolt.core.modules.plugin.limitedPost
 import com.mozgobolt.core.modules.plugin.validatedPost
 import com.mozgobolt.core.routing.dto.response.respondProblem
-import com.mozgobolt.core.utility.functions.currentTokenFamilyIdOrNull
-import com.mozgobolt.core.utility.functions.currentUserIdOrNull
 import com.mozgobolt.core.utility.functions.protectedApi
 import com.mozgobolt.core.utility.functions.requirePositiveLongParam
-import com.mozgobolt.core.utility.functions.respondUnauthorized
+import com.mozgobolt.core.utility.functions.requireSession
+import com.mozgobolt.core.utility.functions.requireUserId
 import com.mozgobolt.feature.user.routing.requireVerifiedEmail
 import com.mozgobolt.feature.user.routing.vendorOnly
 import com.mozgobolt.feature.vehicleAssignment.domain.VehicleAssignmentService
@@ -59,8 +58,9 @@ fun Route.vehicleAssignmentRoutes(
 
 private fun Route.registerCurrentAssignmentRoute(service: VehicleAssignmentService) {
     get("/vehicles/assignments/me") {
-        val userId = call.currentUserIdOrNull() ?: return@get call.respondUnauthorized()
-        val sessionFamilyId = call.currentTokenFamilyIdOrNull() ?: return@get call.respondUnauthorized()
+        val session = call.requireSession() ?: return@get
+        val userId = session.userId
+        val sessionFamilyId = session.familyId
 
         val activeAssignment = service.findActiveDetailsForVendor(userId, sessionFamilyId)
         call.respond(
@@ -72,7 +72,7 @@ private fun Route.registerCurrentAssignmentRoute(service: VehicleAssignmentServi
 
 private fun Route.registerPauseAssignmentRoute(service: VehicleShiftPauseService) {
     limitedPost("/vehicles/assignments/me/pause", limit = BodyLimit.TINY, timeout = RequestTimeout.STANDARD) {
-        val userId = call.currentUserIdOrNull() ?: return@limitedPost call.respondUnauthorized()
+        val userId = call.requireUserId() ?: return@limitedPost
 
         service.pauseActiveAssignment(vendorUserId = userId).fold(
             onSuccess = { assignment -> call.respond(HttpStatusCode.OK, assignment.toResponseDto()) },
@@ -83,7 +83,7 @@ private fun Route.registerPauseAssignmentRoute(service: VehicleShiftPauseService
 
 private fun Route.registerResumeAssignmentRoute(service: VehicleShiftPauseService) {
     limitedPost("/vehicles/assignments/me/resume", limit = BodyLimit.TINY, timeout = RequestTimeout.STANDARD) {
-        val userId = call.currentUserIdOrNull() ?: return@limitedPost call.respondUnauthorized()
+        val userId = call.requireUserId() ?: return@limitedPost
 
         service.resumeActiveAssignment(vendorUserId = userId).fold(
             onSuccess = { assignment -> call.respond(HttpStatusCode.OK, assignment.toResponseDto()) },
@@ -98,8 +98,9 @@ private fun Route.registerLinkVehicleRoute(service: VehicleAssignmentService) {
         BodyLimit.TINY,
         RequestTimeout.STANDARD,
     ) { request ->
-        val userId = call.currentUserIdOrNull() ?: return@validatedPost call.respondUnauthorized()
-        val sessionFamilyId = call.currentTokenFamilyIdOrNull() ?: return@validatedPost call.respondUnauthorized()
+        val session = call.requireSession() ?: return@validatedPost
+        val userId = session.userId
+        val sessionFamilyId = session.familyId
         val vehicleId = call.requirePositiveLongParam("id", INVALID_VEHICLE_ID) ?: return@validatedPost
         val actorCapacity = DriverActorCapacity.valueOf(request.actorCapacity)
 
@@ -122,7 +123,7 @@ private fun Route.registerLinkVehicleRoute(service: VehicleAssignmentService) {
 
 private fun Route.registerUnlinkVehicleRoute(service: VehicleAssignmentService) {
     limitedPost("/vehicles/{id}/unlink", limit = BodyLimit.TINY, timeout = RequestTimeout.STANDARD) {
-        val userId = call.currentUserIdOrNull() ?: return@limitedPost call.respondUnauthorized()
+        val userId = call.requireUserId() ?: return@limitedPost
         val vehicleId = call.requirePositiveLongParam("id", INVALID_VEHICLE_ID) ?: return@limitedPost
 
         service.unlink(vendorUserId = userId, vehicleId = vehicleId).fold(
@@ -134,7 +135,7 @@ private fun Route.registerUnlinkVehicleRoute(service: VehicleAssignmentService) 
 
 private fun Route.registerEndActiveAssignmentRoute(service: VehicleAssignmentService) {
     limitedPost("/vehicles/{id}/assignments/end-active", limit = BodyLimit.TINY, timeout = RequestTimeout.STANDARD) {
-        val adminUserId = call.currentUserIdOrNull() ?: return@limitedPost call.respondUnauthorized()
+        val adminUserId = call.requireUserId() ?: return@limitedPost
         val vehicleId = call.requirePositiveLongParam("id", INVALID_VEHICLE_ID) ?: return@limitedPost
 
         service.endActiveAssignment(adminUserId = adminUserId, vehicleId = vehicleId).fold(
@@ -150,7 +151,7 @@ private fun Route.registerDeleteAssignmentLocationHistoryRoute(service: VehicleS
         limit = BodyLimit.TINY,
         timeout = RequestTimeout.STANDARD,
     ) {
-        val userId = call.currentUserIdOrNull() ?: return@limitedDelete call.respondUnauthorized()
+        val userId = call.requireUserId() ?: return@limitedDelete
         val assignmentId = call.requirePositiveLongParam("id", INVALID_ASSIGNMENT_ID) ?: return@limitedDelete
 
         service.deleteLocationHistory(vendorUserId = userId, assignmentId = assignmentId).fold(

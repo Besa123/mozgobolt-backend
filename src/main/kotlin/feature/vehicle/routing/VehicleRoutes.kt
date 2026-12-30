@@ -28,10 +28,9 @@ import com.mozgobolt.core.routing.pagination.toPaginatedResponseDto
 import com.mozgobolt.core.routing.requireIfMatchVersionOrRespond
 import com.mozgobolt.core.routing.setVersionEtag
 import com.mozgobolt.core.routing.strongVersionEtag
-import com.mozgobolt.core.utility.functions.currentUserIdOrNull
 import com.mozgobolt.core.utility.functions.protectedApi
 import com.mozgobolt.core.utility.functions.requirePositiveLongParam
-import com.mozgobolt.core.utility.functions.respondUnauthorized
+import com.mozgobolt.core.utility.functions.requireUserId
 import com.mozgobolt.feature.user.domain.UserService
 import com.mozgobolt.feature.user.routing.anyAuthenticatedRole
 import com.mozgobolt.feature.user.routing.requireVerifiedEmail
@@ -162,7 +161,7 @@ private fun Route.registerCreateVehicleRoute(
         limit = BodyLimit.TINY,
         timeout = RequestTimeout.STANDARD,
     ) { request ->
-        val userId = call.currentUserIdOrNull() ?: return@validatedPost call.respondUnauthorized()
+        val userId = call.requireUserId() ?: return@validatedPost
         val companyId = call.requirePositiveLongParam("id", INVALID_COMPANY_ID) ?: return@validatedPost
         val accessCheck = vehicleService.verifyAdminAccess(adminUserId = userId, companyId = companyId)
         if (accessCheck is AppResult.Error) {
@@ -208,7 +207,7 @@ private fun Route.registerUpdateVehicleRoute(vehicleService: VehicleService) {
         limit = BodyLimit.TINY,
         timeout = RequestTimeout.STANDARD,
     ) { request ->
-        val userId = call.currentUserIdOrNull() ?: return@validatedPatch call.respondUnauthorized()
+        val userId = call.requireUserId() ?: return@validatedPatch
         val companyId = call.requirePositiveLongParam(PARAM_COMPANY_ID, INVALID_COMPANY_ID) ?: return@validatedPatch
         val vehicleId = call.requirePositiveLongParam("id", INVALID_VEHICLE_ID) ?: return@validatedPatch
         val domainUpdate = request.toDomain()
@@ -263,7 +262,7 @@ private fun Route.registerCompanyVehicleListRoute(
     paginationCursorCodec: PaginationCursorCodec,
 ) {
     get("/companies/{id}/vehicles") {
-        val userId = call.currentUserIdOrNull() ?: return@get call.respondUnauthorized()
+        val userId = call.requireUserId() ?: return@get
         val companyId = call.requirePositiveLongParam("id", INVALID_COMPANY_ID) ?: return@get
         val context =
             PaginationCursorContext(
@@ -315,7 +314,7 @@ private suspend fun RoutingContext.handleGetVehicle(
     vehicleAssignmentService: VehicleAssignmentService,
     userService: UserService,
 ) {
-    val userId = call.currentUserIdOrNull() ?: return call.respondUnauthorized()
+    val userId = call.requireUserId() ?: return
     val vehicleId = call.requirePositiveLongParam("id", INVALID_VEHICLE_ID) ?: return
 
     vehicleService.findVehicleForViewer(userId, vehicleId).fold(
@@ -341,7 +340,7 @@ private suspend fun RoutingContext.handleGetLiveVehicle(
     userService: UserService,
     liveVehicleAliasCodec: LiveVehicleAliasCodec,
 ) {
-    call.currentUserIdOrNull() ?: return call.respondUnauthorized()
+    call.requireUserId() ?: return
     val alias = call.parameters["vehicleAlias"]?.trim().orEmpty()
     if (!LIVE_VEHICLE_ALIAS_PATTERN.matches(alias)) {
         return respondVehicleError(call, VehicleError.VEHICLE_NOT_FOUND)
@@ -359,7 +358,7 @@ private suspend fun RoutingContext.handleGetLiveVehicle(
 }
 
 private suspend fun RoutingContext.handleArchiveVehicle(vehicleService: VehicleService) {
-    val userId = call.currentUserIdOrNull() ?: return call.respondUnauthorized()
+    val userId = call.requireUserId() ?: return
     val companyId = call.requirePositiveLongParam(PARAM_COMPANY_ID, INVALID_COMPANY_ID) ?: return
     val vehicleId = call.requirePositiveLongParam("id", INVALID_VEHICLE_ID) ?: return
 

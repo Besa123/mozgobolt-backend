@@ -7,10 +7,8 @@ package com.mozgobolt.feature.user.routing
 import com.mozgobolt.core.modules.plugin.RequestTimeout
 import com.mozgobolt.core.modules.plugin.limitedDelete
 import com.mozgobolt.core.routing.dto.response.respondProblem
-import com.mozgobolt.core.utility.functions.currentTokenFamilyIdOrNull
-import com.mozgobolt.core.utility.functions.currentUserIdOrNull
 import com.mozgobolt.core.utility.functions.protectedApi
-import com.mozgobolt.core.utility.functions.respondUnauthorized
+import com.mozgobolt.core.utility.functions.requireSession
 import com.mozgobolt.core.utility.functions.runSyncCatching
 import com.mozgobolt.feature.user.domain.UserSessionService
 import com.mozgobolt.feature.user.domain.model.SessionRevocationError
@@ -29,8 +27,9 @@ internal fun Route.activeSessionRoutes(userSessionService: UserSessionService) {
         anyAuthenticatedRole {
             route(ACCOUNT_ROUTE_PREFIX) {
                 get("/sessions") {
-                    val userId = call.currentUserIdOrNull() ?: return@get call.respondUnauthorized()
-                    val currentFamilyId = call.currentTokenFamilyIdOrNull() ?: return@get call.respondUnauthorized()
+                    val session = call.requireSession() ?: return@get
+                    val userId = session.userId
+                    val currentFamilyId = session.familyId
                     val sessions =
                         userSessionService.listActiveSessions(
                             userId = userId,
@@ -51,8 +50,9 @@ internal fun Route.activeSessionRoutes(userSessionService: UserSessionService) {
 }
 
 private suspend fun RoutingContext.handleRevokeSession(userSessionService: UserSessionService) {
-    val userId = call.currentUserIdOrNull() ?: return call.respondUnauthorized()
-    val currentFamilyId = call.currentTokenFamilyIdOrNull() ?: return call.respondUnauthorized()
+    val session = call.requireSession() ?: return
+    val userId = session.userId
+    val currentFamilyId = session.familyId
     val familyId = parseCanonicalUuidOrNull(call.parameters["familyId"])
     if (familyId == null) {
         call.respondProblem(

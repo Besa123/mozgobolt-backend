@@ -18,10 +18,9 @@ import com.mozgobolt.core.routing.dto.response.idempotentProblem
 import com.mozgobolt.core.routing.dto.response.respondProblem
 import com.mozgobolt.core.routing.pagination.parseIdPaginationQueryOrRespond
 import com.mozgobolt.core.routing.pagination.toPaginatedResponseDto
-import com.mozgobolt.core.utility.functions.currentUserIdOrNull
 import com.mozgobolt.core.utility.functions.protectedApi
 import com.mozgobolt.core.utility.functions.requirePositiveLongParam
-import com.mozgobolt.core.utility.functions.respondUnauthorized
+import com.mozgobolt.core.utility.functions.requireUserId
 import com.mozgobolt.feature.savedLocation.domain.SavedLocationService
 import com.mozgobolt.feature.savedLocation.domain.model.SavedLocationError
 import com.mozgobolt.feature.savedLocation.routing.dto.request.CreateSavedLocationRequestDto
@@ -65,7 +64,7 @@ private fun Route.registerListSavedLocationsRoute(
     paginationCursorCodec: PaginationCursorCodec,
 ) {
     get("/saved-locations") {
-        val userId = call.currentUserIdOrNull() ?: return@get call.respondUnauthorized()
+        val userId = call.requireUserId() ?: return@get
         val context =
             PaginationCursorContext(
                 endpoint = SAVED_LOCATIONS_ENDPOINT,
@@ -94,7 +93,7 @@ private fun Route.registerListSavedLocationsRoute(
 
 private fun Route.registerDeleteSavedLocationRoute(savedLocationService: SavedLocationService) {
     limitedDelete("/saved-locations/{id}", limit = BodyLimit.TINY, timeout = RequestTimeout.FAST) {
-        val userId = call.currentUserIdOrNull() ?: return@limitedDelete call.respondUnauthorized()
+        val userId = call.requireUserId() ?: return@limitedDelete
         val savedLocationId = call.requirePositiveLongParam("id", INVALID_SAVED_LOCATION_ID) ?: return@limitedDelete
 
         savedLocationService.deleteSavedLocation(userId, savedLocationId).fold(
@@ -113,7 +112,7 @@ private fun Route.registerCreateSavedLocationRoute(
         BodyLimit.TINY,
         RequestTimeout.STANDARD,
     ) { request ->
-        val userId = call.currentUserIdOrNull() ?: return@validatedPost call.respondUnauthorized()
+        val userId = call.requireUserId() ?: return@validatedPost
 
         // A network retry re-sending the same "save this location" request must not create a
         // second, identical saved location.

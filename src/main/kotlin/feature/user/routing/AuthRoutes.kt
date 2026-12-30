@@ -24,10 +24,9 @@ import com.mozgobolt.core.routing.matchesIfNoneMatch
 import com.mozgobolt.core.routing.requireIfMatchVersionOrRespond
 import com.mozgobolt.core.routing.respondNotModifiedWithEtag
 import com.mozgobolt.core.routing.setVersionEtag
-import com.mozgobolt.core.utility.functions.currentTokenFamilyIdOrNull
-import com.mozgobolt.core.utility.functions.currentUserIdOrNull
 import com.mozgobolt.core.utility.functions.protectedApi
-import com.mozgobolt.core.utility.functions.respondUnauthorized
+import com.mozgobolt.core.utility.functions.requireSession
+import com.mozgobolt.core.utility.functions.requireUserId
 import com.mozgobolt.feature.user.domain.PreparedAccountOperations
 import com.mozgobolt.feature.user.domain.UserService
 import com.mozgobolt.feature.user.domain.UserSessionService
@@ -116,9 +115,7 @@ private fun Route.authProtectedRoutes(
 
 private fun Route.registerCurrentUserRoute(userService: UserService) {
     get("/me") {
-        val userId =
-            call.currentUserIdOrNull()
-                ?: return@get call.respondUnauthorized()
+        val userId = call.requireUserId() ?: return@get
         val currentUser =
             userService.findCurrentUser(userId)
                 ?: return@get call.respondProblem(
@@ -137,12 +134,9 @@ private fun Route.registerCurrentUserRoute(userService: UserService) {
 
 private fun Route.registerLogoutRoutes(userSessionService: UserSessionService) {
     limitedPost("/logout", limit = BodyLimit.TINY, timeout = RequestTimeout.FAST) {
-        val userId =
-            call.currentUserIdOrNull()
-                ?: return@limitedPost call.respondUnauthorized()
-        val familyId =
-            call.currentTokenFamilyIdOrNull()
-                ?: return@limitedPost call.respondUnauthorized()
+        val session = call.requireSession() ?: return@limitedPost
+        val userId = session.userId
+        val familyId = session.familyId
 
         userSessionService.logoutUser(userId = userId, familyId = familyId)
         if (shouldClearRefreshCookie(call, userSessionService, userId, expectedFamilyId = familyId)) {
@@ -152,9 +146,7 @@ private fun Route.registerLogoutRoutes(userSessionService: UserSessionService) {
     }
 
     limitedPost("/logout-all", limit = BodyLimit.TINY, timeout = RequestTimeout.FAST) {
-        val userId =
-            call.currentUserIdOrNull()
-                ?: return@limitedPost call.respondUnauthorized()
+        val userId = call.requireUserId() ?: return@limitedPost
 
         userSessionService.logoutAllSessions(userId)
         if (shouldClearRefreshCookie(call, userSessionService, userId)) {
@@ -299,9 +291,7 @@ private fun Route.registerResendVerificationRoute(
     idempotencyStore: IdempotencyStore,
 ) {
     limitedPost("/resend-verification", limit = BodyLimit.TINY, timeout = RequestTimeout.FAST) {
-        val userId =
-            call.currentUserIdOrNull()
-                ?: return@limitedPost call.respondUnauthorized()
+        val userId = call.requireUserId() ?: return@limitedPost
 
         idempotent(idempotencyStore, requestFingerprint = "resend-verification:$userId") {
             userService.resendVerificationEmail(userId).fold(
@@ -338,7 +328,7 @@ private fun Route.registerUpdateContactInfoRoute(userService: UserService) {
         BodyLimit.TINY,
         RequestTimeout.FAST,
     ) { request ->
-        val userId = call.currentUserIdOrNull() ?: return@validatedPatch call.respondUnauthorized()
+        val userId = call.requireUserId() ?: return@validatedPatch
         val expectedVersion = call.requireIfMatchVersionOrRespond() ?: return@validatedPatch
 
         userService
@@ -378,9 +368,7 @@ private fun Route.registerAccountDeletionRoute(userSessionService: UserSessionSe
         BodyLimit.TINY,
         RequestTimeout.FAST,
     ) { request ->
-        val userId =
-            call.currentUserIdOrNull()
-                ?: return@validatedPost call.respondUnauthorized()
+        val userId = call.requireUserId() ?: return@validatedPost
 
         val shouldClearCookie = shouldClearRefreshCookie(call, userSessionService, userId)
         userSessionService.deleteAccount(userId, request.currentPassword).fold(

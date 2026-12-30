@@ -10,10 +10,9 @@ import com.mozgobolt.core.modules.plugin.RequestTimeout
 import com.mozgobolt.core.modules.plugin.limitedDelete
 import com.mozgobolt.core.modules.plugin.validatedPost
 import com.mozgobolt.core.routing.dto.response.respondProblem
-import com.mozgobolt.core.utility.functions.currentUserIdOrNull
 import com.mozgobolt.core.utility.functions.protectedApi
 import com.mozgobolt.core.utility.functions.requirePositiveLongParam
-import com.mozgobolt.core.utility.functions.respondUnauthorized
+import com.mozgobolt.core.utility.functions.requireUserId
 import com.mozgobolt.feature.deviceInstallation.domain.DeviceInstallationService
 import com.mozgobolt.feature.deviceInstallation.domain.model.DeviceInstallationError
 import com.mozgobolt.feature.deviceInstallation.domain.model.DevicePlatform
@@ -57,7 +56,7 @@ private fun Route.registerInstallRoute(deviceInstallationService: DeviceInstalla
         BodyLimit.SMALL,
         RequestTimeout.FAST,
     ) { request ->
-        val userId = call.currentUserIdOrNull() ?: return@validatedPost call.respondUnauthorized()
+        val userId = call.requireUserId() ?: return@validatedPost
 
         val registerResult =
             deviceInstallationService.registerInstallation(
@@ -80,7 +79,7 @@ private fun Route.registerUninstallRoutes(deviceInstallationService: DeviceInsta
         BodyLimit.SMALL,
         RequestTimeout.FAST,
     ) { request ->
-        val userId = call.currentUserIdOrNull() ?: return@validatedPost call.respondUnauthorized()
+        val userId = call.requireUserId() ?: return@validatedPost
 
         respondUnregisterResult(
             call,
@@ -93,7 +92,7 @@ private fun Route.registerUninstallRoutes(deviceInstallationService: DeviceInsta
         limit = BodyLimit.TINY,
         timeout = RequestTimeout.FAST,
     ) {
-        val userId = call.currentUserIdOrNull() ?: return@limitedDelete call.respondUnauthorized()
+        val userId = call.requireUserId() ?: return@limitedDelete
         val id = call.requirePositiveLongParam("id", INVALID_DEVICE_INSTALLATION_ID) ?: return@limitedDelete
 
         respondUnregisterResult(call, deviceInstallationService.unregisterInstallationById(userId, id))

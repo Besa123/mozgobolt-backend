@@ -19,12 +19,10 @@ import com.mozgobolt.core.modules.plugin.runSseCollectionWithReconnectWarning
 import com.mozgobolt.core.modules.plugin.validatedPost
 import com.mozgobolt.core.routing.dto.response.idempotentProblem
 import com.mozgobolt.core.utility.functions.collectWhileAccessSessionActive
-import com.mozgobolt.core.utility.functions.currentJwtExpiresAtOrNull
-import com.mozgobolt.core.utility.functions.currentTokenFamilyIdOrNull
-import com.mozgobolt.core.utility.functions.currentUserIdOrNull
+import com.mozgobolt.core.utility.functions.currentSessionOrNull
 import com.mozgobolt.core.utility.functions.protectedApi
 import com.mozgobolt.core.utility.functions.requirePositiveLongParam
-import com.mozgobolt.core.utility.functions.respondUnauthorized
+import com.mozgobolt.core.utility.functions.requireUserId
 import com.mozgobolt.feature.user.routing.buyerOnly
 import com.mozgobolt.feature.user.routing.requireVerifiedEmail
 import com.mozgobolt.feature.user.routing.vendorOnly
@@ -86,8 +84,7 @@ private fun Route.registerVehiclePingRoute(
         BodyLimit.TINY,
         RequestTimeout.STANDARD,
     ) { request ->
-        val buyerUserId =
-            call.currentUserIdOrNull() ?: return@validatedPost call.respondUnauthorized()
+        val buyerUserId = call.requireUserId() ?: return@validatedPost
         val vehicleId = call.requirePositiveLongParam("id", INVALID_VEHICLE_ID) ?: return@validatedPost
 
         idempotent(
@@ -131,9 +128,10 @@ private fun Route.vehiclePingLiveRoute(
         enforceSseConnectionLimit(sseLimiter)
 
         guardedSseWithConventions {
-            val vendorUserId = call.currentUserIdOrNull() ?: return@guardedSseWithConventions
-            val familyId = call.currentTokenFamilyIdOrNull() ?: return@guardedSseWithConventions
-            val accessTokenExpiresAt = call.currentJwtExpiresAtOrNull() ?: return@guardedSseWithConventions
+            val session = call.currentSessionOrNull() ?: return@guardedSseWithConventions
+            val vendorUserId = session.userId
+            val familyId = session.familyId
+            val accessTokenExpiresAt = session.expiresAt
             val remainingTokenValidity =
                 accessTokenSessionValidator.remainingValidity(
                     userId = vendorUserId,

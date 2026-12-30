@@ -19,9 +19,8 @@ import com.mozgobolt.core.routing.matchesIfNoneMatch
 import com.mozgobolt.core.routing.parseIfMatchVersion
 import com.mozgobolt.core.routing.respondNotModifiedWithEtag
 import com.mozgobolt.core.routing.setVersionEtag
-import com.mozgobolt.core.utility.functions.currentUserIdOrNull
 import com.mozgobolt.core.utility.functions.requirePositiveLongParam
-import com.mozgobolt.core.utility.functions.respondUnauthorized
+import com.mozgobolt.core.utility.functions.requireUserId
 import com.mozgobolt.feature.vehicle.domain.LiveVehicleQueryService
 import com.mozgobolt.feature.vehicle.domain.VehicleService
 import com.mozgobolt.feature.vehicle.domain.model.VehicleError
@@ -68,11 +67,7 @@ private data class UploadPictureContext(
 )
 
 private suspend fun RoutingContext.parseUploadPictureContext(): UploadPictureContext? {
-    val userId = call.currentUserIdOrNull()
-    if (userId == null) {
-        call.respondUnauthorized()
-        return null
-    }
+    val userId = call.requireUserId() ?: return null
     val companyId = call.requirePositiveLongParam(PARAM_COMPANY_ID, INVALID_COMPANY_ID)
     val vehicleId = companyId?.let { call.requirePositiveLongParam("id", INVALID_VEHICLE_ID) }
     val hasValidParams = companyId != null && vehicleId != null
@@ -158,7 +153,7 @@ internal suspend fun RoutingContext.handleUploadVehiclePicture(
 }
 
 internal suspend fun RoutingContext.handleGetVehiclePicture(vehicleService: VehicleService) {
-    val userId = call.currentUserIdOrNull() ?: return call.respondUnauthorized()
+    val userId = call.requireUserId() ?: return
     val vehicleId = call.requirePositiveLongParam("id", INVALID_VEHICLE_ID) ?: return
 
     val pictureResult =
@@ -174,7 +169,7 @@ internal suspend fun RoutingContext.handleGetLiveVehiclePicture(
     liveVehicleQueryService: LiveVehicleQueryService,
     liveVehicleAliasCodec: LiveVehicleAliasCodec,
 ) {
-    call.currentUserIdOrNull() ?: return call.respondUnauthorized()
+    call.requireUserId() ?: return
     val alias = call.parameters["vehicleAlias"]?.trim().orEmpty()
     if (!LIVE_VEHICLE_ALIAS_PATTERN.matches(alias)) {
         return respondVehicleError(call, VehicleError.VEHICLE_NOT_FOUND)

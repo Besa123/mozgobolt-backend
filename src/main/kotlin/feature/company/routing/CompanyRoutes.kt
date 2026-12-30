@@ -25,10 +25,9 @@ import com.mozgobolt.core.routing.pagination.toPaginatedResponseDto
 import com.mozgobolt.core.routing.requireIfMatchVersionOrRespond
 import com.mozgobolt.core.routing.setVersionEtag
 import com.mozgobolt.core.routing.strongVersionEtag
-import com.mozgobolt.core.utility.functions.currentUserIdOrNull
 import com.mozgobolt.core.utility.functions.protectedApi
 import com.mozgobolt.core.utility.functions.requirePositiveLongParam
-import com.mozgobolt.core.utility.functions.respondUnauthorized
+import com.mozgobolt.core.utility.functions.requireUserId
 import com.mozgobolt.feature.company.domain.CompanyExportService
 import com.mozgobolt.feature.company.domain.CompanyService
 import com.mozgobolt.feature.company.routing.dto.request.CreateCompanyRequestDto
@@ -99,7 +98,7 @@ private fun Route.registerCompanyReadRoutes(
     paginationCursorCodec: PaginationCursorCodec,
 ) {
     get("/companies") {
-        val userId = call.currentUserIdOrNull() ?: return@get call.respondUnauthorized()
+        val userId = call.requireUserId() ?: return@get
         val context =
             PaginationCursorContext(
                 endpoint = COMPANIES_ENDPOINT,
@@ -131,7 +130,7 @@ private fun Route.registerCompanyReadRoutes(
     }
 
     get(COMPANY_BY_ID_PATH) {
-        val userId = call.currentUserIdOrNull() ?: return@get call.respondUnauthorized()
+        val userId = call.requireUserId() ?: return@get
         val companyId = call.requirePositiveLongParam("id", INVALID_COMPANY_ID) ?: return@get
 
         companyService.getCompany(userId = userId, companyId = companyId).fold(
@@ -141,7 +140,7 @@ private fun Route.registerCompanyReadRoutes(
     }
 
     get("/companies/{id}/invite-code") {
-        val adminUserId = call.currentUserIdOrNull() ?: return@get call.respondUnauthorized()
+        val adminUserId = call.requireUserId() ?: return@get
         val companyId = call.requirePositiveLongParam("id", INVALID_COMPANY_ID) ?: return@get
 
         companyService.getCurrentInviteCode(adminUserId, companyId).fold(
@@ -155,7 +154,7 @@ private fun Route.registerCompanyReadRoutes(
 
 private fun Route.registerCompanyExportRoute(companyExportService: CompanyExportService) {
     get("/companies/{id}/export") {
-        val adminUserId = call.currentUserIdOrNull() ?: return@get call.respondUnauthorized()
+        val adminUserId = call.requireUserId() ?: return@get
         val companyId = call.requirePositiveLongParam("id", INVALID_COMPANY_ID) ?: return@get
 
         companyExportService.exportCompanyData(adminUserId = adminUserId, companyId = companyId).fold(
@@ -174,7 +173,7 @@ private fun Route.registerCompanyCreateRoute(
         BodyLimit.TINY,
         RequestTimeout.STANDARD,
     ) { request ->
-        val userId = call.currentUserIdOrNull() ?: return@validatedPost call.respondUnauthorized()
+        val userId = call.requireUserId() ?: return@validatedPost
 
         // A network retry re-sending the same "create my company" request must not create a
         // second company — same convention as /auth/register.
@@ -206,7 +205,7 @@ private fun Route.registerCompanyJoinRoute(
     idempotencyStore: IdempotencyStore,
 ) {
     validatedPost<JoinCompanyRequestDto>("/companies/join", BodyLimit.TINY, RequestTimeout.STANDARD) { request ->
-        val userId = call.currentUserIdOrNull() ?: return@validatedPost call.respondUnauthorized()
+        val userId = call.requireUserId() ?: return@validatedPost
 
         val fingerprint =
             listOf("join-company", userId.toString(), Json.encodeToString(request)).joinToString(":")
@@ -221,7 +220,7 @@ private fun Route.registerCompanyJoinRoute(
 
 private fun Route.registerCompanyUpdateRoute(companyService: CompanyService) {
     validatedPatch<UpdateCompanyRequestDto>(COMPANY_BY_ID_PATH, BodyLimit.TINY, RequestTimeout.STANDARD) { request ->
-        val userId = call.currentUserIdOrNull() ?: return@validatedPatch call.respondUnauthorized()
+        val userId = call.requireUserId() ?: return@validatedPatch
         val companyId = call.requirePositiveLongParam("id", INVALID_COMPANY_ID) ?: return@validatedPatch
         val expectedVersion = call.requireIfMatchVersionOrRespond() ?: return@validatedPatch
 
@@ -252,7 +251,7 @@ private fun Route.registerInviteCodeRegenerationRoute(
         limit = BodyLimit.TINY,
         timeout = RequestTimeout.STANDARD,
     ) {
-        val userId = call.currentUserIdOrNull() ?: return@limitedPost call.respondUnauthorized()
+        val userId = call.requireUserId() ?: return@limitedPost
         val companyId = call.requirePositiveLongParam("id", INVALID_COMPANY_ID) ?: return@limitedPost
         val accessCheck = companyService.verifyAdminAccess(adminUserId = userId, companyId = companyId)
         if (accessCheck is AppResult.Error) {
@@ -281,7 +280,7 @@ private fun Route.registerInviteCodeRegenerationRoute(
 
 private fun Route.registerCompanyDeleteRoute(companyService: CompanyService) {
     limitedDelete(COMPANY_BY_ID_PATH, limit = BodyLimit.TINY, timeout = RequestTimeout.STANDARD) {
-        val userId = call.currentUserIdOrNull() ?: return@limitedDelete call.respondUnauthorized()
+        val userId = call.requireUserId() ?: return@limitedDelete
         val companyId = call.requirePositiveLongParam("id", INVALID_COMPANY_ID) ?: return@limitedDelete
 
         companyService.deleteCompany(adminUserId = userId, companyId = companyId).fold(
@@ -296,7 +295,7 @@ private fun Route.registerCompanyMembersListRoute(
     paginationCursorCodec: PaginationCursorCodec,
 ) {
     get("/companies/{id}/members") {
-        val userId = call.currentUserIdOrNull() ?: return@get call.respondUnauthorized()
+        val userId = call.requireUserId() ?: return@get
         val companyId = call.requirePositiveLongParam("id", INVALID_COMPANY_ID) ?: return@get
         val context =
             PaginationCursorContext(
@@ -356,7 +355,7 @@ private fun Route.registerCompanyMembershipRoutes(
         limit = BodyLimit.TINY,
         timeout = RequestTimeout.STANDARD,
     ) {
-        val adminUserId = call.currentUserIdOrNull() ?: return@limitedDelete call.respondUnauthorized()
+        val adminUserId = call.requireUserId() ?: return@limitedDelete
         val companyId = call.requirePositiveLongParam("id", INVALID_COMPANY_ID) ?: return@limitedDelete
         val targetUserId = call.requirePositiveLongParam("userId", INVALID_USER_ID) ?: return@limitedDelete
 
@@ -371,7 +370,7 @@ private fun Route.registerCompanyMembershipRoutes(
         limit = BodyLimit.TINY,
         timeout = RequestTimeout.STANDARD,
     ) {
-        val userId = call.currentUserIdOrNull() ?: return@limitedDelete call.respondUnauthorized()
+        val userId = call.requireUserId() ?: return@limitedDelete
         val companyId = call.requirePositiveLongParam("id", INVALID_COMPANY_ID) ?: return@limitedDelete
 
         companyService.leaveCompany(userId = userId, companyId = companyId).fold(
@@ -387,7 +386,7 @@ private suspend fun RoutingContext.handleRoleChange(
     companyService: CompanyService,
     change: RoleChange,
 ) {
-    val adminUserId = call.currentUserIdOrNull() ?: return call.respondUnauthorized()
+    val adminUserId = call.requireUserId() ?: return
     val companyId = call.requirePositiveLongParam("id", INVALID_COMPANY_ID) ?: return
     val targetUserId = call.requirePositiveLongParam("userId", INVALID_USER_ID) ?: return
 

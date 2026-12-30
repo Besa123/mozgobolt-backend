@@ -13,9 +13,8 @@ import com.mozgobolt.core.modules.plugin.BodyLimit
 import com.mozgobolt.core.modules.plugin.RequestTimeout
 import com.mozgobolt.core.modules.plugin.validatedPost
 import com.mozgobolt.core.routing.dto.response.respondProblem
-import com.mozgobolt.core.utility.functions.currentUserIdOrNull
 import com.mozgobolt.core.utility.functions.protectedApi
-import com.mozgobolt.core.utility.functions.respondUnauthorized
+import com.mozgobolt.core.utility.functions.requireUserId
 import com.mozgobolt.feature.user.domain.TotpMfaService
 import com.mozgobolt.feature.user.domain.model.MfaError
 import com.mozgobolt.feature.user.routing.dto.request.MfaConfirmRequestDto
@@ -48,7 +47,7 @@ private fun Route.registerTotpSetupRoute(totpMfaService: TotpMfaService) {
         limit = BodyLimit.SMALL,
         timeout = RequestTimeout.FAST,
     ) { request ->
-        val userId = call.currentUserIdOrNull() ?: return@validatedPost call.respondUnauthorized()
+        val userId = call.requireUserId() ?: return@validatedPost
         when (val result = totpMfaService.setupTotp(userId = userId, currentPassword = request.currentPassword)) {
             is AppResult.Success -> call.respond(HttpStatusCode.OK, result.data.toResponseDto())
             is AppResult.Error -> call.respondMfaError(result.errorType)
@@ -62,7 +61,7 @@ private fun Route.registerTotpConfirmRoute(totpMfaService: TotpMfaService) {
         limit = BodyLimit.SMALL,
         timeout = RequestTimeout.FAST,
     ) { request ->
-        val userId = call.currentUserIdOrNull() ?: return@validatedPost call.respondUnauthorized()
+        val userId = call.requireUserId() ?: return@validatedPost
         when (val result = totpMfaService.confirmTotp(userId = userId, totpCode = request.totpCode)) {
             is AppResult.Success -> call.respond(HttpStatusCode.OK, result.data.toResponseDto())
             is AppResult.Error -> call.respondMfaError(result.errorType)
@@ -76,7 +75,7 @@ private fun Route.registerTotpDisableRoute(totpMfaService: TotpMfaService) {
         limit = BodyLimit.SMALL,
         timeout = RequestTimeout.FAST,
     ) { request ->
-        val userId = call.currentUserIdOrNull() ?: return@validatedPost call.respondUnauthorized()
+        val userId = call.requireUserId() ?: return@validatedPost
         val result =
             totpMfaService.disableTotp(
                 userId = userId,

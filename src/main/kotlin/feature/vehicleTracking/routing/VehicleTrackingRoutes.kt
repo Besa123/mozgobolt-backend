@@ -26,11 +26,9 @@ import com.mozgobolt.core.modules.plugin.validatedPost
 import com.mozgobolt.core.routing.dto.response.idempotentProblem
 import com.mozgobolt.core.routing.dto.response.respondProblem
 import com.mozgobolt.core.utility.functions.collectWhileAccessSessionActive
-import com.mozgobolt.core.utility.functions.currentJwtExpiresAtOrNull
-import com.mozgobolt.core.utility.functions.currentTokenFamilyIdOrNull
-import com.mozgobolt.core.utility.functions.currentUserIdOrNull
+import com.mozgobolt.core.utility.functions.currentSessionOrNull
 import com.mozgobolt.core.utility.functions.protectedApi
-import com.mozgobolt.core.utility.functions.respondUnauthorized
+import com.mozgobolt.core.utility.functions.requireSession
 import com.mozgobolt.feature.user.routing.buyerOnly
 import com.mozgobolt.feature.user.routing.requireVerifiedEmail
 import com.mozgobolt.feature.user.routing.vendorOnly
@@ -117,8 +115,9 @@ private fun Route.vehicleTrackingTelemetryRoute(
         BodyLimit.MEDIUM,
         RequestTimeout.STANDARD,
     ) { request ->
-        val userId = call.currentUserIdOrNull() ?: return@validatedPost call.respondUnauthorized()
-        val sessionFamilyId = call.currentTokenFamilyIdOrNull() ?: return@validatedPost call.respondUnauthorized()
+        val session = call.requireSession() ?: return@validatedPost
+        val userId = session.userId
+        val sessionFamilyId = session.familyId
 
         val points = request.points.map { it.toDomain() }
         val telemetryBudget =
@@ -166,9 +165,10 @@ private fun Route.vehicleTrackingLiveRoute(
         enforceSseConnectionLimit(sseLimiter)
 
         guardedSseWithConventions {
-            val userId = call.currentUserIdOrNull() ?: return@guardedSseWithConventions
-            val familyId = call.currentTokenFamilyIdOrNull() ?: return@guardedSseWithConventions
-            val accessTokenExpiresAt = call.currentJwtExpiresAtOrNull() ?: return@guardedSseWithConventions
+            val authSession = call.currentSessionOrNull() ?: return@guardedSseWithConventions
+            val userId = authSession.userId
+            val familyId = authSession.familyId
+            val accessTokenExpiresAt = authSession.expiresAt
             val remainingTokenValidity =
                 accessTokenSessionValidator.remainingValidity(
                     userId = userId,

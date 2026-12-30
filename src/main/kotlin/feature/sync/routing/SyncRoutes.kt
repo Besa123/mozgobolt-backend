@@ -16,11 +16,11 @@ import com.mozgobolt.core.routing.dto.response.ProblemFieldError
 import com.mozgobolt.core.routing.dto.response.respondProblem
 import com.mozgobolt.core.utility.functions.DeviceIdHeaderResult
 import com.mozgobolt.core.utility.functions.collectWhileAccessSessionActive
-import com.mozgobolt.core.utility.functions.currentJwtExpiresAtOrNull
-import com.mozgobolt.core.utility.functions.currentTokenFamilyIdOrNull
-import com.mozgobolt.core.utility.functions.currentUserIdOrNull
+import com.mozgobolt.core.utility.functions.currentSessionOrNull
 import com.mozgobolt.core.utility.functions.parseDeviceIdHeader
 import com.mozgobolt.core.utility.functions.protectedApi
+import com.mozgobolt.core.utility.functions.requireSession
+import com.mozgobolt.core.utility.functions.requireUserId
 import com.mozgobolt.core.utility.functions.respondUnauthorized
 import com.mozgobolt.core.utility.functions.runWithCleanup
 import com.mozgobolt.feature.sync.domain.PubNubSyncService
@@ -83,7 +83,7 @@ fun Route.syncRoutes(
                     respondPubNubSyncAccess(call, pubNubSyncService, accessTokenSessionValidator)
                 }
                 get("/sync") {
-                    val userId = call.currentUserIdOrNull() ?: return@get call.respondUnauthorized()
+                    val userId = call.requireUserId() ?: return@get
                     val query = parseSyncQueryOrRespond(call) ?: return@get
 
                     val page = syncService.changesSince(userId = userId, cursor = query.since, limit = query.limit)
@@ -122,9 +122,10 @@ private fun Route.registerSyncLiveRoute(
         installDeviceIdHeaderValidation()
         enforceSseConnectionLimit(sseLimiter)
         guardedSseWithConventions {
-            val userId = call.currentUserIdOrNull() ?: return@guardedSseWithConventions
-            val familyId = call.currentTokenFamilyIdOrNull() ?: return@guardedSseWithConventions
-            val accessTokenExpiresAt = call.currentJwtExpiresAtOrNull() ?: return@guardedSseWithConventions
+            val session = call.currentSessionOrNull() ?: return@guardedSseWithConventions
+            val userId = session.userId
+            val familyId = session.familyId
+            val accessTokenExpiresAt = session.expiresAt
             val myDeviceId = (call.parseDeviceIdHeader() as? DeviceIdHeaderResult.Valid)?.value
             val rawLastEventId = call.request.headers[LAST_EVENT_ID_HEADER]?.trim().orEmpty()
             val lastEventId = rawLastEventId.toLongOrNull()?.takeIf { it >= 0L }
@@ -246,9 +247,10 @@ private suspend fun respondPubNubSyncAccess(
     pubNubSyncService: PubNubSyncService,
     accessTokenSessionValidator: AccessTokenSessionValidator,
 ) {
-    val userId = call.currentUserIdOrNull() ?: return call.respondUnauthorized()
-    val familyId = call.currentTokenFamilyIdOrNull() ?: return call.respondUnauthorized()
-    val accessTokenExpiresAt = call.currentJwtExpiresAtOrNull() ?: return call.respondUnauthorized()
+    val session = call.requireSession() ?: return
+    val userId = session.userId
+    val familyId = session.familyId
+    val accessTokenExpiresAt = session.expiresAt
     val remainingTokenValidity =
         accessTokenSessionValidator.remainingValidity(
             userId = userId,
