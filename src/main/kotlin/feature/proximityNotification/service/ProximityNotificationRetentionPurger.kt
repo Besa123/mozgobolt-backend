@@ -9,17 +9,12 @@ import com.mozgobolt.core.database.DEFAULT_PURGE_BATCH_SIZE
 import com.mozgobolt.core.database.TransactionalRunner
 import com.mozgobolt.core.database.drainChunkedBatchesAcrossTransactions
 import com.mozgobolt.core.utility.ApplicationBackgroundScope
-import com.mozgobolt.core.utility.functions.runSuspendCatching
+import com.mozgobolt.core.utility.PeriodicBackgroundTask
 import com.mozgobolt.feature.compliance.domain.ActiveLegalHoldState
 import com.mozgobolt.feature.compliance.domain.LegalHoldChecker
 import com.mozgobolt.feature.compliance.domain.NoOpLegalHoldChecker
 import com.mozgobolt.feature.proximityNotification.domain.ProximityNotificationRepository
 import io.github.oshai.kotlinlogging.KotlinLogging
-import kotlinx.coroutines.CoroutineName
-import kotlinx.coroutines.Job
-import kotlinx.coroutines.delay
-import kotlinx.coroutines.isActive
-import kotlinx.coroutines.launch
 import kotlin.time.Duration
 import kotlin.time.Duration.Companion.days
 import kotlin.time.Duration.Companion.hours
@@ -35,13 +30,15 @@ internal const val DEFAULT_PROXIMITY_NOTIFICATION_RETENTION_DAYS = 30
 class ProximityNotificationRetentionPurger(
     private val repository: ProximityNotificationRepository,
     private val tx: TransactionalRunner,
-    private val backgroundScope: ApplicationBackgroundScope,
+    backgroundScope: ApplicationBackgroundScope,
     private val checkInterval: Duration = DEFAULT_PURGE_CHECK_INTERVAL,
     private val retentionPeriod: Duration = DEFAULT_PROXIMITY_NOTIFICATION_RETENTION_DAYS.days,
     private val batchSize: Int = DEFAULT_PURGE_BATCH_SIZE,
     private val maxBatchesPerRun: Int = DEFAULT_MAX_PURGE_BATCHES_PER_TICK,
     private val legalHoldChecker: LegalHoldChecker = NoOpLegalHoldChecker,
 ) {
+    private val task = PeriodicBackgroundTask(backgroundScope, "proximity-notification-retention-purger")
+
     init {
         require(checkInterval.isFinite() && checkInterval > Duration.ZERO) {
             "Proximity notification purge interval must be finite and positive"
@@ -53,30 +50,19 @@ class ProximityNotificationRetentionPurger(
         require(maxBatchesPerRun > 0) { "Proximity notification purge max batches per run must be positive" }
     }
 
-    private var job: Job? = null
-
-    @Synchronized
     fun start() {
-        if (job?.isActive == true) return
-
-        job =
-            backgroundScope.launch(CoroutineName("proximity-notification-retention-purger")) {
-                while (isActive) {
-                    delay(checkInterval)
-                    runSuspendCatching { purge() }
-                        .onError { failure ->
-                            logger.error(failure) {
-                                "Failed to purge expired proximity notifications; retrying next interval"
-                            }
-                        }
+        task.startPeriodic(
+            interval = checkInterval,
+            onError = { failure ->
+                logger.error(failure) {
+                    "Failed to purge expired proximity notifications; retrying next interval"
                 }
-            }
+            },
+        ) { purge() }
     }
 
-    @Synchronized
     fun stop() {
-        job?.cancel()
-        job = null
+        task.stop()
     }
 
     suspend fun purge(): Int =

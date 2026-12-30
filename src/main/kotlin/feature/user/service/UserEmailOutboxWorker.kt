@@ -11,6 +11,7 @@ import com.mozgobolt.core.observability.CorrelationId
 import com.mozgobolt.core.observability.withCorrelationIdMdc
 import com.mozgobolt.core.resilience.outboxRetryDelayMillis
 import com.mozgobolt.core.utility.ApplicationBackgroundScope
+import com.mozgobolt.core.utility.PeriodicBackgroundTask
 import com.mozgobolt.core.utility.functions.runSuspendCatching
 import com.mozgobolt.feature.user.domain.EmailTokenCipher
 import com.mozgobolt.feature.user.domain.UserEmailOutboxRepository
@@ -18,14 +19,9 @@ import com.mozgobolt.feature.user.domain.model.UserEmailOutboxDelivery
 import com.mozgobolt.feature.user.domain.model.UserEmailType
 import com.mozgobolt.feature.user.domain.model.userEmailOutboxEncryptionContext
 import io.github.oshai.kotlinlogging.KotlinLogging
-import kotlinx.coroutines.CoroutineName
-import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
-import kotlinx.coroutines.delay
-import kotlinx.coroutines.isActive
-import kotlinx.coroutines.launch
 import java.security.GeneralSecurityException
 import kotlin.time.Duration
 import kotlin.time.Duration.Companion.minutes
@@ -39,13 +35,15 @@ class UserEmailOutboxWorker(
     private val tokenCipher: EmailTokenCipher,
     private val emailService: EmailService,
     private val tx: TransactionalRunner,
-    private val backgroundScope: ApplicationBackgroundScope,
+    backgroundScope: ApplicationBackgroundScope,
     private val pollInterval: Duration = 2.seconds,
     private val leaseDuration: Duration = 5.minutes,
     private val batchSize: Int = 20,
     private val retryDelayMillis: (Int) -> Long = { attempt -> outboxRetryDelayMillis(attempt) },
     private val maxAttempts: Int = USER_EMAIL_OUTBOX_MAX_ATTEMPTS,
 ) {
+    private val task = PeriodicBackgroundTask(backgroundScope, "user-email-outbox-worker")
+
     init {
         require(pollInterval.isFinite() && pollInterval > Duration.ZERO) {
             "Email outbox poll interval must be finite and positive"
@@ -57,29 +55,20 @@ class UserEmailOutboxWorker(
         require(maxAttempts > 0) { "Email outbox max attempts must be positive" }
     }
 
-    private var job: Job? = null
-
-    @Synchronized
     fun start() {
-        if (job?.isActive == true) return
-        job =
-            backgroundScope.launch(CoroutineName("user-email-outbox-worker")) {
-                while (isActive) {
-                    runSuspendCatching { processAvailableOnce() }
-                        .onError { failure ->
-                            logger.error {
-                                "Email outbox polling failed (${failure.javaClass.simpleName}); retrying next poll"
-                            }
-                        }
-                    delay(pollInterval)
+        task.startPeriodic(
+            interval = pollInterval,
+            runImmediately = true,
+            onError = { failure ->
+                logger.error {
+                    "Email outbox polling failed (${failure.javaClass.simpleName}); retrying next poll"
                 }
-            }
+            },
+        ) { processAvailableOnce() }
     }
 
-    @Synchronized
     fun stop() {
-        job?.cancel()
-        job = null
+        task.stop()
     }
 
     suspend fun processAvailableOnce() {

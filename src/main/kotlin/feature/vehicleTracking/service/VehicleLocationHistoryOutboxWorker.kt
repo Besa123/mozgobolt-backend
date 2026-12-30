@@ -11,6 +11,7 @@ import com.mozgobolt.core.observability.CorrelationId
 import com.mozgobolt.core.observability.withCorrelationIdMdc
 import com.mozgobolt.core.resilience.outboxRetryDelayMillis
 import com.mozgobolt.core.utility.ApplicationBackgroundScope
+import com.mozgobolt.core.utility.PeriodicBackgroundTask
 import com.mozgobolt.core.utility.functions.runSuspendCatching
 import com.mozgobolt.feature.vehicleTracking.domain.NoOpVehicleLocationPartitionManager
 import com.mozgobolt.feature.vehicleTracking.domain.NoOpVehicleTrackingMetrics
@@ -21,11 +22,8 @@ import com.mozgobolt.feature.vehicleTracking.domain.VehicleLocationPartitionMana
 import com.mozgobolt.feature.vehicleTracking.domain.VehicleLocationRepository
 import com.mozgobolt.feature.vehicleTracking.domain.VehicleTrackingMetrics
 import io.github.oshai.kotlinlogging.KotlinLogging
-import kotlinx.coroutines.CoroutineName
-import kotlinx.coroutines.Job
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.isActive
-import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
 import org.jetbrains.exposed.v1.exceptions.ExposedSQLException
 import java.sql.SQLException
@@ -64,7 +62,7 @@ class VehicleLocationHistoryOutboxWorker(
     private val outbox: VehicleLocationHistoryOutboxRepository,
     private val repository: VehicleLocationRepository,
     private val tx: TransactionalRunner,
-    private val backgroundScope: ApplicationBackgroundScope,
+    backgroundScope: ApplicationBackgroundScope,
     private val pollInterval: Duration = DEFAULT_POLL_INTERVAL,
     private val batchSize: Int = DEFAULT_BATCH_SIZE,
     private val metrics: VehicleTrackingMetrics = NoOpVehicleTrackingMetrics,
@@ -72,7 +70,7 @@ class VehicleLocationHistoryOutboxWorker(
     private val lagSampleInterval: Duration = DEFAULT_LAG_SAMPLE_INTERVAL,
     private val retryDelayMillis: (Int) -> Long = { attempt -> outboxRetryDelayMillis(attempt) },
 ) {
-    private var job: Job? = null
+    private val task = PeriodicBackgroundTask(backgroundScope, "vehicle-location-history-outbox-worker")
     private val wakeups = Channel<Unit>(Channel.CONFLATED)
     private var lastLagSampleAt: TimeSource.Monotonic.ValueTimeMark? = null
 
@@ -86,22 +84,16 @@ class VehicleLocationHistoryOutboxWorker(
         }
     }
 
-    @Synchronized
     fun start() {
-        if (job?.isActive == true) return
-
-        job =
-            backgroundScope.launch(CoroutineName("vehicle-location-history-outbox-worker")) {
-                while (isActive) {
-                    runPollIteration()
-                }
+        task.start {
+            while (isActive) {
+                runPollIteration()
             }
+        }
     }
 
-    @Synchronized
     fun stop() {
-        job?.cancel()
-        job = null
+        task.stop()
     }
 
     fun wake() {

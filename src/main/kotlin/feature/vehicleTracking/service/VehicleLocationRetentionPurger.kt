@@ -10,6 +10,8 @@ import com.mozgobolt.core.database.TransactionalRunner
 import com.mozgobolt.core.database.drainChunkedBatchesAcrossTransactions
 import com.mozgobolt.core.database.setSystemRlsScopeInCurrentTransaction
 import com.mozgobolt.core.utility.ApplicationBackgroundScope
+import com.mozgobolt.core.utility.PeriodicBackgroundTask
+import com.mozgobolt.core.utility.defaultPerHostJitter
 import com.mozgobolt.core.utility.functions.runSuspendCatching
 import com.mozgobolt.feature.compliance.domain.ActiveLegalHoldState
 import com.mozgobolt.feature.compliance.domain.LegalHoldChecker
@@ -20,11 +22,8 @@ import com.mozgobolt.feature.vehicleTracking.domain.VehicleLocationHistoryOutbox
 import com.mozgobolt.feature.vehicleTracking.domain.VehicleLocationPartitionManager
 import com.mozgobolt.feature.vehicleTracking.domain.VehicleLocationRepository
 import io.github.oshai.kotlinlogging.KotlinLogging
-import kotlinx.coroutines.CoroutineName
-import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
-import kotlinx.coroutines.launch
 import java.time.Instant
 import kotlin.time.Duration
 import kotlin.time.Duration.Companion.days
@@ -35,6 +34,7 @@ import kotlin.time.toJavaDuration
 private val logger = KotlinLogging.logger {}
 private val DEFAULT_PURGE_CHECK_INTERVAL = 24.hours
 private val DEFAULT_ERASURE_CHECK_INTERVAL = 1.minutes
+private const val LOCATION_PURGE_JITTER_DIVISOR = 10
 
 // Raw GPS coordinates follow a DPIA-configurable operational TTL (72 hours default after shift
 // end). Long-term employment records rely on Mt. § 134 shift summaries (shiftDurationSeconds on
@@ -53,7 +53,7 @@ class VehicleLocationRetentionPurger(
     private val repository: VehicleLocationRepository,
     private val outbox: VehicleLocationHistoryOutboxRepository,
     private val tx: TransactionalRunner,
-    private val backgroundScope: ApplicationBackgroundScope,
+    backgroundScope: ApplicationBackgroundScope,
     private val checkInterval: Duration = DEFAULT_PURGE_CHECK_INTERVAL,
     private val retentionPeriod: Duration = LOCATION_RETENTION_PERIOD,
     private val partitionManager: VehicleLocationPartitionManager = NoOpVehicleLocationPartitionManager,
@@ -80,25 +80,34 @@ class VehicleLocationRetentionPurger(
         require(maxBatchesPerRun > 0) { "Vehicle location purge max batches per run must be positive" }
     }
 
-    private var job: Job? = null
-    private var erasureJob: Job? = null
+    private val retentionTask = PeriodicBackgroundTask(backgroundScope, "vehicle-location-retention-purger")
+    private val erasureTask = PeriodicBackgroundTask(backgroundScope, "user-location-erasure-sweeper")
 
-    @Synchronized
     fun start() {
-        if (job?.isActive != true) {
-            job = launchRetentionJob()
+        val effectiveDelay = checkInterval + defaultPerHostJitter(checkInterval / LOCATION_PURGE_JITTER_DIVISOR)
+        retentionTask.start {
+            ensurePartitionsSafely()
+            while (isActive) {
+                delay(effectiveDelay)
+                ensurePartitionsSafely()
+                // A single failed purge must not kill the periodic loop.
+                runSuspendCatching { purge() }
+                    .onError { failure ->
+                        logger.error(failure) { "Failed to purge stale vehicle locations; retrying next interval" }
+                    }
+            }
         }
-        if (erasureJob?.isActive != true) {
-            erasureJob = launchErasureJob()
-        }
+        erasureTask.startPeriodic(
+            interval = erasureCheckInterval,
+            onError = { failure ->
+                logger.error(failure) { "Failed to drain user_location_erasure_queue; retrying next interval" }
+            },
+        ) { drainUserErasureQueue() }
     }
 
-    @Synchronized
     fun stop() {
-        job?.cancel()
-        job = null
-        erasureJob?.cancel()
-        erasureJob = null
+        retentionTask.stop()
+        erasureTask.stop()
     }
 
     suspend fun ensurePartitions(): Int = partitionManager.ensurePartitions()
@@ -177,31 +186,6 @@ class VehicleLocationRetentionPurger(
         }
         return totalDeleted
     }
-
-    private fun launchRetentionJob(): Job =
-        backgroundScope.launch(CoroutineName("vehicle-location-retention-purger")) {
-            ensurePartitionsSafely()
-            while (isActive) {
-                delay(checkInterval)
-                ensurePartitionsSafely()
-                // A single failed purge must not kill the periodic loop.
-                runSuspendCatching { purge() }
-                    .onError { failure ->
-                        logger.error(failure) { "Failed to purge stale vehicle locations; retrying next interval" }
-                    }
-            }
-        }
-
-    private fun launchErasureJob(): Job =
-        backgroundScope.launch(CoroutineName("user-location-erasure-sweeper")) {
-            while (isActive) {
-                delay(erasureCheckInterval)
-                runSuspendCatching { drainUserErasureQueue() }
-                    .onError { failure ->
-                        logger.error(failure) { "Failed to drain user_location_erasure_queue; retrying next interval" }
-                    }
-            }
-        }
 
     private suspend fun drainLocationBatches(
         cutoff: Instant,

@@ -9,6 +9,7 @@ import com.mozgobolt.core.observability.CorrelationId
 import com.mozgobolt.core.observability.withCorrelationIdMdc
 import com.mozgobolt.core.resilience.outboxRetryDelayMillis
 import com.mozgobolt.core.utility.ApplicationBackgroundScope
+import com.mozgobolt.core.utility.PeriodicBackgroundTask
 import com.mozgobolt.core.utility.functions.runSuspendCatching
 import com.mozgobolt.feature.sync.domain.SyncHintOutboxRepository
 import com.mozgobolt.feature.sync.domain.SyncHintTransport
@@ -16,14 +17,11 @@ import com.mozgobolt.feature.sync.domain.model.SyncHint
 import com.mozgobolt.feature.sync.domain.model.SyncHintOutboxDelivery
 import io.github.oshai.kotlinlogging.KotlinLogging
 import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.CoroutineName
-import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.isActive
-import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlin.time.Duration
 import kotlin.time.Duration.Companion.minutes
@@ -37,7 +35,7 @@ class SyncHintOutboxWorker(
     private val repository: SyncHintOutboxRepository,
     private val tx: TransactionalRunner,
     transports: List<SyncHintTransport>,
-    private val backgroundScope: ApplicationBackgroundScope,
+    backgroundScope: ApplicationBackgroundScope,
     private val pollInterval: Duration = 5.seconds,
     private val leaseDuration: Duration = 5.minutes,
     private val batchSize: Int = 32,
@@ -45,7 +43,7 @@ class SyncHintOutboxWorker(
 ) {
     private val transportsByTarget = transports.associateBy(SyncHintTransport::target)
     private val wakeups = Channel<Unit>(Channel.CONFLATED)
-    private var job: Job? = null
+    private val task = PeriodicBackgroundTask(backgroundScope, "sync-hint-outbox-worker")
 
     init {
         require(pollInterval.isFinite() && pollInterval > Duration.ZERO) {
@@ -60,26 +58,24 @@ class SyncHintOutboxWorker(
         }
     }
 
-    @Synchronized
     fun start() {
-        if (transportsByTarget.isEmpty() || job?.isActive == true) return
+        if (transportsByTarget.isEmpty()) return
 
-        job =
-            backgroundScope.launch(CoroutineName("sync-hint-outbox-worker")) {
-                while (isActive) {
-                    var claimed = 0
-                    do {
-                        runSuspendCatching { processAvailableOnce() }
-                            .onSuccess { claimed = it }
-                            .onError { failure ->
-                                logger.warn {
-                                    "Sync hint outbox poll failed (${failure.javaClass.simpleName}); retrying next poll"
-                                }
+        task.start {
+            while (isActive) {
+                var claimed = 0
+                do {
+                    runSuspendCatching { processAvailableOnce() }
+                        .onSuccess { claimed = it }
+                        .onError { failure ->
+                            logger.warn {
+                                "Sync hint outbox poll failed (${failure.javaClass.simpleName}); retrying next poll"
                             }
-                    } while (isActive && claimed >= batchSize)
-                    withTimeoutOrNull(pollInterval) { wakeups.receive() }
-                }
+                        }
+                } while (isActive && claimed >= batchSize)
+                withTimeoutOrNull(pollInterval) { wakeups.receive() }
             }
+        }
     }
 
     /** Wakes a local worker after PostgreSQL reports a committed sync event. */
@@ -87,10 +83,8 @@ class SyncHintOutboxWorker(
         wakeups.trySend(Unit)
     }
 
-    @Synchronized
     fun stop() {
-        job?.cancel()
-        job = null
+        task.stop()
     }
 
     suspend fun processAvailableOnce(): Int {

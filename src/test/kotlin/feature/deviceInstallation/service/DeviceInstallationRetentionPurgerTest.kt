@@ -67,6 +67,8 @@ class DeviceInstallationRetentionPurgerTest {
                     override suspend fun findActiveHeldUserIds(): Set<Long> = heldUsers
 
                     override suspend fun hasAnyActiveHold(): Boolean = true
+
+                    override suspend fun hasGlobalActiveHold(): Boolean = false
                 }
             val backgroundScope = ApplicationBackgroundScope()
             val purger =

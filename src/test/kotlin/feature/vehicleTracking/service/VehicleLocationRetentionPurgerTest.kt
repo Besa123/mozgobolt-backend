@@ -388,6 +388,8 @@ class VehicleLocationRetentionPurgerTest {
                     override suspend fun findActiveHeldUserIds(): Set<Long> = heldUsers
 
                     override suspend fun hasAnyActiveHold(): Boolean = true
+
+                    override suspend fun hasGlobalActiveHold(): Boolean = false
                 }
             val backgroundScope = ApplicationBackgroundScope()
             val purger =
@@ -434,6 +436,8 @@ class VehicleLocationRetentionPurgerTest {
                     override suspend fun findActiveHeldVehicleIds(): Set<Long> = heldVehicles
 
                     override suspend fun hasAnyActiveHold(): Boolean = true
+
+                    override suspend fun hasGlobalActiveHold(): Boolean = false
                 }
             val backgroundScope = ApplicationBackgroundScope()
             val purger =
@@ -585,16 +589,16 @@ class VehicleLocationRetentionPurgerTest {
                 purger.purge()
                 assertEquals(1, stateCalls)
                 assertEquals(0, globalCalls)
-                assertEquals(1, scopeCalls)
+                assertEquals(0, scopeCalls)
                 assertEquals(emptyList(), scopedDropCalls)
 
                 val snapshotScope = ScopedLegalHolds(userIds = setOf(15L), vehicleIds = setOf(25L))
                 nextState = ActiveLegalHoldState.Scoped(snapshotScope)
                 purger.purge()
                 val expectedCutoff = databaseTime.minus(PARTITION_RETENTION_PERIOD.toJavaDuration())
-                assertEquals(2, stateCalls)
+                assertEquals(3, stateCalls)
                 assertEquals(0, globalCalls)
-                assertEquals(2, scopeCalls)
+                assertEquals(0, scopeCalls)
                 assertEquals(listOf(expectedCutoff to snapshotScope), scopedDropCalls)
             } finally {
                 backgroundScope.cancel()

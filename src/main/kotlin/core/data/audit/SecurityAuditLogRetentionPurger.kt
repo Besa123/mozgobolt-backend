@@ -8,16 +8,15 @@ import com.mozgobolt.core.database.PostgresDatabaseClock
 import com.mozgobolt.core.database.TransactionalRunner
 import com.mozgobolt.core.domain.audit.SecurityAuditLogPartitionManager
 import com.mozgobolt.core.utility.ApplicationBackgroundScope
+import com.mozgobolt.core.utility.PeriodicBackgroundTask
+import com.mozgobolt.core.utility.defaultPerHostJitter
 import com.mozgobolt.core.utility.functions.runSuspendCatching
 import com.mozgobolt.feature.compliance.domain.ActiveLegalHoldState
 import com.mozgobolt.feature.compliance.domain.LegalHoldChecker
 import com.mozgobolt.feature.compliance.domain.NoOpLegalHoldChecker
 import io.github.oshai.kotlinlogging.KotlinLogging
-import kotlinx.coroutines.CoroutineName
-import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
-import kotlinx.coroutines.launch
 import java.time.Instant
 import kotlin.time.Duration
 import kotlin.time.Duration.Companion.days
@@ -26,6 +25,7 @@ import kotlin.time.toJavaDuration
 
 private val logger = KotlinLogging.logger {}
 private val DEFAULT_AUDIT_PARTITION_CHECK_INTERVAL = 24.hours
+private const val AUDIT_PURGE_JITTER_DIVISOR = 10
 internal const val DEFAULT_SECURITY_AUDIT_LOG_RETENTION_DAYS = 365
 
 /**
@@ -35,12 +35,14 @@ internal const val DEFAULT_SECURITY_AUDIT_LOG_RETENTION_DAYS = 365
 class SecurityAuditLogRetentionPurger(
     private val partitionManager: SecurityAuditLogPartitionManager,
     private val tx: TransactionalRunner,
-    private val backgroundScope: ApplicationBackgroundScope,
+    backgroundScope: ApplicationBackgroundScope,
     private val checkInterval: Duration = DEFAULT_AUDIT_PARTITION_CHECK_INTERVAL,
     private val retentionPeriod: Duration = DEFAULT_SECURITY_AUDIT_LOG_RETENTION_DAYS.days,
     private val legalHoldChecker: LegalHoldChecker = NoOpLegalHoldChecker,
     private val nowProvider: () -> Instant = PostgresDatabaseClock::now,
 ) {
+    private val task = PeriodicBackgroundTask(backgroundScope, "security-audit-log-retention-purger")
+
     init {
         require(checkInterval.isFinite() && checkInterval > Duration.ZERO) {
             "Security audit log purge interval must be finite and positive"
@@ -50,32 +52,25 @@ class SecurityAuditLogRetentionPurger(
         }
     }
 
-    private var job: Job? = null
-
-    @Synchronized
     fun start() {
-        if (job?.isActive == true) return
-
-        job =
-            backgroundScope.launch(CoroutineName("security-audit-log-retention-purger")) {
+        val effectiveDelay = checkInterval + defaultPerHostJitter(checkInterval / AUDIT_PURGE_JITTER_DIVISOR)
+        task.start {
+            ensurePartitionsSafely()
+            while (isActive) {
+                delay(effectiveDelay)
                 ensurePartitionsSafely()
-                while (isActive) {
-                    delay(checkInterval)
-                    ensurePartitionsSafely()
-                    runSuspendCatching { purge() }
-                        .onError { failure ->
-                            logger.error(failure) {
-                                "Failed to drop expired security_audit_log partitions; retrying next interval"
-                            }
+                runSuspendCatching { purge() }
+                    .onError { failure ->
+                        logger.error(failure) {
+                            "Failed to drop expired security_audit_log partitions; retrying next interval"
                         }
-                }
+                    }
             }
+        }
     }
 
-    @Synchronized
     fun stop() {
-        job?.cancel()
-        job = null
+        task.stop()
     }
 
     suspend fun ensurePartitions(): Int = partitionManager.ensurePartitions()

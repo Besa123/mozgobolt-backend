@@ -12,14 +12,12 @@ import com.mozgobolt.core.domain.media.MediaDeletionOutboxItem
 import com.mozgobolt.core.domain.media.MediaDeletionOutboxRepository
 import com.mozgobolt.core.resilience.outboxRetryDelayMillis
 import com.mozgobolt.core.utility.ApplicationBackgroundScope
+import com.mozgobolt.core.utility.PeriodicBackgroundTask
 import com.mozgobolt.core.utility.defaultPerHostJitter
 import com.mozgobolt.core.utility.functions.runSuspendCatching
 import io.github.oshai.kotlinlogging.KotlinLogging
-import kotlinx.coroutines.CoroutineName
-import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
-import kotlinx.coroutines.launch
 import kotlin.time.Duration
 import kotlin.time.Duration.Companion.minutes
 import kotlin.time.Duration.Companion.seconds
@@ -38,7 +36,7 @@ class MediaDeletionOutboxWorker(
     private val outbox: MediaDeletionOutboxRepository,
     private val imageStorage: ImageStorage,
     private val tx: TransactionalRunner,
-    private val backgroundScope: ApplicationBackgroundScope,
+    backgroundScope: ApplicationBackgroundScope,
     private val pollInterval: Duration = DEFAULT_POLL_INTERVAL,
     private val leaseDuration: Duration = DEFAULT_LEASE_DURATION,
     private val batchSize: Int = DEFAULT_BATCH_SIZE,
@@ -47,7 +45,7 @@ class MediaDeletionOutboxWorker(
     private val pollJitter: () -> Duration = { defaultPerHostJitter(pollInterval / JITTER_DIVISOR) },
     private val retryDelayMillis: (Int) -> Long = { attempt -> outboxRetryDelayMillis(attempt) },
 ) {
-    private var job: Job? = null
+    private val task = PeriodicBackgroundTask(backgroundScope, "media-deletion-outbox-worker")
 
     init {
         require(pollInterval.isFinite() && pollInterval > Duration.ZERO) {
@@ -63,18 +61,19 @@ class MediaDeletionOutboxWorker(
         }
     }
 
-    @Synchronized
     fun start() {
-        if (job?.isActive == true) return
-        job =
-            backgroundScope.launch(CoroutineName("media-deletion-outbox-worker")) {
-                if (initialDelay > Duration.ZERO) {
-                    delay(initialDelay)
-                }
-                while (isActive) {
-                    runPollIteration()
-                }
+        task.start {
+            if (initialDelay > Duration.ZERO) {
+                delay(initialDelay)
             }
+            while (isActive) {
+                runPollIteration()
+            }
+        }
+    }
+
+    fun stop() {
+        task.stop()
     }
 
     suspend fun processAvailableOnce(): Int {
