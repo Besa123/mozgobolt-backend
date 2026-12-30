@@ -6,8 +6,6 @@ package com.mozgobolt.core.modules.plugin
 
 import com.auth0.jwt.JWTVerifier
 import com.auth0.jwt.interfaces.Payload
-import com.mozgobolt.core.data.security.DpopProofVerifier
-import com.mozgobolt.core.data.security.InMemoryDpopReplayCache
 import com.mozgobolt.core.domain.security.AccessTokenSessionValidator
 import com.mozgobolt.core.domain.security.AuthConstants.CLAIM_CNF
 import com.mozgobolt.core.domain.security.AuthConstants.CLAIM_JKT
@@ -22,10 +20,8 @@ import com.mozgobolt.core.domain.security.DpopProofContext
 import com.mozgobolt.core.domain.security.DpopValidationResult
 import com.mozgobolt.core.domain.security.DpopVerifier
 import com.mozgobolt.core.modules.AppConfig
-import com.mozgobolt.core.modules.appEnvironment
 import com.mozgobolt.core.routing.dto.response.respondProblem
 import com.mozgobolt.core.utility.functions.ALLOW_ANONYMOUS_JWT_FALLBACK_KEY
-import com.mozgobolt.core.utility.functions.runSuspendCatching
 import io.ktor.http.HttpHeaders
 import io.ktor.http.HttpStatusCode
 import io.ktor.server.application.Application
@@ -36,7 +32,6 @@ import io.ktor.server.auth.jwt.JWTCredential
 import io.ktor.server.auth.jwt.JWTPrincipal
 import io.ktor.server.auth.jwt.jwt
 import io.ktor.server.plugins.di.dependencies
-import io.ktor.server.plugins.di.resolve
 import io.ktor.server.request.httpMethod
 import java.time.Instant
 
@@ -59,44 +54,26 @@ private sealed interface CnfClaimExtraction {
     data object Malformed : CnfClaimExtraction
 }
 
-private class LazyDpopSecurityPolicy(
-    private val app: Application,
-    private val isProductionHardened: Boolean,
-) {
-    @Volatile
-    private var cachedVerifier: DpopVerifier? = null
-
-    @Volatile
-    private var isDpopRequiredCached: Boolean? = null
-
-    suspend fun verifier(): DpopVerifier {
-        cachedVerifier?.let { return it }
-        val resolved =
-            resolveOptionalSecurityDependency<DpopVerifier>(app, isProductionHardened)
-                ?: DpopProofVerifier(InMemoryDpopReplayCache())
-        cachedVerifier = resolved
-        return resolved
-    }
-
-    suspend fun isDpopRequired(): Boolean {
-        isDpopRequiredCached?.let { return it }
-        val appConfig = resolveOptionalSecurityDependency<AppConfig>(app, isProductionHardened)
-        val configFlag =
-            app.environment.config
-                .propertyOrNull("app.security.isDpopRequired")
-                ?.run { getString().toBooleanStrictOrNull() }
-        val configuredFlag = appConfig?.run { security.isDpopRequired }
-        val isRequired = (configuredFlag ?: configFlag) == true
-        isDpopRequiredCached = isRequired
-        return isRequired
-    }
-}
-
 fun Application.configureSecurity() {
-    val jwtRealm = "MozgoBolt"
     val accessTokenVerifier: JWTVerifier by dependencies
     val accessTokenSessionValidator: AccessTokenSessionValidator by dependencies
-    val dpopPolicy = LazyDpopSecurityPolicy(app = this, isProductionHardened = appEnvironment().isProductionHardened)
+    val dpopVerifier: DpopVerifier by dependencies
+    val appConfig: AppConfig by dependencies
+    configureSecurity(
+        accessTokenVerifier = accessTokenVerifier,
+        accessTokenSessionValidator = accessTokenSessionValidator,
+        dpopVerifier = dpopVerifier,
+        isDpopRequired = appConfig.security.isDpopRequired,
+    )
+}
+
+internal fun Application.configureSecurity(
+    accessTokenVerifier: JWTVerifier,
+    accessTokenSessionValidator: AccessTokenSessionValidator,
+    dpopVerifier: DpopVerifier,
+    isDpopRequired: Boolean,
+) {
+    val jwtRealm = "MozgoBolt"
 
     install(Authentication) {
         jwt(PROTECT_ENDPOINT_JWT) {
@@ -108,8 +85,8 @@ fun Application.configureSecurity() {
                     call = this,
                     credential = credential,
                     accessTokenSessionValidator = accessTokenSessionValidator,
-                    dpopVerifier = dpopPolicy.verifier(),
-                    isDpopRequired = dpopPolicy.isDpopRequired(),
+                    dpopVerifier = dpopVerifier,
+                    isDpopRequired = isDpopRequired,
                 )
             }
             challenge { _, _ ->
@@ -120,16 +97,6 @@ fun Application.configureSecurity() {
         }
     }
 }
-
-private suspend inline fun <reified T : Any> resolveOptionalSecurityDependency(
-    app: Application,
-    isProductionHardened: Boolean,
-): T? =
-    if (isProductionHardened) {
-        app.dependencies.resolve<T>()
-    } else {
-        runSuspendCatching { app.dependencies.resolve<T>() }.getOrNull()
-    }
 
 private suspend fun validateAccessCredential(
     call: ApplicationCall,

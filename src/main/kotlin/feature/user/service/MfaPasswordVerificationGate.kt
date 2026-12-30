@@ -39,7 +39,7 @@ internal class MfaPasswordVerificationGate(
     private val userRepository: UserRepository,
     private val passwordService: PasswordService,
     private val tx: TransactionalRunner,
-    private val auditLog: SecurityAuditLog? = null,
+    private val auditLog: SecurityAuditLog,
 ) {
     suspend fun <T> runWithVerifiedPassword(
         userId: Long,
@@ -181,7 +181,6 @@ internal class MfaPasswordVerificationGate(
         eventType: SecurityAuditEventType,
         reasonCode: String,
     ) {
-        if (auditLog == null) return
         tx.transactional {
             auditLog.appendMfaAudit(
                 occurredAt = userRepository.currentDatabaseTime(),
@@ -195,7 +194,7 @@ internal class MfaPasswordVerificationGate(
     }
 }
 
-internal fun SecurityAuditLog?.appendMfaVerificationFailed(
+internal fun SecurityAuditLog.appendMfaVerificationFailed(
     occurredAt: Instant,
     userId: Long,
     actorRole: UserRole,
@@ -210,7 +209,7 @@ internal fun SecurityAuditLog?.appendMfaVerificationFailed(
     )
 }
 
-internal fun SecurityAuditLog?.appendMfaAudit(
+internal fun SecurityAuditLog.appendMfaAudit(
     occurredAt: Instant,
     eventType: SecurityAuditEventType,
     outcome: SecurityAuditOutcome,
@@ -218,7 +217,7 @@ internal fun SecurityAuditLog?.appendMfaAudit(
     actorRole: UserRole,
     reasonCode: String? = null,
 ) {
-    this?.appendInCurrentTransaction(
+    appendInCurrentTransaction(
         SecurityAuditEntry(
             occurredAt = occurredAt,
             eventType = eventType,

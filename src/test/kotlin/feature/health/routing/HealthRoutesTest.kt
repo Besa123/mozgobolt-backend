@@ -5,9 +5,7 @@
 package com.mozgobolt.feature.health.routing
 
 import com.mozgobolt.core.data.messaging.NoOpMessageRelay
-import com.mozgobolt.core.di.APP_LIFECYCLE_ATTRIBUTE
 import com.mozgobolt.core.di.ApplicationLifecycleState
-import com.mozgobolt.core.di.MESSAGE_RELAY_ATTRIBUTE
 import com.mozgobolt.core.domain.messaging.MessageRelay
 import io.ktor.client.request.get
 import io.ktor.client.statement.bodyAsText
@@ -110,13 +108,15 @@ class HealthRoutesTest {
         testApplication {
             application {
                 install(ContentNegotiation) { json() }
-                attributes.put(
-                    MESSAGE_RELAY_ATTRIBUTE,
-                    object : MessageRelay by NoOpMessageRelay() {
-                        override val isReady = false
-                    },
-                )
-                routing { infrastructureRoutes(checkDatabaseReady = { true }) }
+                routing {
+                    infrastructureRoutes(
+                        messageRelay =
+                            object : MessageRelay by NoOpMessageRelay() {
+                                override val isReady = false
+                            },
+                        checkDatabaseReady = { true },
+                    )
+                }
             }
 
             val response = client.get("/ready")
@@ -291,9 +291,8 @@ class HealthRoutesTest {
             val probeCount = AtomicInteger(0)
             application {
                 install(ContentNegotiation) { json() }
-                attributes.put(APP_LIFECYCLE_ATTRIBUTE, lifecycle)
                 routing {
-                    infrastructureRoutes(cacheTtl = 2.seconds) {
+                    infrastructureRoutes(lifecycle = lifecycle, cacheTtl = 2.seconds) {
                         probeCount.incrementAndGet()
                         true
                     }
@@ -353,8 +352,7 @@ class HealthRoutesTest {
             val lifecycle = ApplicationLifecycleState()
             application {
                 install(ContentNegotiation) { json() }
-                attributes.put(APP_LIFECYCLE_ATTRIBUTE, lifecycle)
-                routing { infrastructureRoutes(checkDatabaseReady = { true }) }
+                routing { infrastructureRoutes(lifecycle = lifecycle, checkDatabaseReady = { true }) }
             }
 
             val beforeStart = client.get("/startup")
@@ -372,8 +370,12 @@ class HealthRoutesTest {
             val lifecycle = ApplicationLifecycleState()
             application {
                 install(ContentNegotiation) { json() }
-                attributes.put(APP_LIFECYCLE_ATTRIBUTE, lifecycle)
-                routing { infrastructureRoutes(checkDatabaseReady = { error("lifecycle must short-circuit probe") }) }
+                routing {
+                    infrastructureRoutes(
+                        lifecycle = lifecycle,
+                        checkDatabaseReady = { error("lifecycle must short-circuit probe") },
+                    )
+                }
             }
 
             val beforeStart = client.get("/ready")
@@ -392,8 +394,12 @@ class HealthRoutesTest {
             val lifecycle = ApplicationLifecycleState().apply { markStarted() }
             application {
                 install(ContentNegotiation) { json() }
-                attributes.put(APP_LIFECYCLE_ATTRIBUTE, lifecycle)
-                routing { infrastructureRoutes(checkDatabaseReady = { error("draining must short-circuit probe") }) }
+                routing {
+                    infrastructureRoutes(
+                        lifecycle = lifecycle,
+                        checkDatabaseReady = { error("draining must short-circuit probe") },
+                    )
+                }
             }
 
             lifecycle.markDraining()

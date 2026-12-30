@@ -21,6 +21,8 @@ import com.mozgobolt.feature.vehicleAssignment.domain.model.VehicleAssignmentErr
 import com.mozgobolt.feature.vehicleAssignment.link
 import com.mozgobolt.feature.vehicleAssignment.service.VehicleAssignmentServiceI
 import com.mozgobolt.feature.vehicleTracking.NoOpVehicleLocationHub
+import com.mozgobolt.feature.vehicleTracking.data.repository.VehicleLocationHistoryOutboxRepositoryI
+import com.mozgobolt.feature.vehicleTracking.data.repository.VehicleLocationRepositoryI
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
@@ -100,6 +102,8 @@ class VehicleAssignmentArchiveRaceRealDatabaseTest {
                     syncService = syncService,
                     hub = NoOpVehicleLocationHub(),
                     tx = tx,
+                    vehicleLocationRepository = VehicleLocationRepositoryI(),
+                    vehicleLocationHistoryOutboxRepository = VehicleLocationHistoryOutboxRepositoryI(),
                 )
             val oldAssignment =
                 assignmentService
@@ -122,6 +126,7 @@ class VehicleAssignmentArchiveRaceRealDatabaseTest {
                     imageStorage = FakeImageStorage(),
                     tx = tx,
                     mediaDeletionOutboxRepository = MediaDeletionOutboxRepositoryI(),
+                    vehicleLocationHub = NoOpVehicleLocationHub(),
                 )
 
             coroutineScope {

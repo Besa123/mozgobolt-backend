@@ -15,7 +15,6 @@ import com.mozgobolt.core.domain.security.PasswordService
 import com.mozgobolt.core.domain.security.SecureTokenGenerator
 import com.mozgobolt.core.domain.security.TokenManager
 import com.mozgobolt.core.domain.validation.EmailValidator
-import com.mozgobolt.core.domain.validation.PasswordValidator
 import com.mozgobolt.core.domain.validation.normalizeInternationalPhoneNumber
 import com.mozgobolt.core.domain.validation.normalizePhoneNumber
 import com.mozgobolt.core.domain.validation.validateMessengerUsername
@@ -112,31 +111,16 @@ class UserServiceI(
     private val userRepository: UserRepository,
     private val passwordService: PasswordService,
     private val tokenManager: TokenManager,
-    passwordValidator: PasswordValidator,
     private val emailValidator: EmailValidator,
     private val emailOutboxRepository: UserEmailOutboxRepository,
     private val appConfig: AppConfig,
     private val syncService: SyncService,
     private val tx: TransactionalRunner,
-    private val revocationBus: SessionRevocationBus? = null,
-    private val auditLog: SecurityAuditLog? = null,
-    private val vehicleAssignmentSessionTerminator: VehicleAssignmentSessionTerminator? = null,
-    private val totpMfaService: TotpMfaService? = null,
-    private val preparedAccountOperations: PreparedAccountOperations =
-        PreparedAccountOperationsI(
-            userRepository = userRepository,
-            passwordService = passwordService,
-            tokenManager = tokenManager,
-            passwordValidator = passwordValidator,
-            emailValidator = emailValidator,
-            emailOutboxRepository = emailOutboxRepository,
-            appConfig = appConfig,
-            tx = tx,
-            revocationBus = revocationBus,
-            syncService = syncService,
-            auditLog = auditLog,
-            vehicleAssignmentSessionTerminator = vehicleAssignmentSessionTerminator,
-        ),
+    private val revocationBus: SessionRevocationBus,
+    private val auditLog: SecurityAuditLog,
+    private val vehicleAssignmentSessionTerminator: VehicleAssignmentSessionTerminator,
+    private val totpMfaService: TotpMfaService,
+    private val preparedAccountOperations: PreparedAccountOperations,
 ) : UserService {
     private val contactInfoUpdater = UserContactInfoUpdater(userRepository, syncService, tx)
 
@@ -320,7 +304,7 @@ class UserServiceI(
             entityId = user.id,
             operation = SyncOperation.UPSERT,
         )
-        auditLog?.appendInCurrentTransaction(
+        auditLog.appendInCurrentTransaction(
             SecurityAuditEntry(
                 occurredAt = verifiedAt,
                 eventType = SecurityAuditEventType.EMAIL_VERIFICATION_COMPLETED,
@@ -404,7 +388,7 @@ class UserServiceI(
                 rawToken = resetToken,
                 expiresAt = expiresAt,
             )
-            auditLog?.appendInCurrentTransaction(
+            auditLog.appendInCurrentTransaction(
                 SecurityAuditEntry(
                     occurredAt = databaseNow,
                     eventType = SecurityAuditEventType.PASSWORD_RESET_REQUESTED,

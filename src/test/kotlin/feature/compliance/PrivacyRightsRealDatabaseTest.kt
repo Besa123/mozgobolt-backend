@@ -37,6 +37,7 @@ import com.mozgobolt.feature.vehicle.data.repository.VehicleRepositoryI
 import com.mozgobolt.feature.vehicleAssignment.data.repository.VehicleAssignmentRepositoryI
 import com.mozgobolt.feature.vehicleAssignment.domain.model.DriverActorCapacity
 import com.mozgobolt.feature.vehiclePing.data.repository.VehiclePingRepositoryI
+import com.mozgobolt.feature.vehicleTracking.NoOpVehicleLocationHub
 import org.jetbrains.exposed.v1.core.statements.StatementType
 import org.jetbrains.exposed.v1.jdbc.insert
 import org.jetbrains.exposed.v1.jdbc.transactions.TransactionManager
@@ -199,6 +200,7 @@ class PrivacyRightsRealDatabaseTest {
                     userPrivacyRestrictionRepository = restrictionRepo,
                     tx = tx,
                     vehicleAssignmentQueryRepository = assignmentRepo,
+                    vehicleLocationHub = NoOpVehicleLocationHub(),
                     syncService = FakeSyncService(),
                 )
 

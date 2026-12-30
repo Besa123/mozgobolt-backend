@@ -52,6 +52,7 @@ internal const val MAX_PING_DISTANCE_KM = 15.0
 // actually uses.
 internal const val PING_LOCATION_RESOLUTION = 9
 
+@Suppress("LongParameterList") // Explicit ports for one transactional vehicle-ping boundary.
 class VehiclePingServiceI(
     private val pingRepository: VehiclePingRepository,
     private val vehicleRepository: VehicleRepository,
@@ -60,7 +61,7 @@ class VehiclePingServiceI(
     private val deviceInstallationService: DeviceInstallationService,
     private val cellIndexer: CellIndexer,
     private val tx: TransactionalRunner,
-    private val vehicleLocationHub: VehicleLocationHub? = null,
+    private val vehicleLocationHub: VehicleLocationHub,
     private val userRestrictionChecker: UserRestrictionChecker = UserRestrictionChecker { false },
 ) : VehiclePingService {
     override suspend fun ping(
@@ -130,9 +131,8 @@ class VehiclePingServiceI(
         assignmentId: Long,
         approxLocation: GeoPoint,
     ): Boolean {
-        val hub = vehicleLocationHub ?: return true
         val liveLocation =
-            hub
+            vehicleLocationHub
                 .lastKnownLocation(vehicleId)
                 ?.takeIf { it.sharesLocationWithCustomers && it.assignmentId == assignmentId }
                 ?: return false

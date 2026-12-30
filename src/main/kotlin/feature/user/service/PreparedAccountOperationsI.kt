@@ -76,11 +76,11 @@ internal class PreparedAccountOperationsI(
     private val emailOutboxRepository: UserEmailOutboxRepository,
     private val appConfig: AppConfig,
     private val tx: TransactionalRunner,
-    private val revocationBus: SessionRevocationBus? = null,
-    private val deviceInstallationRepository: DeviceInstallationRepository? = null,
-    private val syncService: SyncService? = null,
-    private val auditLog: SecurityAuditLog? = null,
-    private val vehicleAssignmentSessionTerminator: VehicleAssignmentSessionTerminator? = null,
+    private val revocationBus: SessionRevocationBus,
+    private val deviceInstallationRepository: DeviceInstallationRepository,
+    private val syncService: SyncService,
+    private val auditLog: SecurityAuditLog,
+    private val vehicleAssignmentSessionTerminator: VehicleAssignmentSessionTerminator,
 ) : PreparedAccountOperations {
     override suspend fun prepareUserRegistration(
         input: UserRegistrationInput,
@@ -282,8 +282,8 @@ internal class PreparedAccountOperationsI(
                 PasswordResetOutcome(AppResult.Success(Unit), endedAssignment = terminatedAssignment)
             }
         if (outcome.result is AppResult.Success) {
-            revocationBus?.notifyUserRevoked(prepared.userId)
-            outcome.endedAssignment?.let { vehicleAssignmentSessionTerminator?.notifyEndedAssignments(listOf(it)) }
+            revocationBus.notifyUserRevoked(prepared.userId)
+            outcome.endedAssignment?.let { vehicleAssignmentSessionTerminator.notifyEndedAssignments(listOf(it)) }
         }
         return outcome.result
     }
@@ -296,13 +296,13 @@ internal class PreparedAccountOperationsI(
         userRepository.updatePassword(user.id, newPasswordHash)
         if (!user.isEmailVerified) {
             userRepository.markEmailVerified(user.id)
-            syncService?.recordChange(
+            syncService.recordChange(
                 userId = user.id,
                 entityType = SyncEntityType.USER_PROFILE,
                 entityId = user.id,
                 operation = SyncOperation.UPSERT,
             )
-            auditLog?.appendInCurrentTransaction(
+            auditLog.appendInCurrentTransaction(
                 SecurityAuditEntry(
                     occurredAt = completedAt,
                     eventType = SecurityAuditEventType.EMAIL_VERIFICATION_COMPLETED,
@@ -322,9 +322,9 @@ internal class PreparedAccountOperationsI(
         userRepository.invalidatePasswordResetTokens(user.id)
         emailOutboxRepository.cancelPending(user.id, UserEmailType.PASSWORD_RESET)
         userRepository.revokeAllTokensForUser(user.id)
-        deviceInstallationRepository?.deleteAllForUser(user.id)
-        val endedAssignment = vehicleAssignmentSessionTerminator?.endActiveAssignmentForVendor(user.id)
-        auditLog?.appendInCurrentTransaction(
+        deviceInstallationRepository.deleteAllForUser(user.id)
+        val endedAssignment = vehicleAssignmentSessionTerminator.endActiveAssignmentForVendor(user.id)
+        auditLog.appendInCurrentTransaction(
             SecurityAuditEntry(
                 occurredAt = completedAt,
                 eventType = SecurityAuditEventType.PASSWORD_RESET_COMPLETED,

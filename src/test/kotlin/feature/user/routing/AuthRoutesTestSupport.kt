@@ -6,8 +6,11 @@ package com.mozgobolt.feature.user.routing
 
 import com.mozgobolt.core.data.idempotency.FakeIdempotencyStore
 import com.mozgobolt.core.data.idempotency.IdempotencyStore
+import com.mozgobolt.core.data.security.DpopProofVerifier
+import com.mozgobolt.core.data.security.InMemoryDpopReplayCache
 import com.mozgobolt.core.domain.AppResult
 import com.mozgobolt.core.domain.security.AccessTokenSessionValidator
+import com.mozgobolt.core.domain.security.DpopVerifier
 import com.mozgobolt.core.installTestModules
 import com.mozgobolt.core.routing.apiV1
 import com.mozgobolt.core.routing.dto.response.ProblemDetails
@@ -33,11 +36,22 @@ fun Application.installAuthRoutesTestApp(
     userSessionService: FakeUserSessionService = FakeUserSessionService(),
     accessTokenSessionValidator: AccessTokenSessionValidator = testAccessTokenSessionValidator(),
     isUserEmailVerified: suspend (Long) -> Boolean = { true },
+    dpopVerifier: DpopVerifier = DpopProofVerifier(InMemoryDpopReplayCache()),
 ) {
-    installTestModules(accessTokenSessionValidator = accessTokenSessionValidator)
+    installTestModules(
+        accessTokenSessionValidator = accessTokenSessionValidator,
+        dpopVerifier = dpopVerifier,
+    )
     routing {
         apiV1 {
-            authRoutes(userService, userSessionService, idempotencyStore, userService, isUserEmailVerified)
+            authRoutes(
+                userService = userService,
+                userSessionService = userSessionService,
+                idempotencyStore = idempotencyStore,
+                preparedAccountOperations = userService,
+                dpopVerifier = dpopVerifier,
+                isUserEmailVerified = isUserEmailVerified,
+            )
         }
     }
 }

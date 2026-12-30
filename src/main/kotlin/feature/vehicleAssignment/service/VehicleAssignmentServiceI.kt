@@ -34,6 +34,7 @@ import com.mozgobolt.feature.vehicleTracking.domain.VehicleLocationHub
 import com.mozgobolt.feature.vehicleTracking.domain.VehicleLocationRepository
 import java.time.Instant
 
+@Suppress("LongParameterList") // Explicit ports for one transactional vehicle-assignment boundary.
 class VehicleAssignmentServiceI(
     private val vehicleAssignmentRepository: VehicleAssignmentRepository,
     private val companyRepository: CompanyRepository,
@@ -42,11 +43,11 @@ class VehicleAssignmentServiceI(
     private val syncService: SyncService,
     private val hub: VehicleLocationHub,
     private val tx: TransactionalRunner,
+    private val vehicleLocationRepository: VehicleLocationRepository,
+    private val vehicleLocationHistoryOutboxRepository: VehicleLocationHistoryOutboxRepository,
     private val trackingNoticeChecker: TrackingNoticeComplianceChecker =
         TrackingNoticeComplianceChecker { _, _ -> true },
     private val legalHoldChecker: LegalHoldChecker = NoOpLegalHoldChecker,
-    private val vehicleLocationRepository: VehicleLocationRepository? = null,
-    private val vehicleLocationHistoryOutboxRepository: VehicleLocationHistoryOutboxRepository? = null,
 ) : VehicleAssignmentService,
     VehicleAssignmentSessionTerminator,
     VehicleAssignmentTelemetryPort,
@@ -169,8 +170,8 @@ class VehicleAssignmentServiceI(
                 }
 
                 else -> {
-                    vehicleLocationRepository?.deleteByAssignmentId(assignmentId)
-                    vehicleLocationHistoryOutboxRepository?.deleteByAssignmentId(assignmentId)
+                    vehicleLocationRepository.deleteByAssignmentId(assignmentId)
+                    vehicleLocationHistoryOutboxRepository.deleteByAssignmentId(assignmentId)
                     AppResult.Success(Unit)
                 }
             }

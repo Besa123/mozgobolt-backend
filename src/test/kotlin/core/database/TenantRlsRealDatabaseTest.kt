@@ -7,6 +7,7 @@ package com.mozgobolt.core.database
 import com.mozgobolt.core.data.media.MediaDeletionOutboxRepositoryI
 import com.mozgobolt.core.data.security.PasswordServiceImpl
 import com.mozgobolt.core.domain.AppResult
+import com.mozgobolt.core.domain.audit.NoOpSecurityAuditLog
 import com.mozgobolt.core.domain.media.ImageSanitizer
 import com.mozgobolt.core.domain.media.ImageStorage
 import com.mozgobolt.core.domain.media.SanitizedImage
@@ -30,13 +31,14 @@ import com.mozgobolt.feature.deviceInstallation.domain.model.DeviceInstallation
 import com.mozgobolt.feature.deviceInstallation.domain.model.DeviceInstallationError
 import com.mozgobolt.feature.deviceInstallation.domain.model.DevicePlatform
 import com.mozgobolt.feature.proximityNotification.data.repository.ProximityNotificationRepositoryI
+import com.mozgobolt.feature.sync.data.repository.SyncHintOutboxRepositoryI
 import com.mozgobolt.feature.sync.data.repository.SyncRepositoryI
 import com.mozgobolt.feature.sync.service.SyncServiceI
 import com.mozgobolt.feature.user.data.database.UsersTable
 import com.mozgobolt.feature.user.data.repository.UserRepositoryI
 import com.mozgobolt.feature.user.domain.model.UserRole
 import com.mozgobolt.feature.user.service.AccountDeletionSyncChangePlannerI
-import com.mozgobolt.feature.user.service.UserSessionServiceI
+import com.mozgobolt.feature.user.service.testUserSessionService
 import com.mozgobolt.feature.vehicle.data.repository.VehicleRepositoryI
 import com.mozgobolt.feature.vehicle.domain.model.Vehicle
 import com.mozgobolt.feature.vehicle.domain.model.VehicleError
@@ -47,6 +49,8 @@ import com.mozgobolt.feature.vehiclePing.data.repository.VehiclePingRepositoryI
 import com.mozgobolt.feature.vehiclePing.domain.VehiclePingHub
 import com.mozgobolt.feature.vehiclePing.domain.model.VehiclePingNotification
 import com.mozgobolt.feature.vehiclePing.service.VehiclePingServiceI
+import com.mozgobolt.feature.vehicleTracking.data.repository.VehicleLocationHistoryOutboxRepositoryI
+import com.mozgobolt.feature.vehicleTracking.data.repository.VehicleLocationRepositoryI
 import com.mozgobolt.feature.vehicleTracking.domain.LiveVehicleAliasCodec
 import com.mozgobolt.feature.vehicleTracking.domain.model.CellId
 import com.mozgobolt.feature.vehicleTracking.domain.model.VehicleLocationUpdate
@@ -264,7 +268,7 @@ class TenantRlsRealDatabaseTest {
         val favoriteRepo = CompanyFavoriteRepositoryI()
         val vehicleRepo = VehicleRepositoryI()
         val assignmentRepo = VehicleAssignmentRepositoryI()
-        val syncService = SyncServiceI(SyncRepositoryI(), tx)
+        val syncService = SyncServiceI(SyncRepositoryI(), tx, SyncHintOutboxRepositoryI())
         val cellIndexer = H3CellIndexer()
         val hub = InMemoryVehicleLocationHub(cellIndexer)
         val assignmentService =
@@ -276,6 +280,8 @@ class TenantRlsRealDatabaseTest {
                 syncService = syncService,
                 hub = hub,
                 tx = tx,
+                vehicleLocationRepository = VehicleLocationRepositoryI(),
+                vehicleLocationHistoryOutboxRepository = VehicleLocationHistoryOutboxRepositoryI(),
             )
         val companyService =
             CompanyServiceI(
@@ -287,6 +293,8 @@ class TenantRlsRealDatabaseTest {
                 syncService = syncService,
                 tx = tx,
                 mediaDeletionOutboxRepository = MediaDeletionOutboxRepositoryI(),
+                auditLog = NoOpSecurityAuditLog,
+                idempotencyEraser = {},
             )
         val vehicleService =
             VehicleServiceI(
@@ -436,6 +444,7 @@ class TenantRlsRealDatabaseTest {
                     },
                 cellIndexer = H3CellIndexer(),
                 tx = tx,
+                vehicleLocationHub = hub,
             )
         assertIs<AppResult.Success<*>>(
             pingService.ping(
@@ -454,7 +463,7 @@ class TenantRlsRealDatabaseTest {
                 vehicleRepository = vehicleRepo,
             )
         val userSessionService =
-            UserSessionServiceI(
+            testUserSessionService(
                 userRepository = userRepository,
                 passwordService = PasswordServiceImpl(pepper = seeded.passwordPepper),
                 vehicleAssignmentSessionTerminator = assignmentService,

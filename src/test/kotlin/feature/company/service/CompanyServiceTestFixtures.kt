@@ -32,6 +32,8 @@ import com.mozgobolt.feature.vehicleAssignment.domain.VehicleAssignmentRepositor
 import com.mozgobolt.feature.vehicleAssignment.domain.model.DriverActorCapacity
 import com.mozgobolt.feature.vehicleAssignment.domain.model.VehicleAssignment
 import com.mozgobolt.feature.vehicleAssignment.service.VehicleAssignmentServiceI
+import com.mozgobolt.feature.vehicleTracking.NoOpVehicleLocationHistoryOutboxRepository
+import com.mozgobolt.feature.vehicleTracking.NoOpVehicleLocationRepository
 import com.mozgobolt.feature.vehicleTracking.domain.VehicleLocationHub
 import com.mozgobolt.feature.vehicleTracking.domain.model.VehicleLiveEvent
 import com.mozgobolt.feature.vehicleTracking.domain.model.VehicleLocationUpdate
@@ -536,6 +538,8 @@ internal class CompanyServiceFixture(
             syncService = syncService,
             hub = locationHub,
             tx = NoopTransactionalRunner(),
+            vehicleLocationRepository = NoOpVehicleLocationRepository,
+            vehicleLocationHistoryOutboxRepository = NoOpVehicleLocationHistoryOutboxRepository,
         )
 
     val service =

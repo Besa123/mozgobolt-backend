@@ -9,7 +9,6 @@ import io.ktor.http.HttpHeaders
 import io.ktor.http.HttpStatusCode
 import io.ktor.server.application.ApplicationCall
 import io.ktor.server.plugins.ratelimit.RateLimiter
-import io.ktor.util.AttributeKey
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -35,7 +34,6 @@ private const val MILLIS_PER_SECOND = 1000.0
 private const val MILLIS_PER_SECOND_LONG = 1000L
 private const val LOCAL_GCRA_MAX_ENTRIES = 10_000
 private const val EVICTION_BATCH_DIVISOR = 10
-internal val LOCAL_WEIGHTED_LIMITER_ATTRIBUTE = AttributeKey<InMemoryGcraLimiter>("local-weighted-gcra-limiter")
 
 /** Policy descriptor for atomic cost/byte-weighted GCRA rate-limit buckets. */
 data class WeightedRateLimitPolicy(
@@ -67,30 +65,10 @@ suspend fun consumeWeightedRateLimit(
     requestKey: String = call.userOrSourceIpRateLimitKey(),
 ): Boolean {
     require(weight > 0) { "Rate-limit weight must be positive" }
-    val safeWeight = weight
-    val store = call.application.attributes.getOrNull(RATE_LIMIT_STORE_ATTRIBUTE)
     val state =
-        if (store != null) {
-            val limiter =
-                store.rateLimiter(
-                    bucket = policy.bucket,
-                    requestKey = requestKey,
-                    limit = policy.limit,
-                    refillPeriod = policy.window,
-                )
-            limiter.tryConsume(safeWeight)
-        } else {
-            val local =
-                call.application.attributes.computeIfAbsent(LOCAL_WEIGHTED_LIMITER_ATTRIBUTE) {
-                    InMemoryGcraLimiter()
-                }
-            local.tryConsume(
-                key = "${policy.bucket}\u0000$requestKey",
-                limit = policy.limit,
-                window = policy.window,
-                weight = safeWeight,
-            )
-        }
+        call.application
+            .rateLimitBackend()
+            .tryConsumeWeighted(policy = policy, requestKey = requestKey, weight = weight)
     return applyWeightedRateLimitState(call, policy, state)
 }
 

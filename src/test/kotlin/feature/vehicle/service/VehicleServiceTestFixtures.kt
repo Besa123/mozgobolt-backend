@@ -34,6 +34,7 @@ import com.mozgobolt.feature.vehicleAssignment.domain.model.ActiveVehicleAssignm
 import com.mozgobolt.feature.vehicleAssignment.domain.model.DriverActorCapacity
 import com.mozgobolt.feature.vehicleAssignment.domain.model.VehicleAssignment
 import com.mozgobolt.feature.vehicleAssignment.domain.model.VehicleAssignmentError
+import com.mozgobolt.feature.vehicleTracking.NoOpVehicleLocationHub
 import com.mozgobolt.feature.vehicleTracking.domain.VehicleLocationHub
 import java.nio.file.Files
 import java.nio.file.Path
@@ -381,7 +382,7 @@ internal data class VehicleServiceFixture(
     val virusScanner: FakeVirusScanner = FakeVirusScanner(),
     val imageStorage: ImageStorage = FakeImageStorage(),
     val mediaDeletionOutboxRepository: MediaDeletionOutboxRepository = FakeMediaDeletionOutboxRepository(),
-    val vehicleLocationHub: VehicleLocationHub? = null,
+    val vehicleLocationHub: VehicleLocationHub = NoOpVehicleLocationHub(),
     val userRestrictionChecker: UserRestrictionChecker = UserRestrictionChecker { false },
     val clock: java.time.Clock = java.time.Clock.systemUTC(),
     val legalHoldChecker: LegalHoldChecker = NoOpLegalHoldChecker,

@@ -55,9 +55,9 @@ internal fun Route.authPublicRoutes(
     userService: UserService,
     idempotencyStore: IdempotencyStore,
     preparedAccountOperations: PreparedAccountOperations,
-    allowedOriginHosts: Set<String>?,
-    refreshTokenMaxAgeSeconds: Long?,
-    dpopVerifier: DpopVerifier? = null,
+    allowedOriginHosts: Set<String>,
+    refreshTokenMaxAgeSeconds: Long,
+    dpopVerifier: DpopVerifier,
     isDpopRequired: Boolean = false,
 ) {
     publicRateLimitedApi(limitName = AUTH_LIMIT) {
@@ -151,8 +151,8 @@ private fun RoutingContext.mapRegistrationErrorToIdempotentResult(registerError:
 
 private fun Route.registerLoginRoute(
     userService: UserService,
-    refreshTokenMaxAgeSeconds: Long?,
-    dpopVerifier: DpopVerifier?,
+    refreshTokenMaxAgeSeconds: Long,
+    dpopVerifier: DpopVerifier,
     isDpopRequired: Boolean,
 ) {
     validatedPost<LoginRequestDto>("/login", BodyLimit.TINY, RequestTimeout.FAST) { request ->
@@ -186,12 +186,10 @@ private fun Route.registerLoginRoute(
                 userAgentSummary = parseUserAgentSummary(call.request.header(HttpHeaders.UserAgent)),
             )
         val isCookieTransport = call.isCookieTransportRequested()
-        val maxAgeSeconds =
-            refreshTokenMaxAgeSeconds ?: call.application.configuredRefreshTokenMaxAgeSeconds()
         respondSignInResult(
             signInResult = signInResult,
             isCookieTransport = isCookieTransport,
-            maxAgeSeconds = maxAgeSeconds,
+            maxAgeSeconds = refreshTokenMaxAgeSeconds,
         )
     }
 }
@@ -237,9 +235,9 @@ private suspend fun RoutingContext.respondSignInResult(
 
 private fun Route.registerRefreshRoute(
     userService: UserService,
-    allowedOriginHosts: Set<String>?,
-    refreshTokenMaxAgeSeconds: Long?,
-    dpopVerifier: DpopVerifier?,
+    allowedOriginHosts: Set<String>,
+    refreshTokenMaxAgeSeconds: Long,
+    dpopVerifier: DpopVerifier,
     isDpopRequired: Boolean,
 ) {
     // Supports empty-body cookie refresh and JSON refresh; JSON mode runs call.receive<RefreshRequestDto>()
@@ -247,9 +245,8 @@ private fun Route.registerRefreshRoute(
     limitedPost("/refresh", BodyLimit.SMALL, RequestTimeout.FAST) {
         handleRefreshRequest(
             userService = userService,
-            allowedOriginHosts = allowedOriginHosts ?: call.application.configuredAllowedOriginHosts(),
-            refreshTokenMaxAgeSeconds =
-                refreshTokenMaxAgeSeconds ?: call.application.configuredRefreshTokenMaxAgeSeconds(),
+            allowedOriginHosts = allowedOriginHosts,
+            refreshTokenMaxAgeSeconds = refreshTokenMaxAgeSeconds,
             dpopVerifier = dpopVerifier,
             isDpopRequired = isDpopRequired,
         )

@@ -27,14 +27,20 @@ import com.mozgobolt.feature.vehiclePing.domain.model.VehiclePing
 import com.mozgobolt.feature.vehiclePing.service.InMemoryVehiclePingHub
 import com.mozgobolt.feature.vehiclePing.service.PING_LOCATION_RESOLUTION
 import com.mozgobolt.feature.vehiclePing.service.VehiclePingServiceI
-import com.mozgobolt.feature.vehicleTracking.NoOpVehicleLocationHub
+import com.mozgobolt.feature.vehicleTracking.data.repository.VehicleLocationHistoryOutboxRepositoryI
+import com.mozgobolt.feature.vehicleTracking.data.repository.VehicleLocationRepositoryI
+import com.mozgobolt.feature.vehicleTracking.domain.model.CellId
+import com.mozgobolt.feature.vehicleTracking.domain.model.VehicleLocationUpdate
 import com.mozgobolt.feature.vehicleTracking.service.H3CellIndexer
+import com.mozgobolt.feature.vehicleTracking.service.InMemoryVehicleLocationHub
+import java.time.Instant
 import java.util.UUID
 
 data class VehiclePingTestHarness(
     val service: VehiclePingServiceI,
     val pingRepository: VehiclePingRepositoryI,
     val hub: InMemoryVehiclePingHub,
+    val locationHub: InMemoryVehicleLocationHub,
     val pushSender: FakePushNotificationSender,
     val tx: TransactionalRunner,
 ) {
@@ -57,7 +63,10 @@ data class VehiclePingTestHarness(
     /** Puts both of [withRealDatabase]'s seeded users into a shared company (user 2 as the
      * vendor, actively driving the returned vehicle) and returns that vehicle's id — the shared
      * starting point every test in this harness needs so a buyer (user 1) can ping it. */
-    suspend fun seedActiveVehicleDrivenByUserTwo(): Long =
+    suspend fun seedActiveVehicleDrivenByUserTwo(
+        latitude: Double = 47.4979,
+        longitude: Double = 19.0402,
+    ): Long =
         tx.transactional {
             val companyRepository = CompanyRepositoryI()
             val membershipRepository = CompanyMembershipRepositoryI()
@@ -70,8 +79,10 @@ data class VehiclePingTestHarness(
                     vehicleRepository = vehicleRepository,
                     membershipRepository = membershipRepository,
                     syncService = FakeSyncService(),
-                    hub = NoOpVehicleLocationHub(),
+                    hub = locationHub,
                     tx = tx,
+                    vehicleLocationRepository = VehicleLocationRepositoryI(),
+                    vehicleLocationHistoryOutboxRepository = VehicleLocationHistoryOutboxRepositoryI(),
                 )
 
             val company =
@@ -82,10 +93,26 @@ data class VehiclePingTestHarness(
             membershipRepository.addIfAbsent(company.id, 2, CompanyRole.MEMBER)
             val vehicle =
                 vehicleRepository.create(companyId = company.id, label = "Ping Truck", licensePlate = "PING-1")!!
-            assignmentService.link(
-                vendorUserId = 2,
-                vehicleId = vehicle.id,
-                shareLocationWithCustomers = true,
+            val assignment =
+                assignmentService
+                    .link(
+                        vendorUserId = 2,
+                        vehicleId = vehicle.id,
+                        shareLocationWithCustomers = true,
+                    ).fold(onSuccess = { it }, onError = { error("link failed: $it") })
+            val now = Instant.now()
+            locationHub.publish(
+                VehicleLocationUpdate(
+                    vehicleId = vehicle.id,
+                    vendorUserId = 2,
+                    latitude = latitude,
+                    longitude = longitude,
+                    recordedAt = now,
+                    receivedAt = now,
+                    cellId = CellId(H3CellIndexer().cellFor(latitude, longitude).value),
+                    sharesLocationWithCustomers = true,
+                    assignmentId = assignment.id,
+                ),
             )
 
             vehicle.id
@@ -100,6 +127,7 @@ fun withRealVehiclePingDatabase(
         val companyRepository = CompanyRepositoryI()
         val pingRepository = VehiclePingRepositoryI()
         val hub = InMemoryVehiclePingHub()
+        val locationHub = InMemoryVehicleLocationHub(H3CellIndexer())
         val deviceInstallationRepository =
             DeviceInstallationRepositoryI(installationHashKey = UUID.randomUUID().toString())
         val pushSender = FakePushNotificationSender()
@@ -115,8 +143,10 @@ fun withRealVehiclePingDatabase(
                 vehicleRepository = vehicleRepository,
                 membershipRepository = membershipRepository,
                 syncService = FakeSyncService(),
-                hub = NoOpVehicleLocationHub(),
+                hub = locationHub,
                 tx = tx,
+                vehicleLocationRepository = VehicleLocationRepositoryI(),
+                vehicleLocationHistoryOutboxRepository = VehicleLocationHistoryOutboxRepositoryI(),
             )
         val service =
             VehiclePingServiceI(
@@ -127,7 +157,8 @@ fun withRealVehiclePingDatabase(
                 deviceInstallationService = deviceInstallationService,
                 cellIndexer = H3CellIndexer(resolution = PING_LOCATION_RESOLUTION),
                 tx = tx,
+                vehicleLocationHub = locationHub,
             )
-        block(VehiclePingTestHarness(service, pingRepository, hub, pushSender, tx))
+        block(VehiclePingTestHarness(service, pingRepository, hub, locationHub, pushSender, tx))
     }
 }

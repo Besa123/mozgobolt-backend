@@ -247,7 +247,7 @@ class UserServiceLogoutTest {
                     }
                 }
             val sessionService =
-                UserSessionServiceI(
+                testUserSessionService(
                     userRepository = harness.repository,
                     passwordService = passwordService,
                     vehicleAssignmentSessionTerminator = harness.assignmentTerminator,
@@ -277,7 +277,7 @@ class UserServiceLogoutTest {
             deviceInstallationRepository.seed(user.id, "device-2", DevicePlatform.IOS)
             deviceInstallationRepository.seed(user.id + 1, "other-user-device", DevicePlatform.ANDROID)
             val sessionService =
-                UserSessionServiceI(
+                testUserSessionService(
                     userRepository = harness.repository,
                     passwordService = harness.passwordService,
                     vehicleAssignmentSessionTerminator = harness.assignmentTerminator,

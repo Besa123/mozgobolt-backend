@@ -118,7 +118,6 @@ private fun DependencyRegistry.registerUserService() {
             userRepository = resolve<UserRepository>(),
             passwordService = resolve(),
             tokenManager = resolve(),
-            passwordValidator = resolve(),
             emailValidator = resolve(),
             emailOutboxRepository = resolve(),
             appConfig = resolve<AppConfig>(),

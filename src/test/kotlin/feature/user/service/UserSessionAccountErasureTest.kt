@@ -56,7 +56,7 @@ class UserSessionAccountErasureTest {
             val erasedPhotoConsentUserIds = mutableListOf<Long>()
             val erasedModerationUserIds = mutableListOf<Long>()
             val sessionService =
-                UserSessionServiceI(
+                testUserSessionService(
                     userRepository = harness.repository,
                     passwordService = harness.passwordService,
                     vehicleAssignmentSessionTerminator = harness.assignmentTerminator,
@@ -107,7 +107,7 @@ class UserSessionAccountErasureTest {
             val erasedPhotoConsentUserIds = mutableListOf<Long>()
             val erasedModerationUserIds = mutableListOf<Long>()
             val sessionService =
-                UserSessionServiceI(
+                testUserSessionService(
                     userRepository = harness.repository,
                     passwordService = harness.passwordService,
                     vehicleAssignmentSessionTerminator = harness.assignmentTerminator,
@@ -154,7 +154,7 @@ class UserSessionAccountErasureTest {
                 )
             val auditEntries = mutableListOf<SecurityAuditEntry>()
             val sessionService =
-                UserSessionServiceI(
+                testUserSessionService(
                     userRepository = harness.repository,
                     passwordService = harness.passwordService,
                     vehicleAssignmentSessionTerminator = harness.assignmentTerminator,
@@ -245,7 +245,7 @@ class UserSessionAccountErasureTest {
                         )
                 }
             val sessionService =
-                UserSessionServiceI(
+                testUserSessionService(
                     userRepository = lastAdminThrowingRepo,
                     passwordService = racingPasswordService,
                     vehicleAssignmentSessionTerminator = harness.assignmentTerminator,
@@ -271,7 +271,7 @@ class UserSessionAccountErasureTest {
                     }
                 }
             val sessionServiceRaceOnDelete =
-                UserSessionServiceI(
+                testUserSessionService(
                     userRepository = racingRepoOnDelete,
                     passwordService = harness.passwordService,
                     vehicleAssignmentSessionTerminator = harness.assignmentTerminator,
@@ -314,7 +314,7 @@ class UserSessionAccountErasureTest {
             var isHeld = true
             val recordedTombstones = mutableListOf<Pair<Long, Instant>>()
             val sessionService =
-                UserSessionServiceI(
+                testUserSessionService(
                     userRepository = harness.repository,
                     passwordService = harness.passwordService,
                     vehicleAssignmentSessionTerminator = harness.assignmentTerminator,

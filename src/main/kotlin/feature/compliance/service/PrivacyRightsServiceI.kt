@@ -58,11 +58,11 @@ class PrivacyRightsServiceI(
     private val privacyExportRepository: PrivacyExportRepository,
     private val userPrivacyRestrictionRepository: UserPrivacyRestrictionRepository,
     private val tx: TransactionalRunner,
+    private val vehicleAssignmentQueryRepository: VehicleAssignmentQueryRepository,
+    private val vehicleLocationHub: VehicleLocationHub,
+    private val syncService: SyncService,
     private val clock: Clock = Clock.systemUTC(),
     private val metadataConfig: PrivacyExportMetadataConfig = PrivacyExportMetadataConfig(),
-    private val vehicleAssignmentQueryRepository: VehicleAssignmentQueryRepository? = null,
-    private val vehicleLocationHub: VehicleLocationHub? = null,
-    private val syncService: SyncService? = null,
 ) : PrivacyRightsService {
     private sealed interface ReasonValidationResult {
         data class Valid(
@@ -116,13 +116,13 @@ class PrivacyRightsServiceI(
                 if (!wasUpdated) {
                     return@transactional AppResult.Error(PrivacyRightsError.USER_NOT_FOUND) to null
                 }
-                syncService?.recordChange(
+                syncService.recordChange(
                     userId = userId,
                     entityType = SyncEntityType.USER_PROFILE,
                     entityId = userId,
                     operation = SyncOperation.UPSERT,
                 )
-                val active = vehicleAssignmentQueryRepository?.findActiveForVendor(userId)
+                val active = vehicleAssignmentQueryRepository.findActiveForVendor(userId)
                 AppResult.Success(
                     ProcessingRestrictionStatus(
                         state = state,
@@ -132,7 +132,7 @@ class PrivacyRightsServiceI(
                 ) to active
             }
         if (result is AppResult.Success) {
-            activeAssignment?.let { vehicleLocationHub?.markOffline(it.vehicleId, it.id) }
+            activeAssignment?.let { vehicleLocationHub.markOffline(it.vehicleId, it.id) }
         }
         return result
     }
@@ -151,13 +151,13 @@ class PrivacyRightsServiceI(
                 if (!wasUpdated) {
                     return@transactional AppResult.Error(PrivacyRightsError.USER_NOT_FOUND) to null
                 }
-                syncService?.recordChange(
+                syncService.recordChange(
                     userId = userId,
                     entityType = SyncEntityType.USER_PROFILE,
                     entityId = userId,
                     operation = SyncOperation.UPSERT,
                 )
-                val active = vehicleAssignmentQueryRepository?.findActiveForVendor(userId)
+                val active = vehicleAssignmentQueryRepository.findActiveForVendor(userId)
                 AppResult.Success(
                     ProcessingRestrictionStatus(
                         state = ProcessingRestrictionState.NONE,
@@ -168,7 +168,7 @@ class PrivacyRightsServiceI(
             }
         val canResumeShift = activeAssignment != null && !activeAssignment.trackingPaused
         if (result is AppResult.Success && canResumeShift) {
-            vehicleLocationHub?.resumeAssignment(activeAssignment.vehicleId, activeAssignment.id)
+            vehicleLocationHub.resumeAssignment(activeAssignment.vehicleId, activeAssignment.id)
         }
         return result
     }

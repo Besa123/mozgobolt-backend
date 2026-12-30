@@ -28,7 +28,9 @@ import com.mozgobolt.feature.vehicleAssignment.domain.model.DriverActorCapacity
 import com.mozgobolt.feature.vehicleAssignment.domain.model.VehicleAssignmentError
 import com.mozgobolt.feature.vehicleAssignment.service.VehicleAssignmentServiceI
 import com.mozgobolt.feature.vehicleAssignment.testSessionFamilyId
+import com.mozgobolt.feature.vehicleTracking.NoOpVehicleLocationHistoryOutboxRepository
 import com.mozgobolt.feature.vehicleTracking.NoOpVehicleLocationHub
+import com.mozgobolt.feature.vehicleTracking.NoOpVehicleLocationRepository
 import org.jetbrains.exposed.v1.jdbc.insert
 import java.time.Instant
 import kotlin.test.Test
@@ -65,6 +67,8 @@ class ComplianceRealDatabaseTest {
                     syncService = FakeSyncService(),
                     hub = NoOpVehicleLocationHub(),
                     tx = tx,
+                    vehicleLocationRepository = NoOpVehicleLocationRepository,
+                    vehicleLocationHistoryOutboxRepository = NoOpVehicleLocationHistoryOutboxRepository,
                     trackingNoticeChecker =
                         TrackingNoticeComplianceChecker { userId, companyId ->
                             complianceService.hasAcknowledgedCurrentTrackingNotice(userId, companyId)

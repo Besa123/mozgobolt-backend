@@ -20,6 +20,7 @@ import com.mozgobolt.feature.vehicleAssignment.domain.model.TelemetrySequenceRes
 import com.mozgobolt.feature.vehicleAssignment.domain.model.VehicleAssignment
 import com.mozgobolt.feature.vehicleAssignment.domain.model.VehicleAssignmentError
 import com.mozgobolt.feature.vehicleAssignment.domain.model.VehicleAssignmentPauseInterval
+import com.mozgobolt.feature.vehicleTracking.NoOpVehicleLocationRepository
 import com.mozgobolt.feature.vehicleTracking.domain.ClaimedOutboxBatch
 import com.mozgobolt.feature.vehicleTracking.domain.NoOpVehicleTrackingMetrics
 import com.mozgobolt.feature.vehicleTracking.domain.PendingOutboxTimestamps
@@ -916,26 +917,30 @@ class VehicleTrackingServiceITest {
         proximityAlertService: ProximityAlertService = FakeProximityAlertService(),
         recordTelemetryResult: Boolean = true,
         metrics: VehicleTrackingMetrics = NoOpVehicleTrackingMetrics,
-        locationRepository: VehicleLocationRepository? = null,
+        locationRepository: VehicleLocationRepository = NoOpVehicleLocationRepository,
         pauseIntervals: List<VehicleAssignmentPauseInterval> = emptyList(),
         userRestrictionChecker: UserRestrictionChecker = UserRestrictionChecker { false },
-    ) = VehicleTrackingServiceI(
-        vehicleAssignmentService =
+    ): VehicleTrackingServiceI {
+        val assignmentService =
             FakeVehicleAssignmentService(
                 activeAssignment = activeAssignment,
                 recordTelemetryResult = recordTelemetryResult,
                 pauseIntervals = pauseIntervals,
-            ),
-        vehicleRepository = vehicleRepository,
-        cellIndexer = H3CellIndexer(),
-        hub = hub,
-        outbox = outbox,
-        proximityAlertService = proximityAlertService,
-        tx = NoopTransactionalRunner(),
-        metrics = metrics,
-        locationRepository = locationRepository,
-        userRestrictionChecker = userRestrictionChecker,
-    )
+            )
+        return VehicleTrackingServiceI(
+            vehicleAssignmentService = assignmentService,
+            vehicleRepository = vehicleRepository,
+            cellIndexer = H3CellIndexer(),
+            hub = hub,
+            outbox = outbox,
+            proximityAlertService = proximityAlertService,
+            tx = NoopTransactionalRunner(),
+            locationRepository = locationRepository,
+            vehicleShiftPauseService = assignmentService,
+            metrics = metrics,
+            userRestrictionChecker = userRestrictionChecker,
+        )
+    }
 }
 
 private class FakeVehicleRepository(

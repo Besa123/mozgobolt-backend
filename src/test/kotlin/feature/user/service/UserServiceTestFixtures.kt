@@ -8,6 +8,7 @@ import com.mozgobolt.core.data.validator.StandardEmailValidator
 import com.mozgobolt.core.database.TransactionOutcome
 import com.mozgobolt.core.database.TransactionalRunner
 import com.mozgobolt.core.domain.AppResult
+import com.mozgobolt.core.domain.audit.NoOpSecurityAuditLog
 import com.mozgobolt.core.domain.audit.SecurityAuditEntry
 import com.mozgobolt.core.domain.audit.SecurityAuditLog
 import com.mozgobolt.core.domain.security.GeneratedRefreshToken
@@ -15,16 +16,29 @@ import com.mozgobolt.core.domain.security.PasswordBreachCheckError
 import com.mozgobolt.core.domain.security.PasswordPolicy
 import com.mozgobolt.core.domain.security.PasswordService
 import com.mozgobolt.core.domain.security.TokenManager
+import com.mozgobolt.core.domain.validation.EmailValidator
 import com.mozgobolt.core.domain.validation.PasswordValidationError
 import com.mozgobolt.core.domain.validation.PasswordValidator
 import com.mozgobolt.core.modules.AppConfig
+import com.mozgobolt.feature.compliance.domain.ErasureTombstoneRecorder
+import com.mozgobolt.feature.compliance.domain.LegalHoldChecker
+import com.mozgobolt.feature.compliance.domain.NoOpErasureTombstoneRecorder
+import com.mozgobolt.feature.compliance.domain.NoOpLegalHoldChecker
+import com.mozgobolt.feature.deviceInstallation.domain.DeviceInstallationRepository
 import com.mozgobolt.feature.deviceInstallation.domain.FakeDeviceInstallationRepository
+import com.mozgobolt.feature.sync.domain.SyncService
 import com.mozgobolt.feature.sync.routing.FakeSyncService
+import com.mozgobolt.feature.user.domain.PreparedAccountOperations
+import com.mozgobolt.feature.user.domain.TotpMfaService
 import com.mozgobolt.feature.user.domain.UserEmailOutboxRepository
 import com.mozgobolt.feature.user.domain.UserRepository
 import com.mozgobolt.feature.user.domain.model.DriverContactInfo
+import com.mozgobolt.feature.user.domain.model.MfaError
 import com.mozgobolt.feature.user.domain.model.PasswordResetToken
+import com.mozgobolt.feature.user.domain.model.SecondFactorVerificationResult
 import com.mozgobolt.feature.user.domain.model.TokenValidationResult
+import com.mozgobolt.feature.user.domain.model.TotpConfirmResult
+import com.mozgobolt.feature.user.domain.model.TotpSetupResult
 import com.mozgobolt.feature.user.domain.model.User
 import com.mozgobolt.feature.user.domain.model.UserContactInfo
 import com.mozgobolt.feature.user.domain.model.UserEmailOutboxDelivery
@@ -82,6 +96,7 @@ fun newHarness(): Harness {
             email = AppConfig.Email(verificationTokenExpirationHours = 24),
         )
     val tx = NoopTransactionalRunner()
+    val revocationBus = SessionRevocationBus()
     val preparedAccountOperations =
         PreparedAccountOperationsI(
             userRepository = repository,
@@ -92,6 +107,7 @@ fun newHarness(): Harness {
             emailOutboxRepository = emailOutbox,
             appConfig = appConfig,
             tx = tx,
+            revocationBus = revocationBus,
             deviceInstallationRepository = deviceInstallationRepository,
             syncService = syncService,
             auditLog = auditLog,
@@ -102,14 +118,15 @@ fun newHarness(): Harness {
             userRepository = repository,
             passwordService = passwordService,
             tokenManager = tokenManager,
-            passwordValidator = passwordValidator,
             emailValidator = emailValidator,
             emailOutboxRepository = emailOutbox,
             appConfig = appConfig,
             syncService = syncService,
             tx = tx,
+            revocationBus = revocationBus,
             auditLog = auditLog,
             vehicleAssignmentSessionTerminator = assignmentTerminator,
+            totpMfaService = NoOpTotpMfaService,
             preparedAccountOperations = preparedAccountOperations,
         )
     val sessionService =
@@ -120,7 +137,10 @@ fun newHarness(): Harness {
             accountDeletionSyncChangePlanner = { emptyList() },
             syncService = syncService,
             tx = tx,
+            revocationBus = revocationBus,
+            idempotencyEraser = {},
             auditLog = auditLog,
+            deviceInstallationRepository = deviceInstallationRepository,
             tokenManager = tokenManager,
         )
     return Harness(
@@ -138,6 +158,117 @@ fun newHarness(): Harness {
         auditEntries,
     )
 }
+
+object NoOpTotpMfaService : TotpMfaService {
+    override suspend fun setupTotp(
+        userId: Long,
+        currentPassword: String,
+    ): AppResult<TotpSetupResult, MfaError> = error("setupTotp is not stubbed in NoOpTotpMfaService")
+
+    override suspend fun confirmTotp(
+        userId: Long,
+        totpCode: String,
+    ): AppResult<TotpConfirmResult, MfaError> = error("confirmTotp is not stubbed in NoOpTotpMfaService")
+
+    override suspend fun disableTotp(
+        userId: Long,
+        currentPassword: String,
+        totpCode: String?,
+        recoveryCode: String?,
+    ): AppResult<Unit, MfaError> = error("disableTotp is not stubbed in NoOpTotpMfaService")
+
+    override suspend fun verifySecondFactorInActiveTx(
+        userId: Long,
+        totpCode: String?,
+        recoveryCode: String?,
+        databaseNow: Instant,
+    ): SecondFactorVerificationResult = SecondFactorVerificationResult.NotRequired
+}
+
+@Suppress("LongParameterList")
+fun testUserService(
+    userRepository: UserRepository,
+    passwordService: PasswordService,
+    tokenManager: TokenManager,
+    passwordValidator: PasswordValidator,
+    emailValidator: EmailValidator,
+    emailOutboxRepository: UserEmailOutboxRepository,
+    appConfig: AppConfig,
+    syncService: SyncService,
+    tx: TransactionalRunner,
+    revocationBus: SessionRevocationBus = SessionRevocationBus(),
+    auditLog: SecurityAuditLog = NoOpSecurityAuditLog,
+    vehicleAssignmentSessionTerminator: VehicleAssignmentSessionTerminator = FakeVehicleAssignmentSessionTerminator(),
+    totpMfaService: TotpMfaService = NoOpTotpMfaService,
+    deviceInstallationRepository: DeviceInstallationRepository = FakeDeviceInstallationRepository(),
+    preparedAccountOperations: PreparedAccountOperations =
+        PreparedAccountOperationsI(
+            userRepository = userRepository,
+            passwordService = passwordService,
+            tokenManager = tokenManager,
+            passwordValidator = passwordValidator,
+            emailValidator = emailValidator,
+            emailOutboxRepository = emailOutboxRepository,
+            appConfig = appConfig,
+            tx = tx,
+            revocationBus = revocationBus,
+            deviceInstallationRepository = deviceInstallationRepository,
+            syncService = syncService,
+            auditLog = auditLog,
+            vehicleAssignmentSessionTerminator = vehicleAssignmentSessionTerminator,
+        ),
+): UserServiceI =
+    UserServiceI(
+        userRepository = userRepository,
+        passwordService = passwordService,
+        tokenManager = tokenManager,
+        emailValidator = emailValidator,
+        emailOutboxRepository = emailOutboxRepository,
+        appConfig = appConfig,
+        syncService = syncService,
+        tx = tx,
+        revocationBus = revocationBus,
+        auditLog = auditLog,
+        vehicleAssignmentSessionTerminator = vehicleAssignmentSessionTerminator,
+        totpMfaService = totpMfaService,
+        preparedAccountOperations = preparedAccountOperations,
+    )
+
+@Suppress("LongParameterList")
+fun testUserSessionService(
+    userRepository: UserRepository,
+    passwordService: PasswordService,
+    vehicleAssignmentSessionTerminator: VehicleAssignmentSessionTerminator,
+    accountDeletionSyncChangePlanner: AccountDeletionSyncChangePlanner = { emptyList() },
+    syncService: SyncService,
+    tx: TransactionalRunner,
+    revocationBus: SessionRevocationBus = SessionRevocationBus(),
+    idempotencyEraser: suspend (userId: Long) -> Unit = {},
+    auditLog: SecurityAuditLog = NoOpSecurityAuditLog,
+    deviceInstallationRepository: DeviceInstallationRepository = FakeDeviceInstallationRepository(),
+    tokenManager: TokenManager = FakeTokenManager(),
+    legalHoldChecker: LegalHoldChecker = NoOpLegalHoldChecker,
+    erasureTombstoneRecorder: ErasureTombstoneRecorder = NoOpErasureTombstoneRecorder,
+    vehiclePhotoConsentEraser: suspend (userId: Long) -> Int = { 0 },
+    moderationReportEraser: suspend (userId: Long) -> Int = { 0 },
+): UserSessionServiceI =
+    UserSessionServiceI(
+        userRepository = userRepository,
+        passwordService = passwordService,
+        vehicleAssignmentSessionTerminator = vehicleAssignmentSessionTerminator,
+        accountDeletionSyncChangePlanner = accountDeletionSyncChangePlanner,
+        syncService = syncService,
+        tx = tx,
+        revocationBus = revocationBus,
+        idempotencyEraser = idempotencyEraser,
+        auditLog = auditLog,
+        deviceInstallationRepository = deviceInstallationRepository,
+        tokenManager = tokenManager,
+        legalHoldChecker = legalHoldChecker,
+        erasureTombstoneRecorder = erasureTombstoneRecorder,
+        vehiclePhotoConsentEraser = vehiclePhotoConsentEraser,
+        moderationReportEraser = moderationReportEraser,
+    )
 
 fun <T> assertError(
     expected: T,

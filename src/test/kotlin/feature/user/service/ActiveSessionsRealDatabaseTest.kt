@@ -50,7 +50,7 @@ class ActiveSessionsRealDatabaseTest {
                     audience = "mozgobolt-test",
                 )
             val sessionService =
-                UserSessionServiceI(
+                testUserSessionService(
                     userRepository = userRepository,
                     passwordService = passwordService,
                     vehicleAssignmentSessionTerminator = FakeVehicleAssignmentSessionTerminator(),

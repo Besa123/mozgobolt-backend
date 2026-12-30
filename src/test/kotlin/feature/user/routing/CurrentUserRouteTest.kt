@@ -6,6 +6,8 @@ package com.mozgobolt.feature.user.routing
 
 import com.mozgobolt.core.configureTestEnvironment
 import com.mozgobolt.core.data.idempotency.FakeIdempotencyStore
+import com.mozgobolt.core.data.security.DpopProofVerifier
+import com.mozgobolt.core.data.security.InMemoryDpopReplayCache
 import com.mozgobolt.core.installTestModules
 import com.mozgobolt.core.routing.apiV1
 import com.mozgobolt.core.testAccessTokenFor
@@ -227,10 +229,11 @@ class CurrentUserRouteTest {
                 routing {
                     apiV1 {
                         authRoutes(
-                            harness.service,
-                            harness.sessionService,
-                            FakeIdempotencyStore(),
-                            FakeUserService(),
+                            userService = harness.service,
+                            userSessionService = harness.sessionService,
+                            idempotencyStore = FakeIdempotencyStore(),
+                            preparedAccountOperations = FakeUserService(),
+                            dpopVerifier = DpopProofVerifier(InMemoryDpopReplayCache()),
                         )
                     }
                 }

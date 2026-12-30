@@ -21,15 +21,9 @@ private const val MAX_PAGE_SIZE = 500
 class SyncServiceI(
     private val syncRepository: SyncRepository,
     private val tx: TransactionalRunner,
-    private val syncHintOutboxRepository: SyncHintOutboxRepository? = null,
+    private val syncHintOutboxRepository: SyncHintOutboxRepository,
     private val syncHintDeliveryTargets: Set<SyncHintDeliveryTarget> = emptySet(),
 ) : SyncService {
-    init {
-        require(syncHintDeliveryTargets.isEmpty() || syncHintOutboxRepository != null) {
-            "External sync hint targets require a transactional outbox repository"
-        }
-    }
-
     override suspend fun recordChange(
         userId: Long,
         entityType: SyncEntityType,
@@ -44,23 +38,16 @@ class SyncServiceI(
         if (changes.isEmpty()) return
 
         tx.transactional {
-            val outbox =
-                if (syncHintDeliveryTargets.isEmpty()) {
-                    null
-                } else {
-                    checkNotNull(syncHintOutboxRepository)
-                }
-
             val recordedEvents = syncRepository.recordAll(changes.sortedBy(SyncChange::userId))
 
-            if (outbox != null && recordedEvents.isNotEmpty()) {
+            if (syncHintDeliveryTargets.isNotEmpty() && recordedEvents.isNotEmpty()) {
                 val latestEvents =
                     recordedEvents
                         .groupingBy(SyncEvent::userId)
                         .reduce { _, acc, event -> if (event.id > acc.id) event else acc }
                         .values
                         .toList()
-                outbox.enqueue(
+                syncHintOutboxRepository.enqueue(
                     events = latestEvents,
                     targets = syncHintDeliveryTargets,
                 )

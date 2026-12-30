@@ -19,7 +19,6 @@ import com.mozgobolt.core.data.messaging.RedisMessageRelay
 import com.mozgobolt.core.data.security.AesGcmPaginationCursorCodec
 import com.mozgobolt.core.data.security.DpopProofVerifier
 import com.mozgobolt.core.data.security.HibpPasswordBreachCheckerI
-import com.mozgobolt.core.data.security.InMemoryDpopReplayCache
 import com.mozgobolt.core.data.security.JwtTokenManager
 import com.mozgobolt.core.data.security.PasswordServiceImpl
 import com.mozgobolt.core.data.security.TotpSecretCipherI
@@ -39,7 +38,6 @@ import com.mozgobolt.core.domain.media.MediaDeletionOutboxRepository
 import com.mozgobolt.core.domain.messaging.MessageRelay
 import com.mozgobolt.core.domain.pagination.PaginationCursorCodec
 import com.mozgobolt.core.domain.security.DpopReplayCache
-import com.mozgobolt.core.domain.security.DpopReplayResult
 import com.mozgobolt.core.domain.security.DpopVerifier
 import com.mozgobolt.core.domain.security.PasswordBreachChecker
 import com.mozgobolt.core.domain.security.PasswordService
@@ -55,7 +53,6 @@ import com.mozgobolt.core.modules.createDispatchers
 import com.mozgobolt.core.modules.metrics.PrometheusMetrics
 import com.mozgobolt.core.modules.parsedTokenHmacPreviousKeys
 import com.mozgobolt.core.modules.parsedTotpPreviousKeys
-import com.mozgobolt.core.modules.plugin.DPOP_REPLAY_CACHE_ATTRIBUTE
 import com.mozgobolt.core.modules.validateForEnvironment
 import com.mozgobolt.core.observability.DatabaseRecoveryHealthCollector
 import com.mozgobolt.core.observability.DatabaseRecoveryMetrics
@@ -69,7 +66,6 @@ import com.mozgobolt.feature.compliance.di.configureComplianceDependencyInjectio
 import com.mozgobolt.feature.compliance.domain.LegalHoldChecker
 import com.mozgobolt.feature.deviceInstallation.di.configureDeviceInstallationDependencyInjection
 import com.mozgobolt.feature.moderation.di.configureModerationDependencyInjection
-import com.mozgobolt.feature.proximityNotification.di.ASYNC_PROXIMITY_ALERT_DISPATCHER_ATTRIBUTE
 import com.mozgobolt.feature.proximityNotification.di.configureProximityNotificationDependencyInjection
 import com.mozgobolt.feature.savedLocation.di.configureSavedLocationDependencyInjection
 import com.mozgobolt.feature.sync.di.configureSyncDependencyInjection
@@ -87,7 +83,6 @@ import io.ktor.server.config.property
 import io.ktor.server.plugins.di.DependencyRegistry
 import io.ktor.server.plugins.di.dependencies
 import io.ktor.server.plugins.di.provide
-import io.ktor.util.AttributeKey
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeoutOrNull
 import org.jetbrains.exposed.v1.jdbc.Database
@@ -99,13 +94,12 @@ import kotlin.time.Duration.Companion.seconds
 private const val MILLIS_PER_SECOND = 1_000
 private val BACKGROUND_SHUTDOWN_TIMEOUT = 15.seconds
 private val logger = KotlinLogging.logger {}
-internal val MESSAGE_RELAY_ATTRIBUTE = AttributeKey<MessageRelay>("message-relay")
 
 internal data class MaintenanceDataSource(
     val dataSource: HikariDataSource,
 )
 
-fun Application.configureDependencyInjection() {
+fun Application.configureDependencyInjection(lifecycleState: ApplicationLifecycleState = lifecycleState()) {
     val appConfig: AppConfig = property("app")
     val appEnv = appEnvironment()
     val environmentProperty = environment.config.propertyOrNull("ktor.environment")
@@ -119,7 +113,7 @@ fun Application.configureDependencyInjection() {
     val createdMaintenanceDataSource = AtomicReference<HikariDataSource?>()
 
     // Register before Ktor DI so workers stop and history flushes before DI closes owned resources.
-    configureApplicationShutdown(backgroundScope, createdDatabase, createdMaintenanceDataSource)
+    configureApplicationShutdown(lifecycleState, backgroundScope, createdDatabase, createdMaintenanceDataSource)
 
     configureExternalServiceDependencyInjection(appConfig, appEnv, resiliencePolicies, runtimeDispatchers)
     configureDatabaseDependencies(
@@ -129,6 +123,7 @@ fun Application.configureDependencyInjection() {
         createdMaintenanceDataSource = createdMaintenanceDataSource,
     )
     configureSecurityDependencies(appConfig, appEnv, rawEnvironment, runtimeDispatchers)
+    configureRedisInfrastructureDependencies(appConfig, appEnv)
     configureDpopAndTotpDependencies(appConfig, appEnv)
     configureSecurityAuditDependencyInjection(appConfig)
     configureCorePlatformDependencies(
@@ -138,6 +133,9 @@ fun Application.configureDependencyInjection() {
         resiliencePolicies = resiliencePolicies,
         runtimeDispatchers = runtimeDispatchers,
     )
+    dependencies {
+        provide<ApplicationLifecycleState> { lifecycleState }
+    }
 
     configureAuthDependencyInjection()
     configureSyncDependencyInjection()
@@ -261,21 +259,7 @@ private fun Application.configureDpopAndTotpDependencies(
     appConfig: AppConfig,
     appEnv: AppEnvironment,
 ) {
-    val appAttributes = attributes
     dependencies {
-        provide<DpopReplayCache> {
-            appAttributes.getOrNull(DPOP_REPLAY_CACHE_ATTRIBUTE)
-                ?: if (appConfig.redis.url.isNotBlank()) {
-                    DpopReplayCache { jkt, jti, ttl ->
-                        require(jkt.isNotBlank()) { "DPoP JWK thumbprint must not be blank" }
-                        require(jti.isNotBlank()) { "DPoP jti must not be blank" }
-                        require(ttl > kotlin.time.Duration.ZERO) { "DPoP replay TTL must be positive" }
-                        DpopReplayResult.StoreUnavailable
-                    }
-                } else {
-                    InMemoryDpopReplayCache()
-                }
-        }
         provide<DpopVerifier> {
             DpopProofVerifier(replayCache = resolve<DpopReplayCache>())
         }
@@ -334,17 +318,17 @@ private fun Application.configureDatabaseDependencies(
 }
 
 private fun Application.configureApplicationShutdown(
+    lifecycleState: ApplicationLifecycleState,
     backgroundScope: ApplicationBackgroundScope,
     createdDatabase: AtomicReference<Database?>,
     createdMaintenanceDataSource: AtomicReference<HikariDataSource?>,
 ) {
     monitor.subscribe(ApplicationStopping) {
-        attributes.getOrNull(APP_LIFECYCLE_ATTRIBUTE)?.markDraining()
-        val proximityDispatcher = attributes.getOrNull(ASYNC_PROXIMITY_ALERT_DISPATCHER_ATTRIBUTE)
+        lifecycleState.markDraining()
         runBlocking {
             val stopped =
                 withTimeoutOrNull(BACKGROUND_SHUTDOWN_TIMEOUT) {
-                    proximityDispatcher?.drainAndStop()
+                    lifecycleState.runStoppingHooks()
                     backgroundScope.cancelAndJoin()
                 }
             if (stopped == null) logger.error { "Background workers did not stop before the shutdown timeout" }
@@ -426,5 +410,4 @@ fun Application.configureIdempotencyRetentionPurger() {
 fun Application.configureMessageRelay() {
     val relay: MessageRelay by dependencies
     relay.start()
-    attributes.put(MESSAGE_RELAY_ATTRIBUTE, relay)
 }

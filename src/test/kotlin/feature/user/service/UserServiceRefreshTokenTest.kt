@@ -38,7 +38,7 @@ class UserServiceRefreshTokenTest {
                     clock = Clock.fixed(appClockNow, ZoneOffset.UTC),
                 )
             val service =
-                UserServiceI(
+                testUserService(
                     userRepository = harness.repository,
                     passwordService = harness.passwordService,
                     tokenManager = tokenManager,
@@ -96,7 +96,7 @@ class UserServiceRefreshTokenTest {
                     clock = Clock.fixed(appClockNow, ZoneOffset.UTC),
                 )
             val service =
-                UserServiceI(
+                testUserService(
                     userRepository = harness.repository,
                     passwordService = harness.passwordService,
                     tokenManager = tokenManager,
@@ -413,7 +413,7 @@ class UserServiceRefreshTokenTest {
                     previousTokenHashKeys = listOf(oldHmacKey),
                 )
             val service =
-                UserServiceI(
+                testUserService(
                     userRepository = harness.repository,
                     passwordService = harness.passwordService,
                     tokenManager = rotatedManager,

@@ -5,6 +5,7 @@
 package com.mozgobolt.feature.proximityNotification.di
 
 import com.mozgobolt.core.database.TransactionalRunner
+import com.mozgobolt.core.di.ApplicationLifecycleState
 import com.mozgobolt.core.modules.AppConfig
 import com.mozgobolt.core.utility.ApplicationBackgroundScope
 import com.mozgobolt.feature.compliance.domain.LegalHoldChecker
@@ -23,11 +24,7 @@ import io.ktor.server.application.Application
 import io.ktor.server.plugins.di.dependencies
 import io.ktor.server.plugins.di.provide
 import io.ktor.server.plugins.di.resolve
-import io.ktor.util.AttributeKey
 import kotlin.time.Duration.Companion.days
-
-internal val ASYNC_PROXIMITY_ALERT_DISPATCHER_ATTRIBUTE =
-    AttributeKey<AsyncProximityAlertDispatcher>("async-proximity-alert-dispatcher")
 
 fun Application.configureProximityNotificationDependencyInjection() {
     dependencies {
@@ -54,15 +51,13 @@ fun Application.configureProximityNotificationDependencyInjection() {
                     metrics = metrics,
                     userRestrictionChecker = resolve<UserRestrictionChecker>(),
                 )
+            val lifecycleState = resolve<ApplicationLifecycleState>()
             AsyncProximityAlertDispatcher(
                 delegate = delegate,
                 backgroundScope = resolve<ApplicationBackgroundScope>(),
                 metrics = metrics,
             ).also { dispatcher ->
-                this@configureProximityNotificationDependencyInjection.attributes.put(
-                    ASYNC_PROXIMITY_ALERT_DISPATCHER_ATTRIBUTE,
-                    dispatcher,
-                )
+                lifecycleState.registerStoppingHook(dispatcher::drainAndStop)
             }
         }
         provide<ProximityAlertService> { resolve<AsyncProximityAlertDispatcher>() }
@@ -71,7 +66,6 @@ fun Application.configureProximityNotificationDependencyInjection() {
 
 fun Application.configureAsyncProximityAlertDispatcher() {
     val dispatcher: AsyncProximityAlertDispatcher by dependencies
-    attributes.put(ASYNC_PROXIMITY_ALERT_DISPATCHER_ATTRIBUTE, dispatcher)
     dispatcher.start()
 }
 

@@ -6,6 +6,7 @@ package com.mozgobolt.feature.user.service
 
 import com.mozgobolt.core.data.validator.StandardEmailValidator
 import com.mozgobolt.core.domain.AppResult
+import com.mozgobolt.core.domain.audit.NoOpSecurityAuditLog
 import com.mozgobolt.core.domain.audit.SecurityAuditEntry
 import com.mozgobolt.core.domain.audit.SecurityAuditEventType
 import com.mozgobolt.core.domain.audit.SecurityAuditLog
@@ -142,6 +143,9 @@ class MfaLoginAndDpopRefreshTest {
                     userRepository = userRepo,
                     tokenManager = tokenManager,
                     tx = NoopTransactionalRunner(),
+                    revocationBus = SessionRevocationBus(),
+                    auditLog = NoOpSecurityAuditLog,
+                    vehicleAssignmentSessionTerminator = FakeVehicleAssignmentSessionTerminator(),
                 )
 
             val result =

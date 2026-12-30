@@ -12,6 +12,7 @@ import com.mozgobolt.feature.company.data.repository.CompanyMembershipRepository
 import com.mozgobolt.feature.company.data.repository.CompanyRepositoryI
 import com.mozgobolt.feature.company.domain.model.CompanyConstraints
 import com.mozgobolt.feature.company.domain.model.CompanyRole
+import com.mozgobolt.feature.sync.data.repository.SyncHintOutboxRepositoryI
 import com.mozgobolt.feature.sync.data.repository.SyncRepositoryI
 import com.mozgobolt.feature.sync.domain.SyncService
 import com.mozgobolt.feature.sync.domain.model.SyncChange
@@ -27,6 +28,8 @@ import com.mozgobolt.feature.vehicle.data.repository.VehicleRepositoryI
 import com.mozgobolt.feature.vehicleAssignment.data.database.VehicleAssignmentsTable
 import com.mozgobolt.feature.vehicleAssignment.data.repository.VehicleAssignmentRepositoryI
 import com.mozgobolt.feature.vehicleAssignment.service.VehicleAssignmentServiceI
+import com.mozgobolt.feature.vehicleTracking.data.repository.VehicleLocationHistoryOutboxRepositoryI
+import com.mozgobolt.feature.vehicleTracking.data.repository.VehicleLocationRepositoryI
 import com.mozgobolt.feature.vehicleTracking.domain.model.VehicleLocationUpdate
 import com.mozgobolt.feature.vehicleTracking.service.H3CellIndexer
 import com.mozgobolt.feature.vehicleTracking.service.InMemoryVehicleLocationHub
@@ -63,7 +66,7 @@ class UserAccountDeletionRealDatabaseTest {
             val vehicleRepository = VehicleRepositoryI()
             val assignmentRepository = VehicleAssignmentRepositoryI()
             val locationHub = InMemoryVehicleLocationHub(H3CellIndexer())
-            val syncService = SyncServiceI(SyncRepositoryI(), tx)
+            val syncService = SyncServiceI(SyncRepositoryI(), tx, SyncHintOutboxRepositoryI())
             val (userId, companyId, assignmentId) =
                 tx.transactional {
                     val user =
@@ -121,6 +124,8 @@ class UserAccountDeletionRealDatabaseTest {
                     syncService = FakeSyncService(),
                     hub = locationHub,
                     tx = tx,
+                    vehicleLocationRepository = VehicleLocationRepositoryI(),
+                    vehicleLocationHistoryOutboxRepository = VehicleLocationHistoryOutboxRepositoryI(),
                 )
             val accountDeletionSyncChangePlanner =
                 AccountDeletionSyncChangePlannerI(
@@ -129,7 +134,7 @@ class UserAccountDeletionRealDatabaseTest {
                     vehicleRepository = vehicleRepository,
                 )
             val sessionService =
-                UserSessionServiceI(
+                testUserSessionService(
                     userRepository = userRepository,
                     passwordService = passwordService,
                     vehicleAssignmentSessionTerminator = assignmentService,
@@ -197,7 +202,7 @@ class UserAccountDeletionRealDatabaseTest {
             val membershipRepository = CompanyMembershipRepositoryI()
             val vehicleRepository = VehicleRepositoryI()
             val assignmentRepository = VehicleAssignmentRepositoryI()
-            val syncService = SyncServiceI(SyncRepositoryI(), tx)
+            val syncService = SyncServiceI(SyncRepositoryI(), tx, SyncHintOutboxRepositoryI())
             val locationHub = InMemoryVehicleLocationHub(H3CellIndexer())
             val (userId, vehicleId) =
                 tx.transactional {
@@ -255,6 +260,8 @@ class UserAccountDeletionRealDatabaseTest {
                     syncService = FakeSyncService(),
                     hub = locationHub,
                     tx = tx,
+                    vehicleLocationRepository = VehicleLocationRepositoryI(),
+                    vehicleLocationHistoryOutboxRepository = VehicleLocationHistoryOutboxRepositoryI(),
                 )
             val failingSyncService =
                 object : SyncService by syncService {
@@ -264,7 +271,7 @@ class UserAccountDeletionRealDatabaseTest {
                     }
                 }
             val sessionService =
-                UserSessionServiceI(
+                testUserSessionService(
                     userRepository = userRepository,
                     passwordService = passwordService,
                     vehicleAssignmentSessionTerminator = assignmentService,
@@ -326,7 +333,7 @@ class UserAccountDeletionRealDatabaseTest {
             val membershipRepository = CompanyMembershipRepositoryI()
             val vehicleRepository = VehicleRepositoryI()
             val assignmentRepository = VehicleAssignmentRepositoryI()
-            val syncService = SyncServiceI(SyncRepositoryI(), tx)
+            val syncService = SyncServiceI(SyncRepositoryI(), tx, SyncHintOutboxRepositoryI())
             val (userId, companyId) =
                 tx.transactional {
                     val user =
@@ -354,7 +361,7 @@ class UserAccountDeletionRealDatabaseTest {
                     vehicleRepository = vehicleRepository,
                 )
             val sessionService =
-                UserSessionServiceI(
+                testUserSessionService(
                     userRepository = userRepository,
                     passwordService = passwordService,
                     vehicleAssignmentSessionTerminator =
@@ -366,6 +373,8 @@ class UserAccountDeletionRealDatabaseTest {
                             syncService = FakeSyncService(),
                             hub = InMemoryVehicleLocationHub(H3CellIndexer()),
                             tx = tx,
+                            vehicleLocationRepository = VehicleLocationRepositoryI(),
+                            vehicleLocationHistoryOutboxRepository = VehicleLocationHistoryOutboxRepositoryI(),
                         ),
                     accountDeletionSyncChangePlanner = accountDeletionSyncChangePlanner::plan,
                     syncService = syncService,

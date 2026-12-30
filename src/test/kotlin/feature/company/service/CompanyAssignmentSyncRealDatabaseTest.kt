@@ -5,12 +5,14 @@
 package com.mozgobolt.feature.company.service
 
 import com.mozgobolt.core.data.media.MediaDeletionOutboxRepositoryI
+import com.mozgobolt.core.domain.audit.NoOpSecurityAuditLog
 import com.mozgobolt.core.skipIfNoDocker
 import com.mozgobolt.feature.company.CompanyTestHarness
 import com.mozgobolt.feature.company.data.repository.CompanyRepositoryI
 import com.mozgobolt.feature.company.domain.CompanyRepository
 import com.mozgobolt.feature.company.withRealCompanyDatabase
 import com.mozgobolt.feature.companyFavorite.data.repository.CompanyFavoriteRepositoryI
+import com.mozgobolt.feature.sync.data.repository.SyncHintOutboxRepositoryI
 import com.mozgobolt.feature.sync.data.repository.SyncRepositoryI
 import com.mozgobolt.feature.sync.domain.model.SyncChange
 import com.mozgobolt.feature.sync.domain.model.SyncEntityType
@@ -24,6 +26,8 @@ import com.mozgobolt.feature.vehicleAssignment.link
 import com.mozgobolt.feature.vehicleAssignment.service.VehicleAssignmentServiceI
 import com.mozgobolt.feature.vehicleAssignment.testSessionFamilyId
 import com.mozgobolt.feature.vehicleTracking.NoOpVehicleLocationHub
+import com.mozgobolt.feature.vehicleTracking.data.repository.VehicleLocationHistoryOutboxRepositoryI
+import com.mozgobolt.feature.vehicleTracking.data.repository.VehicleLocationRepositoryI
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
@@ -118,6 +122,7 @@ class CompanyAssignmentSyncRealDatabaseTest {
                 SyncServiceI(
                     syncRepository = SyncRepositoryI(),
                     tx = harness.tx,
+                    syncHintOutboxRepository = SyncHintOutboxRepositoryI(),
                 )
             val assignmentService =
                 VehicleAssignmentServiceI(
@@ -128,6 +133,8 @@ class CompanyAssignmentSyncRealDatabaseTest {
                     syncService = syncService,
                     hub = NoOpVehicleLocationHub(),
                     tx = harness.tx,
+                    vehicleLocationRepository = VehicleLocationRepositoryI(),
+                    vehicleLocationHistoryOutboxRepository = VehicleLocationHistoryOutboxRepositoryI(),
                 )
             val companyService =
                 CompanyServiceI(
@@ -139,6 +146,8 @@ class CompanyAssignmentSyncRealDatabaseTest {
                     syncService = syncService,
                     tx = harness.tx,
                     mediaDeletionOutboxRepository = MediaDeletionOutboxRepositoryI(),
+                    auditLog = NoOpSecurityAuditLog,
+                    idempotencyEraser = {},
                 )
             val company =
                 companyService.createCompany(creatorUserId = 1, name = "Vehicle Tombstone Company").fold(
@@ -341,6 +350,8 @@ class CompanyAssignmentSyncRealDatabaseTest {
                 syncService = syncService,
                 hub = NoOpVehicleLocationHub(),
                 tx = harness.tx,
+                vehicleLocationRepository = VehicleLocationRepositoryI(),
+                vehicleLocationHistoryOutboxRepository = VehicleLocationHistoryOutboxRepositoryI(),
             )
         val companyService =
             CompanyServiceI(
@@ -352,6 +363,8 @@ class CompanyAssignmentSyncRealDatabaseTest {
                 syncService = syncService,
                 tx = harness.tx,
                 mediaDeletionOutboxRepository = MediaDeletionOutboxRepositoryI(),
+                auditLog = NoOpSecurityAuditLog,
+                idempotencyEraser = {},
             )
 
         return AssignmentRaceServices(syncService, assignmentService, companyService)

@@ -7,11 +7,14 @@ package com.mozgobolt
 import com.mozgobolt.core.configureTestEnvironment
 import com.mozgobolt.core.data.idempotency.FakeIdempotencyStore
 import com.mozgobolt.core.data.idempotency.IdempotencyStore
+import com.mozgobolt.core.data.messaging.NoOpMessageRelay
 import com.mozgobolt.core.data.security.DpopProofVerifier
 import com.mozgobolt.core.data.security.InMemoryDpopReplayCache
 import com.mozgobolt.core.database.TransactionOutcome
 import com.mozgobolt.core.database.TransactionalRunner
+import com.mozgobolt.core.di.ApplicationLifecycleState
 import com.mozgobolt.core.domain.AppResult
+import com.mozgobolt.core.domain.messaging.MessageRelay
 import com.mozgobolt.core.domain.pagination.IdKeysetCursor
 import com.mozgobolt.core.domain.pagination.JoinedAtIdKeysetCursor
 import com.mozgobolt.core.domain.pagination.PageResult
@@ -20,6 +23,10 @@ import com.mozgobolt.core.domain.security.DpopVerifier
 import com.mozgobolt.core.installTestModules
 import com.mozgobolt.core.modules.AppConfig
 import com.mozgobolt.core.modules.RuntimeExecutionDispatchers
+import com.mozgobolt.core.modules.plugin.LocalRateLimitBackend
+import com.mozgobolt.core.modules.plugin.NoOpSseConnectionLeaseStore
+import com.mozgobolt.core.modules.plugin.RateLimitBackend
+import com.mozgobolt.core.modules.plugin.SseConnectionLeaseStore
 import com.mozgobolt.core.routing.dto.response.ProblemDetails
 import com.mozgobolt.core.testAccessTokenFor
 import com.mozgobolt.core.testPaginationCursorCodec
@@ -442,6 +449,10 @@ internal fun ApplicationTestBuilder.configureWiredTestApplication(
                     imageProcessing = Dispatchers.Default,
                 )
             }
+            provide<ApplicationLifecycleState> { ApplicationLifecycleState().apply { markStarted() } }
+            provide<MessageRelay> { NoOpMessageRelay() }
+            provide<RateLimitBackend> { LocalRateLimitBackend() }
+            provide<SseConnectionLeaseStore> { NoOpSseConnectionLeaseStore }
         }
         configureRouting()
     }

@@ -103,6 +103,8 @@ class VehicleTrackingServiceRealDatabaseTest {
                     syncService = FakeSyncService(),
                     hub = NoOpVehicleLocationHub(),
                     tx = tx,
+                    vehicleLocationRepository = VehicleLocationRepositoryI(),
+                    vehicleLocationHistoryOutboxRepository = VehicleLocationHistoryOutboxRepositoryI(),
                 )
             val assignment =
                 assignmentService
@@ -127,6 +129,8 @@ class VehicleTrackingServiceRealDatabaseTest {
                     outbox = outbox,
                     proximityAlertService = RecordingProximityAlertService(),
                     tx = tx,
+                    locationRepository = VehicleLocationRepositoryI(),
+                    vehicleShiftPauseService = assignmentService,
                     vehicleAssignmentTelemetry = assignmentService,
                 )
             val point =
@@ -200,6 +204,8 @@ class VehicleTrackingServiceRealDatabaseTest {
                     syncService = FakeSyncService(),
                     hub = NoOpVehicleLocationHub(),
                     tx = tx,
+                    vehicleLocationRepository = VehicleLocationRepositoryI(),
+                    vehicleLocationHistoryOutboxRepository = VehicleLocationHistoryOutboxRepositoryI(),
                 )
             val assignment =
                 assignmentService
@@ -224,6 +230,8 @@ class VehicleTrackingServiceRealDatabaseTest {
                     outbox = outbox,
                     proximityAlertService = proximityAlertService,
                     tx = tx,
+                    locationRepository = locationRepository,
+                    vehicleShiftPauseService = assignmentService,
                     vehicleAssignmentTelemetry = assignmentService,
                 )
             val recordedAt = assignment.startedAt.plusSeconds(1)
@@ -312,6 +320,8 @@ class VehicleTrackingServiceRealDatabaseTest {
                     syncService = FakeSyncService(),
                     hub = hub,
                     tx = tx,
+                    vehicleLocationRepository = VehicleLocationRepositoryI(),
+                    vehicleLocationHistoryOutboxRepository = VehicleLocationHistoryOutboxRepositoryI(),
                 )
             val reaper =
                 VehicleAssignmentStaleSessionReaper(
@@ -335,6 +345,8 @@ class VehicleTrackingServiceRealDatabaseTest {
                     outbox = outbox,
                     proximityAlertService = proximityAlertService,
                     tx = tx,
+                    locationRepository = VehicleLocationRepositoryI(),
+                    vehicleShiftPauseService = assignmentService,
                     vehicleAssignmentTelemetry = racingAssignmentService,
                 )
 
@@ -396,6 +408,8 @@ class VehicleTrackingServiceRealDatabaseTest {
                     syncService = FakeSyncService(),
                     hub = NoOpVehicleLocationHub(),
                     tx = tx,
+                    vehicleLocationRepository = VehicleLocationRepositoryI(),
+                    vehicleLocationHistoryOutboxRepository = VehicleLocationHistoryOutboxRepositoryI(),
                 )
             val sessionFamilyId = "30000000-0000-0000-0000-000000000003"
             val assignment =
@@ -419,6 +433,8 @@ class VehicleTrackingServiceRealDatabaseTest {
                     outbox = FailingAfterOutboxInsert(VehicleLocationHistoryOutboxRepositoryI()),
                     proximityAlertService = RecordingProximityAlertService(),
                     tx = tx,
+                    locationRepository = VehicleLocationRepositoryI(),
+                    vehicleShiftPauseService = assignmentService,
                     vehicleAssignmentTelemetry = assignmentService,
                 )
 
@@ -479,6 +495,8 @@ class VehicleTrackingServiceRealDatabaseTest {
                     syncService = FakeSyncService(),
                     hub = NoOpVehicleLocationHub(),
                     tx = tx,
+                    vehicleLocationRepository = VehicleLocationRepositoryI(),
+                    vehicleLocationHistoryOutboxRepository = VehicleLocationHistoryOutboxRepositoryI(),
                 )
             val assignment =
                 assignmentService
@@ -513,6 +531,8 @@ class VehicleTrackingServiceRealDatabaseTest {
                     outbox = blockingOutbox,
                     proximityAlertService = RecordingProximityAlertService(),
                     tx = tx,
+                    locationRepository = VehicleLocationRepositoryI(),
+                    vehicleShiftPauseService = assignmentService,
                     vehicleAssignmentTelemetry = assignmentService,
                 )
             val sharedEventIds = List(5) { UUID.randomUUID() }
@@ -599,6 +619,8 @@ class VehicleTrackingServiceRealDatabaseTest {
                     syncService = FakeSyncService(),
                     hub = NoOpVehicleLocationHub(),
                     tx = tx,
+                    vehicleLocationRepository = VehicleLocationRepositoryI(),
+                    vehicleLocationHistoryOutboxRepository = VehicleLocationHistoryOutboxRepositoryI(),
                 )
             val outbox = VehicleLocationHistoryOutboxRepositoryI()
             val locationRepository = VehicleLocationRepositoryI()
@@ -613,6 +635,7 @@ class VehicleTrackingServiceRealDatabaseTest {
                     proximityAlertService = RecordingProximityAlertService(),
                     tx = tx,
                     locationRepository = locationRepository,
+                    vehicleShiftPauseService = assignmentService,
                     vehicleAssignmentTelemetry = assignmentService,
                 )
             val budapestTime = Instant.now().minusSeconds(30)
@@ -646,6 +669,7 @@ class VehicleTrackingServiceRealDatabaseTest {
                     proximityAlertService = RecordingProximityAlertService(),
                     tx = tx,
                     locationRepository = locationRepository,
+                    vehicleShiftPauseService = assignmentService,
                     vehicleAssignmentTelemetry = assignmentService,
                 )
             val teleportPlan =

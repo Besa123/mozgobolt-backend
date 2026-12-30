@@ -6,6 +6,7 @@ package com.mozgobolt.feature.sync.service
 
 import com.mozgobolt.core.data.media.MediaDeletionOutboxRepositoryI
 import com.mozgobolt.core.database.TransactionalRunner
+import com.mozgobolt.core.domain.audit.NoOpSecurityAuditLog
 import com.mozgobolt.core.domain.patch.PatchField
 import com.mozgobolt.core.domain.security.SecureTokenGenerator
 import com.mozgobolt.core.skipIfNoDocker
@@ -38,6 +39,8 @@ import com.mozgobolt.feature.vehicle.service.VehicleServiceI
 import com.mozgobolt.feature.vehicleAssignment.data.repository.VehicleAssignmentRepositoryI
 import com.mozgobolt.feature.vehicleAssignment.service.VehicleAssignmentServiceI
 import com.mozgobolt.feature.vehicleTracking.NoOpVehicleLocationHub
+import com.mozgobolt.feature.vehicleTracking.data.repository.VehicleLocationHistoryOutboxRepositoryI
+import com.mozgobolt.feature.vehicleTracking.data.repository.VehicleLocationRepositoryI
 import io.github.oshai.kotlinlogging.KotlinLogging
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
@@ -357,6 +360,8 @@ class MultiCompanyOfflineSyncRealDatabaseTest {
                 syncService = syncService,
                 hub = NoOpVehicleLocationHub(),
                 tx = tx,
+                vehicleLocationRepository = VehicleLocationRepositoryI(),
+                vehicleLocationHistoryOutboxRepository = VehicleLocationHistoryOutboxRepositoryI(),
             )
         val companyService =
             CompanyServiceI(
@@ -368,6 +373,8 @@ class MultiCompanyOfflineSyncRealDatabaseTest {
                 syncService = syncService,
                 tx = tx,
                 mediaDeletionOutboxRepository = MediaDeletionOutboxRepositoryI(),
+                auditLog = NoOpSecurityAuditLog,
+                idempotencyEraser = {},
             )
         val vehicleService =
             VehicleServiceI(
@@ -381,6 +388,7 @@ class MultiCompanyOfflineSyncRealDatabaseTest {
                 imageStorage = FakeImageStorage(),
                 tx = tx,
                 mediaDeletionOutboxRepository = MediaDeletionOutboxRepositoryI(),
+                vehicleLocationHub = NoOpVehicleLocationHub(),
             )
 
         return Scenario(tx, fleets, outsiderUserId, syncService, companyService, vehicleService, outboxRepository)

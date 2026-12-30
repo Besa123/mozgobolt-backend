@@ -153,7 +153,13 @@ class ComplianceServiceTest {
     fun `listCurrentDocuments normalizes language filter`() =
         runBlocking {
             val repo = FakeComplianceRepository().apply { documents += sampleDocument(language = "hu") }
-            val service = ComplianceServiceI(repo, FakeTransactionalRunner(), fixedClock)
+            val service =
+                ComplianceServiceI(
+                    complianceRepository = repo,
+                    tx = FakeTransactionalRunner(),
+                    companyMembershipRepository = FakeCompanyMembershipRepository(),
+                    clock = fixedClock,
+                )
 
             val huDocs = service.listCurrentDocuments(" HU ")
             assertEquals(1, huDocs.size)
@@ -167,7 +173,13 @@ class ComplianceServiceTest {
     fun `recordConsent validates document version and appends GRANTED event`() =
         runBlocking {
             val repo = FakeComplianceRepository().apply { documents += sampleDocument(id = 42L) }
-            val service = ComplianceServiceI(repo, FakeTransactionalRunner(), fixedClock)
+            val service =
+                ComplianceServiceI(
+                    complianceRepository = repo,
+                    tx = FakeTransactionalRunner(),
+                    companyMembershipRepository = FakeCompanyMembershipRepository(),
+                    clock = fixedClock,
+                )
 
             val missing =
                 service.recordConsent(
@@ -208,7 +220,13 @@ class ComplianceServiceTest {
     fun `withdrawConsent requires prior consent and appends WITHDRAWN tied to prior document version`() =
         runBlocking {
             val repo = FakeComplianceRepository().apply { documents += sampleDocument(id = 42L) }
-            val service = ComplianceServiceI(repo, FakeTransactionalRunner(), fixedClock)
+            val service =
+                ComplianceServiceI(
+                    complianceRepository = repo,
+                    tx = FakeTransactionalRunner(),
+                    companyMembershipRepository = FakeCompanyMembershipRepository(),
+                    clock = fixedClock,
+                )
 
             val neverGranted =
                 service.withdrawConsent(
@@ -246,7 +264,13 @@ class ComplianceServiceTest {
     fun `listUserConsents computes effective granted state including expiration boundary`() =
         runBlocking {
             val repo = FakeComplianceRepository().apply { documents += sampleDocument(id = 42L) }
-            val service = ComplianceServiceI(repo, FakeTransactionalRunner(), fixedClock)
+            val service =
+                ComplianceServiceI(
+                    complianceRepository = repo,
+                    tx = FakeTransactionalRunner(),
+                    companyMembershipRepository = FakeCompanyMembershipRepository(),
+                    clock = fixedClock,
+                )
 
             repo.appendConsentRecord(
                 AppendConsentRecord(
@@ -309,7 +333,13 @@ class ComplianceServiceTest {
             val repo = FakeComplianceRepository()
             val memberships = FakeCompanyMembershipRepository()
             memberships.addIfAbsent(companyId = 5L, userId = 7L, role = CompanyRole.MEMBER)
-            val service = ComplianceServiceI(repo, FakeTransactionalRunner(), fixedClock, memberships)
+            val service =
+                ComplianceServiceI(
+                    complianceRepository = repo,
+                    tx = FakeTransactionalRunner(),
+                    companyMembershipRepository = memberships,
+                    clock = fixedClock,
+                )
 
             // When no WORKPLACE_TRACKING_NOTICE is active yet, gate passes.
             assertTrue(service.hasAcknowledgedCurrentTrackingNotice(userId = 7L, companyId = 5L))
@@ -419,7 +449,13 @@ class ComplianceServiceTest {
                 FakeComplianceRepository().apply {
                     documents += listOf(trackingNotice, futureDraft, validDoc)
                 }
-            val service = ComplianceServiceI(repo, FakeTransactionalRunner(), fixedClock)
+            val service =
+                ComplianceServiceI(
+                    complianceRepository = repo,
+                    tx = FakeTransactionalRunner(),
+                    companyMembershipRepository = FakeCompanyMembershipRepository(),
+                    clock = fixedClock,
+                )
 
             assertEquals(
                 AppResult.Error(ComplianceError.INVALID_CONSENT_REQUEST),

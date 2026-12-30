@@ -40,6 +40,7 @@ import kotlin.time.TimeSource
 
 private val logger = KotlinLogging.logger {}
 
+@Suppress("LongParameterList") // Explicit ports for one transactional telemetry-ingestion boundary.
 class VehicleTrackingServiceI(
     private val vehicleAssignmentService: VehicleAssignmentService,
     private val vehicleRepository: VehicleRepository,
@@ -48,13 +49,12 @@ class VehicleTrackingServiceI(
     private val outbox: VehicleLocationHistoryOutboxRepository,
     private val proximityAlertService: ProximityAlertService,
     private val tx: TransactionalRunner,
+    private val locationRepository: VehicleLocationRepository,
+    private val vehicleShiftPauseService: VehicleShiftPauseService,
     private val metrics: VehicleTrackingMetrics = NoOpVehicleTrackingMetrics,
     private val wakeHistoryOutbox: () -> Unit = {},
-    private val locationRepository: VehicleLocationRepository? = null,
     private val vehicleAssignmentTelemetry: VehicleAssignmentTelemetryPort =
         VehicleAssignmentTelemetryPort { _, _, _ -> true },
-    private val vehicleShiftPauseService: VehicleShiftPauseService? =
-        vehicleAssignmentService as? VehicleShiftPauseService,
     private val userRestrictionChecker: UserRestrictionChecker = UserRestrictionChecker { false },
 ) : VehicleTrackingService {
     private data class TelemetryContext(
@@ -102,7 +102,7 @@ class VehicleTrackingServiceI(
             if (lockedAssignment.trackingPaused) {
                 emptyList()
             } else {
-                vehicleShiftPauseService?.findPauseIntervals(lockedAssignment.id).orEmpty()
+                vehicleShiftPauseService.findPauseIntervals(lockedAssignment.id)
             }
         val requestReceivedAt = outbox.currentDatabaseTime()
         val lastKnown = resolveLastKnownLocation(lockedAssignment)
@@ -165,7 +165,7 @@ class VehicleTrackingServiceI(
         if (candidateKeys.isEmpty()) return points
         val existingKeys =
             outbox.findExistingIdempotencyKeys(candidateKeys) +
-                locationRepository?.findExistingIdempotencyKeys(candidateKeys).orEmpty()
+                locationRepository.findExistingIdempotencyKeys(candidateKeys)
         return if (existingKeys.isEmpty()) {
             points
         } else {
@@ -196,7 +196,7 @@ class VehicleTrackingServiceI(
             hub
                 .lastKnownLocation(assignment.vehicleId)
                 ?.takeIf { it.assignmentId == null || it.assignmentId == assignment.id }
-        val resolved = fromHub ?: locationRepository?.findLatestForAssignment(assignment.id) ?: return null
+        val resolved = fromHub ?: locationRepository.findLatestForAssignment(assignment.id) ?: return null
         return if (resolved.recordedAt.isAfter(resolved.receivedAt)) {
             resolved.copy(recordedAt = resolved.receivedAt)
         } else {

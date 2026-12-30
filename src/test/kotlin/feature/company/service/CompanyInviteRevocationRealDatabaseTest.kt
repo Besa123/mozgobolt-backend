@@ -5,6 +5,7 @@
 package com.mozgobolt.feature.company.service
 
 import com.mozgobolt.core.data.media.MediaDeletionOutboxRepositoryI
+import com.mozgobolt.core.domain.audit.NoOpSecurityAuditLog
 import com.mozgobolt.core.skipIfNoDocker
 import com.mozgobolt.feature.company.CompanyTestHarness
 import com.mozgobolt.feature.company.data.repository.CompanyRepositoryI
@@ -17,6 +18,8 @@ import com.mozgobolt.feature.sync.routing.FakeSyncService
 import com.mozgobolt.feature.vehicle.data.repository.VehicleRepositoryI
 import com.mozgobolt.feature.vehicleAssignment.data.repository.VehicleAssignmentRepositoryI
 import com.mozgobolt.feature.vehicleAssignment.service.VehicleAssignmentServiceI
+import com.mozgobolt.feature.vehicleTracking.data.repository.VehicleLocationHistoryOutboxRepositoryI
+import com.mozgobolt.feature.vehicleTracking.data.repository.VehicleLocationRepositoryI
 import com.mozgobolt.feature.vehicleTracking.service.H3CellIndexer
 import com.mozgobolt.feature.vehicleTracking.service.InMemoryVehicleLocationHub
 import kotlinx.coroutines.CompletableDeferred
@@ -160,6 +163,8 @@ class CompanyInviteRevocationRealDatabaseTest {
                 syncService = FakeSyncService(),
                 hub = InMemoryVehicleLocationHub(H3CellIndexer()),
                 tx = harness.tx,
+                vehicleLocationRepository = VehicleLocationRepositoryI(),
+                vehicleLocationHistoryOutboxRepository = VehicleLocationHistoryOutboxRepositoryI(),
             )
         return CompanyServiceI(
             companyRepository = companyRepository,
@@ -170,6 +175,8 @@ class CompanyInviteRevocationRealDatabaseTest {
             syncService = FakeSyncService(),
             tx = harness.tx,
             mediaDeletionOutboxRepository = MediaDeletionOutboxRepositoryI(),
+            auditLog = NoOpSecurityAuditLog,
+            idempotencyEraser = {},
         )
     }
 

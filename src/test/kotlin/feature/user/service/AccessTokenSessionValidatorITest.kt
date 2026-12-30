@@ -30,7 +30,8 @@ class AccessTokenSessionValidatorITest {
                 familyExpiresAt = refreshTokenExpiresAt,
             )
             harness.repository.databaseNow = accessTokenExpiresAt.minusNanos(1)
-            val validator = AccessTokenSessionValidatorI(harness.repository, NoopTransactionalRunner())
+            val validator =
+                AccessTokenSessionValidatorI(harness.repository, NoopTransactionalRunner(), SessionRevocationBus())
 
             assertEquals(
                 1.nanoseconds,
@@ -64,7 +65,8 @@ class AccessTokenSessionValidatorITest {
                 familyExpiresAt = familyExpiresAt,
             )
             harness.repository.databaseNow = familyExpiresAt.minusNanos(1)
-            val validator = AccessTokenSessionValidatorI(harness.repository, NoopTransactionalRunner())
+            val validator =
+                AccessTokenSessionValidatorI(harness.repository, NoopTransactionalRunner(), SessionRevocationBus())
 
             assertEquals(
                 1.nanoseconds,

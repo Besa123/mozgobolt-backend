@@ -14,6 +14,7 @@ import com.mozgobolt.feature.savedLocation.data.repository.SavedLocationReposito
 import com.mozgobolt.feature.savedLocation.domain.SavedLocationRepository
 import com.mozgobolt.feature.savedLocation.domain.model.SavedLocationError
 import com.mozgobolt.feature.savedLocation.domain.model.UserSavedLocation
+import com.mozgobolt.feature.sync.data.repository.SyncHintOutboxRepositoryI
 import com.mozgobolt.feature.sync.data.repository.SyncRepositoryI
 import com.mozgobolt.feature.sync.domain.SyncService
 import com.mozgobolt.feature.sync.domain.model.SyncChange
@@ -65,7 +66,7 @@ class SavedLocationServiceRealDatabaseTest {
             val service =
                 SavedLocationServiceI(
                     savedLocationRepository = coordinatedRepository,
-                    syncService = SyncServiceI(syncRepository, tx),
+                    syncService = SyncServiceI(syncRepository, tx, SyncHintOutboxRepositoryI()),
                     tx = tx,
                 )
 
@@ -110,7 +111,7 @@ class SavedLocationServiceRealDatabaseTest {
             val service =
                 SavedLocationServiceI(
                     savedLocationRepository = savedLocationRepository,
-                    syncService = SyncServiceI(syncRepository, tx),
+                    syncService = SyncServiceI(syncRepository, tx, SyncHintOutboxRepositoryI()),
                     tx = tx,
                 )
             val savedLocation =

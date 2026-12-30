@@ -801,7 +801,7 @@ class UserServicePasswordResetTest {
                     previousTokenHashKeys = listOf(oldHmacKey),
                 )
             val service =
-                UserServiceI(
+                testUserService(
                     userRepository = harness.repository,
                     passwordService = harness.passwordService,
                     tokenManager = rotatedManager,

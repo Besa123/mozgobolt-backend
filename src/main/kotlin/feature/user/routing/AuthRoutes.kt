@@ -52,6 +52,7 @@ import io.ktor.server.response.header
 import io.ktor.server.response.respond
 import io.ktor.server.routing.Route
 import io.ktor.server.routing.RoutingContext
+import io.ktor.server.routing.application
 import io.ktor.server.routing.get
 import io.ktor.server.routing.route
 
@@ -63,10 +64,10 @@ fun Route.authRoutes(
     userSessionService: UserSessionService,
     idempotencyStore: IdempotencyStore,
     preparedAccountOperations: PreparedAccountOperations,
+    dpopVerifier: DpopVerifier,
     isUserEmailVerified: suspend (Long) -> Boolean = { true },
-    allowedOriginHosts: Set<String>? = null,
-    refreshTokenMaxAgeSeconds: Long? = null,
-    dpopVerifier: DpopVerifier? = null,
+    allowedOriginHosts: Set<String> = application.configuredAllowedOriginHosts(),
+    refreshTokenMaxAgeSeconds: Long = application.configuredRefreshTokenMaxAgeSeconds(),
     isDpopRequired: Boolean = false,
 ) {
     authPublicRoutes(
@@ -167,7 +168,7 @@ internal suspend fun RoutingContext.handleRefreshRequest(
     userService: UserService,
     allowedOriginHosts: Set<String>,
     refreshTokenMaxAgeSeconds: Long,
-    dpopVerifier: DpopVerifier? = null,
+    dpopVerifier: DpopVerifier,
     isDpopRequired: Boolean = false,
 ) {
     val isCookieMode = call.refreshTokenCookieOrNull() != null || call.isCookieTransportRequested()

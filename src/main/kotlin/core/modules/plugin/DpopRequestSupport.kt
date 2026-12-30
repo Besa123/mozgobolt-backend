@@ -168,7 +168,7 @@ sealed interface OptionalDpopProofResult {
 /** Verifies an optional (or required when [isDpopRequired]) `DPoP` proof header for `/login` or `/refresh`. */
 @Suppress("SuspendFunWithCoroutineScopeReceiver")
 suspend fun ApplicationCall.verifyOptionalDpopProof(
-    dpopVerifier: DpopVerifier?,
+    dpopVerifier: DpopVerifier,
     isDpopRequired: Boolean,
 ): OptionalDpopProofResult =
     when (val extraction = extractSingleDpopHeaderOrError()) {
@@ -191,9 +191,8 @@ suspend fun ApplicationCall.verifyOptionalDpopProof(
 @Suppress("SuspendFunWithCoroutineScopeReceiver")
 private suspend fun ApplicationCall.verifyPresentOptionalDpopProof(
     rawProof: String,
-    dpopVerifier: DpopVerifier?,
+    dpopVerifier: DpopVerifier,
 ): OptionalDpopProofResult {
-    val verifier = dpopVerifier ?: return OptionalDpopProofResult.InvalidProof
     val context =
         DpopProofContext(
             httpMethod = request.httpMethod.value,
@@ -201,7 +200,7 @@ private suspend fun ApplicationCall.verifyPresentOptionalDpopProof(
             accessToken = null,
             expectedJkt = null,
         )
-    return when (val result = verifier.verify(rawProof, context)) {
+    return when (val result = dpopVerifier.verify(rawProof, context)) {
         is DpopValidationResult.Valid -> OptionalDpopProofResult.Bound(result.jkt)
         is DpopValidationResult.Invalid -> OptionalDpopProofResult.InvalidProof
         DpopValidationResult.ReplayStoreUnavailable -> OptionalDpopProofResult.ReplayStoreUnavailable

@@ -11,6 +11,7 @@ import com.mozgobolt.core.skipIfNoDocker
 import com.mozgobolt.core.utility.ApplicationBackgroundScope
 import com.mozgobolt.feature.company.domain.model.CompanyConstraints
 import com.mozgobolt.feature.company.domain.model.CompanyRole
+import com.mozgobolt.feature.sync.data.repository.SyncHintOutboxRepositoryI
 import com.mozgobolt.feature.sync.data.repository.SyncRepositoryI
 import com.mozgobolt.feature.sync.domain.SyncService
 import com.mozgobolt.feature.sync.domain.model.SyncChange
@@ -26,6 +27,8 @@ import com.mozgobolt.feature.vehicleAssignment.link
 import com.mozgobolt.feature.vehicleAssignment.testSessionFamilyId
 import com.mozgobolt.feature.vehicleAssignment.withRealVehicleAssignmentDatabase
 import com.mozgobolt.feature.vehicleTracking.NoOpVehicleLocationHub
+import com.mozgobolt.feature.vehicleTracking.data.repository.VehicleLocationHistoryOutboxRepositoryI
+import com.mozgobolt.feature.vehicleTracking.data.repository.VehicleLocationRepositoryI
 import com.mozgobolt.feature.vehicleTracking.domain.VehicleLocationHub
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
@@ -443,7 +446,7 @@ class VehicleAssignmentServiceRealDatabaseTest {
             harness.tx.transactional {
                 harness.membershipRepository.updateRole(companyId, userId = 1, role = CompanyRole.ADMIN)
             }
-            val syncService = SyncServiceI(SyncRepositoryI(), harness.tx)
+            val syncService = SyncServiceI(SyncRepositoryI(), harness.tx, SyncHintOutboxRepositoryI())
             val hub = RecordingVehicleLocationHub()
             val service =
                 VehicleAssignmentServiceI(
@@ -454,6 +457,8 @@ class VehicleAssignmentServiceRealDatabaseTest {
                     syncService = syncService,
                     hub = hub,
                     tx = harness.tx,
+                    vehicleLocationRepository = VehicleLocationRepositoryI(),
+                    vehicleLocationHistoryOutboxRepository = VehicleLocationHistoryOutboxRepositoryI(),
                 )
             val assignment =
                 service
@@ -501,6 +506,8 @@ class VehicleAssignmentServiceRealDatabaseTest {
                     syncService = FailingSyncService(),
                     hub = hub,
                     tx = harness.tx,
+                    vehicleLocationRepository = VehicleLocationRepositoryI(),
+                    vehicleLocationHistoryOutboxRepository = VehicleLocationHistoryOutboxRepositoryI(),
                 )
 
             assertFailsWith<IllegalStateException> {
@@ -654,6 +661,8 @@ class VehicleAssignmentServiceRealDatabaseTest {
                         com.mozgobolt.feature.vehicleTracking
                             .NoOpVehicleLocationHub(),
                     tx = harness.tx,
+                    vehicleLocationRepository = VehicleLocationRepositoryI(),
+                    vehicleLocationHistoryOutboxRepository = VehicleLocationHistoryOutboxRepositoryI(),
                 )
 
             val results =
@@ -782,7 +791,7 @@ class VehicleAssignmentServiceRealDatabaseTest {
                     companyId
                 }
             val hub = RecordingVehicleLocationHub()
-            val syncService = SyncServiceI(SyncRepositoryI(), harness.tx)
+            val syncService = SyncServiceI(SyncRepositoryI(), harness.tx, SyncHintOutboxRepositoryI())
             val service =
                 VehicleAssignmentServiceI(
                     vehicleAssignmentRepository = harness.assignmentRepository,
@@ -792,6 +801,8 @@ class VehicleAssignmentServiceRealDatabaseTest {
                     syncService = syncService,
                     hub = hub,
                     tx = harness.tx,
+                    vehicleLocationRepository = VehicleLocationRepositoryI(),
+                    vehicleLocationHistoryOutboxRepository = VehicleLocationHistoryOutboxRepositoryI(),
                 )
             val started =
                 service.link(vendorUserId = 2L, vehicleId = vehicleId).fold(

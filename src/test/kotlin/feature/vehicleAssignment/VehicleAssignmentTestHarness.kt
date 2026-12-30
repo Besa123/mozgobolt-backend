@@ -16,6 +16,8 @@ import com.mozgobolt.feature.vehicle.data.repository.VehicleRepositoryI
 import com.mozgobolt.feature.vehicleAssignment.data.repository.VehicleAssignmentRepositoryI
 import com.mozgobolt.feature.vehicleAssignment.service.VehicleAssignmentServiceI
 import com.mozgobolt.feature.vehicleTracking.NoOpVehicleLocationHub
+import com.mozgobolt.feature.vehicleTracking.data.repository.VehicleLocationHistoryOutboxRepositoryI
+import com.mozgobolt.feature.vehicleTracking.data.repository.VehicleLocationRepositoryI
 
 data class VehicleAssignmentTestHarness(
     val service: VehicleAssignmentServiceI,
@@ -88,6 +90,8 @@ fun withRealVehicleAssignmentDatabase(block: suspend (VehicleAssignmentTestHarne
                 syncService = syncService,
                 hub = NoOpVehicleLocationHub(),
                 tx = tx,
+                vehicleLocationRepository = VehicleLocationRepositoryI(),
+                vehicleLocationHistoryOutboxRepository = VehicleLocationHistoryOutboxRepositoryI(),
             )
         block(
             VehicleAssignmentTestHarness(

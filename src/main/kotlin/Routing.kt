@@ -5,13 +5,16 @@
 package com.mozgobolt
 
 import com.mozgobolt.core.data.idempotency.IdempotencyStore
+import com.mozgobolt.core.di.ApplicationLifecycleState
+import com.mozgobolt.core.domain.messaging.MessageRelay
 import com.mozgobolt.core.domain.pagination.PaginationCursorCodec
 import com.mozgobolt.core.domain.security.AccessTokenSessionValidator
 import com.mozgobolt.core.domain.security.DpopVerifier
 import com.mozgobolt.core.modules.AppConfig
 import com.mozgobolt.core.modules.RuntimeExecutionDispatchers
 import com.mozgobolt.core.modules.hosts
-import com.mozgobolt.core.modules.plugin.SSE_CONNECTION_LEASE_STORE_ATTRIBUTE
+import com.mozgobolt.core.modules.plugin.RateLimitBackend
+import com.mozgobolt.core.modules.plugin.SseConnectionLeaseStore
 import com.mozgobolt.core.modules.plugin.SseConnectionLimiter
 import com.mozgobolt.core.modules.plugin.installGlobalRequestBodyLimit
 import com.mozgobolt.core.routing.apiV1
@@ -68,7 +71,7 @@ fun Application.configureRouting() {
     val wiring = resolveRouteWiring()
     val sseLimiter =
         SseConnectionLimiter(
-            leaseStore = attributes.getOrNull(SSE_CONNECTION_LEASE_STORE_ATTRIBUTE),
+            leaseStore = wiring.sseConnectionLeaseStore,
         )
     val isUserEmailVerified: suspend (Long) -> Boolean = { userId ->
         wiring.userService.findCurrentUser(userId)?.emailVerified == true
@@ -79,6 +82,9 @@ fun Application.configureRouting() {
         infrastructureRoutes(
             dataSource = wiring.dataSource,
             ioDispatcher = wiring.runtimeDispatchers.database,
+            lifecycle = wiring.lifecycleState,
+            messageRelay = wiring.messageRelay,
+            rateLimitBackend = wiring.rateLimitBackend,
         )
 
         apiV1 {
@@ -216,6 +222,10 @@ private data class RouteWiring(
     val userService: UserService,
     val dataSource: DataSource,
     val runtimeDispatchers: RuntimeExecutionDispatchers,
+    val lifecycleState: ApplicationLifecycleState,
+    val messageRelay: MessageRelay,
+    val rateLimitBackend: RateLimitBackend,
+    val sseConnectionLeaseStore: SseConnectionLeaseStore,
 )
 
 private data class AccountAndCatalogWiring(
@@ -262,12 +272,20 @@ private fun Application.resolveRouteWiring(): RouteWiring {
     val paginationCursorCodec: PaginationCursorCodec by dependencies
     val dataSource: DataSource by dependencies
     val runtimeDispatchers: RuntimeExecutionDispatchers by dependencies
+    val lifecycleState: ApplicationLifecycleState by dependencies
+    val messageRelay: MessageRelay by dependencies
+    val rateLimitBackend: RateLimitBackend by dependencies
+    val sseConnectionLeaseStore: SseConnectionLeaseStore by dependencies
     return RouteWiring(
         accountAndCatalog = resolveAccountAndCatalogWiring(userService, idempotencyStore, paginationCursorCodec),
         realtimeAndFleet = resolveRealtimeAndFleetWiring(userService, idempotencyStore, paginationCursorCodec),
         userService = userService,
         dataSource = dataSource,
         runtimeDispatchers = runtimeDispatchers,
+        lifecycleState = lifecycleState,
+        messageRelay = messageRelay,
+        rateLimitBackend = rateLimitBackend,
+        sseConnectionLeaseStore = sseConnectionLeaseStore,
     )
 }
 

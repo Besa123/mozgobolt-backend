@@ -269,6 +269,9 @@ class PrivacyRightsServiceTest {
                     privacyExportRepository = exportRepo,
                     userPrivacyRestrictionRepository = restrictionRepo,
                     tx = FakeTransactionalRunner(),
+                    vehicleAssignmentQueryRepository = FakeVehicleAssignmentQueryRepository(),
+                    vehicleLocationHub = NoOpVehicleLocationHub(),
+                    syncService = FakeSyncService(),
                     clock = fixedClock,
                     metadataConfig = config.toPrivacyExportMetadataConfig(),
                 )
@@ -318,6 +321,9 @@ class PrivacyRightsServiceTest {
                     privacyExportRepository = exportRepo,
                     userPrivacyRestrictionRepository = FakeUserPrivacyRestrictionRepository(),
                     tx = FakeTransactionalRunner(),
+                    vehicleAssignmentQueryRepository = FakeVehicleAssignmentQueryRepository(),
+                    vehicleLocationHub = NoOpVehicleLocationHub(),
+                    syncService = FakeSyncService(),
                     clock = fixedClock,
                 )
 
@@ -345,6 +351,9 @@ class PrivacyRightsServiceTest {
                     privacyExportRepository = FakePrivacyExportRepository(),
                     userPrivacyRestrictionRepository = FakeUserPrivacyRestrictionRepository(),
                     tx = FakeTransactionalRunner(),
+                    vehicleAssignmentQueryRepository = FakeVehicleAssignmentQueryRepository(),
+                    vehicleLocationHub = NoOpVehicleLocationHub(),
+                    syncService = FakeSyncService(),
                     clock = fixedClock,
                 )
 
@@ -427,10 +436,11 @@ class PrivacyRightsServiceTest {
                     privacyExportRepository = FakePrivacyExportRepository(),
                     userPrivacyRestrictionRepository = restrictionRepo,
                     tx = FakeTransactionalRunner(failBeforeCommit = true),
-                    clock = fixedClock,
                     vehicleAssignmentQueryRepository =
                         FakeVehicleAssignmentQueryRepository(mapOf(10L to activeAssignment)),
                     vehicleLocationHub = hub,
+                    syncService = FakeSyncService(),
+                    clock = fixedClock,
                 )
 
             kotlin.test.assertFailsWith<IllegalStateException> {
@@ -513,10 +523,11 @@ class PrivacyRightsServiceTest {
                     privacyExportRepository = FakePrivacyExportRepository(),
                     userPrivacyRestrictionRepository = restrictionRepo,
                     tx = FakeTransactionalRunner(),
-                    clock = fixedClock,
                     vehicleAssignmentQueryRepository =
                         FakeVehicleAssignmentQueryRepository(mapOf(10L to pausedAssignment)),
                     vehicleLocationHub = hub,
+                    syncService = FakeSyncService(),
+                    clock = fixedClock,
                 )
             assertIs<AppResult.Success<ProcessingRestrictionStatus>>(pausedService.liftRestriction(10L))
             assertTrue(hub.resumedAssignmentPairs.isEmpty())
@@ -526,12 +537,13 @@ class PrivacyRightsServiceTest {
                     privacyExportRepository = FakePrivacyExportRepository(),
                     userPrivacyRestrictionRepository = restrictionRepo,
                     tx = FakeTransactionalRunner(failBeforeCommit = true),
-                    clock = fixedClock,
                     vehicleAssignmentQueryRepository =
                         FakeVehicleAssignmentQueryRepository(
                             mapOf(10L to pausedAssignment.copy(trackingPaused = false)),
                         ),
                     vehicleLocationHub = hub,
+                    syncService = FakeSyncService(),
+                    clock = fixedClock,
                 )
             kotlin.test.assertFailsWith<IllegalStateException> { failingService.liftRestriction(10L) }
             assertTrue(hub.resumedAssignmentPairs.isEmpty())

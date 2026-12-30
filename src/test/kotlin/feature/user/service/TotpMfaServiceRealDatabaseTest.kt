@@ -10,6 +10,7 @@ import com.mozgobolt.core.data.security.JwtTokenManager
 import com.mozgobolt.core.data.security.TotpGeneratorVerifier
 import com.mozgobolt.core.data.security.TotpSecretCipherI
 import com.mozgobolt.core.database.setSystemRlsScopeInCurrentTransaction
+import com.mozgobolt.core.domain.audit.NoOpSecurityAuditLog
 import com.mozgobolt.core.domain.audit.SecurityAuditEventType
 import com.mozgobolt.core.domain.audit.SecurityAuditOutcome
 import com.mozgobolt.core.domain.security.PasswordService
@@ -287,6 +288,7 @@ class TotpMfaServiceRealDatabaseTest {
                     totpGeneratorVerifier = totp,
                     totpSecretCipher = cipher,
                     tx = tx,
+                    auditLog = NoOpSecurityAuditLog,
                 )
             val password = "Pass-${UUID.randomUUID()}"
             val userId =

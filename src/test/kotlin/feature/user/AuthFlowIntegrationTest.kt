@@ -25,6 +25,7 @@ import com.mozgobolt.feature.user.domain.model.User
 import com.mozgobolt.feature.user.domain.model.UserRole
 import com.mozgobolt.feature.user.domain.model.VerifyEmailError
 import com.mozgobolt.feature.user.service.AccessTokenSessionValidatorI
+import com.mozgobolt.feature.user.service.SessionRevocationBus
 import com.mozgobolt.feature.user.service.VERIFICATION_RESEND_COOLDOWN_SECONDS
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
@@ -91,7 +92,7 @@ class AuthFlowIntegrationTest : RealUserServiceDatabaseTestSupport() {
             val familyId =
                 jwt.getClaim(AuthConstants.CLAIM_TOKEN_FAMILY_ID).asString() ?: fail("token has no family id")
             val expiresAt = jwt.expiresAt.toInstant()
-            val validator = AccessTokenSessionValidatorI(harness.userRepository, harness.tx)
+            val validator = AccessTokenSessionValidatorI(harness.userRepository, harness.tx, SessionRevocationBus())
 
             val remainingValidity = validator.remainingValidity(userId, familyId, expiresAt)
             assertNotNull(remainingValidity)

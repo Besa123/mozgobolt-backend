@@ -7,6 +7,7 @@ package com.mozgobolt.feature.sync.service
 import com.mozgobolt.core.data.media.MediaDeletionOutboxRepositoryI
 import com.mozgobolt.core.database.TransactionalRunner
 import com.mozgobolt.core.domain.AppResult
+import com.mozgobolt.core.domain.audit.NoOpSecurityAuditLog
 import com.mozgobolt.core.domain.patch.PatchField
 import com.mozgobolt.core.domain.security.SecureTokenGenerator
 import com.mozgobolt.core.skipIfNoDocker
@@ -39,6 +40,8 @@ import com.mozgobolt.feature.vehicleAssignment.data.repository.VehicleAssignment
 import com.mozgobolt.feature.vehicleAssignment.link
 import com.mozgobolt.feature.vehicleAssignment.service.VehicleAssignmentServiceI
 import com.mozgobolt.feature.vehicleTracking.NoOpVehicleLocationHub
+import com.mozgobolt.feature.vehicleTracking.data.repository.VehicleLocationHistoryOutboxRepositoryI
+import com.mozgobolt.feature.vehicleTracking.data.repository.VehicleLocationRepositoryI
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
@@ -143,6 +146,8 @@ class SyncFanOutStressRealDatabaseTest {
                     syncService = syncService,
                     hub = NoOpVehicleLocationHub(),
                     tx = tx,
+                    vehicleLocationRepository = VehicleLocationRepositoryI(),
+                    vehicleLocationHistoryOutboxRepository = VehicleLocationHistoryOutboxRepositoryI(),
                 )
             val companyService =
                 CompanyServiceI(
@@ -154,6 +159,8 @@ class SyncFanOutStressRealDatabaseTest {
                     syncService = syncService,
                     tx = tx,
                     mediaDeletionOutboxRepository = MediaDeletionOutboxRepositoryI(),
+                    auditLog = NoOpSecurityAuditLog,
+                    idempotencyEraser = {},
                 )
             val vehicleService =
                 VehicleServiceI(
@@ -167,6 +174,7 @@ class SyncFanOutStressRealDatabaseTest {
                     imageStorage = FakeImageStorage(),
                     tx = tx,
                     mediaDeletionOutboxRepository = MediaDeletionOutboxRepositoryI(),
+                    vehicleLocationHub = NoOpVehicleLocationHub(),
                 )
 
             withTimeout(60.seconds) {

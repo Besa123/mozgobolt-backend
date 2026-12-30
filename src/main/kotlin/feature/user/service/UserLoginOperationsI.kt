@@ -61,8 +61,8 @@ internal class UserLoginOperationsI(
     private val tokenManager: TokenManager,
     private val emailValidator: EmailValidator,
     private val tx: TransactionalRunner,
-    private val auditLog: SecurityAuditLog? = null,
-    private val totpMfaService: TotpMfaService? = null,
+    private val auditLog: SecurityAuditLog,
+    private val totpMfaService: TotpMfaService,
 ) {
     private val dummyPasswordHashMutex = Mutex()
 
@@ -161,9 +161,8 @@ internal class UserLoginOperationsI(
         userId: Long,
         reasonCode: String,
     ) {
-        val log = auditLog ?: return
         tx.transactional {
-            log.appendInCurrentTransaction(
+            auditLog.appendInCurrentTransaction(
                 SecurityAuditEntry(
                     occurredAt = userRepository.currentDatabaseTime(),
                     eventType = SecurityAuditEventType.LOGIN_FAILED,
@@ -226,9 +225,8 @@ internal class UserLoginOperationsI(
         loginContext: LoginRequestContext,
         databaseNow: Instant,
     ): LoginError? {
-        val mfaService = totpMfaService ?: return null
         val outcome =
-            mfaService.verifySecondFactorInActiveTx(
+            totpMfaService.verifySecondFactorInActiveTx(
                 userId = currentUser.id,
                 totpCode = loginContext.totpCode,
                 recoveryCode = loginContext.recoveryCode,
@@ -242,7 +240,7 @@ internal class UserLoginOperationsI(
             }
 
             SecondFactorVerificationResult.VerifiedRecoveryCode -> {
-                auditLog?.appendInCurrentTransaction(
+                auditLog.appendInCurrentTransaction(
                     SecurityAuditEntry(
                         occurredAt = databaseNow,
                         eventType = SecurityAuditEventType.MFA_RECOVERY_CODE_USED,
@@ -261,7 +259,7 @@ internal class UserLoginOperationsI(
             }
 
             SecondFactorVerificationResult.InvalidCode -> {
-                auditLog?.appendInCurrentTransaction(
+                auditLog.appendInCurrentTransaction(
                     SecurityAuditEntry(
                         occurredAt = databaseNow,
                         eventType = SecurityAuditEventType.MFA_VERIFICATION_FAILED,
@@ -307,7 +305,7 @@ internal class UserLoginOperationsI(
                 issuedAt = issuedAt,
                 dpopJkt = loginContext.dpopJkt,
             )
-        auditLog?.appendInCurrentTransaction(
+        auditLog.appendInCurrentTransaction(
             SecurityAuditEntry(
                 occurredAt = issuedAt,
                 eventType = SecurityAuditEventType.LOGIN_SUCCEEDED,

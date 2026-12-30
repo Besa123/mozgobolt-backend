@@ -6,6 +6,8 @@ package com.mozgobolt.feature.user.routing
 
 import com.mozgobolt.core.configureTestEnvironment
 import com.mozgobolt.core.data.idempotency.FakeIdempotencyStore
+import com.mozgobolt.core.data.security.DpopProofVerifier
+import com.mozgobolt.core.data.security.InMemoryDpopReplayCache
 import com.mozgobolt.core.domain.AppResult
 import com.mozgobolt.core.installTestModules
 import com.mozgobolt.core.routing.apiV1
@@ -85,6 +87,7 @@ class ActiveSessionsRouteTest {
                     userSessionService = sessionService,
                     idempotencyStore = FakeIdempotencyStore(),
                     preparedAccountOperations = fakeUserService,
+                    dpopVerifier = DpopProofVerifier(InMemoryDpopReplayCache()),
                 )
             }
         }

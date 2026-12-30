@@ -4,6 +4,7 @@
 
 package com.mozgobolt.feature.user.service
 
+import com.mozgobolt.core.data.messaging.NoOpMessageRelay
 import com.mozgobolt.core.database.TransactionalRunner
 import com.mozgobolt.core.domain.messaging.MessageRelay
 import com.mozgobolt.core.domain.security.AccessTokenSessionValidator
@@ -43,7 +44,7 @@ sealed interface SessionRevocationEvent {
 }
 
 class SessionRevocationBus(
-    private val messageRelay: MessageRelay? = null,
+    private val messageRelay: MessageRelay = NoOpMessageRelay(),
 ) {
     private val events = MutableSharedFlow<SessionRevocationEvent>(extraBufferCapacity = 256)
     private var relayJob: Job? = null
@@ -63,11 +64,10 @@ class SessionRevocationBus(
 
     @Synchronized
     fun startRelay(backgroundScope: ApplicationBackgroundScope) {
-        val relay = messageRelay ?: return
-        if (!relay.isCrossInstanceRelaySupported || relayJob?.isActive == true) return
+        if (!messageRelay.isCrossInstanceRelaySupported || relayJob?.isActive == true) return
         relayJob =
             backgroundScope.launch(CoroutineName("session-revocation-relay")) {
-                relay.subscribe(SESSION_REVOCATION_CHANNEL).collect { payload ->
+                messageRelay.subscribe(SESSION_REVOCATION_CHANNEL).collect { payload ->
                     parsePayload(payload)?.let(events::tryEmit)
                 }
             }
@@ -87,9 +87,8 @@ class SessionRevocationBus(
             .map {}
 
     private suspend fun publishRemote(payload: String) {
-        val relay = messageRelay ?: return
-        if (!relay.isCrossInstanceRelaySupported) return
-        runSuspendCatching { relay.publish(SESSION_REVOCATION_CHANNEL, payload) }
+        if (!messageRelay.isCrossInstanceRelaySupported) return
+        runSuspendCatching { messageRelay.publish(SESSION_REVOCATION_CHANNEL, payload) }
             .onError { failure ->
                 logger.warn(failure) { "Failed to broadcast session revocation over message relay" }
             }
@@ -121,7 +120,7 @@ class SessionRevocationBus(
 class AccessTokenSessionValidatorI(
     private val userRepository: UserRepository,
     private val tx: TransactionalRunner,
-    private val revocationBus: SessionRevocationBus? = null,
+    private val revocationBus: SessionRevocationBus,
 ) : AccessTokenSessionValidator {
     override suspend fun remainingValidity(
         userId: Long,
@@ -141,5 +140,5 @@ class AccessTokenSessionValidatorI(
     override fun revocationEventsFor(
         userId: Long,
         familyId: String,
-    ): Flow<Unit> = revocationBus?.eventsFor(userId, familyId) ?: super.revocationEventsFor(userId, familyId)
+    ): Flow<Unit> = revocationBus.eventsFor(userId, familyId)
 }

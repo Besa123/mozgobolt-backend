@@ -14,10 +14,11 @@ import com.mozgobolt.core.domain.patch.PatchField
 import com.mozgobolt.core.domain.validation.ValidationCodes
 import com.mozgobolt.core.installTestModules
 import com.mozgobolt.core.modules.plugin.InMemoryGcraLimiter
-import com.mozgobolt.core.modules.plugin.LOCAL_WEIGHTED_LIMITER_ATTRIBUTE
+import com.mozgobolt.core.modules.plugin.LocalRateLimitBackend
 import com.mozgobolt.core.modules.plugin.UPLOAD_BYTES_LIMIT
 import com.mozgobolt.core.modules.plugin.UPLOAD_KIB_MAX_PER_WINDOW
 import com.mozgobolt.core.modules.plugin.UPLOAD_KIB_WINDOW
+import com.mozgobolt.core.modules.plugin.installRateLimitBackend
 import com.mozgobolt.core.routing.apiV1
 import com.mozgobolt.core.routing.dto.response.ProblemDetails
 import com.mozgobolt.core.routing.dto.response.ProblemFieldError
@@ -1977,7 +1978,7 @@ class VehicleRoutesAdditionalTest {
                     window = UPLOAD_KIB_WINDOW,
                     weight = UPLOAD_KIB_MAX_PER_WINDOW,
                 )
-                attributes.put(LOCAL_WEIGHTED_LIMITER_ATTRIBUTE, frozenLimiter)
+                installRateLimitBackend(LocalRateLimitBackend(frozenLimiter))
                 routing {
                     apiV1 {
                         vehicleRoutes(

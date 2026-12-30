@@ -16,12 +16,14 @@ import com.mozgobolt.core.database.DatabaseFactory
 import com.mozgobolt.core.database.ExposedTransactionalRunner
 import com.mozgobolt.core.database.TransactionalRunner
 import com.mozgobolt.core.domain.AppResult
+import com.mozgobolt.core.domain.audit.NoOpSecurityAuditLog
 import com.mozgobolt.core.domain.security.PasswordBreachChecker
 import com.mozgobolt.core.domain.security.PasswordService
 import com.mozgobolt.core.domain.security.TokenManager
 import com.mozgobolt.core.modules.AppConfig
 import com.mozgobolt.feature.deviceInstallation.data.repository.DeviceInstallationRepositoryI
 import com.mozgobolt.feature.deviceInstallation.domain.DeviceInstallationRepository
+import com.mozgobolt.feature.sync.data.repository.SyncHintOutboxRepositoryI
 import com.mozgobolt.feature.sync.data.repository.SyncRepositoryI
 import com.mozgobolt.feature.sync.service.SyncServiceI
 import com.mozgobolt.feature.user.data.repository.UserRepositoryI
@@ -29,8 +31,10 @@ import com.mozgobolt.feature.user.domain.UserRepository
 import com.mozgobolt.feature.user.domain.model.RefreshError
 import com.mozgobolt.feature.user.domain.model.UserRole
 import com.mozgobolt.feature.user.service.FakeVehicleAssignmentSessionTerminator
+import com.mozgobolt.feature.user.service.NoOpTotpMfaService
 import com.mozgobolt.feature.user.service.PreparedAccountOperationsI
 import com.mozgobolt.feature.user.service.RecordingUserEmailOutboxRepository
+import com.mozgobolt.feature.user.service.SessionRevocationBus
 import com.mozgobolt.feature.user.service.UserServiceI
 import com.mozgobolt.feature.user.service.UserSessionServiceI
 import com.zaxxer.hikari.HikariDataSource
@@ -95,7 +99,7 @@ open class RealUserServiceDatabaseTestSupport {
                         audience = "mozgobolt-test",
                     )
                 val tx = ExposedTransactionalRunner(database)
-                val syncService = SyncServiceI(SyncRepositoryI(), tx)
+                val syncService = SyncServiceI(SyncRepositoryI(), tx, SyncHintOutboxRepositoryI())
                 val sessionTerminator = FakeVehicleAssignmentSessionTerminator()
                 val deviceInstallationRepository =
                     DeviceInstallationRepositoryI(installationHashKey = UUID.randomUUID().toString())
@@ -105,6 +109,7 @@ open class RealUserServiceDatabaseTestSupport {
                     )
                 val emailValidator = StandardEmailValidator()
                 val appConfig = testAppConfig()
+                val revocationBus = SessionRevocationBus()
                 val preparedAccountOperations =
                     PreparedAccountOperationsI(
                         userRepository = userRepository,
@@ -115,20 +120,26 @@ open class RealUserServiceDatabaseTestSupport {
                         emailOutboxRepository = emailOutbox,
                         appConfig = appConfig,
                         tx = tx,
+                        revocationBus = revocationBus,
                         deviceInstallationRepository = deviceInstallationRepository,
                         syncService = syncService,
+                        auditLog = NoOpSecurityAuditLog,
+                        vehicleAssignmentSessionTerminator = sessionTerminator,
                     )
                 val service =
                     UserServiceI(
                         userRepository = userRepository,
                         passwordService = passwordService,
                         tokenManager = tokenManager,
-                        passwordValidator = passwordValidator,
                         emailValidator = emailValidator,
                         emailOutboxRepository = emailOutbox,
                         appConfig = appConfig,
                         syncService = syncService,
                         tx = tx,
+                        revocationBus = revocationBus,
+                        auditLog = NoOpSecurityAuditLog,
+                        vehicleAssignmentSessionTerminator = sessionTerminator,
+                        totpMfaService = NoOpTotpMfaService,
                         preparedAccountOperations = preparedAccountOperations,
                     )
                 val sessionService =
@@ -139,6 +150,10 @@ open class RealUserServiceDatabaseTestSupport {
                         accountDeletionSyncChangePlanner = { emptyList() },
                         syncService = syncService,
                         tx = tx,
+                        revocationBus = revocationBus,
+                        idempotencyEraser = {},
+                        auditLog = NoOpSecurityAuditLog,
+                        deviceInstallationRepository = deviceInstallationRepository,
                         tokenManager = tokenManager,
                     )
 

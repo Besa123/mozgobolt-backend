@@ -40,6 +40,7 @@ import com.mozgobolt.feature.user.data.repository.UserRepositoryI
 import com.mozgobolt.feature.user.data.security.UserEmailTokenCipherI
 import com.mozgobolt.feature.user.domain.model.UserRole
 import com.mozgobolt.feature.user.service.UserServiceI
+import com.mozgobolt.feature.user.service.testUserService
 import com.mozgobolt.feature.vehicle.data.repository.VehicleRepositoryI
 import com.mozgobolt.feature.vehicle.routing.dto.response.CompanyVehicleResponseDto
 import com.mozgobolt.feature.vehicle.routing.dto.response.VehicleAvailability
@@ -48,6 +49,8 @@ import com.mozgobolt.feature.vehicleAssignment.data.repository.VehicleAssignment
 import com.mozgobolt.feature.vehicleAssignment.link
 import com.mozgobolt.feature.vehicleAssignment.service.VehicleAssignmentServiceI
 import com.mozgobolt.feature.vehicleTracking.NoOpVehicleLocationHub
+import com.mozgobolt.feature.vehicleTracking.data.repository.VehicleLocationHistoryOutboxRepositoryI
+import com.mozgobolt.feature.vehicleTracking.data.repository.VehicleLocationRepositoryI
 import io.ktor.client.request.bearerAuth
 import io.ktor.client.request.get
 import io.ktor.client.statement.bodyAsText
@@ -102,6 +105,8 @@ class VehicleListBatchQueryRealDatabaseTest {
                     syncService = FakeSyncService(),
                     hub = NoOpVehicleLocationHub(),
                     tx = tx,
+                    vehicleLocationRepository = VehicleLocationRepositoryI(),
+                    vehicleLocationHistoryOutboxRepository = VehicleLocationHistoryOutboxRepositoryI(),
                 )
             val userService = newUserService(userRepository, tx)
             val seeded =
@@ -156,6 +161,8 @@ class VehicleListBatchQueryRealDatabaseTest {
                     syncService = FakeSyncService(),
                     hub = NoOpVehicleLocationHub(),
                     tx = recordingTx,
+                    vehicleLocationRepository = VehicleLocationRepositoryI(),
+                    vehicleLocationHistoryOutboxRepository = VehicleLocationHistoryOutboxRepositoryI(),
                 )
             val vehicleService =
                 newVehicleService(
@@ -299,7 +306,7 @@ class VehicleListBatchQueryRealDatabaseTest {
         tx: TransactionalRunner,
     ): UserServiceI {
         val pepper = UUID.randomUUID().toString()
-        return UserServiceI(
+        return testUserService(
             userRepository = userRepository,
             passwordService = PasswordServiceImpl(pepper = pepper),
             tokenManager = testTokenManager(),
@@ -355,5 +362,6 @@ class VehicleListBatchQueryRealDatabaseTest {
                 },
             tx = tx,
             mediaDeletionOutboxRepository = MediaDeletionOutboxRepositoryI(),
+            vehicleLocationHub = NoOpVehicleLocationHub(),
         )
 }

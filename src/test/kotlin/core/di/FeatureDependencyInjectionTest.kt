@@ -23,6 +23,8 @@ import com.mozgobolt.core.domain.security.VirusScanner
 import com.mozgobolt.core.domain.validation.EmailValidator
 import com.mozgobolt.core.domain.validation.PasswordValidator
 import com.mozgobolt.core.modules.AppConfig
+import com.mozgobolt.core.modules.plugin.RateLimitBackend
+import com.mozgobolt.core.modules.plugin.SseConnectionLeaseStore
 import com.mozgobolt.core.utility.ApplicationBackgroundScope
 import com.mozgobolt.feature.company.data.repository.CompanyMembershipRepositoryI
 import com.mozgobolt.feature.company.data.repository.CompanyRepositoryI
@@ -78,6 +80,9 @@ class FeatureDependencyInjectionTest {
                 configureDependencyInjection()
 
                 assertIs<AppConfig>(dependencies.resolve<AppConfig>())
+                assertIs<ApplicationLifecycleState>(dependencies.resolve<ApplicationLifecycleState>())
+                assertIs<RateLimitBackend>(dependencies.resolve<RateLimitBackend>())
+                assertIs<SseConnectionLeaseStore>(dependencies.resolve<SseConnectionLeaseStore>())
                 assertIs<ApplicationBackgroundScope>(dependencies.resolve<ApplicationBackgroundScope>())
                 assertIs<PasswordBreachChecker>(dependencies.resolve<PasswordBreachChecker>())
                 assertEquals(

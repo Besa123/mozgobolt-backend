@@ -6,6 +6,7 @@ package com.mozgobolt.feature.user.di
 
 import com.mozgobolt.core.configureTestEnvironment
 import com.mozgobolt.core.data.email.LoggingEmailService
+import com.mozgobolt.core.data.messaging.NoOpMessageRelay
 import com.mozgobolt.core.data.security.PasswordServiceImpl
 import com.mozgobolt.core.data.security.TotpSecretCipherI
 import com.mozgobolt.core.data.validator.StandardEmailValidator
@@ -13,6 +14,7 @@ import com.mozgobolt.core.data.validator.StandardPasswordValidator
 import com.mozgobolt.core.database.TransactionalRunner
 import com.mozgobolt.core.domain.AppResult
 import com.mozgobolt.core.domain.email.EmailService
+import com.mozgobolt.core.domain.messaging.MessageRelay
 import com.mozgobolt.core.domain.security.PasswordBreachChecker
 import com.mozgobolt.core.domain.security.PasswordService
 import com.mozgobolt.core.domain.security.TotpSecretCipher
@@ -75,6 +77,7 @@ class UserEmailOutboxDependencyInjectionTest {
                     provide<PasswordValidator> { StandardPasswordValidator(resolve()) }
                     provide<EmailValidator> { StandardEmailValidator() }
                     provide<EmailService> { LoggingEmailService() }
+                    provide<MessageRelay> { NoOpMessageRelay() }
                     provide<VehicleAssignmentSessionTerminator> { FakeVehicleAssignmentSessionTerminator() }
                     provide<CompanyMembershipRepository> { CompanyMembershipRepositoryI() }
                     provide<DeviceInstallationRepository> { FakeDeviceInstallationRepository() }

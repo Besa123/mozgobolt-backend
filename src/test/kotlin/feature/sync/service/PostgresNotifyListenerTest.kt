@@ -204,7 +204,11 @@ class PostgresNotifyListenerTest {
                 assertTrue(hints.all { it.originDeviceId == "another-device" })
                 val page =
                     runBlocking {
-                        SyncServiceI(SyncRepositoryI(), tx).changesSince(userId = 1, cursor = 0, limit = null)
+                        SyncServiceI(
+                            syncRepository = SyncRepositoryI(),
+                            tx = tx,
+                            syncHintOutboxRepository = SyncHintOutboxRepositoryI(),
+                        ).changesSince(userId = 1, cursor = 0, limit = null)
                     }
                 assertTrue(hints.all { hint -> page.events.any { it.id == hint.eventId } })
             } finally {

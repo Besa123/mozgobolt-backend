@@ -4,8 +4,8 @@
 
 package com.mozgobolt.core.modules.plugin
 
-import com.mozgobolt.core.di.APP_LIFECYCLE_ATTRIBUTE
 import com.mozgobolt.core.di.ApplicationLifecycleState
+import com.mozgobolt.core.di.lifecycleState
 import com.mozgobolt.core.routing.dto.response.respondProblem
 import com.mozgobolt.core.utility.functions.currentUserIdOrNull
 import com.mozgobolt.core.utility.functions.runSuspendCatching
@@ -99,6 +99,10 @@ data class SseLeaseRequest(
 
 /** Cluster-wide atomic lease store for concurrent SSE streams across application replicas. */
 interface SseConnectionLeaseStore {
+    /** Whether active leases from this store require periodic background TTL renewal. */
+    val isRenewalRequired: Boolean
+        get() = true
+
     /** Attempts to acquire a bounded TTL lease for [request]. */
     suspend fun tryAcquire(request: SseLeaseRequest): SseLeaseAcquireResult
 
@@ -118,6 +122,26 @@ interface SseConnectionLeaseStore {
     )
 }
 
+/** Local-only [SseConnectionLeaseStore] used when no shared cluster lease backend is configured. */
+object NoOpSseConnectionLeaseStore : SseConnectionLeaseStore {
+    override val isRenewalRequired: Boolean = false
+
+    override suspend fun tryAcquire(request: SseLeaseRequest): SseLeaseAcquireResult = SseLeaseAcquireResult.Acquired
+
+    override suspend fun renew(
+        leaseId: String,
+        userId: Long,
+        sourceIpKey: String,
+        ttl: Duration,
+    ): Boolean = true
+
+    override suspend fun release(
+        leaseId: String,
+        userId: Long,
+        sourceIpKey: String,
+    ) = Unit
+}
+
 /** Opaque handle representing one acquired local + optional cluster-wide SSE connection slot. */
 data class SseConnectionLeaseHandle(
     val leaseId: String,
@@ -133,7 +157,7 @@ class SseConnectionLimiter(
     private val maxPerUser: Int = MAX_CONCURRENT_SSE_PER_USER,
     private val maxPerIp: Int = MAX_CONCURRENT_SSE_PER_IP,
     private val maxTotal: Int = MAX_CONCURRENT_SSE_TOTAL,
-    private val leaseStore: SseConnectionLeaseStore? = null,
+    private val leaseStore: SseConnectionLeaseStore = NoOpSseConnectionLeaseStore,
     private val leaseTtl: Duration = DEFAULT_SSE_LEASE_TTL,
     internal val leaseRenewalInterval: Duration = DEFAULT_SSE_LEASE_RENEWAL_INTERVAL,
 ) {
@@ -150,7 +174,7 @@ class SseConnectionLimiter(
     private val perIpActive = ConcurrentHashMap<String, Int>()
 
     internal val hasLeaseStore: Boolean
-        get() = leaseStore != null
+        get() = leaseStore.isRenewalRequired
 
     internal val activeConnections: Int
         get() = totalActive.get()
@@ -189,11 +213,6 @@ class SseConnectionLimiter(
     ): SseConnectionLeaseAttempt {
         if (!tryAcquire(userId, sourceIpKey)) return SseConnectionLeaseAttempt.LimitExceeded
         val leaseId = UUID.randomUUID().toString()
-        val store =
-            leaseStore
-                ?: return SseConnectionLeaseAttempt.Acquired(
-                    SseConnectionLeaseHandle(leaseId = leaseId, userId = userId, sourceIpKey = sourceIpKey),
-                )
         val request =
             SseLeaseRequest(
                 leaseId = leaseId,
@@ -203,7 +222,7 @@ class SseConnectionLimiter(
                 maxPerIp = maxPerIp,
                 ttl = leaseTtl,
             )
-        return when (tryAcquireClusterLease(store, request)) {
+        return when (tryAcquireClusterLease(request)) {
             SseLeaseAcquireResult.Acquired -> {
                 SseConnectionLeaseAttempt.Acquired(
                     SseConnectionLeaseHandle(leaseId = leaseId, userId = userId, sourceIpKey = sourceIpKey),
@@ -222,26 +241,20 @@ class SseConnectionLimiter(
         }
     }
 
-    private suspend fun tryAcquireClusterLease(
-        store: SseConnectionLeaseStore,
-        request: SseLeaseRequest,
-    ): SseLeaseAcquireResult =
+    private suspend fun tryAcquireClusterLease(request: SseLeaseRequest): SseLeaseAcquireResult =
         try {
-            runSuspendCatching { store.tryAcquire(request) }
+            runSuspendCatching { leaseStore.tryAcquire(request) }
                 .getOrElse { SseLeaseAcquireResult.StoreUnavailable }
         } catch (cancellation: CancellationException) {
             release(request.userId, request.sourceIpKey)
-            releaseClusterLeaseBestEffort(store, request)
+            releaseClusterLeaseBestEffort(request)
             throw cancellation
         }
 
-    private suspend fun releaseClusterLeaseBestEffort(
-        store: SseConnectionLeaseStore,
-        request: SseLeaseRequest,
-    ) {
+    private suspend fun releaseClusterLeaseBestEffort(request: SseLeaseRequest) {
         withContext(NonCancellable) {
             runSuspendCatching {
-                store.release(
+                leaseStore.release(
                     leaseId = request.leaseId,
                     userId = request.userId,
                     sourceIpKey = request.sourceIpKey,
@@ -251,28 +264,24 @@ class SseConnectionLimiter(
     }
 
     /** Refreshes the cluster lease TTL if configured; returns `false` if the lease was lost. */
-    suspend fun renewLease(handle: SseConnectionLeaseHandle): Boolean {
-        val store = leaseStore ?: return true
-        return runSuspendCatching {
-            store.renew(
+    suspend fun renewLease(handle: SseConnectionLeaseHandle): Boolean =
+        runSuspendCatching {
+            leaseStore.renew(
                 leaseId = handle.leaseId,
                 userId = handle.userId,
                 sourceIpKey = handle.sourceIpKey,
                 ttl = leaseTtl,
             )
         }.getOrElse { false }
-    }
 
     suspend fun releaseLease(handle: SseConnectionLeaseHandle) {
         runWithCleanup(cleanup = { release(handle.userId, handle.sourceIpKey) }) {
-            leaseStore?.let { store ->
-                runSuspendCatching {
-                    store.release(
-                        leaseId = handle.leaseId,
-                        userId = handle.userId,
-                        sourceIpKey = handle.sourceIpKey,
-                    )
-                }
+            runSuspendCatching {
+                leaseStore.release(
+                    leaseId = handle.leaseId,
+                    userId = handle.userId,
+                    sourceIpKey = handle.sourceIpKey,
+                )
             }
         }
     }
@@ -391,7 +400,7 @@ class SseConnectionLimiter(
 fun Route.sseWithConventions(handler: suspend ServerSSESession.() -> Unit) {
     sseContentWithConventions { call, lifecycle ->
         SSEServerContent(call) {
-            if (lifecycle == null) handler() else runSseUntilDrain(this, lifecycle, handler)
+            runSseUntilDrain(this, lifecycle, handler)
         }
     }
 }
@@ -412,11 +421,7 @@ internal fun Route.guardedSseWithConventions(handler: suspend GuardedSseSession.
                             }
                         }
                     runWithCleanup(cleanup = heartbeat::cancel) {
-                        if (lifecycle == null) {
-                            session.handler()
-                        } else {
-                            runSseUntilDrain(session, lifecycle) { session.handler() }
-                        }
+                        runSseUntilDrain(session, lifecycle) { session.handler() }
                     }
                 }
             }
@@ -425,7 +430,7 @@ internal fun Route.guardedSseWithConventions(handler: suspend GuardedSseSession.
 }
 
 private fun Route.sseContentWithConventions(
-    createContent: (ApplicationCall, ApplicationLifecycleState?) -> OutgoingContent.WriteChannelContent,
+    createContent: (ApplicationCall, ApplicationLifecycleState) -> OutgoingContent.WriteChannelContent,
 ) {
     method(HttpMethod.Get) {
         plugin(SSE)
@@ -436,8 +441,7 @@ private fun Route.sseContentWithConventions(
                 call.response.header(HttpHeaders.Connection, "keep-alive")
             }
             call.response.header(SSE_HEADER_ACCEL_BUFFERING, SSE_VALUE_ACCEL_BUFFERING)
-            val lifecycle = call.application.attributes.getOrNull(APP_LIFECYCLE_ATTRIBUTE)
-            call.respondServerContent(createContent(call, lifecycle))
+            call.respondServerContent(createContent(call, call.application.lifecycleState()))
         }
     }
 }

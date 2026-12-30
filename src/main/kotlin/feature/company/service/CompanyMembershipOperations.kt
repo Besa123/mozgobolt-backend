@@ -48,8 +48,8 @@ internal class CompanyMembershipOperations(
     private val vehicleAssignmentService: VehicleAssignmentService,
     private val syncService: SyncService,
     private val tx: TransactionalRunner,
-    private val auditLog: SecurityAuditLog? = null,
-    private val idempotencyEraser: (suspend (userId: Long) -> Unit)? = null,
+    private val auditLog: SecurityAuditLog,
+    private val idempotencyEraser: suspend (userId: Long) -> Unit,
 ) {
     suspend fun listMembers(
         userId: Long,
@@ -161,7 +161,7 @@ internal class CompanyMembershipOperations(
 
         membershipRepository.updateRole(companyId, targetUserId, newRole)
         if (isDemotion) {
-            idempotencyEraser?.invoke(targetUserId)
+            idempotencyEraser(targetUserId)
         }
         companyRepository.incrementVersion(companyId)
         syncService.recordChanges(
@@ -233,7 +233,7 @@ internal class CompanyMembershipOperations(
             vehicleAssignmentService.endActiveAssignmentForVendorInCompany(targetUserId, companyId)
 
         membershipRepository.remove(companyId, targetUserId)
-        idempotencyEraser?.invoke(targetUserId)
+        idempotencyEraser(targetUserId)
         syncService.recordChanges(
             buildMembershipRemovalSyncChanges(
                 companyId = companyId,
@@ -273,7 +273,7 @@ internal class CompanyMembershipOperations(
         targetUserId: Long,
         newRole: CompanyRole,
     ) {
-        auditLog?.appendInCurrentTransaction(
+        auditLog.appendInCurrentTransaction(
             SecurityAuditEntry(
                 occurredAt = companyRepository.currentDatabaseTime(),
                 eventType = SecurityAuditEventType.ROLE_CHANGED,
@@ -293,7 +293,7 @@ internal class CompanyMembershipOperations(
         companyId: Long,
         targetUserId: Long,
     ) {
-        auditLog?.appendInCurrentTransaction(
+        auditLog.appendInCurrentTransaction(
             SecurityAuditEntry(
                 occurredAt = companyRepository.currentDatabaseTime(),
                 eventType = SecurityAuditEventType.ADMIN_ACTION,

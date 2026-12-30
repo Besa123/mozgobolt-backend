@@ -6,11 +6,15 @@ package com.mozgobolt.core
 
 import com.auth0.jwt.JWTVerifier
 import com.mozgobolt.core.data.security.AesGcmPaginationCursorCodec
+import com.mozgobolt.core.data.security.DpopProofVerifier
+import com.mozgobolt.core.data.security.InMemoryDpopReplayCache
 import com.mozgobolt.core.data.security.JwtTokenManager
 import com.mozgobolt.core.domain.pagination.PaginationCursorCodec
 import com.mozgobolt.core.domain.security.AccessTokenSessionValidator
+import com.mozgobolt.core.domain.security.DpopVerifier
 import com.mozgobolt.core.domain.security.TokenManager
 import com.mozgobolt.core.modules.metrics.PrometheusMetrics
+import com.mozgobolt.core.modules.plugin.LocalRateLimitBackend
 import com.mozgobolt.core.modules.plugin.configureAuditRequestContext
 import com.mozgobolt.core.modules.plugin.configureCallId
 import com.mozgobolt.core.modules.plugin.configureCallLogging
@@ -90,6 +94,8 @@ fun Application.installTestModules(
     prometheusMetrics: PrometheusMetrics = PrometheusMetrics(enabled = false),
     accessTokenSessionValidator: AccessTokenSessionValidator = testAccessTokenSessionValidator(),
     tokenManager: JwtTokenManager = testJwtTokenManager(),
+    dpopVerifier: DpopVerifier = DpopProofVerifier(InMemoryDpopReplayCache()),
+    isDpopRequired: Boolean = false,
 ) {
     install(Resources)
     install(AutoHeadResponse)
@@ -105,9 +111,14 @@ fun Application.installTestModules(
         provide<AccessTokenSessionValidator> { accessTokenSessionValidator }
         provide<PrometheusMetrics> { prometheusMetrics }
     }
-    configureSecurity()
+    configureSecurity(
+        accessTokenVerifier = tokenManager.accessTokenVerifier,
+        accessTokenSessionValidator = accessTokenSessionValidator,
+        dpopVerifier = dpopVerifier,
+        isDpopRequired = isDpopRequired,
+    )
     configureContentNegotiation()
-    configureRateLimit()
+    configureRateLimit(LocalRateLimitBackend())
     configureCallId()
     configureAuditRequestContext()
     configureEarlyDataGuard()

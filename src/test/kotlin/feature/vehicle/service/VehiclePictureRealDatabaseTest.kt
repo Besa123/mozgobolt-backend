@@ -26,6 +26,7 @@ import com.mozgobolt.feature.sync.routing.FakeSyncService
 import com.mozgobolt.feature.vehicle.data.database.VehiclesTable
 import com.mozgobolt.feature.vehicle.data.repository.VehicleRepositoryI
 import com.mozgobolt.feature.vehicle.domain.model.VehicleError
+import com.mozgobolt.feature.vehicleTracking.NoOpVehicleLocationHub
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
@@ -342,5 +343,6 @@ class VehiclePictureRealDatabaseTest {
         imageStorage = imageStorage,
         tx = tx,
         mediaDeletionOutboxRepository = MediaDeletionOutboxRepositoryI(),
+        vehicleLocationHub = NoOpVehicleLocationHub(),
     )
 }

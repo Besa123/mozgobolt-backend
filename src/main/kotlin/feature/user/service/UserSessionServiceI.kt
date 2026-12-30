@@ -49,6 +49,7 @@ private sealed interface DeletionReservation {
     ) : DeletionReservation
 }
 
+@Suppress("LongParameterList") // Explicit ports for one transactional session & erasure boundary.
 class UserSessionServiceI(
     private val userRepository: UserRepository,
     private val passwordService: PasswordService,
@@ -56,15 +57,15 @@ class UserSessionServiceI(
     private val accountDeletionSyncChangePlanner: AccountDeletionSyncChangePlanner,
     private val syncService: SyncService,
     private val tx: TransactionalRunner,
-    private val revocationBus: SessionRevocationBus? = null,
-    private val idempotencyEraser: (suspend (userId: Long) -> Unit)? = null,
-    private val auditLog: SecurityAuditLog? = null,
-    private val deviceInstallationRepository: DeviceInstallationRepository? = null,
+    private val revocationBus: SessionRevocationBus,
+    private val idempotencyEraser: suspend (userId: Long) -> Unit,
+    private val auditLog: SecurityAuditLog,
+    private val deviceInstallationRepository: DeviceInstallationRepository,
+    private val tokenManager: TokenManager,
     private val legalHoldChecker: LegalHoldChecker = NoOpLegalHoldChecker,
     private val erasureTombstoneRecorder: ErasureTombstoneRecorder = NoOpErasureTombstoneRecorder,
     private val vehiclePhotoConsentEraser: suspend (userId: Long) -> Int = { 0 },
     private val moderationReportEraser: suspend (userId: Long) -> Int = { 0 },
-    private val tokenManager: TokenManager? = null,
 ) : UserSessionService {
     override suspend fun logoutUser(
         userId: Long,
@@ -74,7 +75,7 @@ class UserSessionServiceI(
             tx.transactional {
                 val user = userRepository.findUserByIdForUpdate(userId) ?: return@transactional null
                 userRepository.revokeTokenFamily(familyId)
-                auditLog?.appendInCurrentTransaction(
+                auditLog.appendInCurrentTransaction(
                     SecurityAuditEntry(
                         occurredAt = userRepository.currentDatabaseTime(),
                         eventType = SecurityAuditEventType.LOGOUT,
@@ -88,7 +89,7 @@ class UserSessionServiceI(
                 )
                 vehicleAssignmentSessionTerminator.endActiveAssignmentForSession(userId, familyId)
             }
-        revocationBus?.notifyFamilyRevoked(userId, familyId)
+        revocationBus.notifyFamilyRevoked(userId, familyId)
         endedAssignment?.let { vehicleAssignmentSessionTerminator.notifyEndedAssignments(listOf(it)) }
     }
 
@@ -97,8 +98,8 @@ class UserSessionServiceI(
             tx.transactional {
                 val user = userRepository.findUserByIdForUpdate(userId) ?: return@transactional null
                 userRepository.revokeAllTokensForUser(userId)
-                deviceInstallationRepository?.deleteAllForUser(userId)
-                auditLog?.appendInCurrentTransaction(
+                deviceInstallationRepository.deleteAllForUser(userId)
+                auditLog.appendInCurrentTransaction(
                     SecurityAuditEntry(
                         occurredAt = userRepository.currentDatabaseTime(),
                         eventType = SecurityAuditEventType.LOGOUT,
@@ -112,7 +113,7 @@ class UserSessionServiceI(
                 )
                 vehicleAssignmentSessionTerminator.endActiveAssignmentForVendor(userId)
             }
-        revocationBus?.notifyUserRevoked(userId)
+        revocationBus.notifyUserRevoked(userId)
         endedAssignment?.let { vehicleAssignmentSessionTerminator.notifyEndedAssignments(listOf(it)) }
     }
 
@@ -144,7 +145,7 @@ class UserSessionServiceI(
                 val user = userRepository.findUserByIdForUpdate(userId) ?: return@transactional false to null
                 val isRevoked = userRepository.revokeSessionFamilyForUser(userId = userId, familyId = familyId)
                 if (!isRevoked) return@transactional false to null
-                auditLog?.appendInCurrentTransaction(
+                auditLog.appendInCurrentTransaction(
                     SecurityAuditEntry(
                         occurredAt = userRepository.currentDatabaseTime(),
                         eventType = SecurityAuditEventType.SESSION_REVOKED,
@@ -162,7 +163,7 @@ class UserSessionServiceI(
         if (!wasRevoked) {
             return AppResult.Error(SessionRevocationError.SESSION_NOT_FOUND)
         }
-        revocationBus?.notifyFamilyRevoked(userId, familyId)
+        revocationBus.notifyFamilyRevoked(userId, familyId)
         endedAssignment?.let { vehicleAssignmentSessionTerminator.notifyEndedAssignments(listOf(it)) }
         return AppResult.Success(Unit)
     }
@@ -171,8 +172,7 @@ class UserSessionServiceI(
         userId: Long,
         rawRefreshToken: String,
     ): String? {
-        val manager = tokenManager ?: return null
-        val candidateHashes = manager.candidateTokenHashesForLookup(rawRefreshToken)
+        val candidateHashes = tokenManager.candidateTokenHashesForLookup(rawRefreshToken)
         return tx.transactional {
             userRepository.findRefreshTokenFamilyId(userId = userId, candidateTokenHashes = candidateHashes)
         }
@@ -201,7 +201,7 @@ class UserSessionServiceI(
 
         val (result, activeAssignment) = executeAccountDeletionHandlingConstraint(userId, reserved)
         if (result is AppResult.Success) {
-            revocationBus?.notifyUserRevoked(userId)
+            revocationBus.notifyUserRevoked(userId)
             activeAssignment?.let {
                 vehicleAssignmentSessionTerminator.notifyEndedAssignments(listOf(it))
             }
@@ -357,7 +357,7 @@ class UserSessionServiceI(
         // Keyed HMAC erasure tombstone enables backup/PITR erasure replay without storing PII.
         erasureTombstoneRecorder.recordUserErasure(userId, databaseNow)
         // idempotency_keys has no FK to users; erase cached response bodies in the same TX.
-        idempotencyEraser?.invoke(userId)
+        idempotencyEraser(userId)
         // vehicles.photo_consent_attested_by_user_id and content_reports have no FK to users.
         check(vehiclePhotoConsentEraser(userId) >= 0) { "vehiclePhotoConsentEraser returned negative row count" }
         check(moderationReportEraser(userId) >= 0) { "moderationReportEraser returned negative row count" }
@@ -391,7 +391,6 @@ class UserSessionServiceI(
         actorRole: UserRole,
         reasonCode: String,
     ) {
-        if (auditLog == null) return
         tx.transactional {
             appendDeletionAudit(
                 occurredAt = userRepository.currentDatabaseTime(),
@@ -410,7 +409,7 @@ class UserSessionServiceI(
         outcome: SecurityAuditOutcome,
         reasonCode: String? = null,
     ) {
-        auditLog?.appendInCurrentTransaction(
+        auditLog.appendInCurrentTransaction(
             SecurityAuditEntry(
                 occurredAt = occurredAt,
                 eventType = SecurityAuditEventType.ACCOUNT_DELETED,

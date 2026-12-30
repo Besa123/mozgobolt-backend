@@ -58,8 +58,8 @@ class CompanyServiceI(
     private val syncService: SyncService,
     private val tx: TransactionalRunner,
     private val mediaDeletionOutboxRepository: MediaDeletionOutboxRepository,
-    private val auditLog: SecurityAuditLog? = null,
-    private val idempotencyEraser: (suspend (userId: Long) -> Unit)? = null,
+    private val auditLog: SecurityAuditLog,
+    private val idempotencyEraser: suspend (userId: Long) -> Unit,
     private val legalHoldChecker: LegalHoldChecker = NoOpLegalHoldChecker,
 ) : CompanyService {
     private val membershipOperations =
@@ -266,7 +266,7 @@ class CompanyServiceI(
         check(companyRepository.delete(companyId)) {
             "Company disappeared after its row was locked"
         }
-        memberUserIds.forEach { memberId -> idempotencyEraser?.invoke(memberId) }
+        memberUserIds.forEach { memberId -> idempotencyEraser(memberId) }
         val assignmentsByVendor = companyAssignments.groupBy { it.vendorUserId }
         val affectedUserIds =
             (assignmentsByVendor.keys + favoriteUserIds + memberUserIds).sorted()
@@ -432,7 +432,7 @@ class CompanyServiceI(
         reasonCode: String,
         changedFields: List<String> = emptyList(),
     ) {
-        auditLog?.appendInCurrentTransaction(
+        auditLog.appendInCurrentTransaction(
             SecurityAuditEntry(
                 occurredAt = companyRepository.currentDatabaseTime(),
                 eventType = SecurityAuditEventType.ADMIN_ACTION,
@@ -449,7 +449,7 @@ class CompanyServiceI(
 
     private suspend fun recordInvalidInviteAttempt(userId: Long) {
         logger.warn { "Rejected invalid invite-code attempt for userId=$userId" }
-        auditLog?.appendInCurrentTransaction(
+        auditLog.appendInCurrentTransaction(
             SecurityAuditEntry(
                 occurredAt = companyRepository.currentDatabaseTime(),
                 eventType = SecurityAuditEventType.PERMISSION_CHANGED,

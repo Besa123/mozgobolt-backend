@@ -35,9 +35,9 @@ internal class UserRefreshTokenOperations(
     private val userRepository: UserRepository,
     private val tokenManager: TokenManager,
     private val tx: TransactionalRunner,
-    private val revocationBus: SessionRevocationBus? = null,
-    private val auditLog: SecurityAuditLog? = null,
-    private val vehicleAssignmentSessionTerminator: VehicleAssignmentSessionTerminator? = null,
+    private val revocationBus: SessionRevocationBus,
+    private val auditLog: SecurityAuditLog,
+    private val vehicleAssignmentSessionTerminator: VehicleAssignmentSessionTerminator,
 ) {
     suspend fun refreshToken(
         oldRefreshToken: String,
@@ -75,8 +75,8 @@ internal class UserRefreshTokenOperations(
                     }
                 }
             }
-        refreshOutcome.reusedFamilyId?.let { familyId -> revocationBus?.notifyFamilyRevoked(userId, familyId) }
-        refreshOutcome.endedAssignment?.let { vehicleAssignmentSessionTerminator?.notifyEndedAssignments(listOf(it)) }
+        refreshOutcome.reusedFamilyId?.let { familyId -> revocationBus.notifyFamilyRevoked(userId, familyId) }
+        refreshOutcome.endedAssignment?.let { vehicleAssignmentSessionTerminator.notifyEndedAssignments(listOf(it)) }
         return refreshOutcome.result
     }
 
@@ -146,8 +146,8 @@ internal class UserRefreshTokenOperations(
         }
         userRepository.revokeTokenFamily(alreadyRevoked.familyId)
         val endedAssignment =
-            vehicleAssignmentSessionTerminator?.endActiveAssignmentForSession(user.id, alreadyRevoked.familyId)
-        auditLog?.appendInCurrentTransaction(
+            vehicleAssignmentSessionTerminator.endActiveAssignmentForSession(user.id, alreadyRevoked.familyId)
+        auditLog.appendInCurrentTransaction(
             SecurityAuditEntry(
                 occurredAt = databaseNow,
                 eventType = SecurityAuditEventType.TOKEN_REFRESH_REUSE_DETECTED,

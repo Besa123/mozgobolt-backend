@@ -145,15 +145,19 @@ class VehiclePingServiceITest {
     /** Only [findActiveForVehicle] is exercised by [VehiclePingServiceI] — every other method
      * fails loudly if this test ever starts depending on it, so a future change to what the ping
      * service actually needs from this collaborator can't silently go untested. */
-    private class FakeVehicleAssignmentService : VehicleAssignmentService {
+    private class FakeVehicleAssignmentService(
+        private val onSeedActive: ((VehicleAssignment, Double, Double) -> Unit)? = null,
+    ) : VehicleAssignmentService {
         private val activeByVehicleId = mutableMapOf<Long, VehicleAssignment>()
 
         fun seedActive(
             vehicleId: Long,
             vendorUserId: Long,
             sharesLocationWithCustomers: Boolean = true,
+            latitude: Double = BUYER_LATITUDE,
+            longitude: Double = BUYER_LONGITUDE,
         ) {
-            activeByVehicleId[vehicleId] =
+            val assignment =
                 VehicleAssignment(
                     id = vehicleId,
                     vehicleId = vehicleId,
@@ -161,6 +165,8 @@ class VehiclePingServiceITest {
                     startedAt = Instant.now(),
                     locationSharingConsentedAt = Instant.EPOCH.takeIf { sharesLocationWithCustomers },
                 )
+            activeByVehicleId[vehicleId] = assignment
+            onSeedActive?.invoke(assignment, latitude, longitude)
         }
 
         override suspend fun link(
@@ -269,8 +275,35 @@ class VehiclePingServiceITest {
         vehicleLocationHub: VehicleLocationHub? = null,
         val restrictedUserIds: MutableSet<Long> = mutableSetOf(),
     ) {
+        private val defaultLocationHub = InMemoryVehicleLocationHub(H3CellIndexer())
+        private val effectiveLocationHub: VehicleLocationHub = vehicleLocationHub ?: defaultLocationHub
         val vehicleRepository = FakeVehicleRepository()
-        val assignmentService = FakeVehicleAssignmentService()
+        val assignmentService =
+            FakeVehicleAssignmentService(
+                onSeedActive =
+                    if (vehicleLocationHub == null) {
+                        { assignment, latitude, longitude ->
+                            if (assignment.sharesLocationWithCustomers) {
+                                val now = Instant.now()
+                                defaultLocationHub.publish(
+                                    VehicleLocationUpdate(
+                                        vehicleId = assignment.vehicleId,
+                                        vendorUserId = assignment.vendorUserId,
+                                        latitude = latitude,
+                                        longitude = longitude,
+                                        recordedAt = now,
+                                        receivedAt = now,
+                                        cellId = CellId(H3CellIndexer().cellFor(latitude, longitude).value),
+                                        sharesLocationWithCustomers = true,
+                                        assignmentId = assignment.id,
+                                    ),
+                                )
+                            }
+                        }
+                    } else {
+                        null
+                    },
+            )
         val pingRepository = FakeVehiclePingRepository(clock)
         val hub = FakeVehiclePingHub()
         val deviceInstallationRepository = FakeDeviceInstallationRepository()
@@ -288,7 +321,7 @@ class VehiclePingServiceITest {
                 deviceInstallationService = deviceInstallationService,
                 cellIndexer = cellIndexer,
                 tx = tx,
-                vehicleLocationHub = vehicleLocationHub,
+                vehicleLocationHub = effectiveLocationHub,
                 userRestrictionChecker = UserRestrictionChecker { userId -> userId in restrictedUserIds },
             )
 
@@ -481,7 +514,12 @@ class VehiclePingServiceITest {
         runBlocking {
             val fx = Fixture()
             fx.vehicleRepository.seed(10)
-            fx.assignmentService.seedActive(vehicleId = 10, vendorUserId = 500)
+            fx.assignmentService.seedActive(
+                vehicleId = 10,
+                vendorUserId = 500,
+                latitude = 90.0,
+                longitude = 180.0,
+            )
 
             val result =
                 fx.ping(

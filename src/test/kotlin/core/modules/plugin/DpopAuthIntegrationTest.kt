@@ -19,9 +19,7 @@ import com.mozgobolt.core.domain.security.AccessTokenSessionValidator
 import com.mozgobolt.core.domain.security.AuthConstants
 import com.mozgobolt.core.domain.security.DpopReplayCache
 import com.mozgobolt.core.domain.security.DpopReplayResult
-import com.mozgobolt.core.domain.security.DpopVerifier
 import com.mozgobolt.core.installTestModules
-import com.mozgobolt.core.modules.AppConfig
 import com.mozgobolt.core.routing.dto.response.PROBLEM_JSON_CONTENT_TYPE
 import com.mozgobolt.core.routing.dto.response.ProblemDetails
 import com.mozgobolt.core.testAccessTokenSessionValidator
@@ -37,7 +35,6 @@ import io.ktor.http.HttpHeaders
 import io.ktor.http.HttpStatusCode
 import io.ktor.http.contentType
 import io.ktor.server.application.Application
-import io.ktor.server.plugins.di.dependencies
 import io.ktor.server.response.respondText
 import io.ktor.server.routing.get
 import io.ktor.server.routing.routing
@@ -283,10 +280,7 @@ class DpopAuthIntegrationTest {
             configureTestEnvironment()
             val tokenManager = newTokenManager()
             application {
-                installTestModules(tokenManager = tokenManager)
-                dependencies {
-                    provide<AppConfig> { testAppConfig(isDpopRequired = true) }
-                }
+                installTestModules(tokenManager = tokenManager, isDpopRequired = true)
                 installDpopProtectedRoute()
             }
 
@@ -323,14 +317,13 @@ class DpopAuthIntegrationTest {
             configureTestEnvironment()
             val tokenManager = newTokenManager()
             application {
-                installTestModules(tokenManager = tokenManager)
-                dependencies {
-                    provide<DpopVerifier> {
+                installTestModules(
+                    tokenManager = tokenManager,
+                    dpopVerifier =
                         DpopProofVerifier(
                             replayCache = DpopReplayCache { _, _, _ -> DpopReplayResult.StoreUnavailable },
-                        )
-                    }
-                }
+                        ),
+                )
                 installDpopProtectedRoute()
             }
 
@@ -519,29 +512,6 @@ class DpopAuthIntegrationTest {
             audience = TEST_JWT_AUDIENCE,
             issuer = TEST_JWT_ISSUER,
             tokenHashKey = UUID.randomUUID().toString(),
-        )
-
-    private fun testAppConfig(isDpopRequired: Boolean): AppConfig =
-        AppConfig(
-            database =
-                AppConfig.Database(
-                    url = "jdbc:postgresql://localhost:5432/test",
-                    user = "test",
-                    password = UUID.randomUUID().toString(),
-                ),
-            jwt =
-                AppConfig.Jwt(
-                    secret = UUID.randomUUID().toString(),
-                    issuer = TEST_JWT_ISSUER,
-                    audience = TEST_JWT_AUDIENCE,
-                ),
-            security =
-                AppConfig.Security(
-                    passwordPepper = UUID.randomUUID().toString(),
-                    isDpopRequired = isDpopRequired,
-                ),
-            cors = AppConfig.Cors(),
-            email = AppConfig.Email(),
         )
 
     private fun craftTokenWithCnf(

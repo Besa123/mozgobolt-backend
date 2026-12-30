@@ -74,10 +74,10 @@ class TotpMfaServiceI(
     private val userMfaRepository: UserMfaRepository,
     passwordService: PasswordService,
     private val tokenManager: TokenManager,
-    private val totpGeneratorVerifier: TotpGeneratorVerifier,
     private val totpSecretCipher: TotpSecretCipher,
     private val tx: TransactionalRunner,
-    private val auditLog: SecurityAuditLog? = null,
+    private val auditLog: SecurityAuditLog,
+    private val totpGeneratorVerifier: TotpGeneratorVerifier = TotpGeneratorVerifier(),
 ) : TotpMfaService {
     private val passwordGate =
         MfaPasswordVerificationGate(

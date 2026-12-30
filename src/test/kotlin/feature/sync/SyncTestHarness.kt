@@ -6,6 +6,7 @@ package com.mozgobolt.feature.sync
 
 import com.mozgobolt.core.database.TransactionalRunner
 import com.mozgobolt.core.withRealDatabase
+import com.mozgobolt.feature.sync.data.repository.SyncHintOutboxRepositoryI
 import com.mozgobolt.feature.sync.data.repository.SyncRepositoryI
 import com.mozgobolt.feature.sync.domain.SyncEventHub
 import com.mozgobolt.feature.sync.service.InMemorySyncEventHub
@@ -24,7 +25,12 @@ fun withRealSyncDatabase(block: suspend (SyncTestHarness) -> Unit) {
     withRealDatabase { _, tx ->
         val repository = SyncRepositoryI()
         val eventHub = InMemorySyncEventHub()
-        val service = SyncServiceI(syncRepository = repository, tx = tx)
+        val service =
+            SyncServiceI(
+                syncRepository = repository,
+                tx = tx,
+                syncHintOutboxRepository = SyncHintOutboxRepositoryI(),
+            )
         block(SyncTestHarness(repository, eventHub, service, tx))
     }
 }

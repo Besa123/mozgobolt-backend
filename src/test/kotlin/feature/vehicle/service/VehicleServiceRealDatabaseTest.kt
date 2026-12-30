@@ -31,6 +31,8 @@ import com.mozgobolt.feature.vehicleAssignment.domain.model.VehicleAssignmentErr
 import com.mozgobolt.feature.vehicleAssignment.link
 import com.mozgobolt.feature.vehicleAssignment.service.VehicleAssignmentServiceI
 import com.mozgobolt.feature.vehicleTracking.NoOpVehicleLocationHub
+import com.mozgobolt.feature.vehicleTracking.data.repository.VehicleLocationHistoryOutboxRepositoryI
+import com.mozgobolt.feature.vehicleTracking.data.repository.VehicleLocationRepositoryI
 import com.mozgobolt.feature.vehicleTracking.domain.VehicleLocationHub
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
@@ -182,6 +184,8 @@ class VehicleServiceRealDatabaseTest {
                     syncService = syncService,
                     hub = NoOpVehicleLocationHub(),
                     tx = tx,
+                    vehicleLocationRepository = VehicleLocationRepositoryI(),
+                    vehicleLocationHistoryOutboxRepository = VehicleLocationHistoryOutboxRepositoryI(),
                 )
             assignmentService
                 .link(vendorUserId = 2, vehicleId = vehicleId)
@@ -248,6 +252,8 @@ class VehicleServiceRealDatabaseTest {
                     syncService = syncService,
                     hub = NoOpVehicleLocationHub(),
                     tx = tx,
+                    vehicleLocationRepository = VehicleLocationRepositoryI(),
+                    vehicleLocationHistoryOutboxRepository = VehicleLocationHistoryOutboxRepositoryI(),
                 )
             val vehicleService =
                 newVehicleService(
@@ -323,6 +329,8 @@ class VehicleServiceRealDatabaseTest {
                     syncService = FakeSyncService(),
                     hub = hub,
                     tx = tx,
+                    vehicleLocationRepository = VehicleLocationRepositoryI(),
+                    vehicleLocationHistoryOutboxRepository = VehicleLocationHistoryOutboxRepositoryI(),
                 )
             assignmentService
                 .link(vendorUserId = 2, vehicleId = vehicleId)
@@ -377,6 +385,8 @@ class VehicleServiceRealDatabaseTest {
                         syncService = syncService,
                         hub = NoOpVehicleLocationHub(),
                         tx = tx,
+                        vehicleLocationRepository = VehicleLocationRepositoryI(),
+                        vehicleLocationHistoryOutboxRepository = VehicleLocationHistoryOutboxRepositoryI(),
                     ),
                     syncService,
                     tx,
@@ -449,6 +459,8 @@ class VehicleServiceRealDatabaseTest {
                         syncService = syncService,
                         hub = NoOpVehicleLocationHub(),
                         tx = tx,
+                        vehicleLocationRepository = VehicleLocationRepositoryI(),
+                        vehicleLocationHistoryOutboxRepository = VehicleLocationHistoryOutboxRepositoryI(),
                     ),
                     syncService,
                     tx,
@@ -590,6 +602,7 @@ class VehicleServiceRealDatabaseTest {
         imageStorage = FakeImageStorage(),
         tx = tx,
         mediaDeletionOutboxRepository = MediaDeletionOutboxRepositoryI(),
+        vehicleLocationHub = NoOpVehicleLocationHub(),
     )
 
     private suspend fun createCompany(repository: CompanyRepository): Company =

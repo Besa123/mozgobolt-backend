@@ -34,8 +34,8 @@ private const val WITHDRAWAL_METHOD = "explicit_withdrawal"
 class ComplianceServiceI(
     private val complianceRepository: ComplianceRepository,
     private val tx: TransactionalRunner,
+    private val companyMembershipRepository: CompanyMembershipRepository,
     private val clock: Clock = Clock.systemUTC(),
-    private val companyMembershipRepository: CompanyMembershipRepository? = null,
 ) : ComplianceService {
     override suspend fun listCurrentDocuments(language: String?): List<LegalDocumentVersion> {
         val normalizedLanguage =
@@ -264,8 +264,11 @@ class ComplianceServiceI(
         userId: Long,
         companyId: Long,
     ): ComplianceError? {
-        val repo = companyMembershipRepository ?: return null
         setTenantCompanyIdInCurrentTransaction(companyId)
-        return if (repo.find(companyId, userId) == null) ComplianceError.NOT_A_MEMBER else null
+        return if (companyMembershipRepository.find(companyId, userId) == null) {
+            ComplianceError.NOT_A_MEMBER
+        } else {
+            null
+        }
     }
 }

@@ -41,7 +41,7 @@ fun Application.rootModule() {
     TimeZone.setDefault(TimeZone.getTimeZone("UTC"))
     val lifecycleState = ApplicationLifecycleState()
     attributes.put(APP_LIFECYCLE_ATTRIBUTE, lifecycleState)
-    configureDependencyInjection()
+    configureDependencyInjection(lifecycleState)
 
     val appConfig: AppConfig by dependencies
     runFlywayMigration(appConfig.database)

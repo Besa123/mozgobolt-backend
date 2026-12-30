@@ -6,6 +6,7 @@ package com.mozgobolt.feature.sync.service
 
 import com.mozgobolt.core.database.TransactionOutcome
 import com.mozgobolt.core.database.TransactionalRunner
+import com.mozgobolt.feature.sync.NoOpSyncHintOutboxRepository
 import com.mozgobolt.feature.sync.domain.SyncRepository
 import com.mozgobolt.feature.sync.domain.model.SyncEntityType
 import com.mozgobolt.feature.sync.domain.model.SyncEvent
@@ -47,7 +48,7 @@ class SyncServiceLimitTest {
     fun `sync page size defaults and clamps to configured bounds`() {
         runBlocking {
             val repository = CapturingSyncRepository()
-            val service = SyncServiceI(repository, InlineTransactionalRunner)
+            val service = SyncServiceI(repository, InlineTransactionalRunner, NoOpSyncHintOutboxRepository)
 
             service.changesSince(userId = 1, cursor = 0, limit = null)
             service.changesSince(userId = 1, cursor = 0, limit = Int.MAX_VALUE)

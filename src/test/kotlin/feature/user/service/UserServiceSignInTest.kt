@@ -297,7 +297,7 @@ class UserServiceSignInTest {
                     }
                 }
             val service =
-                UserServiceI(
+                testUserService(
                     userRepository = base.repository,
                     passwordService = observingPasswordService,
                     tokenManager = base.tokenManager,

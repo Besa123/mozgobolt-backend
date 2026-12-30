@@ -4,9 +4,12 @@
 
 package com.mozgobolt.feature.health.routing
 
-import com.mozgobolt.core.di.APP_LIFECYCLE_ATTRIBUTE
-import com.mozgobolt.core.di.MESSAGE_RELAY_ATTRIBUTE
-import com.mozgobolt.core.modules.plugin.RATE_LIMIT_STORE_ATTRIBUTE
+import com.mozgobolt.core.data.messaging.NoOpMessageRelay
+import com.mozgobolt.core.di.ApplicationLifecycleState
+import com.mozgobolt.core.di.lifecycleState
+import com.mozgobolt.core.domain.messaging.MessageRelay
+import com.mozgobolt.core.modules.plugin.LocalRateLimitBackend
+import com.mozgobolt.core.modules.plugin.RateLimitBackend
 import com.mozgobolt.core.routing.dto.response.ProblemDetails
 import com.mozgobolt.core.routing.dto.response.respondProblem
 import com.mozgobolt.core.utility.functions.runSuspendCatching
@@ -15,10 +18,10 @@ import io.github.oshai.kotlinlogging.KotlinLogging
 import io.ktor.http.ContentType
 import io.ktor.http.HttpStatusCode
 import io.ktor.http.withCharset
-import io.ktor.server.application.ApplicationCall
 import io.ktor.server.response.respond
 import io.ktor.server.response.respondText
 import io.ktor.server.routing.Route
+import io.ktor.server.routing.application
 import io.ktor.server.routing.get
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineDispatcher
@@ -47,13 +50,20 @@ private fun loadSecurityTxt(): String {
     return stream.bufferedReader(Charsets.UTF_8).use { it.readText() }
 }
 
+@Suppress("LongParameterList")
 fun Route.infrastructureRoutes(
     dataSource: DataSource,
     ioDispatcher: CoroutineDispatcher,
+    lifecycle: ApplicationLifecycleState = application.lifecycleState(),
+    messageRelay: MessageRelay = NoOpMessageRelay(),
+    rateLimitBackend: RateLimitBackend = LocalRateLimitBackend(),
     cacheTtl: Duration = DEFAULT_READINESS_CACHE_TTL,
     timeSource: TimeSource = TimeSource.Monotonic,
 ) {
     infrastructureRoutes(
+        lifecycle = lifecycle,
+        messageRelay = messageRelay,
+        rateLimitBackend = rateLimitBackend,
         cacheTtl = cacheTtl,
         timeSource = timeSource,
         checkDatabaseReady = {
@@ -66,7 +76,11 @@ fun Route.infrastructureRoutes(
     )
 }
 
+@Suppress("LongParameterList")
 fun Route.infrastructureRoutes(
+    lifecycle: ApplicationLifecycleState = application.lifecycleState(),
+    messageRelay: MessageRelay = NoOpMessageRelay(),
+    rateLimitBackend: RateLimitBackend = LocalRateLimitBackend(),
     cacheTtl: Duration = DEFAULT_READINESS_CACHE_TTL,
     timeSource: TimeSource = TimeSource.Monotonic,
     checkDatabaseReady: suspend () -> Boolean,
@@ -87,8 +101,7 @@ fun Route.infrastructureRoutes(
     }
 
     get("/startup") {
-        val lifecycle = call.application.attributes.getOrNull(APP_LIFECYCLE_ATTRIBUTE)
-        if (lifecycle == null || lifecycle.isStarted) {
+        if (lifecycle.isStarted) {
             call.respond(HttpStatusCode.OK, mapOf(STATUS_KEY to "started"))
         } else {
             call.respondProblem(status = HttpStatusCode.ServiceUnavailable, code = "STARTING")
@@ -96,12 +109,24 @@ fun Route.infrastructureRoutes(
     }
 
     get("/ready") {
-        val lifecycle = call.application.attributes.getOrNull(APP_LIFECYCLE_ATTRIBUTE)
         val unavailableCode =
             when {
-                lifecycle?.isDraining == true -> "SERVER_DRAINING"
-                lifecycle != null && !lifecycle.isStarted -> "STARTING"
-                else -> probeCachedReadinessUnavailableCode(call, readinessCache, checkDatabaseReady)
+                lifecycle.isDraining -> {
+                    "SERVER_DRAINING"
+                }
+
+                !lifecycle.isStarted -> {
+                    "STARTING"
+                }
+
+                else -> {
+                    probeCachedReadinessUnavailableCode(
+                        readinessCache = readinessCache,
+                        messageRelay = messageRelay,
+                        rateLimitBackend = rateLimitBackend,
+                        checkDatabaseReady = checkDatabaseReady,
+                    )
+                }
             }
         if (unavailableCode == null) {
             call.respond(HttpStatusCode.OK, mapOf(STATUS_KEY to "ready"))
@@ -221,27 +246,26 @@ private class ReadinessProbeCache(
 }
 
 private suspend fun probeCachedReadinessUnavailableCode(
-    call: ApplicationCall,
     readinessCache: ReadinessProbeCache,
+    messageRelay: MessageRelay,
+    rateLimitBackend: RateLimitBackend,
     checkDatabaseReady: suspend () -> Boolean,
 ): String? {
     val isReady =
         readinessCache.getOrProbe {
-            probeDependenciesReady(call, checkDatabaseReady)
+            probeDependenciesReady(messageRelay, rateLimitBackend, checkDatabaseReady)
         }
     return if (isReady) null else "NOT_READY"
 }
 
 private suspend fun probeDependenciesReady(
-    call: ApplicationCall,
+    messageRelay: MessageRelay,
+    rateLimitBackend: RateLimitBackend,
     checkDatabaseReady: suspend () -> Boolean,
 ): Boolean {
     val isDatabaseReady = probeDatabaseReadiness(checkDatabaseReady)
-    val isSharedRateLimitStoreReady = probeSharedRateLimitStore(call)
-    val messageRelay =
-        call.application.attributes
-            .getOrNull(MESSAGE_RELAY_ATTRIBUTE)
-    val isMessageRelayReady = messageRelay?.isReady != false
+    val isSharedRateLimitStoreReady = rateLimitBackend.isReady()
+    val isMessageRelayReady = messageRelay.isReady
     val failureReason =
         when {
             !isDatabaseReady -> "DATABASE_UNAVAILABLE"
@@ -260,16 +284,3 @@ private suspend fun probeDatabaseReadiness(checkDatabaseReady: suspend () -> Boo
     runSuspendCatching { checkDatabaseReady() }
         .onError { logger.warn(it) { "Readiness check database probe failed" } }
         .getOrElse { false }
-
-private suspend fun probeSharedRateLimitStore(call: ApplicationCall): Boolean {
-    val rateLimitStore = call.application.attributes.getOrNull(RATE_LIMIT_STORE_ATTRIBUTE) ?: return true
-    val result =
-        runSuspendCatching { rateLimitStore.ping() }
-            .map { true }
-            .onError { failure ->
-                logger.warn {
-                    "Readiness check shared rate-limit backend failed (${failure.javaClass.simpleName})"
-                }
-            }
-    return result.getOrElse { false }
-}

@@ -6,6 +6,7 @@ package com.mozgobolt.feature.company.service
 
 import com.mozgobolt.core.data.media.MediaDeletionOutboxRepositoryI
 import com.mozgobolt.core.domain.AppResult
+import com.mozgobolt.core.domain.audit.NoOpSecurityAuditLog
 import com.mozgobolt.core.skipIfNoDocker
 import com.mozgobolt.feature.company.CompanyTestHarness
 import com.mozgobolt.feature.company.data.repository.CompanyRepositoryI
@@ -28,6 +29,7 @@ import com.mozgobolt.feature.vehicleAssignment.data.repository.VehicleAssignment
 import com.mozgobolt.feature.vehicleAssignment.service.VehicleAssignmentServiceI
 import com.mozgobolt.feature.vehiclePing.data.database.VehiclePingsTable
 import com.mozgobolt.feature.vehicleTracking.data.database.VehicleLocationsTable
+import com.mozgobolt.feature.vehicleTracking.data.repository.VehicleLocationHistoryOutboxRepositoryI
 import com.mozgobolt.feature.vehicleTracking.data.repository.VehicleLocationRepositoryI
 import com.mozgobolt.feature.vehicleTracking.domain.model.VehicleLocationUpdate
 import com.mozgobolt.feature.vehicleTracking.service.H3CellIndexer
@@ -175,6 +177,8 @@ class CompanyServiceRealDatabaseTest {
                     syncService = syncService,
                     hub = InMemoryVehicleLocationHub(H3CellIndexer()),
                     tx = harness.tx,
+                    vehicleLocationRepository = VehicleLocationRepositoryI(),
+                    vehicleLocationHistoryOutboxRepository = VehicleLocationHistoryOutboxRepositoryI(),
                 )
             val service =
                 CompanyServiceI(
@@ -193,6 +197,8 @@ class CompanyServiceRealDatabaseTest {
                     syncService = syncService,
                     tx = harness.tx,
                     mediaDeletionOutboxRepository = MediaDeletionOutboxRepositoryI(),
+                    auditLog = NoOpSecurityAuditLog,
+                    idempotencyEraser = {},
                 )
 
             val results =
@@ -604,6 +610,8 @@ class CompanyServiceRealDatabaseTest {
                     syncService = FakeSyncService(),
                     hub = InMemoryVehicleLocationHub(H3CellIndexer()),
                     tx = harness.tx,
+                    vehicleLocationRepository = VehicleLocationRepositoryI(),
+                    vehicleLocationHistoryOutboxRepository = VehicleLocationHistoryOutboxRepositoryI(),
                 )
             val service =
                 CompanyServiceI(
@@ -615,6 +623,8 @@ class CompanyServiceRealDatabaseTest {
                     syncService = FakeSyncService(),
                     tx = harness.tx,
                     mediaDeletionOutboxRepository = MediaDeletionOutboxRepositoryI(),
+                    auditLog = NoOpSecurityAuditLog,
+                    idempotencyEraser = {},
                 )
 
             val results =

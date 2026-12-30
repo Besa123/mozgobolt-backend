@@ -52,7 +52,7 @@ import com.mozgobolt.feature.user.data.database.UsersTable
 import com.mozgobolt.feature.user.data.repository.UserRepositoryI
 import com.mozgobolt.feature.user.domain.model.AccountDeletionError
 import com.mozgobolt.feature.user.domain.model.UserRole
-import com.mozgobolt.feature.user.service.UserSessionServiceI
+import com.mozgobolt.feature.user.service.testUserSessionService
 import com.mozgobolt.feature.vehicle.data.database.VehiclesTable
 import com.mozgobolt.feature.vehicle.data.repository.VehicleRepositoryI
 import com.mozgobolt.feature.vehicle.domain.model.UpdateVehiclePictureWithConsent
@@ -256,9 +256,11 @@ class LegalHoldAndErasureRealDatabaseTest {
                     syncService = FakeSyncService(),
                     hub = NoOpVehicleLocationHub(),
                     tx = tx,
+                    vehicleLocationRepository = VehicleLocationRepositoryI(),
+                    vehicleLocationHistoryOutboxRepository = VehicleLocationHistoryOutboxRepositoryI(),
                 )
             val sessionService =
-                UserSessionServiceI(
+                testUserSessionService(
                     userRepository = userRepository,
                     passwordService = passwordService,
                     vehicleAssignmentSessionTerminator = vehicleAssignmentService,
@@ -1042,9 +1044,11 @@ class LegalHoldAndErasureRealDatabaseTest {
                             syncService = FakeSyncService(),
                             hub = NoOpVehicleLocationHub(),
                             tx = runtimeTx,
+                            vehicleLocationRepository = VehicleLocationRepositoryI(),
+                            vehicleLocationHistoryOutboxRepository = VehicleLocationHistoryOutboxRepositoryI(),
                         )
                     val sessionService =
-                        UserSessionServiceI(
+                        testUserSessionService(
                             userRepository = userRepository,
                             passwordService = passwordService,
                             vehicleAssignmentSessionTerminator = assignmentService,

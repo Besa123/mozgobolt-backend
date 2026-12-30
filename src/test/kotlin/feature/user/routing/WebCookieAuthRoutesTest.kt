@@ -6,8 +6,11 @@ package com.mozgobolt.feature.user.routing
 
 import com.mozgobolt.core.configureTestEnvironment
 import com.mozgobolt.core.data.idempotency.FakeIdempotencyStore
+import com.mozgobolt.core.data.security.DpopProofVerifier
+import com.mozgobolt.core.data.security.InMemoryDpopReplayCache
 import com.mozgobolt.core.data.security.JwtTokenManager
 import com.mozgobolt.core.domain.AppResult
+import com.mozgobolt.core.modules.plugin.LocalRateLimitBackend
 import com.mozgobolt.core.modules.plugin.configureContentNegotiation
 import com.mozgobolt.core.modules.plugin.configureRateLimit
 import com.mozgobolt.core.modules.plugin.configureStatusPages
@@ -180,7 +183,7 @@ class WebCookieAuthRoutesTest {
                     }
                 }
                 configureContentNegotiation()
-                configureRateLimit()
+                configureRateLimit(LocalRateLimitBackend())
                 configureStatusPages()
                 routing {
                     apiV1 {
@@ -189,6 +192,7 @@ class WebCookieAuthRoutesTest {
                             userSessionService = FakeUserSessionService(),
                             idempotencyStore = FakeIdempotencyStore(),
                             preparedAccountOperations = userService,
+                            dpopVerifier = DpopProofVerifier(InMemoryDpopReplayCache()),
                             allowedOriginHosts = setOf("app.example.com"),
                         )
                     }

@@ -19,6 +19,7 @@ import com.mozgobolt.feature.companyFavorite.service.CompanyFavoriteServiceI
 import com.mozgobolt.feature.proximityNotification.data.repository.ProximityNotificationRepositoryI
 import com.mozgobolt.feature.savedLocation.data.repository.SavedLocationRepositoryI
 import com.mozgobolt.feature.sync.data.database.SyncEventsTable
+import com.mozgobolt.feature.sync.data.repository.SyncHintOutboxRepositoryI
 import com.mozgobolt.feature.sync.data.repository.SyncRepositoryI
 import com.mozgobolt.feature.sync.domain.model.SyncEntityType
 import com.mozgobolt.feature.sync.domain.model.SyncOperation
@@ -129,7 +130,7 @@ class CompanyFavoriteRepositoryRealDatabaseTest {
                     favoriteRepository = favoriteRepository,
                     proximityNotificationRepository = ProximityNotificationRepositoryI(),
                     companyRepository = CompanyRepositoryI(),
-                    syncService = SyncServiceI(SyncRepositoryI(), tx),
+                    syncService = SyncServiceI(SyncRepositoryI(), tx, SyncHintOutboxRepositoryI()),
                     tx = tx,
                 )
             val readyRequests = AtomicInteger()
@@ -353,7 +354,7 @@ class CompanyFavoriteRepositoryRealDatabaseTest {
                     favoriteRepository = favoriteRepository,
                     proximityNotificationRepository = proximityRepository,
                     companyRepository = companyRepository,
-                    syncService = SyncServiceI(SyncRepositoryI(), tx),
+                    syncService = SyncServiceI(SyncRepositoryI(), tx, SyncHintOutboxRepositoryI()),
                     tx = tx,
                 )
 

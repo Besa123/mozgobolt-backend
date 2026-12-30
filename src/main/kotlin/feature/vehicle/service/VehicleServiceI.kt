@@ -56,7 +56,7 @@ class VehicleServiceI(
     imageStorage: ImageStorage,
     private val tx: TransactionalRunner,
     private val mediaDeletionOutboxRepository: MediaDeletionOutboxRepository,
-    private val vehicleLocationHub: VehicleLocationHub? = null,
+    private val vehicleLocationHub: VehicleLocationHub,
     private val userRestrictionChecker: UserRestrictionChecker = UserRestrictionChecker { false },
     private val clock: Clock = Clock.systemUTC(),
     private val legalHoldChecker: LegalHoldChecker = NoOpLegalHoldChecker,
@@ -237,7 +237,7 @@ class VehicleServiceI(
         codec: LiveVehicleAliasCodec,
     ): AppResult<LiveVehicleDetails, VehicleError> {
         val vehicleId =
-            vehicleLocationHub?.resolveActiveVehicleIdByAlias(alias, codec)
+            vehicleLocationHub.resolveActiveVehicleIdByAlias(alias, codec)
                 ?: return AppResult.Error(VehicleError.VEHICLE_NOT_FOUND)
         return tx.transactional {
             loadLiveVehicleDetails(vehicleId)
