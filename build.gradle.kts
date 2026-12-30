@@ -27,6 +27,12 @@ application {
     mainClass = "com.mozgobolt.MainKt"
 }
 
+// The fat JAR exceeds the 65,535-entry 16-bit ZIP limit across runtime dependencies; enable ZIP64
+// so `:shadowJar` and `:assemble` succeed (natively supported on JDK 21).
+tasks.named<Jar>("shadowJar") {
+    isZip64 = true
+}
+
 // Stamp the resolved project version into the runtime resource read by AppVersion (the Prometheus
 // `version` common tag). The JAR manifest `Implementation-Version` is not available under the
 // `application` plugin's `run` task, so a filtered resource is used instead. The version is captured
