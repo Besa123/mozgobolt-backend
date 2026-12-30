@@ -100,6 +100,26 @@ internal fun revokeSessionFamilyForUserDsl(
     } > 0
 }
 
+internal fun findRefreshTokenFamilyIdDsl(
+    userId: Long,
+    candidateTokenHashes: List<String>,
+): String? {
+    val distinctHashes = candidateTokenHashes.distinct()
+    if (distinctHashes.isEmpty()) return null
+    val tokenCondition =
+        if (distinctHashes.size == 1) {
+            RefreshTokensTable.token eq distinctHashes.single()
+        } else {
+            RefreshTokensTable.token inList distinctHashes
+        }
+    return RefreshTokensTable
+        .select(RefreshTokensTable.familyId)
+        .where { (RefreshTokensTable.userId eq userId) and tokenCondition }
+        .limit(1)
+        .singleOrNull()
+        ?.get(RefreshTokensTable.familyId)
+}
+
 internal fun validateAndRevokeRefreshTokenDsl(
     userId: Long,
     candidateTokenHashes: List<String>,

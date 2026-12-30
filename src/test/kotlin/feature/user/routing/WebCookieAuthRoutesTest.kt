@@ -227,30 +227,72 @@ class WebCookieAuthRoutesTest {
         }
 
     @Test
-    fun `logout with cookie transport or __Host-refresh_token cookie clears the cookie`() =
+    fun `logout clears __Host-refresh_token only when cookie matches revoked family or no cookie with header`() =
         testApplication {
             configureTestEnvironment()
             val userSessionService = FakeUserSessionService()
+            val revokedFamily = "fam-${UUID.randomUUID()}"
+            val newerFamily = "fam-${UUID.randomUUID()}"
+            val matchingCookie = "rt-${UUID.randomUUID()}"
+            val newerSessionCookie = "rt-${UUID.randomUUID()}"
+            val otherUserCookie = "rt-${UUID.randomUUID()}"
+            userSessionService.refreshTokenFamilyByUserAndToken[7L to matchingCookie] = revokedFamily
+            userSessionService.refreshTokenFamilyByUserAndToken[7L to newerSessionCookie] = newerFamily
+            userSessionService.refreshTokenFamilyByUserAndToken[99L to otherUserCookie] = revokedFamily
             application { installAuthRoutesTestApp(userSessionService = userSessionService) }
-            val accessToken = testAccessTokenFor(userId = 7L, familyId = "fam-${UUID.randomUUID()}")
+            val accessToken = testAccessTokenFor(userId = 7L, familyId = revokedFamily)
 
-            val headerLogout =
+            val headerOnlyLogout =
                 client.post(AuthPaths.LOGOUT) {
                     bearerAuth(accessToken)
                     header("X-Auth-Transport", "cookie")
                 }
-            assertEquals(HttpStatusCode.NoContent, headerLogout.status)
-            val clearedByHeader = assertNotNull(headerLogout.headers[HttpHeaders.SetCookie])
-            assertClearedRefreshCookie(clearedByHeader)
+            assertEquals(HttpStatusCode.NoContent, headerOnlyLogout.status)
+            assertClearedRefreshCookie(assertNotNull(headerOnlyLogout.headers[HttpHeaders.SetCookie]))
 
-            val cookieLogout =
+            val matchingCookieLogout =
+                client.post(AuthPaths.LOGOUT) {
+                    bearerAuth(accessToken)
+                    header(HttpHeaders.Cookie, "__Host-refresh_token=$matchingCookie")
+                }
+            assertEquals(HttpStatusCode.NoContent, matchingCookieLogout.status)
+            assertClearedRefreshCookie(assertNotNull(matchingCookieLogout.headers[HttpHeaders.SetCookie]))
+
+            // Delayed stale-session revocation carrying a newer session's cookie must preserve the cookie.
+            val staleLogoutWithoutHeader =
+                client.post(AuthPaths.LOGOUT) {
+                    bearerAuth(accessToken)
+                    header(HttpHeaders.Cookie, "__Host-refresh_token=$newerSessionCookie")
+                }
+            assertEquals(HttpStatusCode.NoContent, staleLogoutWithoutHeader.status)
+            assertNull(staleLogoutWithoutHeader.headers[HttpHeaders.SetCookie])
+
+            val staleLogoutWithHeader =
+                client.post(AuthPaths.LOGOUT) {
+                    bearerAuth(accessToken)
+                    header("X-Auth-Transport", "cookie")
+                    header(HttpHeaders.Cookie, "__Host-refresh_token=$newerSessionCookie")
+                }
+            assertEquals(HttpStatusCode.NoContent, staleLogoutWithHeader.status)
+            assertNull(staleLogoutWithHeader.headers[HttpHeaders.SetCookie])
+
+            // Cookie belonging to another user or unknown token must also be preserved.
+            val otherUserCookieLogout =
+                client.post(AuthPaths.LOGOUT) {
+                    bearerAuth(accessToken)
+                    header("X-Auth-Transport", "cookie")
+                    header(HttpHeaders.Cookie, "__Host-refresh_token=$otherUserCookie")
+                }
+            assertEquals(HttpStatusCode.NoContent, otherUserCookieLogout.status)
+            assertNull(otherUserCookieLogout.headers[HttpHeaders.SetCookie])
+
+            val unknownCookieLogout =
                 client.post(AuthPaths.LOGOUT) {
                     bearerAuth(accessToken)
                     header(HttpHeaders.Cookie, "__Host-refresh_token=rt-${UUID.randomUUID()}")
                 }
-            assertEquals(HttpStatusCode.NoContent, cookieLogout.status)
-            val clearedByCookie = assertNotNull(cookieLogout.headers[HttpHeaders.SetCookie])
-            assertClearedRefreshCookie(clearedByCookie)
+            assertEquals(HttpStatusCode.NoContent, unknownCookieLogout.status)
+            assertNull(unknownCookieLogout.headers[HttpHeaders.SetCookie])
         }
 
     @Test
@@ -307,28 +349,44 @@ class WebCookieAuthRoutesTest {
         }
 
     @Test
-    fun `logout-all with __Host-refresh_token cookie clears the cookie`() =
+    fun `logout-all clears __Host-refresh_token when owned by caller and preserves another user cookie`() =
         testApplication {
             configureTestEnvironment()
             val userSessionService = FakeUserSessionService()
+            val ownCookie = "rt-${UUID.randomUUID()}"
+            val otherUserCookie = "rt-${UUID.randomUUID()}"
+            userSessionService.refreshTokenFamilyByUserAndToken[9L to ownCookie] = "fam-${UUID.randomUUID()}"
+            userSessionService.refreshTokenFamilyByUserAndToken[10L to otherUserCookie] = "fam-${UUID.randomUUID()}"
             application { installAuthRoutesTestApp(userSessionService = userSessionService) }
             val accessToken = testAccessTokenFor(userId = 9L, familyId = "fam-${UUID.randomUUID()}")
 
-            val response =
+            val ownCookieResponse =
                 client.post(AuthPaths.LOGOUT_ALL) {
                     bearerAuth(accessToken)
-                    header(HttpHeaders.Cookie, "__Host-refresh_token=rt-${UUID.randomUUID()}")
+                    header(HttpHeaders.Cookie, "__Host-refresh_token=$ownCookie")
                 }
+            assertEquals(HttpStatusCode.NoContent, ownCookieResponse.status)
+            assertClearedRefreshCookie(assertNotNull(ownCookieResponse.headers[HttpHeaders.SetCookie]))
 
-            assertEquals(HttpStatusCode.NoContent, response.status)
-            assertClearedRefreshCookie(assertNotNull(response.headers[HttpHeaders.SetCookie]))
+            val otherUserCookieResponse =
+                client.post(AuthPaths.LOGOUT_ALL) {
+                    bearerAuth(accessToken)
+                    header("X-Auth-Transport", "cookie")
+                    header(HttpHeaders.Cookie, "__Host-refresh_token=$otherUserCookie")
+                }
+            assertEquals(HttpStatusCode.NoContent, otherUserCookieResponse.status)
+            assertNull(otherUserCookieResponse.headers[HttpHeaders.SetCookie])
         }
 
     @Test
-    fun `delete-account with cookie transport or cookie clears __Host-refresh_token on 204 and preserves on error`() =
+    fun `delete-account clears owned cookie on 204 and preserves other-user cookie or on error`() =
         testApplication {
             configureTestEnvironment()
             val userSessionService = FakeUserSessionService()
+            val ownCookie = "rt-${UUID.randomUUID()}"
+            val otherUserCookie = "rt-${UUID.randomUUID()}"
+            userSessionService.refreshTokenFamilyByUserAndToken[11L to ownCookie] = "fam-${UUID.randomUUID()}"
+            userSessionService.refreshTokenFamilyByUserAndToken[12L to otherUserCookie] = "fam-${UUID.randomUUID()}"
             application { installAuthRoutesTestApp(userSessionService = userSessionService) }
             val accessToken = testAccessTokenFor(userId = 11L, familyId = "fam-${UUID.randomUUID()}")
             val password = UUID.randomUUID().toString()
@@ -346,12 +404,23 @@ class WebCookieAuthRoutesTest {
             val cookieDeleted =
                 client.post(AuthPaths.DELETE_ACCOUNT) {
                     bearerAuth(accessToken)
-                    header(HttpHeaders.Cookie, "__Host-refresh_token=rt-${UUID.randomUUID()}")
+                    header(HttpHeaders.Cookie, "__Host-refresh_token=$ownCookie")
                     contentType(ContentType.Application.Json)
                     setBody("""{"currentPassword":"$password"}""")
                 }
             assertEquals(HttpStatusCode.NoContent, cookieDeleted.status)
             assertClearedRefreshCookie(assertNotNull(cookieDeleted.headers[HttpHeaders.SetCookie]))
+
+            val otherUserCookieDeleted =
+                client.post(AuthPaths.DELETE_ACCOUNT) {
+                    bearerAuth(accessToken)
+                    header("X-Auth-Transport", "cookie")
+                    header(HttpHeaders.Cookie, "__Host-refresh_token=$otherUserCookie")
+                    contentType(ContentType.Application.Json)
+                    setBody("""{"currentPassword":"$password"}""")
+                }
+            assertEquals(HttpStatusCode.NoContent, otherUserCookieDeleted.status)
+            assertNull(otherUserCookieDeleted.headers[HttpHeaders.SetCookie])
 
             val mobileDeleted =
                 client.post(AuthPaths.DELETE_ACCOUNT) {
@@ -367,7 +436,7 @@ class WebCookieAuthRoutesTest {
                 client.post(AuthPaths.DELETE_ACCOUNT) {
                     bearerAuth(accessToken)
                     header("X-Auth-Transport", "cookie")
-                    header(HttpHeaders.Cookie, "__Host-refresh_token=rt-${UUID.randomUUID()}")
+                    header(HttpHeaders.Cookie, "__Host-refresh_token=$ownCookie")
                     contentType(ContentType.Application.Json)
                     setBody("""{"currentPassword":"$password"}""")
                 }

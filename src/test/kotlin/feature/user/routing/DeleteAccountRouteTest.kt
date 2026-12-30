@@ -48,10 +48,12 @@ class DeleteAccountRouteTest {
         }
 
     @Test
-    fun `account deletion clears __Host-refresh_token cookie on 204 when cookie transport or cookie is sent`() =
+    fun `account deletion clears __Host-refresh_token cookie on 204 when owned or cookie transport without cookie`() =
         testApplication {
             configureTestEnvironment()
             val sessionService = FakeUserSessionService()
+            val ownedCookie = "rt-${UUID.randomUUID()}"
+            sessionService.refreshTokenFamilyByUserAndToken[7L to ownedCookie] = "fam-${UUID.randomUUID()}"
             application { installAuthRoutesTestApp(userSessionService = sessionService) }
             val accessToken = testAccessTokenFor(userId = 7)
             val password = UUID.randomUUID().toString()
@@ -71,7 +73,7 @@ class DeleteAccountRouteTest {
             val byCookie =
                 client.post(AuthPaths.DELETE_ACCOUNT) {
                     bearerAuth(accessToken)
-                    header(HttpHeaders.Cookie, "__Host-refresh_token=rt-${UUID.randomUUID()}")
+                    header(HttpHeaders.Cookie, "__Host-refresh_token=$ownedCookie")
                     contentType(ContentType.Application.Json)
                     setBody("""{"currentPassword":"$password"}""")
                 }
@@ -79,6 +81,16 @@ class DeleteAccountRouteTest {
             val clearedByCookie = assertNotNull(byCookie.headers[HttpHeaders.SetCookie])
             assertTrue(clearedByCookie.contains("__Host-refresh_token="))
             assertTrue("max-age=0" in clearedByCookie.lowercase())
+
+            val unownedCookie =
+                client.post(AuthPaths.DELETE_ACCOUNT) {
+                    bearerAuth(accessToken)
+                    header(HttpHeaders.Cookie, "__Host-refresh_token=rt-${UUID.randomUUID()}")
+                    contentType(ContentType.Application.Json)
+                    setBody("""{"currentPassword":"$password"}""")
+                }
+            assertEquals(HttpStatusCode.NoContent, unownedCookie.status)
+            assertNull(unownedCookie.headers[HttpHeaders.SetCookie])
         }
 
     @Test

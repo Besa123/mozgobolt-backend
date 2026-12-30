@@ -139,6 +139,7 @@ open class RealUserServiceDatabaseTestSupport {
                         accountDeletionSyncChangePlanner = { emptyList() },
                         syncService = syncService,
                         tx = tx,
+                        tokenManager = tokenManager,
                     )
 
                 runBlocking {

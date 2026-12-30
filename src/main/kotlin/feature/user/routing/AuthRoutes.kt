@@ -144,7 +144,7 @@ private fun Route.registerLogoutRoutes(userSessionService: UserSessionService) {
                 ?: return@limitedPost call.respondUnauthorized()
 
         userSessionService.logoutUser(userId = userId, familyId = familyId)
-        if (call.isCookieTransportRequested() || call.refreshTokenCookieOrNull() != null) {
+        if (shouldClearRefreshCookie(call, userSessionService, userId, expectedFamilyId = familyId)) {
             call.clearRefreshTokenCookie()
         }
         call.respond(HttpStatusCode.NoContent)
@@ -156,7 +156,7 @@ private fun Route.registerLogoutRoutes(userSessionService: UserSessionService) {
                 ?: return@limitedPost call.respondUnauthorized()
 
         userSessionService.logoutAllSessions(userId)
-        if (call.isCookieTransportRequested() || call.refreshTokenCookieOrNull() != null) {
+        if (shouldClearRefreshCookie(call, userSessionService, userId)) {
             call.clearRefreshTokenCookie()
         }
         call.respond(HttpStatusCode.NoContent)
@@ -381,9 +381,10 @@ private fun Route.registerAccountDeletionRoute(userSessionService: UserSessionSe
             call.currentUserIdOrNull()
                 ?: return@validatedPost call.respondUnauthorized()
 
+        val shouldClearCookie = shouldClearRefreshCookie(call, userSessionService, userId)
         userSessionService.deleteAccount(userId, request.currentPassword).fold(
             onSuccess = {
-                if (call.isCookieTransportRequested() || call.refreshTokenCookieOrNull() != null) {
+                if (shouldClearCookie) {
                     call.clearRefreshTokenCookie()
                 }
                 call.respond(HttpStatusCode.NoContent)

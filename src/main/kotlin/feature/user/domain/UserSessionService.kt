@@ -33,6 +33,15 @@ interface UserSessionService {
     ): AppResult<Unit, SessionRevocationError> = AppResult.Error(SessionRevocationError.SESSION_NOT_FOUND)
 
     /**
+     * Returns the session `familyId` for [rawRefreshToken] when it belongs to [userId]
+     * (including revoked or rotated tokens), or `null` otherwise.
+     */
+    suspend fun findRefreshTokenFamilyId(
+        userId: Long,
+        rawRefreshToken: String,
+    ): String? = null
+
+    /**
      * Deletes the account after verifying [currentPassword]. Shared membership and assignment
      * tombstones are committed for remaining company members with the account deletion.
      */

@@ -135,6 +135,39 @@ class UserServiceLogoutTest {
     }
 
     @Test
+    fun `findRefreshTokenFamilyId resolves own family even after logout and rejects cross-user tokens`() {
+        runBlocking {
+            val harness = newHarness()
+            val password = UUID.randomUUID().toString()
+            val userA = harness.repository.seedVerifiedUser(email = "a@example.com", password = password)
+            val userB = harness.repository.seedVerifiedUser(email = "b@example.com", password = password)
+
+            val sessionA1 =
+                harness.service
+                    .signInUser(password = password, email = "a@example.com")
+                    .fold(onSuccess = { it }, onError = { fail("expected success but got $it") })
+            val familyA1 = checkNotNull(harness.tokenManager.lastGeneratedAccessFamilyId)
+            val sessionA2 =
+                harness.service
+                    .signInUser(password = password, email = "a@example.com")
+                    .fold(onSuccess = { it }, onError = { fail("expected success but got $it") })
+            val familyA2 = checkNotNull(harness.tokenManager.lastGeneratedAccessFamilyId)
+            val sessionB =
+                harness.service
+                    .signInUser(password = password, email = "b@example.com")
+                    .fold(onSuccess = { it }, onError = { fail("expected success but got $it") })
+
+            harness.sessionService.logoutUser(userId = userA.id, familyId = familyA1)
+
+            assertEquals(familyA1, harness.sessionService.findRefreshTokenFamilyId(userA.id, sessionA1.refreshToken))
+            assertEquals(familyA2, harness.sessionService.findRefreshTokenFamilyId(userA.id, sessionA2.refreshToken))
+            assertNull(harness.sessionService.findRefreshTokenFamilyId(userA.id, sessionB.refreshToken))
+            assertNull(harness.sessionService.findRefreshTokenFamilyId(userA.id, "rt-${UUID.randomUUID()}"))
+            assertNull(harness.sessionService.findRefreshTokenFamilyId(userB.id, sessionA2.refreshToken))
+        }
+    }
+
+    @Test
     fun `deleting an account verifies the current password revokes sessions and clears the active vehicle`() {
         runBlocking {
             val harness = newHarness()

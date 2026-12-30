@@ -42,6 +42,7 @@ class ActiveSessionsRouteTest {
         var revokeResult: AppResult<Unit, SessionRevocationError> = AppResult.Success(Unit),
     ) : UserSessionService {
         val revokedPairs = mutableListOf<Pair<Long, String>>()
+        val refreshTokenFamilyByUserAndToken = mutableMapOf<Pair<Long, String>, String>()
 
         override suspend fun logoutUser(
             userId: Long,
@@ -62,6 +63,11 @@ class ActiveSessionsRouteTest {
             revokedPairs += userId to familyId
             return revokeResult
         }
+
+        override suspend fun findRefreshTokenFamilyId(
+            userId: Long,
+            rawRefreshToken: String,
+        ): String? = refreshTokenFamilyByUserAndToken[userId to rawRefreshToken]
 
         override suspend fun deleteAccount(
             userId: Long,
@@ -201,6 +207,44 @@ class ActiveSessionsRouteTest {
             val setCookieHeaders = response.headers.getAll(HttpHeaders.SetCookie).orEmpty()
             val setCookie = setCookieHeaders.joinToString(";")
             assertTrue("__Host-refresh_token=" in setCookie && "Max-Age=0" in setCookie)
+        }
+
+    @Test
+    fun `DELETE current session clears matching refresh cookie and preserves different-family cookie`() =
+        testApplication {
+            configureTestEnvironment()
+            val currentFamilyId = UUID.randomUUID().toString()
+            val newerFamilyId = UUID.randomUUID().toString()
+            val matchingCookie = "rt-${UUID.randomUUID()}"
+            val newerCookie = "rt-${UUID.randomUUID()}"
+            val sessionService =
+                RecordingSessionService().apply {
+                    refreshTokenFamilyByUserAndToken[42L to matchingCookie] = currentFamilyId
+                    refreshTokenFamilyByUserAndToken[42L to newerCookie] = newerFamilyId
+                }
+            application { installSessionRoutes(sessionService) }
+            val accessToken = testAccessTokenFor(userId = 42L, role = UserRole.BUYER.name, familyId = currentFamilyId)
+
+            val matchingResponse =
+                client.delete("/api/v1/auth/sessions/$currentFamilyId") {
+                    header(HttpHeaders.Authorization, "Bearer $accessToken")
+                    header(HttpHeaders.Cookie, "__Host-refresh_token=$matchingCookie")
+                }
+            assertEquals(HttpStatusCode.NoContent, matchingResponse.status)
+            val matchingSetCookieHeaders = matchingResponse.headers.getAll(HttpHeaders.SetCookie).orEmpty()
+            val matchingSetCookie = matchingSetCookieHeaders.joinToString(";")
+            assertTrue("__Host-refresh_token=" in matchingSetCookie && "Max-Age=0" in matchingSetCookie)
+
+            val mismatchedResponse =
+                client.delete("/api/v1/auth/sessions/$currentFamilyId") {
+                    header(HttpHeaders.Authorization, "Bearer $accessToken")
+                    header("X-Auth-Transport", "cookie")
+                    header(HttpHeaders.Cookie, "__Host-refresh_token=$newerCookie")
+                }
+            assertEquals(HttpStatusCode.NoContent, mismatchedResponse.status)
+            val mismatchedSetCookieHeaders = mismatchedResponse.headers.getAll(HttpHeaders.SetCookie).orEmpty()
+            val mismatchedSetCookie = mismatchedSetCookieHeaders.joinToString(";")
+            assertFalse("__Host-refresh_token=" in mismatchedSetCookie)
         }
 
     @Test

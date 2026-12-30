@@ -33,12 +33,13 @@
 | Device Installations (`/device-installations*`) | — | `403` | Yes | Yes | Yes | Yes |
 | Multi-Device Sync (`/sync`, `/sync/live`, `/sync/pubnub-access`) | — | `403` | Yes | Yes | Yes | Yes |
 | Saved Locations (`/saved-locations*`) & Favorites (`/favorites`, `/companies/{id}/favorite`) | — | `403` | Yes | Yes | Yes | Yes |
-| View Publicly Sharing Vehicle (`GET /vehicles/{id}`, `GET /vehicles/{id}/picture`) | — | `403` | Yes (if sharing) | Yes (if sharing) | Yes (own company OR sharing) | Yes (own company OR sharing) |
+| View Company Vehicle (`GET /vehicles/{id}`, `GET /vehicles/{id}/picture`) | — | `403` | `404` | `404` | **Yes** (own company only; `MEMBER` hides peer contacts) | **Yes** (own company) |
+| View Live Sharing Vehicle (`GET /live-vehicles/{vehicleAlias}`, `/picture`) | — | `403` | **Yes** (if sharing) | **Yes** (if sharing) | **Yes** (if sharing) | **Yes** (if sharing) |
 | **Buyer Live Map** (`GET /vehicle-tracking/live`) | — | `403` | **Yes** | `403` | `403` | `403` |
 | **Send Vehicle Ping** (`POST /vehicles/{id}/ping`) | — | `403` | **Yes** | `403` | `403` | `403` |
 | Create / Join / List Companies (`POST /companies`, `/join`, `GET /companies`) | — | `403` | `403` | **Yes** | **Yes** | **Yes** |
-| View Company, Members, Vehicles (`GET /companies/{id}*`), Leave Company (`DELETE .../members/me`) | — | `403` | `403` | `403`/`404` | **Yes** (member fields only) | **Yes** (incl. `inviteCode` & `hasActiveShiftInCompany`) |
-| Manage Company, Invite Code, Members, Vehicles, Pictures, Force-End Shift | — | `403` | `403` | `403` | `403` | **Yes** |
+| View Company, Members, Vehicles (`GET /companies/{id}*`), Leave Company (`DELETE .../members/me`) | — | `403` | `403` | `403`/`404` | **Yes** (member fields; peer drivers suppressed) | **Yes** (incl. `inviteCode` & `hasActiveShiftInCompany`) |
+| Manage Company, Export (`403 NOT_COMPANY_ADMIN`), Invite Code, Members, Vehicles, Pictures, Force-End Shift | — | `403` | `403` | `403` | `403` | **Yes** |
 | Shift Link / Unlink / Status (`GET /vehicles/assignments/me`, `POST /vehicles/{id}/link`, `/unlink`) | — | `403` | `403` | `404`/`409` | **Yes** | **Yes** |
 | **Submit GPS Telemetry** (`POST /vehicle-tracking/telemetry`) | — | `403` | `403` | `409` | **Yes** (active shift owner) | **Yes** (active shift owner) |
 | **Vendor Live Pings** (`GET /vehicle-tracking/pings/live`) | — | `403` | `403` | **Yes** | **Yes** | **Yes** |
@@ -94,10 +95,12 @@ Configured in `ContentNegotiationConfig.kt` with `kotlinx.serialization.json.Jso
 | --- | --- | --- | --- |
 | `PaginatedResponseDto<T>` | `nextPageToken` | `hasMore == false` | `null` |
 | `CompanyResponseDto` | `inviteCode` | Caller is `MEMBER` (not `ADMIN`) | `null` |
+| `CompanyResponseDto` | `legalName`, `registeredSeat`, `taxNumber`, `registrationNumber`, `commercialRegisterNumber`, `mozgoboltNoticeAttestedAt` | `null` | `null` |
 | `CompanyMembershipResponseDto` | `hasActiveShiftInCompany` | Caller is `MEMBER` (not `ADMIN`) | `null` |
-| `VehicleResponseDto` | `currentDriverPhoneNumber`, `currentDriverWhatsAppLink`, `currentDriverViberLink`, `currentDriverMessengerLink` | No active driver or contact hidden/unset | `null` |
-| `ActiveVehicleAssignmentResponseDto` | `sharesLocationWithCustomers` | `false` | `false` |
-| `VehicleAssignmentResponseDto` | `sharesLocationWithCustomers` | `false` | `false` |
+| `VehicleResponseDto` / `BuyerLiveVehicleResponseDto` | `currentDriverPhoneNumber`, `currentDriverWhatsAppLink`, `currentDriverViberLink`, `currentDriverMessengerLink` | No active driver, contact hidden/unset, or not authorized to view | `null` |
+| `ActiveVehicleAssignmentResponseDto` | `sharesLocationWithCustomers`, `trackingPaused`, `trackingPausedAt` | `false` / `false` / `null` | `false` / `false` / `null` |
+| `VehicleAssignmentResponseDto` | `sharesLocationWithCustomers`, `trackingPaused`, `trackingPausedAt`, `actorCapacity`, `driverContactSharingEnabled` | `false` / `false` / `null` / `"EMPLOYEE"` / `false` | `false` / `false` / `null` / `"EMPLOYEE"` / `false` |
+| `ActiveSessionResponseDto` | `userAgentSummary` | `null` | `null` |
 | `VehicleLocationBatchResponseDto` | `area` | `event: updates` (present on `event: snapshot`) | `null` |
 | `VehicleLocationResponseDto` | `expiresAt` | Null (always populated on live stream) | `null` |
 | `ProblemDetails` | `detail`, `instance`, `errors` | Null/blank/empty | `null` / `[]` |
@@ -148,18 +151,18 @@ All errors return `Content-Type: application/problem+json; charset=UTF-8`:
 
 | Status | `code` | Client Action |
 | --- | --- | --- |
-| `400` | `VALIDATION_FAILED`, `INVALID_BODY`, `MALFORMED_REQUEST`, `INVALID_*_ID`, `INVALID_PAGINATION_PARAM`, `INVALID_PAGE_TOKEN`, `MISSING_IDEMPOTENCY_KEY`, `INVALID_IDEMPOTENCY_KEY`, `INVALID_DEVICE_ID`, `MISSING_FILE`, `MULTIPLE_FILES`, `INVALID_IF_MATCH` | Do **not** retry. Show field errors via `errors[].pointer` or fix client request. On `EXPIRED_PAGE_TOKEN`, restart pagination from page 1. |
+| `400` | `VALIDATION_FAILED`, `INVALID_BODY`, `MALFORMED_REQUEST`, `INVALID_*_ID`, `INVALID_PAGINATION_PARAM`, `INVALID_PAGE_TOKEN`, `MISSING_IDEMPOTENCY_KEY`, `INVALID_IDEMPOTENCY_KEY`, `INVALID_DEVICE_ID`, `MISSING_FILE`, `MULTIPLE_FILES`, `INVALID_IF_MATCH`, `PHOTO_CONSENT_ATTESTATION_REQUIRED` | Do **not** retry. Show field errors via `errors[].pointer` or fix client request. On `EXPIRED_PAGE_TOKEN`, restart pagination from page 1. |
 | `401` | `UNAUTHORIZED` | Access token missing, expired, or revoked (`WWW-Authenticate: Bearer ...`). Await single-flight refresh; if refresh fails, force logout. |
-| `401` | `INVALID_CREDENTIALS`, `TOKEN_REUSE_DETECTED`, `INVALID_DPOP_PROOF`, `MFA_REQUIRED`, `INVALID_MFA_CODE` | On `/refresh` (`TOKEN_REUSE_DETECTED`), clear all tokens and force re-login. On `INVALID_DPOP_PROOF`, regenerate a fresh DPoP proof (`htm`, `htu`, `iat`, `jti`, `ath` when bound). On `MFA_REQUIRED`, prompt for a 6-digit TOTP or recovery code and re-submit `/auth/login`. |
+| `401` | `INVALID_CREDENTIALS`, `TOKEN_REUSE_DETECTED`, `INVALID_DPOP_PROOF`, `MFA_REQUIRED`, `INVALID_MFA_CODE` | On `/refresh` (`TOKEN_REUSE_DETECTED`), clear all tokens and force re-login. On `INVALID_DPOP_PROOF`, regenerate a fresh DPoP proof (`htm`, `htu`, `iat`, `jti`, `ath` when bound). On `MFA_REQUIRED`, prompt for a 6-digit TOTP or recovery code and re-submit `/auth/login`. Note: login & delete-account lockouts map to `401 INVALID_CREDENTIALS`. |
 | `403` | `EMAIL_NOT_VERIFIED` | Route to email verification screen (do not log out). |
-| `403` | `FORBIDDEN`, `NOT_A_MEMBER`, `NOT_ADMIN`, `CSRF_REJECTED`, `ACCOUNT_LOCKED` | Do not retry. Refresh membership/role state or show permission/lockout error. |
+| `403` | `FORBIDDEN`, `NOT_A_MEMBER`, `NOT_ADMIN`, `NOT_COMPANY_ADMIN`, `CSRF_REJECTED`, `PROCESSING_RESTRICTED` | Do not retry. Refresh membership/role state or show permission/restriction error (on `PROCESSING_RESTRICTED`, stop telemetry until Art. 18 restriction is lifted). |
 | `409` | `REQUEST_IN_PROGRESS` | Same `Idempotency-Key` is still executing. Wait `Retry-After` (1s) + jitter and retry with the **same** key & payload. |
 | `409` | `REFRESH_ALREADY_ROTATED` | Concurrent `/auth/refresh` hit the active rotation grace window (family not revoked, `__Host-refresh_token` cookie preserved). Wait `Retry-After` (`1s`) and retry **once** (reading the replacement cookie in web cookie mode); if it fails again, force re-login. |
 | `412` | `PRECONDITION_FAILED` | Stale/malformed `If-Match`. Re-fetch resource (`GET`), merge edits, retry with new `ETag`. |
 | `422` | `IDEMPOTENCY_KEY_REUSED_WITH_DIFFERENT_PAYLOAD` | Client reused an `Idempotency-Key` with a different body. Mint a new key only if intentionally sending a new mutation. |
 | `425` | `TOO_EARLY` | Retry over normal 1-RTT connection. |
 | `428` | `PRECONDITION_REQUIRED` | Missing `If-Match`. Fetch current `ETag` first. |
-| `429` | `RATE_LIMITED`, `COOLDOWN_ACTIVE` | Wait `Retry-After` seconds (default `60` if absent). |
+| `429` | `RATE_LIMITED`, `COOLDOWN_ACTIVE`, `ACCOUNT_LOCKED` | Wait `Retry-After` seconds (default `60` if absent). `ACCOUNT_LOCKED` is returned as `429` on MFA routes and `POST /auth/password-reset/confirm` (with `Retry-After: 60`) — never `403`. |
 | `429` | `TOO_MANY_SSE_CONNECTIONS` | Close redundant tabs/streams (`6`/user, `24`/IP) before reconnecting with backoff. |
 | `503` | `RATE_LIMIT_STORE_UNAVAILABLE`, `SSE_LEASE_STORE_UNAVAILABLE`, `DPOP_REPLAY_STORE_UNAVAILABLE`, `PASSWORD_CHECK_UNAVAILABLE`, `VIRUS_SCANNER_UNAVAILABLE`, `MEDIA_STORAGE_UNAVAILABLE`, `SERVER_DRAINING`, `STARTING`, `NOT_READY` | Transient outage. Exponential backoff + jitter, honoring `Retry-After` (typically `5s`). |
 | `504` | `REQUEST_TIMEOUT` | Safe to retry **only** for `GET`/`DELETE` or mutations sent with an `Idempotency-Key`. |
@@ -190,7 +193,7 @@ All tiers use a 60-second window and emit `RateLimit`, `RateLimit-Policy`, `X-Ra
 ### 2.6 Optimistic Concurrency (`ETag` / `If-Match`) & 3-State `PATCH`
 
 - **ETag Format:** Strong quoted `"v<n>"` (`n >= 1`).
-- **Conditional `GET` (`If-None-Match`):** Supported on `GET /auth/me`, `GET /companies/{id}`, `GET /vehicles/{id}/picture` -> `304 Not Modified` with `ETag`.
+- **Conditional `GET` (`If-None-Match`):** Supported on `GET /auth/me`, `GET /companies/{id}`, `GET /vehicles/{id}/picture`, `GET /live-vehicles/{vehicleAlias}/picture` -> `304 Not Modified` with `ETag`.
 - **Conditional Mutation (`If-Match`):**
   - **Required** on `PATCH /users/me/contact-info`, `PATCH /companies/{id}`, `PATCH /companies/{companyId}/vehicles/{id}` (`428` if missing, `412` if malformed/stale).
   - **Optional** on `POST /companies/{companyId}/vehicles/{id}/picture` (`400 INVALID_IF_MATCH` if malformed, `412 PRECONDITION_FAILED` if stale).
@@ -221,26 +224,26 @@ Applies to `/sync/live`, `/vehicle-tracking/live`, and `/vehicle-tracking/pings/
 
 - **Access Token:** Ed25519 JWT, **`15-minute`** TTL (`Authorization: Bearer <accessToken>`, or `Authorization: DPoP <accessToken>` + `DPoP: <proof-jwt>` when bound).
 - **Optional DPoP (RFC 9449, Dual-Mode Rollout):**
-  - Clients can generate a non-extractable ES256 (P-256) keypair (e.g., WebCrypto IndexedDB `CryptoKeyPair` or mobile Keystore/Keychain) and send a `DPoP` proof header (`typ: "dpop+jwt"`, `alg: "ES256"`, `jwk`, `jti`, `htm`, `htu`, `iat`) on `POST /api/v1/auth/login` and `POST /api/v1/auth/refresh`.
+  - Clients can generate a non-extractable `ES256` (P-256) or `EdDSA` (Ed25519) keypair (e.g., WebCrypto IndexedDB `CryptoKeyPair` or mobile Keystore/Keychain) and send a `DPoP` proof header (`typ: "dpop+jwt"`, `alg: "ES256" | "EdDSA"`, `jwk`, `jti`, `htm`, `htu`, `iat`) on `POST /api/v1/auth/login` and `POST /api/v1/auth/refresh`. `WWW-Authenticate` advertises `DPoP realm="MozgoBolt", error="invalid_dpop_proof", algs="ES256 EdDSA"`.
   - When a valid `DPoP` proof is presented at login, the returned access token contains `cnf.jkt` and the refresh-token family is bound to that JWK thumbprint. Protected API calls using a DPoP-bound token MUST use `Authorization: DPoP <accessToken>` plus a fresh per-request `DPoP` proof containing `ath` (base64url SHA-256 of the access token).
   - Unbound `Bearer` tokens continue to work while `DPOP_REQUIRED=false`. Invalid/replayed DPoP proofs return `401 INVALID_DPOP_PROOF`; Valkey replay-store outage fails closed with `503 DPOP_REPLAY_STORE_UNAVAILABLE`.
 - **Active Sessions & TOTP MFA:**
-  - `GET /api/v1/auth/sessions` lists active refresh-token families (`sessionId`, `deviceSummary`, `createdAt`, `lastUsedAt`, `expiresAt`, `isCurrent`, `dpopBound`), and `DELETE /api/v1/auth/sessions/{sessionId}` revokes a single session family (`204`, `404` if not found/not owned).
-  - `POST /api/v1/auth/mfa/totp/setup`, `POST /api/v1/auth/mfa/totp/confirm` (returns 10 single-use recovery codes once), and `POST /api/v1/auth/mfa/totp/disable` manage RFC 6238 TOTP MFA. When MFA is enabled, `POST /api/v1/auth/login` accepts optional `totpCode` or `recoveryCode` (if omitted -> `401 MFA_REQUIRED`; if wrong -> `401 INVALID_MFA_CODE`).
+  - `GET /api/v1/auth/sessions` returns `{ sessions: ActiveSessionResponse[] }` (`familyId`, `createdAt`, `lastUsedAt`, `expiresAt`, `userAgentSummary?`, `isDpopBound`, `isCurrent`), and `DELETE /api/v1/auth/sessions/{familyId}` (canonical UUID) revokes a single session family (`204`, `400 INVALID_SESSION_ID`, `404 SESSION_NOT_FOUND`; clears `__Host-refresh_token` only when revoking the current session and the cookie belongs to that family, or when no cookie is present with `X-Auth-Transport: cookie`).
+  - `POST /api/v1/auth/mfa/totp/setup` (`{ currentPassword }` -> `{ secret, otpauthUri }`), `POST /api/v1/auth/mfa/totp/confirm` (`{ totpCode }` -> `{ recoveryCodes }` returned once), and `POST /api/v1/auth/mfa/totp/disable` (`{ currentPassword, totpCode? | recoveryCode? }` -> `204`) manage RFC 6238 TOTP MFA (`auth-limit`). When MFA is enabled, `POST /api/v1/auth/login` accepts optional `totpCode` or `recoveryCode` (never both; if omitted -> `401 MFA_REQUIRED`; if wrong -> `401 INVALID_MFA_CODE`; lockout -> `429 ACCOUNT_LOCKED` on MFA routes).
 - **Deprecation & Sunset Headers (RFC 9745 / 8594 / 8288):** Deprecated endpoints emit `Deprecation: @<epoch>`, optional `Sunset: <IMF-fixdate GMT>`, and optional `Link: <url>; rel="sunset"|"deprecation"`.
 - **Refresh Token:** Single-use rotating token, **`7-day`** absolute session ceiling (`familyExpiresAt` — sliding rotation never extends past 7 days).
 - **Mobile / Native Body Mode (default):** Omit `X-Auth-Transport`. `/auth/login` and `/auth/refresh` return `{ accessToken, refreshToken }`. Send `{ refreshToken }` on `/auth/refresh`.
 - **Web Cookie Mode (`X-Auth-Transport: cookie`):**
   - Send `X-Auth-Transport: cookie` + `credentials: "include"` on `/auth/login`, `/auth/refresh`, `/auth/logout`, `/auth/logout-all`, and `/auth/delete-account`.
   - Server sets `Set-Cookie: __Host-refresh_token=<token>; Max-Age=604800; Path=/; Secure; HttpOnly; SameSite=Strict` and returns `"refreshToken": null`.
-  - Send an **empty body** on cookie `/auth/refresh`. On `/auth/logout`, `/auth/logout-all`, and `/auth/delete-account`, `204` clears the `__Host-refresh_token` cookie (`Max-Age=0`) whenever `X-Auth-Transport: cookie` or the cookie is present.
+  - Send an **empty body** on cookie `/auth/refresh`. On `/auth/logout`, `204` clears `__Host-refresh_token` (`Max-Age=0`) **only** when the cookie's token belongs to the revoked session's `familyId` (or when no cookie is present and `X-Auth-Transport: cookie` is sent), so delayed stale-session background revocations cannot wipe a newer session's cookie. On `/auth/logout-all` and `/auth/delete-account`, `204` clears `__Host-refresh_token` only when the cookie belongs to the caller's user (or when no cookie is present with `X-Auth-Transport: cookie`).
   - **CSRF Check:** Cookie `/auth/refresh` validates `Sec-Fetch-Site: same-origin` (if present) and `Origin` against `app.cors.allowedHosts` -> `403 CSRF_REJECTED` on failure (cookie not cleared). `409 REFRESH_ALREADY_ROTATED` also preserves the cookie; any `401` on cookie `/auth/refresh` clears the cookie (`Max-Age=0`).
 - **Mandatory Single-Flight Refresh Mutex:** Every refresh token is **single-use**. A concurrent duplicate `/auth/refresh` within the active rotation grace window returns `409 REFRESH_ALREADY_ROTATED` with `Retry-After: 1` (without revoking the family or clearing the cookie): clients should wait `Retry-After` (`1s`) and retry **once** (reading the updated `__Host-refresh_token` cookie in cookie mode; native clients should rely on a single-flight mutex so only the winning caller receives the replacement token). Two `/auth/refresh` calls outside the grace window trigger **token reuse detection** — revoking the entire session family, ending any active vendor shift, killing all SSE streams, and returning `401 TOKEN_REUSE_DETECTED`. Share one in-flight refresh promise across all HTTP interceptors and SSE reconnectors.
 
 ### 3.2 Registration, Login, Verification & Password Reset
 
 1. **Register (`POST /api/v1/auth/register`):**
-   - Pass `role: "BUYER"` or `"VENDOR"`. Contact fields (`phoneNumber`, `whatsappNumber`, `viberNumber`, `messengerUsername`) are optional; all visibility flags start `false`.
+   - Pass `role: "BUYER"` or `"VENDOR"` and **`isAtLeast16: true`** (required; omitting or passing `false` fails with `400 VALIDATION_FAILED`, pointer `/isAtLeast16`, code `REQUIRED`). Contact fields (`phoneNumber`, `whatsappNumber`, `viberNumber`, `messengerUsername`) are optional; all visibility flags start `false`.
    - Always returns `202 Accepted` (empty body) even if email already exists (non-enumeration). Show "Check your email to verify your account" UI.
    - `503 PASSWORD_CHECK_UNAVAILABLE` (HIBP unreachable) is not cached in idempotency — retryable with same `Idempotency-Key`.
 2. **Login (`POST /api/v1/auth/login`):**
@@ -252,7 +255,7 @@ Applies to `/sync/live`, `/vehicle-tracking/live`, and `/vehicle-tracking/pings/
 4. **3-Step Password Reset:**
    - Step 1: `POST /auth/password-reset/request` `{ email }` -> always `200 { message }` (non-enumeration; `15-minute` token TTL, `60s` cooldown).
    - Step 2 (optional pre-check on reset screen): `POST /auth/password-reset/validate` `{ token }` -> `200 { valid: true }` (`400 INVALID_TOKEN`, `410 EXPIRED_TOKEN`).
-   - Step 3: `POST /auth/password-reset/confirm` `{ token, newPassword }` -> `200 { message }` (`400 WEAK_PASSWORD`, `SAME_AS_OLD`, `410 EXPIRED_TOKEN`). **Side effects:** auto-verifies email if unverified, revokes **all** sessions, **deletes all device installations**, ends active vendor shift, kills SSE.
+   - Step 3: `POST /auth/password-reset/confirm` `{ token, newPassword }` -> `200 { message }` (`400 WEAK_PASSWORD`, `SAME_AS_OLD`, `410 EXPIRED_TOKEN`, `429 ACCOUNT_LOCKED` with `Retry-After: 60`). **Side effects:** auto-verifies email if unverified, revokes **all** sessions, **deletes all device installations**, ends active vendor shift, kills SSE.
 
 ### 3.3 Profile & Contact Info (`GET /auth/me` & `PATCH /users/me/contact-info`)
 
@@ -263,7 +266,7 @@ Applies to `/sync/live`, `/vehicle-tracking/live`, and `/vehicle-tracking/pings/
   - Send **only** changed fields.
   - Send `null` to clear `phoneNumber`, `whatsappNumber`, `viberNumber`, or `messengerUsername`.
   - **Never** send `null` for `*Visible` booleans (`400 VALIDATION_FAILED` / `INVALID_VALUE`).
-  - **Why this matters for Vendors:** When a vendor is on an active shift, their `phoneNumber`, `whatsappNumber`, `viberNumber`, and `messengerUsername` are exposed to buyers (on `GET /vehicles/{id}`) and teammates (on `GET /companies/{id}/vehicles`) **only when the corresponding `*Visible` flag is `true`**. The backend formats them into ready-to-open deep links (`https://wa.me/<digits>`, `viber://chat?number=<digits>`, `https://m.me/<username>`).
+  - **Why this matters for Vendors:** When a vendor is on an active shift, their `phoneNumber`, `whatsappNumber`, `viberNumber`, and `messengerUsername` are exposed to buyers (on `GET /live-vehicles/{vehicleAlias}`, when `sharesLocationWithCustomers && !trackingPaused && driverContactSharingEnabled`) and company `ADMIN`s / self (on `GET /companies/{id}/vehicles` & `GET /vehicles/{id}`; suppressed to `null` for peer `MEMBER`s) **only when the corresponding `*Visible` flag is `true`**. The backend formats them into ready-to-open deep links (`https://wa.me/<digits>`, `viber://chat?number=<digits>`, `https://m.me/<username>`).
 
 ### 3.4 Device Installations, Logout & Account Deletion
 
@@ -274,8 +277,20 @@ Applies to `/sync/live`, `/vehicle-tracking/live`, and `/vehicle-tracking/pings/
   - `/logout-all` revokes **all** sessions, **deletes all device installations**, and ends any active vendor shift. Always re-register push token after logging back in.
 - **`POST /auth/delete-account`:** Requires `{ currentPassword }` (`auth-limit` 5/60s/IP). Clears `__Host-refresh_token` (`Max-Age=0`) on `204` when `X-Auth-Transport: cookie` or the cookie is used. Fails with **`409 LAST_COMPANY_ADMIN`** if the user is the sole `ADMIN` of any company (must promote another member or delete the company first) or **`409 LEGAL_HOLD_ACTIVE`** if a statutory legal hold blocks deletion.
 
-### 3.5 Privacy Data Export & Content Moderation Reporting
+### 3.5 Legal Documents, GDPR Consents, Privacy Rights & Content Moderation
 
+- **Public Legal Docs (No Auth Required, `api-limit`):**
+  - `GET /api/v1/legal/impresszum`: Operator/impresszum metadata (Ekertv. § 4).
+  - `GET /api/v1/legal/terms?language=hu|en`: Machine-readable terms + active document versions + moderation/complaint SLAs.
+  - `GET /api/v1/legal/documents/current?language=hu|en`: Current effective legal document versions (`id` used for consent & tracking-notice records).
+- **GDPR Consents (JWT, Unverified OK):**
+  - `GET /api/v1/consents`: Lists current consent state per `ConsentPurpose` (`PROXIMITY_ALERTS`, `OPTIONAL_ANALYTICS`, `DRIVER_PUBLIC_CONTACT`, `LIVE_MAP_SHARING`).
+  - `POST /api/v1/consents` (Opt `Idempotency-Key`, `201`): Records granted consent `{ purpose, legalDocumentVersionId, uiSurface, method, expiresAt? }`.
+  - `DELETE /api/v1/consents/{purposeCode}` (`200`, optional `X-Ui-Surface` header): Withdraws consent for that purpose.
+- **GDPR Processing Restriction (Art. 18 — JWT, Unverified OK):**
+  - `CurrentUserResponse.processingRestrictionState` is always serialized (`"NONE"`, `"RESTRICTED_ACCURACY"`, `"RESTRICTED_UNLAWFUL_ALT"`, `"RESTRICTED_LEGAL_CLAIM"`, `"RESTRICTED_OBJECTION_PENDING"`).
+  - `POST /api/v1/privacy/restriction` (Opt `Idempotency-Key`, `200`): `{ state, reason? }` restricts processing (blocks proximity alerts & rejects telemetry with `403 PROCESSING_RESTRICTED` while keeping privacy export & auth accessible).
+  - `DELETE /api/v1/privacy/restriction` (`200`): Lifts restriction back to `NONE`.
 - **GDPR Privacy Export (`GET /api/v1/privacy/export?scope=access|portability`):** Accessible to any authenticated user (including unverified or restricted accounts). `scope=access` (default) includes `deviceInstallations` (omitting `installationIdHash`) and `vehiclePings`, alongside profile, memberships, saved locations, favorites, assignments, consents, policy acknowledgements, and `metadata`. `scope=portability` returns `null` (omitted in JSON) for `deviceInstallations`, `vehiclePings`, `companyMemberships`, `policyAcknowledgements`, and `metadata`.
 - **Content Moderation Intake (`POST /api/v1/moderation/reports`):** Rate-limited at `auth-limit` (`5`/min/IP); supports optional `Idempotency-Key`. Accepts **optional** `Authorization: Bearer <jwt>`: when a valid token is sent, `submittedByUserId` is attributed (unless `isCsamReport == true`, which strips reporter PII and `submittedByUserId`); anonymous calls or invalid/expired/revoked Bearer tokens degrade to anonymous submission rather than returning `401`.
 
@@ -319,14 +334,15 @@ Applies to `/sync/live`, `/vehicle-tracking/live`, and `/vehicle-tracking/pings/
 - **Constraints:** Max **`100`** favorites/user (`409 LIMIT_REACHED`). Both `POST` and `DELETE` are idempotent (`204 No Content`); re-favoriting an already-favorited company succeeds even at the 100-item cap.
 - **Unfavorite Side Effect:** `DELETE /companies/{id}/favorite` immediately clears server-side proximity notification state for `(userId, companyId)`.
 
-### 4.4 Viewing a Vehicle, Loading Pictures & Contacting the Driver
+### 4.4 Viewing a Live Vehicle, Loading Pictures & Contacting the Driver
 
-- **Fetch Vehicle (`GET /api/v1/vehicles/{id}`):**
-  - Available to buyers **only while** the vehicle has an active shift with `sharesLocationWithCustomers == true` (otherwise returns `404 VEHICLE_NOT_FOUND`).
-  - Returns `VehicleResponseDto` + `ETag: "v<n>"`. Does **not** expose `availability` or `currentDriverName`.
-  - Contact fields (`currentDriverPhoneNumber`, `currentDriverWhatsAppLink`, `currentDriverViberLink`, `currentDriverMessengerLink`) are **omitted** from JSON when hidden/unset. Render contact action buttons only for present fields (`tel:<phoneNumber>`, or open the pre-built `https://wa.me/...`, `viber://chat?...`, `https://m.me/...` URLs directly).
-- **Load Vehicle Picture (`GET /api/v1/vehicles/{id}/picture`):**
-  - If `vehicle.pictureUrl` is `"/api/v1/vehicles/{id}/picture"`, **never** put it in `<img src>` directly — it requires `Authorization: Bearer <jwt>` and returns `401` without it.
+- **Fetch Live Vehicle (`GET /api/v1/live-vehicles/{vehicleAlias}`):**
+  - Numeric `GET /api/v1/vehicles/{id}` and `GET /api/v1/vehicles/{id}/picture` are restricted to **same-company members** (`404 VEHICLE_NOT_FOUND` for buyers/non-members). Buyers always use the rotating 16-hex-char `{vehicleAlias}` from `/vehicle-tracking/live`.
+  - Available **only while** the vehicle has an active shift with `sharesLocationWithCustomers == true` (otherwise returns `404 VEHICLE_NOT_FOUND`).
+  - Returns `BuyerLiveVehicleResponseDto` (`vehicleAlias`, `companyId`, `companyName`, `label`, `hasPicture`, `pictureUrl`, optional `currentDriver*`). Intentionally **omits** `licensePlate`, `availability`, and `currentDriverName`.
+  - Contact fields (`currentDriverPhoneNumber`, `currentDriverWhatsAppLink`, `currentDriverViberLink`, `currentDriverMessengerLink`) are **omitted** from JSON when hidden/unset or when `trackingPaused == true` or `driverContactSharingEnabled == false`. Render contact action buttons only for present fields (`tel:<phoneNumber>`, or open the pre-built `https://wa.me/...`, `viber://chat?...`, `https://m.me/...` URLs directly).
+- **Load Live Vehicle Picture (`GET /api/v1/live-vehicles/{vehicleAlias}/picture`):**
+  - If `vehicle.pictureUrl` is `"/api/v1/live-vehicles/{vehicleAlias}/picture"`, **never** put it in `<img src>` directly — it requires `Authorization: Bearer <jwt>` and returns `401` without it.
   - Fetch with `Authorization: Bearer <jwt>` (and cached `If-None-Match` -> `304`), read the `image/jpeg` blob, bind via `URL.createObjectURL(blob)`, and revoke the Object URL on component unmount.
 
 ### 4.5 Pinging a Vehicle (`POST /api/v1/vehicles/{id}/ping`)
@@ -340,12 +356,12 @@ Applies to `/sync/live`, `/vehicle-tracking/live`, and `/vehicle-tracking/pings/
   - `404 VEHICLE_NOT_FOUND`: Returned when the vehicle is missing/archived, not actively sharing, has no fresh (<5m) live location, OR buyer is `> 15.0 km` away. Show: *"This vehicle is no longer nearby or available to ping."*
   - `429 COOLDOWN_ACTIVE`: Buyer already pinged this vehicle within **`5 minutes`**, OR the vehicle received `>= 10` pings from all buyers in the last `5 minutes`. (Not cached in idempotency store.) Show: *"Please wait a few minutes before pinging this vehicle again."*
 
-> **Important Buyer Flow Note (`vehicleAlias` vs `vehicleId`):** Because `GET /vehicle-tracking/live` exposes only rotating `vehicleAlias` (not `vehicleId`), buyers obtain a `vehicleId` for `GET /vehicles/{id}` and `POST /vehicles/{id}/ping` from `PROXIMITY_ALERT` push payloads (`vehicleId`, `companyId`, `savedLocationId`) or any vehicle-discovery surface that carries `vehicleId`. Do not pass `vehicleAlias` as `{id}` — `{id}` must be a positive decimal `Long` (`400 INVALID_VEHICLE_ID`).
+> **Important Buyer Flow Note (`vehicleAlias` vs `vehicleId`):** Because `GET /vehicle-tracking/live` exposes only rotating `vehicleAlias` (not `vehicleId`), buyers use `GET /live-vehicles/{vehicleAlias}` (and `/picture`) from the live map, and obtain a numeric `vehicleId` for `POST /vehicles/{id}/ping` from `PROXIMITY_ALERT` push payloads (`vehicleId`, `companyId`, `savedLocationId`) or any vehicle-discovery surface that carries `vehicleId`. Do not pass `vehicleAlias` as `{id}` — `{id}` must be a positive decimal `Long` (`400 INVALID_VEHICLE_ID`).
 
 ### 4.6 Buyer Push Notifications & Multi-Device Sync
 
 - **FCM Data Payloads (Client Owns Copy):**
-  - `PROXIMITY_ALERT`: `{ "type": "PROXIMITY_ALERT", "companyId": "<Long>", "vehicleId": "<Long>", "savedLocationId": "<Long>" }`. Server enforces a **30-minute cooldown** and requires the vehicle to exit and re-enter the saved-location circle. Tapping the notification can open the vehicle detail screen (`GET /vehicles/{vehicleId}`) and offer a Ping button.
+  - `PROXIMITY_ALERT`: `{ "type": "PROXIMITY_ALERT", "companyId": "<Long>", "vehicleId": "<Long>", "savedLocationId": "<Long>" }`. Server enforces a **30-minute cooldown** and requires the vehicle to exit and re-enter the saved-location circle. Tapping the notification can center the live map near the saved location and offer a Ping button (`POST /vehicles/{vehicleId}/ping`).
   - `SYNC_CHANGED`: `{ "type": "SYNC_CHANGED", "eventId": "<Long>" }`. If `Long(eventId) > lastSyncCursor`, pull `GET /api/v1/sync?since=<lastSyncCursor>`.
 - **Buyer Sync Entities:** `USER_PROFILE` (re-fetch `GET /auth/me`), `USER_SAVED_LOCATION` (re-fetch `GET /saved-locations`), `COMPANY_FAVORITE` (re-fetch `GET /favorites`).
 
@@ -365,17 +381,19 @@ After registration (`role: "VENDOR"`) and email verification, `GET /api/v1/compa
    - Optional `Idempotency-Key`. Body: `{ "inviteCode": "<1..8 chars [A-Za-z0-9_-]>" }`.
    - Returns `200 OK` `{ id, name }` (`inviteCode` omitted; caller joins as `MEMBER`).
    - Errors: `400 INVALID_INVITE_CODE`, `409 ALREADY_MEMBER`, `409 COMPANY_LIMIT_REACHED`, `429 RATE_LIMITED`.
+   - **`409 ALREADY_MEMBER` Contract Note:** Returns standard `ProblemDetails` (`{ code: "ALREADY_MEMBER", ... }`) with **no** `companyId` field. Refresh `GET /companies` quietly and route to the Company list/switcher without guessing a company by name.
 
 ### 5.2 Company & Team Management (`ADMIN` vs `MEMBER` UI Gating)
 
 - **Active Company Switcher:** `GET /api/v1/companies` returns `{ id, name, membershipRole: "ADMIN" | "MEMBER" }`. Use `membershipRole` to show/hide admin-only UI controls.
 - **Company Details (`GET /api/v1/companies/{id}`):**
-  - Store `ETag: "v<n>"` for renaming.
-  - `inviteCode` is returned **only** for `ADMIN` callers (omitted for `MEMBER`). Admins can also fetch `GET /companies/{id}/invite-code` or rotate it via `POST /companies/{id}/invite-code/regenerate` (immediately invalidates old code, bumps `ETag`).
-- **Rename Company (`PATCH /api/v1/companies/{id}` — `ADMIN` only):**
-  - **Requires `If-Match: "v<n>"`**. Body: `{ "name": "..." }`. Handle `412 PRECONDITION_FAILED` by re-fetching `GET /companies/{id}`.
+  - Store `ETag: "v<n>"` for updates.
+  - `inviteCode` is returned **only** for `ADMIN` callers (omitted for `MEMBER`). Optional legal/regulatory metadata fields (`legalName`, `registeredSeat`, `taxNumber`, `registrationNumber`, `commercialRegisterNumber`, `mozgoboltNoticeAttestedAt`) are omitted when `null`. Admins can also fetch `GET /companies/{id}/invite-code` or rotate it via `POST /companies/{id}/invite-code/regenerate` (immediately invalidates old code, bumps `ETag`).
+- **Update Company (`PATCH /api/v1/companies/{id}` — `ADMIN` only):**
+  - **Requires `If-Match: "v<n>"`**. Uses 3-state `PatchField`: `name` (non-null), `legalName` (`<= 200`), `registeredSeat` (`<= 300`), `taxNumber` (`<= 32`), `registrationNumber` (`<= 64`), `commercialRegisterNumber` (`<= 64`, nullable to clear), and `isMozgoboltNoticeAttested` (non-null boolean; `true` stamps `mozgoboltNoticeAttestedAt`, `false` clears it). Handle `412 PRECONDITION_FAILED` by re-fetching `GET /companies/{id}`.
+- **Company Data Export (`GET /api/v1/companies/{id}/export` — `ADMIN` only):** Returns a JSON export of company data (including legal metadata, members, vehicles, assignments) for EU Data Act / admin portability; non-admin callers receive **`403 NOT_COMPANY_ADMIN`**.
 - **Delete Company (`DELETE /api/v1/companies/{id}` — `ADMIN` only):**
-  - Show a high-friction confirmation dialog: deleting a company **atomically cascades** all memberships, vehicles, active shifts (removing them from live maps), favorites, pings, locations, and enqueues vehicle pictures for deletion.
+  - Show a high-friction confirmation dialog: deleting a company **atomically cascades** all memberships, vehicles, active shifts (removing them from live maps), favorites, pings, locations, and enqueues vehicle pictures for deletion. Fails with **`409 LEGAL_HOLD_ACTIVE`** if a statutory legal hold blocks deletion.
 - **Team Members (`GET /api/v1/companies/{id}/members`):**
   - Returns `{ userId, name, role: "ADMIN" | "MEMBER", hasActiveShiftInCompany?: Boolean }`.
   - **`hasActiveShiftInCompany` is present ONLY for `ADMIN` callers** (omitted for `MEMBER`).
@@ -392,7 +410,7 @@ After registration (`role: "VENDOR"`) and email verification, `GET /api/v1/compa
 - **List Company Vehicles (`GET /api/v1/companies/{id}/vehicles` — any `MEMBER` or `ADMIN`):**
   - Returns paginated non-archived vehicles (`CompanyVehicleResponseDto`):
     - `availability`: `"AVAILABLE"` or `"IN_USE"`.
-    - `currentDriverName` and `currentDriverPhoneNumber` / `*Link` (explicit `null` when `AVAILABLE` or contact hidden).
+    - `currentDriverName` and `currentDriverPhoneNumber` / `*Link` (explicit `null` when `AVAILABLE` or contact hidden). **Member privacy rule:** when the caller is `MEMBER` (not `ADMIN`), `currentDriverName` and all `currentDriver*` contact fields are suppressed to `null` for peer-driven `IN_USE` vehicles (a `MEMBER` sees driver details only for their own active shift; `ADMIN` sees all drivers).
 - **Create Vehicle (`POST /api/v1/companies/{id}/vehicles` — `ADMIN` only):**
   - **Requires `Idempotency-Key`**. Body: `{ label, licensePlate, pictureUrl? }`.
   - **External `pictureUrl` Trap:** `ALLOWED_PICTURE_HOSTS` defaults to empty, so external HTTPS URLs are rejected unless configured. Standard workflow: create vehicle with `pictureUrl: null` (or omitted), then upload the image via `POST /companies/{companyId}/vehicles/{id}/picture`.
@@ -402,6 +420,7 @@ After registration (`role: "VENDOR"`) and email verification, `GET /api/v1/compa
   - 3-state `PatchField`: only `licensePlate` (non-null string) and `pictureUrl` (string or `null` to clear) are patchable. **`label` is NOT patchable.**
   - To clear an uploaded picture, send `{ "pictureUrl": null }`.
 - **Upload / Replace Picture (`POST /api/v1/companies/{companyId}/vehicles/{id}/picture` — `ADMIN` only):**
+  - **Required Header:** `X-Photo-Consent-Attested: true` (under Ptk. § 2:48; omitting or sending any other value fails with `400 PHOTO_CONSENT_ATTESTATION_REQUIRED`).
   - Rate limits: `10` req/60s AND `20,480` KiB/60s per user. Max multipart size: **`5 MB`**. Timeout: `120s`.
   - Content-Type: `multipart/form-data` with **exactly 1 file part** (any field name; 0 -> `400 MISSING_FILE`, >1 -> `400 MULTIPLE_FILES`).
   - Allowed input: **JPEG or PNG only** (convert WebP/HEIC client-side to JPEG/PNG before upload!), max edge `16,384 px`, max `16,000,000` pixels. Server virus-scans, resizes to max edge `2048 px`, flattens alpha to white RGB, re-encodes as JPEG (0.85), and returns `VehicleResponseDto` with `pictureUrl: "/api/v1/vehicles/{id}/picture"` + new `ETag`.
@@ -419,9 +438,17 @@ After registration (`role: "VENDOR"`) and email verification, `GET /api/v1/compa
   - Check `canSubmitTelemetry`:
     - `true` -> this login session owns the shift; start/resume GPS telemetry.
     - `false` -> another login session (e.g., another phone) owns the shift. Display *"Shift active on another device"* with an **"End Shift"** button (`POST /vehicles/{id}/unlink`, which works from any session of the vendor).
+- **Workplace GPS Notice (Mt. § 11/A — Required Before Shift Link for Employees):**
+  - `GET /api/v1/companies/{companyId}/tracking-notice?language=hu|en` returns `{ companyId, documentVersion, acknowledged, acknowledgedAt }`.
+  - `POST /api/v1/companies/{companyId}/tracking-notice/acknowledge` (Opt `Idempotency-Key`, `200`) accepts `{ legalDocumentVersionId, actorCapacity }` (`"EMPLOYEE"` | `"CONTRACTOR_SOLE_PROPRIETOR"`).
+  - If `POST /vehicles/{id}/link` returns **`428 TRACKING_NOTICE_REQUIRED`**, fetch the tracking notice, show it to the vendor for acknowledgement, then retry `/link`.
 - **Start Shift (`POST /api/v1/vehicles/{id}/link`):**
-  - Body: `{ "shareLocationWithCustomers": true|false, "expectedCurrentAssignmentId": null }`.
-  - Returns `200 OK` `{ id, vehicleId, vendorUserId, sharesLocationWithCustomers? }`.
+  - Body: `{ "shareLocationWithCustomers": true|false, "expectedCurrentAssignmentId": null, "driverContactSharingEnabled": false, "actorCapacity": "EMPLOYEE" | "CONTRACTOR_SOLE_PROPRIETOR" }` (last two optional with defaults shown).
+  - Returns `200 OK` `{ id, vehicleId, vendorUserId, sharesLocationWithCustomers?, trackingPaused?, trackingPausedAt?, actorCapacity?, driverContactSharingEnabled? }`.
+- **Pause / Resume Shift Tracking & Delete Shift History:**
+  - `POST /api/v1/vehicles/assignments/me/pause` (`200`, `409 ALREADY_PAUSED` / `NO_ACTIVE_ASSIGNMENT`): Pauses GPS tracking without ending the shift (removes live pin and drops telemetry recorded during pause intervals).
+  - `POST /api/v1/vehicles/assignments/me/resume` (`200`, `409 NOT_PAUSED` / `NO_ACTIVE_ASSIGNMENT`): Resumes GPS tracking.
+  - `DELETE /api/v1/vehicles/assignments/{id}/location-history` (`204`, `404 ASSIGNMENT_NOT_FOUND`, `409 LEGAL_HOLD_ACTIVE`): Deletes stored GPS history for the vendor's own assignment.
 - **Switch Vehicle Atomically (`POST /api/v1/vehicles/{newVehicleId}/link`):**
   - Pass `expectedCurrentAssignmentId: currentAssignment.id`. Backend atomically ends the old shift (marking old vehicle offline) and starts the new one.
   - On `409 STALE_ASSIGNMENT`: re-fetch `GET /vehicles/assignments/me` and update UI.
@@ -446,6 +473,7 @@ After registration (`role: "VENDOR"`) and email verification, `GET /api/v1/compa
   - Never send `vehicleId` or `assignmentId` — the server derives them from the active shift.
 - **Error Handling:**
   - `202 Accepted`: Batch accepted (clear flushed points from local buffer).
+  - `403 PROCESSING_RESTRICTED`: Account has an active GDPR Art. 18 processing restriction. Stop background GPS submission until the restriction is lifted (`DELETE /api/v1/privacy/restriction`).
   - `409 NOT_LINKED_TO_VEHICLE` or `409 SHIFT_OWNED_BY_ANOTHER_SESSION`: **Immediately stop background GPS collection**, clear shift buffer, and re-fetch `GET /vehicles/assignments/me`. (Neither 409 is cached in idempotency.)
   - `429 RATE_LIMITED`: Back off per `Retry-After` and coalesce/downsample buffered points to stay under `1,200` pts/60s.
 - **6 Silent-Drop Rules (Points Return `202` But Are Filtered Server-Side):**
@@ -523,15 +551,47 @@ export interface RegisterRequest {
   email: string; // <=254
   name: string; // 1..100 trimmed, no <>"'&;\p{Cc}\p{Cf}
   role: UserRole;
+  isAtLeast16: boolean; // Required: must be true (400 VALIDATION_FAILED if omitted/false)
   phoneNumber?: string | null; // HU E.164
   whatsappNumber?: string | null; // Intl E.164
   viberNumber?: string | null; // Intl E.164
   messengerUsername?: string | null; // 5..50
 }
 
-export interface LoginRequest { email: string; password: string; }
+export type ProcessingRestrictionState =
+  | "NONE" | "RESTRICTED_ACCURACY" | "RESTRICTED_UNLAWFUL_ALT"
+  | "RESTRICTED_LEGAL_CLAIM" | "RESTRICTED_OBJECTION_PENDING";
+export type DriverActorCapacity = "EMPLOYEE" | "CONTRACTOR_SOLE_PROPRIETOR";
+export type ConsentPurpose =
+  | "PROXIMITY_ALERTS" | "OPTIONAL_ANALYTICS" | "DRIVER_PUBLIC_CONTACT" | "LIVE_MAP_SHARING";
+
+export interface LoginRequest {
+  email: string;
+  password: string;
+  totpCode?: string | null; // 6 digits; mutually exclusive with recoveryCode
+  recoveryCode?: string | null; // 1..32 chars; mutually exclusive with totpCode
+}
 export interface RefreshRequest { refreshToken: string; } // Omit body in cookie mode
 export interface SignInResponse { accessToken: string; refreshToken: string | null; }
+export interface ActiveSessionResponse {
+  familyId: string; // Canonical UUID
+  createdAt: string; // ISO-8601 UTC
+  lastUsedAt: string; // ISO-8601 UTC
+  expiresAt: string; // ISO-8601 UTC
+  userAgentSummary?: string | null; // Omitted when null
+  isDpopBound: boolean;
+  isCurrent: boolean;
+}
+export interface ActiveSessionsResponse { sessions: ActiveSessionResponse[]; }
+export interface MfaSetupRequest { currentPassword: string; }
+export interface TotpSetupResponse { secret: string; otpauthUri: string; }
+export interface MfaConfirmRequest { totpCode: string; } // 6 digits
+export interface TotpConfirmResponse { recoveryCodes: string[]; } // Returned once
+export interface MfaDisableRequest {
+  currentPassword: string;
+  totpCode?: string | null; // Provide exactly one of totpCode or recoveryCode
+  recoveryCode?: string | null;
+}
 export interface VerifyEmailRequest { token: string; }
 export interface PasswordResetRequest { email: string; }
 export interface PasswordResetValidateRequest { token: string; }
@@ -570,6 +630,7 @@ export interface CurrentUserResponse {
   role: UserRole;
   emailVerified: boolean;
   contactInfo: ContactInfoResponse;
+  processingRestrictionState: ProcessingRestrictionState; // Always serialized
 }
 
 // --- Device Installations ---
@@ -595,7 +656,16 @@ export interface CompanyFavoriteResponse { companyId: number; }
 
 // --- Companies & Memberships ---
 export interface CreateCompanyRequest { name: string; }
-export interface RenameCompanyRequest { name: string; }
+// 3-state PATCH: omit key to keep, pass null to clear nullable legal metadata strings (name & isMozgoboltNoticeAttested cannot be null)
+export interface UpdateCompanyPatch {
+  name?: string; // 1..100
+  legalName?: string | null; // <=200
+  registeredSeat?: string | null; // <=300
+  taxNumber?: string | null; // <=32
+  registrationNumber?: string | null; // <=64
+  commercialRegisterNumber?: string | null; // <=64
+  isMozgoboltNoticeAttested?: boolean; // true stamps mozgoboltNoticeAttestedAt; false clears it
+}
 export interface JoinCompanyRequest { inviteCode: string; } // 1..8 [A-Za-z0-9_-]
 export interface InviteCodeResponse { inviteCode: string; }
 export interface MyCompanyResponse { id: number; name: string; membershipRole: CompanyRole; }
@@ -603,6 +673,12 @@ export interface CompanyResponse {
   id: number;
   name: string;
   inviteCode?: string | null; // Omitted for MEMBER; present for ADMIN
+  legalName?: string | null; // Omitted when null
+  registeredSeat?: string | null; // Omitted when null
+  taxNumber?: string | null; // Omitted when null
+  registrationNumber?: string | null; // Omitted when null
+  commercialRegisterNumber?: string | null; // Omitted when null
+  mozgoboltNoticeAttestedAt?: string | null; // ISO-8601 UTC; omitted when null
 }
 export interface CompanyMembershipResponse {
   userId: number;
@@ -633,6 +709,18 @@ export interface VehicleResponse {
   currentDriverViberLink?: string | null; // Omitted when null
   currentDriverMessengerLink?: string | null; // Omitted when null
 }
+export interface BuyerLiveVehicleResponse {
+  vehicleAlias: string; // 16-hex-char rotating alias
+  companyId: number;
+  companyName: string;
+  label: string;
+  hasPicture: boolean;
+  pictureUrl: string | null; // "/api/v1/live-vehicles/{vehicleAlias}/picture" or external URL
+  currentDriverPhoneNumber?: string | null; // Omitted when null / contact sharing off
+  currentDriverWhatsAppLink?: string | null; // Omitted when null / contact sharing off
+  currentDriverViberLink?: string | null; // Omitted when null / contact sharing off
+  currentDriverMessengerLink?: string | null; // Omitted when null / contact sharing off
+}
 export interface CompanyVehicleResponse {
   id: number;
   companyId: number;
@@ -640,6 +728,7 @@ export interface CompanyVehicleResponse {
   licensePlate: string;
   pictureUrl: string | null;
   availability: VehicleAvailability;
+  // Suppressed to null for peer-driven IN_USE vehicles when caller is MEMBER (non-ADMIN)
   currentDriverName: string | null;
   currentDriverPhoneNumber: string | null;
   currentDriverWhatsAppLink: string | null;
@@ -649,12 +738,18 @@ export interface CompanyVehicleResponse {
 export interface LinkVehicleRequest {
   shareLocationWithCustomers: boolean;
   expectedCurrentAssignmentId: number | null; // >0 if non-null
+  driverContactSharingEnabled?: boolean; // Default false
+  actorCapacity?: DriverActorCapacity; // Default "EMPLOYEE"
 }
 export interface VehicleAssignmentResponse {
   id: number;
   vehicleId: number;
   vendorUserId: number;
   sharesLocationWithCustomers?: boolean; // Omitted when false!
+  trackingPaused?: boolean; // Omitted when false!
+  trackingPausedAt?: string | null; // Omitted when null
+  actorCapacity?: DriverActorCapacity; // Omitted when "EMPLOYEE"!
+  driverContactSharingEnabled?: boolean; // Omitted when false!
 }
 export interface ActiveVehicleAssignmentResponse {
   id: number;
@@ -664,6 +759,8 @@ export interface ActiveVehicleAssignmentResponse {
   licensePlate: string;
   sharesLocationWithCustomers?: boolean; // Omitted when false!
   canSubmitTelemetry: boolean;
+  trackingPaused?: boolean; // Omitted when false!
+  trackingPausedAt?: string | null; // Omitted when null
 }
 export interface CurrentVendorAssignmentResponse {
   activeAssignment: ActiveVehicleAssignmentResponse | null;
@@ -730,6 +827,41 @@ export interface VehiclePingNotificationResponse {
   longitude: number; // Coarsened H3 res-9 center
 }
 
+// --- Compliance, Consents & Tracking Notice ---
+export interface RecordConsentRequest {
+  purpose: ConsentPurpose;
+  legalDocumentVersionId: number; // > 0
+  uiSurface: string;
+  method: string;
+  expiresAt?: string | null; // ISO-8601 UTC
+}
+export interface CurrentConsentStateResponse {
+  purpose: ConsentPurpose;
+  granted: boolean;
+  legalDocumentVersionId: number;
+  updatedAt: string; // ISO-8601 UTC
+  expiresAt: string | null;
+}
+export interface AcknowledgeTrackingNoticeRequest {
+  legalDocumentVersionId: number; // > 0
+  actorCapacity: DriverActorCapacity;
+}
+export interface TrackingNoticeStatusResponse {
+  companyId: number;
+  documentVersion: Record<string, unknown> | null;
+  acknowledged: boolean;
+  acknowledgedAt: string | null;
+}
+export interface RequestRestrictionRequest {
+  state: Exclude<ProcessingRestrictionState, "NONE">;
+  reason?: string | null;
+}
+export interface ProcessingRestrictionResponse {
+  state: ProcessingRestrictionState;
+  reason: string | null;
+  restrictedAt: string | null;
+}
+
 // --- Compliance Export ---
 export interface ExportedDeviceInstallationResponse {
   id: number;
@@ -778,6 +910,11 @@ export interface PersonalDataExportResponse {
 | `PATCH /users/me/contact-info` | JWT + verified | `api-limit` | **Req `If-Match`** -> `ETag` | `200` |
 | `POST /auth/logout` | JWT (unverified OK) | `api-limit` | Opt cookie / `X-Auth-Transport: cookie` | `204` |
 | `POST /auth/logout-all` | JWT (unverified OK) | `api-limit` | Opt cookie / `X-Auth-Transport: cookie` | `204` |
+| `GET /auth/sessions` | JWT (unverified OK) | `api-limit` | — | `200` |
+| `DELETE /auth/sessions/{familyId}` | JWT (unverified OK) | `api-limit` | Canonical UUID; clears cookie if current | `204` |
+| `POST /auth/mfa/totp/setup` | JWT (unverified OK) | `auth-limit` | — | `200` |
+| `POST /auth/mfa/totp/confirm` | JWT (unverified OK) | `auth-limit` | — | `200` |
+| `POST /auth/mfa/totp/disable` | JWT (unverified OK) | `auth-limit` | — | `204` |
 | `POST /auth/delete-account` | JWT (unverified OK) | `auth-limit` | Opt cookie / `X-Auth-Transport: cookie` | `204` |
 | `POST /device-installations` | JWT + verified | `api-limit` | — | `200` |
 | `POST /device-installations/unregister` | JWT + verified | `api-limit` | — | `204` |
@@ -790,6 +927,7 @@ export interface PersonalDataExportResponse {
 | `GET /favorites` | JWT + verified | `api-limit` | `?maxPageSize&pageToken` | `200` |
 | `GET /companies` | `VENDOR` + verified | `api-limit` | `?maxPageSize&pageToken` | `200` |
 | `GET /companies/{id}` | `VENDOR` + verified | `api-limit` | Opt `If-None-Match` -> `ETag` | `200`/`304` |
+| `GET /companies/{id}/export` | `VENDOR` (`ADMIN`) | `api-limit` | — | `200` |
 | `GET /companies/{id}/invite-code` | `VENDOR` (`ADMIN`) | `api-limit` | — | `200` |
 | `POST /companies` | `VENDOR` + verified | `api-limit` | **Req `Idempotency-Key`** -> `ETag`, `Location` | `201` |
 | `POST /companies/join` | `VENDOR` + verified | `auth-limit` | Opt `Idempotency-Key` | `200` |
@@ -805,13 +943,18 @@ export interface PersonalDataExportResponse {
 | `PATCH /companies/{companyId}/vehicles/{id}` | `VENDOR` (`ADMIN`) | `api-limit` | **Req `If-Match`** -> `ETag` | `200` |
 | `POST /companies/{companyId}/vehicles/{id}/archive` | `VENDOR` (`ADMIN`) | `api-limit` | — | `204` |
 | `GET /companies/{id}/vehicles` | `VENDOR` + verified | `api-limit` | `?maxPageSize&pageToken` | `200` |
-| `GET /vehicles/{id}` | JWT + verified | `api-limit` | -> `ETag` | `200` |
-| `POST /companies/{companyId}/vehicles/{id}/picture` | `VENDOR` (`ADMIN`) | `upload-limit` + `upload-bytes-limit` | `multipart/form-data`, Opt `If-Match` -> `ETag` | `200` |
-| `GET /vehicles/{id}/picture` | JWT + verified | `api-limit` | Opt `If-None-Match` -> `ETag` | `200`/`304` |
+| `GET /vehicles/{id}` | `VENDOR` (same company) + verified | `api-limit` | -> `ETag` | `200` |
+| `POST /companies/{companyId}/vehicles/{id}/picture` | `VENDOR` (`ADMIN`) | `upload-limit` + `upload-bytes-limit` | `multipart/form-data`, **Req `X-Photo-Consent-Attested: true`**, Opt `If-Match` -> `ETag` | `200` |
+| `GET /vehicles/{id}/picture` | `VENDOR` (same company) + verified | `api-limit` | Opt `If-None-Match` -> `ETag` | `200`/`304` |
+| `GET /live-vehicles/{vehicleAlias}` | JWT + verified | `api-limit` | Rotating 16-hex alias | `200` |
+| `GET /live-vehicles/{vehicleAlias}/picture` | JWT + verified | `api-limit` | Opt `If-None-Match` -> `ETag` | `200`/`304` |
 | `GET /vehicles/assignments/me` | `VENDOR` + verified | `api-limit` | — | `200` |
-| `POST /vehicles/{id}/link` | `VENDOR` + verified | `api-limit` | — | `200` |
+| `POST /vehicles/assignments/me/pause` | `VENDOR` + verified | `api-limit` | — | `200` |
+| `POST /vehicles/assignments/me/resume` | `VENDOR` + verified | `api-limit` | — | `200` |
+| `POST /vehicles/{id}/link` | `VENDOR` + verified | `api-limit` | `428 TRACKING_NOTICE_REQUIRED` if unack'd | `200` |
 | `POST /vehicles/{id}/unlink` | `VENDOR` + verified | `api-limit` | — | `204` |
 | `POST /vehicles/{id}/assignments/end-active` | `VENDOR` (`ADMIN`) | `api-limit` | — | `204` |
+| `DELETE /vehicles/assignments/{id}/location-history` | `VENDOR` + verified | `api-limit` | — | `204` |
 | `GET /sync` | JWT + verified | `api-limit` | `?since&limit` (`<=500`) | `200` |
 | `GET /sync/live` (SSE) | JWT + verified | `api-limit` + SSE cap | Opt `X-Device-Id`, `Last-Event-ID` | SSE |
 | `GET /sync/pubnub-access` | JWT + verified | `api-limit` | — | `200` |
@@ -819,7 +962,17 @@ export interface PersonalDataExportResponse {
 | `GET /vehicle-tracking/live` (SSE) | `BUYER` + verified | `api-limit` + SSE cap | `?scope=nearby&lat&lon&radiusKm` | SSE |
 | `POST /vehicles/{id}/ping` | `BUYER` + verified | `api-limit` | **Req `Idempotency-Key`** | `202` |
 | `GET /vehicle-tracking/pings/live` (SSE) | `VENDOR` + verified | `api-limit` + SSE cap | — | SSE |
+| `GET /legal/impresszum` | Public | `api-limit` | — | `200` |
+| `GET /legal/terms` | Public | `api-limit` | Opt `?language=hu\|en` | `200` |
+| `GET /legal/documents/current` | Public | `api-limit` | Opt `?language=hu\|en` | `200` |
+| `GET /consents` | JWT (unverified OK) | `api-limit` | — | `200` |
+| `POST /consents` | JWT (unverified OK) | `api-limit` | Opt `Idempotency-Key` | `201` |
+| `DELETE /consents/{purposeCode}` | JWT (unverified OK) | `api-limit` | Opt `X-Ui-Surface` | `200` |
+| `GET /companies/{companyId}/tracking-notice` | JWT + verified | `api-limit` | Opt `?language=hu\|en` | `200` |
+| `POST /companies/{companyId}/tracking-notice/acknowledge` | JWT + verified | `api-limit` | Opt `Idempotency-Key` | `200` |
 | `GET /privacy/export` | JWT (unverified OK) | `api-limit` | `?scope=access\|portability` | `200` |
+| `POST /privacy/restriction` | JWT (unverified OK) | `api-limit` | Opt `Idempotency-Key` | `200` |
+| `DELETE /privacy/restriction` | JWT (unverified OK) | `api-limit` | — | `200` |
 | `POST /moderation/reports` | Public / Opt Bearer | `auth-limit` | Opt `Idempotency-Key` | `201` |
 
 ---

@@ -107,6 +107,7 @@ private fun DependencyRegistry.registerUserSessionService() {
             moderationReportEraser = { userId ->
                 moderationRepository.anonymizeReportsSubmittedBy(userId)
             },
+            tokenManager = resolve(),
         )
     }
 }

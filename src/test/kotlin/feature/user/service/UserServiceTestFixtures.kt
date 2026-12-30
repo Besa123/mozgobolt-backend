@@ -121,6 +121,7 @@ fun newHarness(): Harness {
             syncService = syncService,
             tx = tx,
             auditLog = auditLog,
+            tokenManager = tokenManager,
         )
     return Harness(
         service,
@@ -602,6 +603,16 @@ class FakeUserRepository : UserRepository {
         return !record.isRevoked &&
             record.expiresAt.isAfter(databaseNow) &&
             record.familyExpiresAt.isAfter(databaseNow)
+    }
+
+    override suspend fun findRefreshTokenFamilyId(
+        userId: Long,
+        candidateTokenHashes: List<String>,
+    ): String? {
+        val candidateSet = candidateTokenHashes.toSet()
+        return refreshTokens.values
+            .firstOrNull { record -> record.userId == userId && record.token in candidateSet }
+            ?.familyId
     }
 
     override suspend fun validateAndRevokeRefreshToken(

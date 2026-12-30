@@ -64,8 +64,10 @@ private suspend fun RoutingContext.handleRevokeSession(userSessionService: UserS
     }
     userSessionService.revokeSession(userId = userId, familyId = familyId).fold(
         onSuccess = {
-            val isCookieMode = call.isCookieTransportRequested() || call.refreshTokenCookieOrNull() != null
-            if (familyId == currentFamilyId && isCookieMode) {
+            if (
+                familyId == currentFamilyId &&
+                shouldClearRefreshCookie(call, userSessionService, userId, expectedFamilyId = familyId)
+            ) {
                 call.clearRefreshTokenCookie()
             }
             call.respond(HttpStatusCode.NoContent)

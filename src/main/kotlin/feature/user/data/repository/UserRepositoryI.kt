@@ -319,6 +319,11 @@ class UserRepositoryI : UserRepository {
         familyId: String,
     ): Boolean = revokeSessionFamilyForUserDsl(userId, familyId)
 
+    override suspend fun findRefreshTokenFamilyId(
+        userId: Long,
+        candidateTokenHashes: List<String>,
+    ): String? = findRefreshTokenFamilyIdDsl(userId, candidateTokenHashes)
+
     override suspend fun activeTokenFamilyExpiresAt(
         userId: Long,
         familyId: String,

@@ -56,6 +56,7 @@ class FakeUserSessionService : UserSessionService {
     val logoutUserCalls = mutableListOf<LogoutCall>()
     val logoutAllSessionsCalls = mutableListOf<Long>()
     val deleteAccountCalls = mutableListOf<DeleteAccountCall>()
+    val refreshTokenFamilyByUserAndToken = mutableMapOf<Pair<Long, String>, String>()
     var deleteAccountResult: AppResult<Unit, AccountDeletionError> = AppResult.Success(Unit)
 
     override suspend fun logoutUser(
@@ -68,6 +69,11 @@ class FakeUserSessionService : UserSessionService {
     override suspend fun logoutAllSessions(userId: Long) {
         logoutAllSessionsCalls += userId
     }
+
+    override suspend fun findRefreshTokenFamilyId(
+        userId: Long,
+        rawRefreshToken: String,
+    ): String? = refreshTokenFamilyByUserAndToken[userId to rawRefreshToken]
 
     override suspend fun deleteAccount(
         userId: Long,

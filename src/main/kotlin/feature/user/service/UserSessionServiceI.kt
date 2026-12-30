@@ -12,6 +12,7 @@ import com.mozgobolt.core.domain.audit.SecurityAuditEventType
 import com.mozgobolt.core.domain.audit.SecurityAuditLog
 import com.mozgobolt.core.domain.audit.SecurityAuditOutcome
 import com.mozgobolt.core.domain.security.PasswordService
+import com.mozgobolt.core.domain.security.TokenManager
 import com.mozgobolt.feature.compliance.domain.ErasureTombstoneRecorder
 import com.mozgobolt.feature.compliance.domain.LegalHoldChecker
 import com.mozgobolt.feature.compliance.domain.NoOpErasureTombstoneRecorder
@@ -63,6 +64,7 @@ class UserSessionServiceI(
     private val erasureTombstoneRecorder: ErasureTombstoneRecorder = NoOpErasureTombstoneRecorder,
     private val vehiclePhotoConsentEraser: suspend (userId: Long) -> Int = { 0 },
     private val moderationReportEraser: suspend (userId: Long) -> Int = { 0 },
+    private val tokenManager: TokenManager? = null,
 ) : UserSessionService {
     override suspend fun logoutUser(
         userId: Long,
@@ -163,6 +165,17 @@ class UserSessionServiceI(
         revocationBus?.notifyFamilyRevoked(userId, familyId)
         endedAssignment?.let { vehicleAssignmentSessionTerminator.notifyEndedAssignments(listOf(it)) }
         return AppResult.Success(Unit)
+    }
+
+    override suspend fun findRefreshTokenFamilyId(
+        userId: Long,
+        rawRefreshToken: String,
+    ): String? {
+        val manager = tokenManager ?: return null
+        val candidateHashes = manager.candidateTokenHashesForLookup(rawRefreshToken)
+        return tx.transactional {
+            userRepository.findRefreshTokenFamilyId(userId = userId, candidateTokenHashes = candidateHashes)
+        }
     }
 
     override suspend fun deleteAccount(

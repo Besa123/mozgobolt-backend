@@ -181,6 +181,15 @@ interface UserRepository {
     ): Boolean = false
 
     /**
+     * Returns the session `familyId` for any persisted refresh token owned by [userId] matching one of
+     * [candidateTokenHashes] (including revoked or rotated rows), or `null` if no matching row exists.
+     */
+    suspend fun findRefreshTokenFamilyId(
+        userId: Long,
+        candidateTokenHashes: List<String>,
+    ): String? = null
+
+    /**
      * Returns the fixed expiry of [familyId] when it has an active refresh token at [databaseNow],
      * or `null` otherwise. [databaseNow] must come from [currentDatabaseTime] within this transaction.
      */

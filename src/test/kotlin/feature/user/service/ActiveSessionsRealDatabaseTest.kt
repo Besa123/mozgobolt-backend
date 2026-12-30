@@ -5,6 +5,7 @@
 package com.mozgobolt.feature.user.service
 
 import com.mozgobolt.core.data.audit.ExposedSecurityAuditLog
+import com.mozgobolt.core.data.security.JwtTokenManager
 import com.mozgobolt.core.domain.AppResult
 import com.mozgobolt.core.domain.security.PasswordService
 import com.mozgobolt.core.skipIfNoDocker
@@ -21,6 +22,7 @@ import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertIs
+import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
 class ActiveSessionsRealDatabaseTest {
@@ -41,6 +43,12 @@ class ActiveSessionsRealDatabaseTest {
         withRealDatabase { _, tx ->
             val userRepository = UserRepositoryI()
             val revocationBus = SessionRevocationBus()
+            val tokenManager =
+                JwtTokenManager(
+                    secret = UUID.randomUUID().toString(),
+                    issuer = "mozgobolt-test",
+                    audience = "mozgobolt-test",
+                )
             val sessionService =
                 UserSessionServiceI(
                     userRepository = userRepository,
@@ -51,6 +59,7 @@ class ActiveSessionsRealDatabaseTest {
                     tx = tx,
                     revocationBus = revocationBus,
                     auditLog = ExposedSecurityAuditLog(),
+                    tokenManager = tokenManager,
                 )
 
             val familyCurrent = UUID.randomUUID().toString()
@@ -58,8 +67,12 @@ class ActiveSessionsRealDatabaseTest {
             val familyVictim = UUID.randomUUID().toString()
             val dpopJkt =
                 Base64.getUrlEncoder().withoutPadding().encodeToString(ByteArray(32).also(SecureRandom()::nextBytes))
-            val victimTokenHash = "hash-${UUID.randomUUID()}"
-            val otherTokenHash = "hash-${UUID.randomUUID()}"
+            val currentRawToken = "rt-${UUID.randomUUID()}"
+            val otherRawToken = "rt-${UUID.randomUUID()}"
+            val victimRawToken = "rt-${UUID.randomUUID()}"
+            val currentTokenHash = tokenManager.hashTokenForStorage(currentRawToken)
+            val otherTokenHash = tokenManager.hashTokenForStorage(otherRawToken)
+            val victimTokenHash = tokenManager.hashTokenForStorage(victimRawToken)
 
             val (userAId, userBId) =
                 tx.transactional {
@@ -84,7 +97,7 @@ class ActiveSessionsRealDatabaseTest {
                     val now = userRepository.currentDatabaseTime()
                     userRepository.saveRefreshToken(
                         userId = userA.id,
-                        token = "hash-${UUID.randomUUID()}",
+                        token = currentTokenHash,
                         familyId = familyCurrent,
                         tokenExpiresAt = now.plusSeconds(3_600),
                         familyExpiresAt = now.plusSeconds(7_200),
@@ -150,6 +163,13 @@ class ActiveSessionsRealDatabaseTest {
                 AppResult.Error(SessionRevocationError.SESSION_NOT_FOUND),
                 sessionService.revokeSession(userId = userAId, familyId = familyOther),
             )
+
+            // Refresh-token family resolution distinguishes active/revoked families and rejects cross-user tokens.
+            assertEquals(familyCurrent, sessionService.findRefreshTokenFamilyId(userAId, currentRawToken))
+            assertEquals(familyOther, sessionService.findRefreshTokenFamilyId(userAId, otherRawToken))
+            assertNull(sessionService.findRefreshTokenFamilyId(userAId, victimRawToken))
+            assertNull(sessionService.findRefreshTokenFamilyId(userAId, "rt-${UUID.randomUUID()}"))
+            assertEquals(familyVictim, sessionService.findRefreshTokenFamilyId(userBId, victimRawToken))
         }
     }
 }
